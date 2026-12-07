@@ -142,6 +142,18 @@ export interface StorageRpcMap {
     params: SaveAnnotationInput;
     result: { id: string };
   };
+  deleteAnnotation: {
+    params: { id: string };
+    result: { ok: true };
+  };
+  restoreAnnotation: {
+    params: { id: string };
+    result: { ok: true };
+  };
+  purgeAnnotation: {
+    params: { id: string };
+    result: { ok: true };
+  };
   getVisibleAnnotations: {
     params: GetVisibleAnnotationsInput;
     result: VisibleAnnotation[];
@@ -184,6 +196,10 @@ export interface MediaRpcMap {
   readAudioBlob: {
     params: { audio_opfs_path: string };
     result: { buffer: ArrayBuffer };
+  };
+  deleteAudioBlob: {
+    params: { audio_opfs_path: string };
+    result: { ok: true };
   };
   readAssetBlob: {
     params: { opfs_path: string; mime_type: string };

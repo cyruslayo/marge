@@ -177,6 +177,16 @@ async function handleRpc<M extends keyof MediaRpcMap>(
       return { result: { buffer }, transfer: [buffer] };
     }
 
+    case 'deleteAudioBlob': {
+      const { audio_opfs_path } = params as MediaRpcMap['deleteAudioBlob']['params'];
+      await withFileLock(audio_opfs_path, async () => {
+        const { dirs, fileName } = splitOpfsPath(audio_opfs_path);
+        const dir = await getDirectory(dirs, false);
+        await dir.removeEntry(fileName);
+      });
+      return { result: { ok: true }, transfer: [] };
+    }
+
     case 'readAssetBlob': {
       const { opfs_path, mime_type } = params as MediaRpcMap['readAssetBlob']['params'];
       const file = await getOpfsFile(opfs_path);

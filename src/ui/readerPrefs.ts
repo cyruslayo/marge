@@ -1,5 +1,5 @@
 export type ReaderTheme = 'paper' | 'sepia' | 'night';
-export type ReaderFontFamily = 'serif' | 'sans' | 'mono';
+export type ReaderFontFamily = 'newsreader' | 'source-serif' | 'charter' | 'atkinson';
 export type ReaderLineHeight = 'compact' | 'balanced' | 'airy';
 export type ReaderAlign = 'left' | 'justify';
 export type ReaderMargins = 'tight' | 'standard' | 'wide';
@@ -20,7 +20,7 @@ export const READER_FONT_SIZES = [15, 16, 17, 18, 19, 20, 22, 24, 26] as const;
 
 export const DEFAULT_READER_PREFS: ReaderPrefs = {
   theme: 'paper',
-  fontFamily: 'serif',
+  fontFamily: 'newsreader',
   fontSize: 18,
   lineHeight: 'balanced',
   align: 'left',
@@ -46,6 +46,17 @@ export function applyDocumentTheme(theme: ReaderTheme, target: Document = docume
   target.querySelector('meta[name="color-scheme"]')?.setAttribute('content', scheme);
 }
 
+export const READER_FONTS: ReadonlyArray<{
+  id: ReaderFontFamily;
+  label: string;
+  className: string;
+}> = [
+  { id: 'newsreader', label: 'Newsreader', className: 'marge-font-newsreader' },
+  { id: 'source-serif', label: 'Source Serif', className: 'marge-font-source-serif' },
+  { id: 'charter', label: 'Charter', className: 'marge-font-charter' },
+  { id: 'atkinson', label: 'Atkinson', className: 'marge-font-atkinson' },
+];
+
 export const LINE_HEIGHT_VALUES: Record<ReaderLineHeight, number> = {
   compact: 1.48,
   balanced: 1.62,
@@ -55,9 +66,9 @@ export const LINE_HEIGHT_VALUES: Record<ReaderLineHeight, number> = {
 const PREFS_STORAGE_KEY = 'marge:reader-prefs';
 
 function migrateFontFamily(raw: unknown): ReaderFontFamily {
-  if (raw === 'serif' || raw === 'sans' || raw === 'mono') return raw;
-  if (raw === 'book' || raw === 'editorial') return 'serif';
-  return DEFAULT_READER_PREFS.fontFamily;
+  // Retired values (serif, book, editorial, mono) fall through to the default.
+  if (raw === 'sans') return 'atkinson';
+  return READER_FONTS.find((f) => f.id === raw)?.id ?? DEFAULT_READER_PREFS.fontFamily;
 }
 
 function migrateLineHeight(raw: unknown): ReaderLineHeight {

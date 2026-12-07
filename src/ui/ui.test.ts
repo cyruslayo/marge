@@ -539,7 +539,7 @@ describe('Reading surface typography', () => {
       });
       const measure = dom.querySelector('[data-measure]')!;
       expect(measure.className).toContain('max-w-[64ch]');
-      expect(measure.className).toContain('marge-font-serif');
+      expect(measure.className).toContain('marge-font-newsreader');
       expect(measure.getAttribute('style')).toContain('font-size:24px');
       expect(dom.querySelector('article')!.getAttribute('style') ?? '').not.toContain('font-size');
     }

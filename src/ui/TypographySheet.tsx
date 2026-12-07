@@ -1,8 +1,8 @@
 import { BottomSheet } from './BottomSheet';
 import {
   READER_FONT_SIZES,
+  READER_FONTS,
   type ReaderAlign,
-  type ReaderFontFamily,
   type ReaderLineHeight,
   type ReaderMargins,
   type ReaderPrefs,
@@ -110,14 +110,8 @@ export function TypographySheet({
           >
             Typeface
           </span>
-          <div className="grid grid-cols-3 gap-2">
-            {(
-              [
-                { id: 'serif', label: 'Serif', cls: 'marge-font-serif' },
-                { id: 'sans', label: 'Sans', cls: 'marge-font-sans' },
-                { id: 'mono', label: 'Mono', cls: 'marge-font-mono' },
-              ] as Array<{ id: ReaderFontFamily; label: string; cls: string }>
-            ).map((f) => {
+          <div className="grid grid-cols-2 gap-2">
+            {READER_FONTS.map((f) => {
               const active = prefs.fontFamily === f.id;
               return (
                 <button
@@ -129,7 +123,7 @@ export function TypographySheet({
                     backgroundColor: active ? 'var(--reader-highlight)' : 'var(--reader-surface)',
                     borderColor: active ? 'var(--reader-accent)' : 'var(--reader-border)',
                   }}
-                  className={`flex min-h-[44px] items-center justify-center rounded-xl border text-xs font-medium transition-transform duration-100 active:scale-95 cursor-pointer ${f.cls}`}
+                  className={`flex min-h-[44px] items-center justify-center rounded-xl border text-sm font-medium transition-transform duration-100 active:scale-95 cursor-pointer ${f.className}`}
                 >
                   {f.label}
                 </button>
@@ -225,7 +219,7 @@ export function TypographySheet({
         </div>
 
         {/* Alignment & Margins */}
-        <div className="grid grid-cols-2 gap-3">
+        <div className="space-y-5">
           <div className="space-y-2">
             <span
               style={{ color: 'var(--reader-muted)' }}
@@ -271,7 +265,7 @@ export function TypographySheet({
               {(
                 [
                   { id: 'tight', label: 'Tight' },
-                  { id: 'standard', label: 'Std' },
+                  { id: 'standard', label: 'Standard' },
                   { id: 'wide', label: 'Wide' },
                 ] as Array<{ id: ReaderMargins; label: string }>
               ).map((m) => {

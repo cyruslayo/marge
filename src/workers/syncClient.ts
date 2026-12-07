@@ -27,6 +27,8 @@ export interface CreateGroupRequest {
 
 export interface SyncedAnnotationWire extends Omit<Annotation, 'waveform_peaks'> {
   waveform_peaks?: number[] | Uint8Array;
+  /** Present when the author deleted it; the content is left out. */
+  deleted_at?: number;
 }
 
 export interface ProgressSnapshot {
@@ -106,13 +108,30 @@ export interface WsMessage<T = unknown> {
 const USER_ID_SESSION_KEY = 'marge:user-id';
 const DOC_GROUP_KEY_PREFIX = 'marge:doc-group:';
 
+const OWN_IDS_KEY = 'marge:own-user-ids';
+
+/** Every reader id this device has used; the session id changes with each new tab. */
+export function getOwnUserIds(): string[] {
+  try {
+    const parsed: unknown = JSON.parse(window.localStorage.getItem(OWN_IDS_KEY) ?? '[]');
+    return Array.isArray(parsed) ? parsed.filter((id) => typeof id === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
 export function getClientUserId(): string {
   try {
-    const existing = window.sessionStorage.getItem(USER_ID_SESSION_KEY);
-    if (existing) return existing;
-    const generated = `reader-${globalThis.crypto.randomUUID().slice(0, 8)}`;
-    window.sessionStorage.setItem(USER_ID_SESSION_KEY, generated);
-    return generated;
+    let id = window.sessionStorage.getItem(USER_ID_SESSION_KEY);
+    if (!id) {
+      id = `reader-${globalThis.crypto.randomUUID().slice(0, 8)}`;
+      window.sessionStorage.setItem(USER_ID_SESSION_KEY, id);
+    }
+    const own = getOwnUserIds();
+    if (!own.includes(id)) {
+      window.localStorage.setItem(OWN_IDS_KEY, JSON.stringify([...own, id]));
+    }
+    return id;
   } catch {
     return 'reader-you';
   }

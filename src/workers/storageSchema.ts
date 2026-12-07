@@ -82,6 +82,13 @@ CREATE TABLE IF NOT EXISTS local_resolved_anchors (
 CREATE INDEX IF NOT EXISTS idx_resolved_anchors_lookup
   ON local_resolved_anchors(local_doc_hash, local_block_index, local_end_offset);
 
+-- A deletion hides the record so it can be undone. The row stays after the record is
+-- purged, so a later group import cannot bring the annotation back.
+CREATE TABLE IF NOT EXISTS deleted_annotations (
+  annotation_id TEXT PRIMARY KEY,
+  deleted_at INTEGER NOT NULL
+);
+
 -- A separate table, because existing databases never gain new columns on documents.
 CREATE TABLE IF NOT EXISTS sample_books (
   sample_id TEXT PRIMARY KEY,
@@ -288,6 +295,29 @@ export function buildUpsertResolvedAnchorSql(input: SaveAnnotationInput): SqlQue
   };
 }
 
+export function buildDeleteAnnotationSql(id: string, now = Date.now()): SqlQuery {
+  return {
+    sql: 'INSERT OR REPLACE INTO deleted_annotations (annotation_id, deleted_at) VALUES (?, ?)',
+    params: [id, now],
+  };
+}
+
+export function buildRestoreAnnotationSql(id: string): SqlQuery {
+  return { sql: 'DELETE FROM deleted_annotations WHERE annotation_id = ?', params: [id] };
+}
+
+/** Erase the content of a deleted record. A record that was restored is left alone. */
+export function buildPurgeAnnotationSql(id: string): SqlQuery[] {
+  const stillDeleted = 'EXISTS (SELECT 1 FROM deleted_annotations WHERE annotation_id = ?)';
+  return [
+    { sql: `DELETE FROM annotations WHERE id = ? AND ${stillDeleted}`, params: [id, id] },
+    {
+      sql: `DELETE FROM local_resolved_anchors WHERE annotation_id = ? AND ${stillDeleted}`,
+      params: [id, id],
+    },
+  ];
+}
+
 export function buildVisibleAnnotationsSql(input: GetVisibleAnnotationsInput): SqlQuery {
   const debriefFlag = input.debrief_mode ? 1 : 0;
   return {
@@ -325,6 +355,7 @@ export function buildVisibleAnnotationsSql(input: GetVisibleAnnotationsInput): S
       WHERE lra.local_doc_hash = ?
         AND a.group_id = ?
         AND lra.local_block_index BETWEEN ? AND ?
+        AND NOT EXISTS (SELECT 1 FROM deleted_annotations x WHERE x.annotation_id = a.id)
         AND (
           a.author_id = ?
           OR ? = 1
@@ -365,6 +396,7 @@ export function buildUpcomingVoicePrefetchSql(input: GetUpcomingVoicePrefetchInp
         AND a.type = 'voice'
         AND a.audio_opfs_path IS NULL
         AND a.audio_remote_url IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM deleted_annotations x WHERE x.annotation_id = a.id)
         AND lra.local_block_index >= COALESCE(rp.high_water_block, 0)
         AND lra.local_block_index <= COALESCE(rp.high_water_block, 0) + ?
       ORDER BY lra.local_block_index ASC, a.created_at ASC
@@ -398,6 +430,7 @@ export function buildChapterHotspotsSql(input: GetChapterHotspotsInput): SqlQuer
       WHERE lra.local_doc_hash = ?
         AND a.group_id = ?
         AND lra.local_block_index BETWEEN ? AND ?
+        AND NOT EXISTS (SELECT 1 FROM deleted_annotations x WHERE x.annotation_id = a.id)
       GROUP BY lra.local_block_index
       ORDER BY distinct_authors DESC, annotation_count DESC, lra.local_block_index ASC
       LIMIT ?

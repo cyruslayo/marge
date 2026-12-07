@@ -3,7 +3,10 @@ import { DatabaseSync } from 'node:sqlite';
 import type { RpcRequest, RpcResponse, StorageRpcMap } from './rpcTypes';
 import {
   buildChapterHotspotsSql,
+  buildDeleteAnnotationSql,
   buildMarkSampleSql,
+  buildPurgeAnnotationSql,
+  buildRestoreAnnotationSql,
   buildGetPositionSql,
   buildSavePositionSql,
   mapRowToReadingPosition,
@@ -26,7 +29,14 @@ import {
 import { WorkerRpcClient, type WorkerLike } from './workerClient';
 import { compileEpubToCTS } from '../core/epubCompiler';
 import type { CanonicalDocument } from '../core/types';
-import { loadSampleBook, SAMPLE_BOOK_ID, type SampleBookDeps } from '../ui/sampleBook';
+import { extractCtsAnchor } from '../ui/readerHelpers';
+import {
+  buildSampleBookEpub,
+  loadSampleBook,
+  SAMPLE_BOOK_ID,
+  type SampleBookDeps,
+} from '../ui/sampleBook';
+import { applyInboundAnnotation, toDeletionWire } from '../ui/useGroupSync';
 
 class MockWorker implements WorkerLike {
   private messageListeners: Array<(event: MessageEvent<unknown>) => void> = [];
@@ -515,5 +525,86 @@ describe('Bundled sample book', () => {
     expect(list()).toHaveLength(1);
     expect(list()[0]).toMatchObject({ sample_id: SAMPLE_BOOK_ID, created_at: 1000 });
     expect(counts()).toEqual({ imports: 0, seeds: 0 });
+  });
+});
+
+describe('Deleted annotations across a group', () => {
+  async function library() {
+    const doc = await compileEpubToCTS(buildSampleBookEpub());
+    const block = doc.blocks.find((b) => b.kind === 'paragraph')!;
+    const db = new DatabaseSync(':memory:');
+    db.exec(SCHEMA_MIGRATION_SQL);
+    const run = ({ sql, params }: SqlQuery) => db.prepare(sql).run(...params);
+    const storage = {
+      saveAnnotation: async (input: Parameters<typeof buildSaveAnnotationSql>[0]) => {
+        run(buildSaveAnnotationSql(input));
+        run(buildUpsertResolvedAnchorSql(input));
+        return { id: input.id };
+      },
+      deleteAnnotation: async (id: string) => {
+        run(buildDeleteAnnotationSql(id));
+        return { ok: true as const };
+      },
+      restoreAnnotation: async (id: string) => {
+        run(buildRestoreAnnotationSql(id));
+        return { ok: true as const };
+      },
+    };
+    const wire = {
+      id: 'a1',
+      doc_hash: doc.cts_hash,
+      group_id: 'circle',
+      author_id: 'reader-them',
+      type: 'comment' as const,
+      anchor: extractCtsAnchor(doc, block.block_index, 0, 12)!,
+      body_text: 'A private thought',
+      created_at: 1,
+    };
+    const range = {
+      local_doc_hash: doc.cts_hash,
+      group_id: 'circle',
+      start_block: 0,
+      end_block: doc.total_blocks,
+    };
+    const visible = () => {
+      const q = buildVisibleAnnotationsSql({
+        ...range,
+        current_user_id: 'reader-me',
+        debrief_mode: true,
+      });
+      return db.prepare(q.sql).all(...q.params);
+    };
+    const hotspots = () => {
+      const q = buildChapterHotspotsSql(range);
+      return db.prepare(q.sql).all(...q.params);
+    };
+    const receive = (from: typeof wire | ReturnType<typeof toDeletionWire>, own: string[] = []) =>
+      applyInboundAnnotation(from, doc, 'circle', own, storage);
+    return { storage, wire, visible, hotspots, receive, run };
+  }
+
+  it('follows another reader deleting and restoring, without sending the text', async () => {
+    const { wire, visible, hotspots, receive } = await library();
+    await receive(wire);
+    expect(visible()).toHaveLength(1);
+
+    const gone = toDeletionWire(wire);
+    expect(gone.body_text).toBeUndefined();
+    await receive(gone);
+    expect(visible()).toHaveLength(0);
+    expect(hotspots()).toHaveLength(0);
+
+    await receive(wire);
+    expect(visible()).toHaveLength(1);
+  });
+
+  it('keeps a deletion made here when the server still has the original', async () => {
+    const { storage, wire, visible, receive, run } = await library();
+    await receive(wire, ['reader-them']);
+    await storage.deleteAnnotation(wire.id);
+    buildPurgeAnnotationSql(wire.id).forEach(run);
+
+    await receive(wire, ['reader-them']);
+    expect(visible()).toHaveLength(0);
   });
 });

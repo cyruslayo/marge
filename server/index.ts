@@ -110,7 +110,10 @@ function parseAnnotations(records: SyncedAnnotationRecord[]): ParsedAnnotationPa
   const out: ParsedAnnotationPayload[] = [];
   for (const rec of records) {
     try {
-      const parsed = JSON.parse(rec.payload_json) as Partial<ParsedAnnotationPayload>;
+      const parsed = JSON.parse(rec.payload_json) as Partial<ParsedAnnotationPayload> & {
+        deleted_at?: number;
+      };
+      if (parsed.deleted_at) continue;
       out.push({
         id: rec.id,
         author_id: rec.author_id,

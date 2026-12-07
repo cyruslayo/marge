@@ -2,7 +2,10 @@ import sqlite3InitModule, { type Database } from '@sqlite.org/sqlite-wasm';
 import type { RpcRequest, RpcResponse, StorageMode, StorageRpcMap } from './rpcTypes';
 import {
   buildChapterHotspotsSql,
+  buildDeleteAnnotationSql,
   buildInitProgressSql,
+  buildPurgeAnnotationSql,
+  buildRestoreAnnotationSql,
   buildMarkSampleSql,
   buildMarkAudioCachedSql,
   buildSaveAnnotationSql,
@@ -177,6 +180,25 @@ async function handleRpc<M extends keyof StorageRpcMap>(
         runStatement(db, anchorQ.sql, anchorQ.params);
       });
       return { id: input.id };
+    }
+
+    case 'deleteAnnotation':
+    case 'restoreAnnotation': {
+      const db = await ensureDb();
+      const { id } = params as StorageRpcMap['deleteAnnotation']['params'];
+      const q =
+        method === 'deleteAnnotation' ? buildDeleteAnnotationSql(id) : buildRestoreAnnotationSql(id);
+      runStatement(db, q.sql, q.params);
+      return { ok: true } as StorageRpcMap[M]['result'];
+    }
+
+    case 'purgeAnnotation': {
+      const db = await ensureDb();
+      const { id } = params as StorageRpcMap['purgeAnnotation']['params'];
+      db.transaction(() => {
+        for (const q of buildPurgeAnnotationSql(id)) runStatement(db, q.sql, q.params);
+      });
+      return { ok: true } as StorageRpcMap[M]['result'];
     }
 
     case 'getVisibleAnnotations': {

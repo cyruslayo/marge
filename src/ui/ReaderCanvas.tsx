@@ -15,7 +15,7 @@ import {
   CURRENT_USER_ID,
   getAuthorMeta,
 } from './readerHelpers';
-import { LINE_HEIGHT_VALUES, type ReaderPrefs } from './readerPrefs';
+import { LINE_HEIGHT_VALUES, READER_FONTS, type ReaderPrefs } from './readerPrefs';
 import { blockPageSpan, pickRestorePosition, type ReadingPosition } from './readingPosition';
 
 export interface ChapterNavTarget {
@@ -77,7 +77,8 @@ interface ReaderCanvasProps {
   onTurnPage: (delta: -1 | 1) => void;
   onPageMetricsChange: (totalPages: number, resolvedPage?: number) => void;
   onAdvanceProgress: (blockIndex: number) => void;
-  onToggleThread: (next: ActiveThreadState | null) => void;
+  /** `from` is the element tapped, for placing a popover beside it. */
+  onToggleThread: (next: ActiveThreadState | null, from?: HTMLElement) => void;
   onJumpToLocation: (
     chapterIndex: number,
     blockIndex?: number,
@@ -443,21 +444,16 @@ export function ReaderCanvas({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isPaginated, keyboardEnabled, onTurnPage]);
 
-  const fontClass =
-    prefs.fontFamily === 'sans'
-      ? 'marge-font-sans'
-      : prefs.fontFamily === 'mono'
-        ? 'marge-font-mono'
-        : 'marge-font-serif';
+  const fontClass = READER_FONTS.find((f) => f.id === prefs.fontFamily)?.className ?? '';
 
   const alignClass = prefs.align === 'justify' ? 'marge-prose-justified' : 'text-left';
 
   const measureClass =
     prefs.margins === 'tight'
-      ? 'max-w-[70ch] px-4 sm:px-6'
+      ? 'max-w-[70ch] px-5 sm:px-7'
       : prefs.margins === 'wide'
-        ? 'max-w-[56ch] px-7 sm:px-10'
-        : 'max-w-[64ch] px-5 sm:px-8';
+        ? 'max-w-[56ch] px-9 sm:px-14'
+        : 'max-w-[64ch] px-7 sm:px-10';
 
   // ch units resolve against this element, so it must carry the reading font and size.
   const measureStyle = {
@@ -465,6 +461,12 @@ export function ReaderCanvas({
     lineHeight: LINE_HEIGHT_VALUES[prefs.lineHeight],
   };
   const frontMatterKind = classifyFrontMatterChapter(chapterTitle, chapterBlocks);
+  const frontMatterClass =
+    frontMatterKind === 'title_page'
+      ? 'marge-title-page'
+      : frontMatterKind === 'epigraph'
+        ? 'marge-epigraph-page'
+        : '';
 
   function handleCanvasClick(e: React.MouseEvent<HTMLElement>) {
     if (hasSelection || wasRecentSwipe()) return;
@@ -492,11 +494,11 @@ export function ReaderCanvas({
     onCenterTap();
   }
 
-  function toggleThread(blockIndex: number, annotationIds: string[]) {
+  function toggleThread(blockIndex: number, annotationIds: string[], from: HTMLElement) {
     const isOpen =
       activeThread?.blockIndex === blockIndex &&
       activeThread.annotationIds.join(',') === annotationIds.join(',');
-    onToggleThread(isOpen ? null : { blockIndex, annotationIds });
+    onToggleThread(isOpen ? null : { blockIndex, annotationIds }, from);
   }
 
   /** Keyboard and screen-reader entry to a block's annotations; keeps the prose unbroken. */
@@ -514,7 +516,8 @@ export function ReaderCanvas({
           e.stopPropagation();
           toggleThread(
             block.block_index,
-            anns.map((a) => a.id)
+            anns.map((a) => a.id),
+            e.currentTarget
           );
         }}
         className="marge-thread-trigger"
@@ -596,7 +599,7 @@ export function ReaderCanvas({
       if (span.annotation_ids.length === 0) {
         parts.push(<span key={`${keyPrefix}-${partIdx++}`}>{slice}</span>);
       } else {
-        // Anything with a body (comment, voice, scribble) is a thread, not a plain highlight.
+        // Anything with a body is a thread, not a plain highlight.
         const threaded = span.annotation_ids
           .map((id) => annotationsById.get(id))
           .find((a) => a && a.type !== 'highlight');
@@ -614,7 +617,7 @@ export function ReaderCanvas({
             data-active={isSelected ? 'true' : undefined}
             onClick={(e) => {
               e.stopPropagation();
-              toggleThread(blockIndex, span.annotation_ids);
+              toggleThread(blockIndex, span.annotation_ids, e.currentTarget);
             }}
             style={
               threaded
@@ -1148,21 +1151,19 @@ export function ReaderCanvas({
 
     if (frontMatterKind !== null) {
       const isEpigraph = frontMatterKind === 'epigraph';
+      // A short line after the quotation is its source ("MAXIM GORKY").
+      const isAttribution = isEpigraph && idx > 0 && block.text.trim().length <= 60;
       return (
         <p
           data-block-index={block.block_index}
           data-chapter-index={block.chapter_index}
           data-anchor-ids={anchorAttr}
-          style={
-            isEpigraph && idx > 0
-              ? { color: 'var(--reader-muted)' }
-              : undefined
-          }
+          style={isAttribution ? { color: 'var(--reader-muted)' } : undefined}
           className={`marge-prose scroll-mt-20 text-center whitespace-pre-line ${
             isEpigraph
-              ? idx === 0
-                ? 'mt-16 italic text-[1.04em] leading-relaxed'
-                : 'mt-4 text-[0.8em] tracking-wide'
+              ? isAttribution
+                ? 'marge-epigraph-attribution text-[0.8em] tracking-wide'
+                : `${idx === 0 ? 'mt-16' : 'mt-4'} italic text-[1.04em] leading-relaxed`
               : idx === 0
                 ? 'mt-16 text-[1.1em] font-medium tracking-wide'
                 : 'mt-4 text-[0.8em]'
@@ -1315,12 +1316,15 @@ export function ReaderCanvas({
           <div
             data-measure="true"
             style={measureStyle}
-            className={`mx-auto flex-1 min-h-0 w-full ${fontClass} ${measureClass}`}
+            // Taps are handled here: on later pages the translated article box is off screen,
+            // and a tap in the margins should still turn the page.
+            onClick={handleCanvasClick}
+            // The padding keeps prose clear of the running header and footer; the page
+            // height is measured from the box inside it.
+            className={`mx-auto flex-1 min-h-0 w-full pt-6 pb-5 ${fontClass} ${measureClass}`}
           >
-            {/* Taps are handled here: on later pages the translated article box is off screen. */}
             <div
               ref={viewportRef}
-              onClick={handleCanvasClick}
               className="relative h-full w-full overflow-hidden"
             >
               <article
@@ -1342,7 +1346,7 @@ export function ReaderCanvas({
                     ? 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1)'
                     : 'none',
                 }}
-                className={`marge-reader-canvas marge-paginated-track ${
+                className={`marge-reader-canvas marge-paginated-track ${frontMatterClass} ${
                   prefs.bookIndent ? 'marge-book-indent-enabled' : ''
                 }`}
               >
@@ -1391,7 +1395,7 @@ export function ReaderCanvas({
           tabIndex={0}
           aria-label="Book text. Up and down arrows choose a passage, Enter annotates it."
           lang={language || undefined}
-          className={`marge-reader-canvas ${
+          className={`marge-reader-canvas ${frontMatterClass} ${
             prefs.bookIndent ? 'marge-book-indent-enabled' : ''
           }`}
         >

@@ -1,11 +1,16 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CTS_SCHEMA_VERSION } from '../core/types';
-import type { StorageMode, StoredDocumentWithProgress } from '../workers/rpcTypes';
-import { getClientUserId, type HostFocusPayload } from '../workers/syncClient';
+import type {
+  StorageMode,
+  StoredDocumentWithProgress,
+  VisibleAnnotation,
+} from '../workers/rpcTypes';
+import { getClientUserId, getOwnUserIds, type HostFocusPayload } from '../workers/syncClient';
 import { ActionDock } from './ActionDock';
 import { FacilitatorSheet } from './FacilitatorSheet';
 import { GroupSheet } from './GroupSheet';
 import { ImageLightbox } from './ImageLightbox';
+import { ThreadActionsContext } from './InlineThread';
 import { NoteSheet } from './NoteSheet';
 import {
   type ActiveThreadState,
@@ -14,12 +19,19 @@ import {
   ReaderCanvas,
 } from './ReaderCanvas';
 import { ReaderChrome } from './ReaderChrome';
-import { DEFAULT_GROUP_ID, extractCtsAnchor } from './readerHelpers';
+import {
+  classifyFrontMatterChapter,
+  DEFAULT_GROUP_ID,
+  extractCtsAnchor,
+  isTitleEchoOfOpening,
+} from './readerHelpers';
 import { applyDocumentTheme, loadReaderPrefs, type ReaderPrefs, saveReaderPrefs } from './readerPrefs';
 import { computeProgressPct } from './readingPosition';
 import { ThreadPanel, useSidePanelFits } from './ThreadPanel';
 import { TocSheet } from './TocSheet';
 import { TypographySheet } from './TypographySheet';
+import { UndoToast } from './UndoToast';
+import { isOwnAnnotation, useAnnotationUndo } from './useAnnotationUndo';
 import { useGroupSync } from './useGroupSync';
 import {
   clearActiveSwipeHighlight,
@@ -184,6 +196,7 @@ export function ReaderView({
     isSyncedGroup,
     refreshGroupMeta,
     syncOutgoingAnnotation,
+    syncOutgoingDeletion,
     broadcastHostFocus,
   } = useGroupSync({
     doc,
@@ -220,6 +233,68 @@ export function ReaderView({
     ? computeProgressPct(doc.blocks, activeChapterIndex, chapterFraction)
     : 0;
 
+  const {
+    toast,
+    created: offerCreated,
+    remove: removeAnnotations,
+    undo: undoLast,
+    dismiss: dismissToast,
+  } = useAnnotationUndo({
+    onChanged: bumpAnnotations,
+    publish: (ann) => void syncOutgoingAnnotation(ann),
+    retract: (ann) => void syncOutgoingDeletion(ann),
+  });
+
+  const canDelete = useCallback(
+    (ann: VisibleAnnotation) => isOwnAnnotation(ann, userId, getOwnUserIds()),
+    [userId]
+  );
+
+  const threadActions = useMemo(
+    () => ({
+      canDelete,
+      onDelete: (ann: VisibleAnnotation) => {
+        // The sheet traps focus, so close it to leave Undo reachable.
+        if (isPaginated && !hasSidePanelRoom) setActiveThread(null);
+        void removeAnnotations([ann]);
+      },
+    }),
+    [canDelete, isPaginated, hasSidePanelRoom, removeAnnotations]
+  );
+
+  /** A tap on the reader's own plain highlight offers a small menu, not an empty thread. */
+  const toggleThread = (next: ActiveThreadState | null, from?: HTMLElement) => {
+    const anns = next?.annotationIds.flatMap((id) => annotationsById.get(id) ?? []) ?? [];
+    const fromMark = from?.tagName === 'MARK';
+    const plain =
+      anns.length > 0 &&
+      anns.every((a) => a.type === 'highlight' && canDelete(a)) &&
+      // The keyboard trigger covers a whole block, where several highlights need a list.
+      (fromMark || anns.length === 1);
+    const anchor =
+      plain && doc
+        ? extractCtsAnchor(
+            doc,
+            anns[0].local_block_index,
+            anns[0].local_start_offset,
+            anns[0].local_end_offset
+          )
+        : null;
+    if (!anchor || !from) {
+      setActiveThread(next);
+      return;
+    }
+    const { top, bottom, left, right, width, height } = from.getBoundingClientRect();
+    clearActiveSwipeHighlight();
+    setActiveThread(null);
+    setSelection({
+      anchor,
+      rect: { top, bottom, left, right, width, height },
+      viaKeyboard: !fromMark,
+      highlights: anns,
+    });
+  };
+
   const selectBlock = (blockIndex: number, element: HTMLElement) => {
     const block = doc?.blocks.find((b) => b.block_index === blockIndex);
     const anchor = doc && block && extractCtsAnchor(doc, blockIndex, 0, block.text.length);
@@ -236,6 +311,7 @@ export function ReaderView({
   };
 
   return (
+    <ThreadActionsContext.Provider value={threadActions}>
     <div
       style={{ backgroundColor: 'var(--reader-bg)', color: 'var(--reader-text)' }}
       className={`${isPaginated ? 'h-dvh overflow-hidden' : 'min-h-dvh'} transition-colors duration-200 marge-theme-${prefs.theme}`}
@@ -246,6 +322,10 @@ export function ReaderView({
         readingMode={prefs.readingMode}
         bookTitle={bookTitle}
         chapterTitle={currentChapter?.title}
+        hideRunningTitle={
+          classifyFrontMatterChapter(currentChapter?.title, chapterBlocks) === 'epigraph' &&
+          isTitleEchoOfOpening(currentChapter?.title, chapterBlocks)
+        }
         currentPage={nav.currentPage}
         totalPages={nav.totalPages}
         progressPct={currentProgressPct}
@@ -304,7 +384,7 @@ export function ReaderView({
         onTurnPage={nav.handleTurnPage}
         onPageMetricsChange={nav.handlePageMetricsChange}
         onAdvanceProgress={advanceProgressToBlock}
-        onToggleThread={setActiveThread}
+        onToggleThread={toggleThread}
         onJumpToLocation={nav.jumpToLocation}
         onOpenLightbox={setLightboxImage}
         onOpenNote={setNoteKey}
@@ -373,16 +453,25 @@ export function ReaderView({
 
       {selection && (
         <ActionDock
+          // A new selection starts again at the menu.
+          key={`${selection.anchor.block_index}:${selection.anchor.start_offset}:${selection.anchor.end_offset}`}
           selection={selection}
           groupId={activeGroupId}
           authorId={userId}
           onSaved={(saved) => {
             clearActiveSwipeHighlight();
             setSelection(null);
-            bumpAnnotations();
-            void syncOutgoingAnnotation(saved);
+            offerCreated(saved);
           }}
           onCancel={cancelSelection}
+          onRemoveHighlight={
+            selection.highlights &&
+            (() => {
+              const { highlights = [] } = selection;
+              cancelSelection();
+              void removeAnnotations(highlights);
+            })
+          }
         />
       )}
 
@@ -406,6 +495,14 @@ export function ReaderView({
         caption={lightboxImage?.caption}
         onClose={() => setLightboxImage(null)}
       />
+
+      <UndoToast
+        toast={toast}
+        raised={chromeVisible && !selection}
+        onUndo={() => void undoLast()}
+        onDismiss={dismissToast}
+      />
     </div>
+    </ThreadActionsContext.Provider>
   );
 }

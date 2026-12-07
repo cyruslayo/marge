@@ -42,6 +42,8 @@ export function useVoiceRecorder() {
   const peakSamplesRef = useRef<number[]>([]);
   const startedAtRef = useRef<number>(0);
   const mimeTypeRef = useRef<string>('audio/webm;codecs=opus');
+  // Bumped by cancel and unmount, so a late permission grant does not open the mic.
+  const attemptRef = useRef(0);
 
   const cleanupMedia = useCallback(() => {
     if (rafRef.current !== null) {
@@ -64,6 +66,7 @@ export function useVoiceRecorder() {
 
   useEffect(() => {
     return () => {
+      attemptRef.current += 1;
       cleanupMedia();
     };
   }, [cleanupMedia]);
@@ -80,8 +83,13 @@ export function useVoiceRecorder() {
       return false;
     }
 
+    const attempt = ++attemptRef.current;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (attempt !== attemptRef.current) {
+        for (const track of stream.getTracks()) track.stop();
+        return false;
+      }
       streamRef.current = stream;
 
       const mimeType = selectSupportedAudioMimeType();
@@ -199,6 +207,7 @@ export function useVoiceRecorder() {
   }, [cleanupMedia]);
 
   const cancelRecording = useCallback(() => {
+    attemptRef.current += 1;
     const recorder = mediaRecorderRef.current;
     if (recorder && recorder.state !== 'inactive') {
       recorder.onstop = null;

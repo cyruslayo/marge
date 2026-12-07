@@ -11,8 +11,7 @@ import type { SelectionResult } from './useOneSwipe';
 import { useVoiceRecorder } from './useVoiceRecorder';
 import type { RecordedVoiceResult } from './useVoiceRecorder';
 
-type DockMode = 'menu' | 'comment' | 'voice' | 'scribble';
-type Point = [number, number];
+type DockMode = 'menu' | 'comment' | 'voice';
 
 interface ActionDockProps {
   selection: SelectionResult;
@@ -20,6 +19,8 @@ interface ActionDockProps {
   authorId?: string;
   onSaved: (saved: Annotation) => void;
   onCancel: () => void;
+  /** Offered instead of Highlight and Copy when the selection is an existing highlight. */
+  onRemoveHighlight?: () => void;
 }
 
 export function ActionDock({
@@ -28,17 +29,67 @@ export function ActionDock({
   authorId = CURRENT_USER_ID,
   onSaved,
   onCancel,
+  onRemoveHighlight,
 }: ActionDockProps) {
   const [mode, setMode] = useState<DockMode>('menu');
   const [commentText, setCommentText] = useState('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [strokes, setStrokes] = useState<Point[][]>([]);
 
   const dockRef = useRef<HTMLDivElement | null>(null);
-  const activeStrokeRef = useRef<Point[] | null>(null);
-  const drawingPointerIdRef = useRef<number | null>(null);
   const [copied, setCopied] = useState(false);
+  // A stopped recording waits here until it is saved or discarded.
+  const [review, setReview] = useState<RecordedVoiceResult | null>(null);
+  const [previewing, setPreviewing] = useState(false);
+  const previewRef = useRef<HTMLAudioElement | null>(null);
+
+  useEffect(() => {
+    if (!review) return;
+    const url = URL.createObjectURL(new Blob([review.buffer], { type: review.mimeType }));
+    const audio = new Audio(url);
+    audio.addEventListener('ended', () => setPreviewing(false));
+    previewRef.current = audio;
+    return () => {
+      audio.pause();
+      previewRef.current = null;
+      setPreviewing(false);
+      URL.revokeObjectURL(url);
+    };
+  }, [review]);
+
+  async function togglePreview() {
+    const audio = previewRef.current;
+    if (!audio) return;
+    if (previewing) {
+      audio.pause();
+      setPreviewing(false);
+      return;
+    }
+    try {
+      await audio.play();
+      setPreviewing(true);
+    } catch {
+      setError('This recording cannot be played here');
+    }
+  }
+
+  // A tap anywhere else dismisses the floating menu.
+  useEffect(() => {
+    if (mode !== 'menu') return;
+    const handleClick = (e: MouseEvent) => {
+      // The path is fixed at dispatch, so it still holds a menu that has since re-rendered.
+      const inside = e
+        .composedPath()
+        .some((node) => node instanceof Element && node.hasAttribute('data-action-dock'));
+      if (!inside) onCancel();
+    };
+    // Deferred, so the tap that opened the menu is not counted.
+    const timer = window.setTimeout(() => document.addEventListener('click', handleClick));
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener('click', handleClick);
+    };
+  }, [mode, onCancel]);
 
   useEffect(() => {
     if (!selection.viaKeyboard) return;
@@ -180,7 +231,7 @@ export function ActionDock({
       const annotationId = globalThis.crypto.randomUUID();
       const { audio_opfs_path } = await mediaClient.writeAudioBlob(
         annotationId,
-        result.buffer
+        result.buffer.slice(0)
       );
       const annotation: Annotation = {
         id: annotationId,
@@ -206,77 +257,14 @@ export function ActionDock({
     }
   }
 
-  async function handleStopAndSaveVoice() {
+  async function handleStopVoice() {
     const res = await stopRecording();
-    if (res) {
-      await commitVoiceResult(res);
-    }
+    if (res) setReview(res);
   }
 
-  async function handleSimulateVoice() {
-    const res = simulateVoiceNote();
-    await commitVoiceResult(res);
-  }
-
-  function toSvgCoords(e: React.PointerEvent<SVGSVGElement>): Point {
-    const rect = e.currentTarget.getBoundingClientRect();
-    const x = Math.round(((e.clientX - rect.left) / Math.max(1, rect.width)) * 280);
-    const y = Math.round(((e.clientY - rect.top) / Math.max(1, rect.height)) * 120);
-    return [Math.max(0, Math.min(280, x)), Math.max(0, Math.min(120, y))];
-  }
-
-  function handleScribbleDown(e: React.PointerEvent<SVGSVGElement>) {
-    e.preventDefault();
-    drawingPointerIdRef.current = e.pointerId;
-    try {
-      e.currentTarget.setPointerCapture(e.pointerId);
-    } catch {
-      // Ignore if unsupported
-    }
-    const pt = toSvgCoords(e);
-    activeStrokeRef.current = [pt];
-    setStrokes((prev) => [...prev, [pt]]);
-  }
-
-  function handleScribbleMove(e: React.PointerEvent<SVGSVGElement>) {
-    if (drawingPointerIdRef.current !== e.pointerId || !activeStrokeRef.current) return;
-    const pt = toSvgCoords(e);
-    activeStrokeRef.current = [...activeStrokeRef.current, pt];
-    const updated = activeStrokeRef.current;
-    setStrokes((prev) => {
-      if (prev.length === 0) return [updated];
-      return [...prev.slice(0, -1), updated];
-    });
-  }
-
-  function handleScribbleUp(e: React.PointerEvent<SVGSVGElement>) {
-    if (drawingPointerIdRef.current !== e.pointerId) return;
-    drawingPointerIdRef.current = null;
-    activeStrokeRef.current = null;
-  }
-
-  async function saveScribble() {
-    if (strokes.length === 0) return;
-    setSaving(true);
-    setError(null);
-    try {
-      const annotation: Annotation = {
-        id: globalThis.crypto.randomUUID(),
-        doc_hash: selection.anchor.source_cts_hash,
-        group_id: groupId,
-        author_id: authorId,
-        type: 'scribble',
-        anchor: selection.anchor,
-        body_text: JSON.stringify({ strokes }),
-        created_at: Date.now(),
-      };
-      await storageClient.saveAnnotation(annotation);
-      onSaved(annotation);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to save scribble');
-    } finally {
-      setSaving(false);
-    }
+  function discardVoice() {
+    cancelRecording();
+    onCancel();
   }
 
   const vw = typeof window !== 'undefined' ? window.innerWidth : 800;
@@ -288,56 +276,48 @@ export function ActionDock({
     ? Math.min(vh - 72, selection.rect.bottom + 10)
     : Math.max(60, selection.rect.top - 60);
 
+  const menuButton =
+    'min-h-[44px] flex-1 rounded-xl px-2 text-xs font-medium transition-transform duration-100 ease-out marge-hover active:scale-95 cursor-pointer';
+
   if (mode === 'menu') {
     return (
       <div
         ref={dockRef}
+        data-action-dock="true"
         data-interactive="true"
         style={{ left: `${left}px`, top: `${top}px`, width: `${dockWidth}px` }}
         className="fixed z-40 rounded-2xl border marge-panel p-1.5 shadow-xl backdrop-blur-md animate-fade-in"
       >
         <div className="flex items-center justify-between gap-1">
-          <button
-            type="button"
-            disabled={saving}
-            onClick={saveHighlight}
-            className="min-h-[44px] flex-1 rounded-xl px-2 text-xs font-medium transition-transform duration-100 ease-out marge-hover active:scale-95 cursor-pointer"
-          >
-            Highlight
-          </button>
-          <button
-            type="button"
-            onClick={() => setMode('comment')}
-            className="min-h-[44px] flex-1 rounded-xl px-2 text-xs font-medium transition-transform duration-100 ease-out marge-hover active:scale-95 cursor-pointer"
-          >
+          {onRemoveHighlight ? (
+            <button type="button" onClick={onRemoveHighlight} className={`${menuButton} whitespace-nowrap`}>
+              Remove highlight
+            </button>
+          ) : (
+            <button type="button" disabled={saving} onClick={saveHighlight} className={menuButton}>
+              Highlight
+            </button>
+          )}
+          <button type="button" onClick={() => setMode('comment')} className={menuButton}>
             Comment
           </button>
-          <button
-            type="button"
-            onClick={() => setMode('voice')}
-            className="min-h-[44px] flex-1 rounded-xl px-2 text-xs font-medium transition-transform duration-100 ease-out marge-hover active:scale-95 cursor-pointer"
-          >
+          <button type="button" onClick={() => setMode('voice')} className={menuButton}>
             Voice
           </button>
-          <button
-            type="button"
-            onClick={() => setMode('scribble')}
-            className="min-h-[44px] flex-1 rounded-xl px-2 text-xs font-medium transition-transform duration-100 ease-out marge-hover active:scale-95 cursor-pointer"
-          >
-            Scribble
-          </button>
-          <button
-            type="button"
-            onClick={() => void copyQuote()}
-            aria-label={copied ? 'Copied quote' : 'Copy quote'}
-            className="min-h-[44px] flex-1 rounded-xl px-1 text-xs font-medium transition-transform duration-100 ease-out marge-hover active:scale-95 cursor-pointer"
-          >
-            {copied ? 'Copied' : 'Copy'}
-          </button>
+          {!onRemoveHighlight && (
+            <button
+              type="button"
+              onClick={() => void copyQuote()}
+              aria-label={copied ? 'Copied quote' : 'Copy quote'}
+              className={menuButton}
+            >
+              {copied ? 'Copied' : 'Copy'}
+            </button>
+          )}
           <button
             type="button"
             onClick={onCancel}
-            aria-label="Close dock"
+            aria-label="Close menu"
             className="flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-xl text-xs marge-muted marge-hover transition-transform duration-100 ease-out active:scale-95 cursor-pointer"
           >
             ✕
@@ -347,6 +327,11 @@ export function ActionDock({
       </div>
     );
   }
+
+  const quiet =
+    'min-h-[44px] rounded-xl px-4 text-sm font-medium marge-muted marge-hover transition-transform duration-100 ease-out active:scale-[0.97] disabled:opacity-40 cursor-pointer';
+  const primary =
+    'min-h-[44px] rounded-xl marge-primary px-5 text-sm font-medium transition-transform duration-100 ease-out active:scale-[0.97] disabled:opacity-40 cursor-pointer';
 
   return (
     <div className="fixed inset-0 z-50">
@@ -369,18 +354,9 @@ export function ActionDock({
 
         {mode === 'comment' && (
           <div className="space-y-3">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold uppercase tracking-wider marge-muted">
-                Add margin note
-              </span>
-              <button
-                type="button"
-                onClick={onCancel}
-                className="min-h-[44px] px-2 text-xs font-medium marge-muted marge-hover active:scale-95 cursor-pointer"
-              >
-                Cancel
-              </button>
-            </div>
+            <span className="block text-xs font-semibold uppercase tracking-wider marge-muted">
+              Add margin note
+            </span>
             <p className="line-clamp-2 border-l-2 border-amber-400 pl-2.5 text-xs italic marge-muted">
               &ldquo;{selection.anchor.exact}&rdquo;
             </p>
@@ -394,20 +370,16 @@ export function ActionDock({
               className="w-full resize-none rounded-xl border marge-field p-3 text-base"
             />
             <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setMode('menu')}
-                className="min-h-[44px] rounded-xl px-4 text-sm font-medium marge-muted marge-hover transition-transform duration-100 ease-out active:scale-[0.97] cursor-pointer"
-              >
-                Back
+              <button type="button" onClick={onCancel} className={quiet}>
+                Cancel
               </button>
               <button
                 type="button"
                 disabled={saving || !commentText.trim()}
                 onClick={saveComment}
-                className="min-h-[44px] rounded-xl marge-primary px-5 text-sm font-medium transition-transform duration-100 ease-out active:scale-[0.97] disabled:opacity-40 cursor-pointer"
+                className={primary}
               >
-                {saving ? 'Saving...' : 'Save Note'}
+                {saving ? 'Saving...' : 'Save'}
               </button>
             </div>
           </div>
@@ -415,151 +387,94 @@ export function ActionDock({
 
         {mode === 'voice' && (
           <div className="space-y-3">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold uppercase tracking-wider marge-muted">
-                Offline Voice Memo
-              </span>
-              <button
-                type="button"
-                onClick={() => {
-                  cancelRecording();
-                  onCancel();
-                }}
-                className="min-h-[44px] px-2 text-xs font-medium marge-muted marge-hover active:scale-95 cursor-pointer"
-              >
-                Cancel
-              </button>
-            </div>
+            <span className="block text-xs font-semibold uppercase tracking-wider marge-muted">
+              Offline voice memo
+            </span>
 
             <div className="space-y-2 rounded-2xl border marge-field p-3.5">
               <div className="flex items-center justify-between text-xs marge-muted">
                 <span>
-                  {recStatus === 'recording'
-                    ? 'Recording...'
-                    : recStatus === 'processing'
-                      ? 'Encoding...'
-                      : 'Ready to record'}
+                  {review
+                    ? 'Review before saving'
+                    : recStatus === 'recording'
+                      ? 'Recording...'
+                      : recStatus === 'processing'
+                        ? 'Encoding...'
+                        : 'Ready to record'}
                 </span>
-                <span className="font-mono">{(elapsedMs / 1000).toFixed(1)}s</span>
+                <span className="font-mono">
+                  {((review ? review.durationMs : elapsedMs) / 1000).toFixed(1)}s
+                </span>
               </div>
               <div className="h-2.5 w-full marge-track overflow-hidden rounded-full">
                 <div
-                  style={{ width: `${Math.max(4, Math.round(liveLevel * 100))}%` }}
+                  style={{ width: `${review ? 100 : Math.max(4, Math.round(liveLevel * 100))}%` }}
                   className="h-full rounded-full bg-amber-600 transition-all duration-75"
                 />
               </div>
             </div>
 
-            {micError && (
+            {micError && !review && (
               <p className="rounded-xl marge-field border px-3 py-2 text-xs">
                 Mic unavailable ({micError}). You can use a simulated 3s voice note below.
               </p>
             )}
 
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  cancelRecording();
-                  setMode('menu');
-                }}
-                className="min-h-[44px] rounded-xl px-4 text-sm font-medium marge-muted marge-hover transition-transform duration-100 ease-out active:scale-[0.97] cursor-pointer"
-              >
-                Back
-              </button>
-              {recStatus === 'recording' ? (
-                <button
-                  type="button"
-                  disabled={saving}
-                  onClick={handleStopAndSaveVoice}
-                  className="min-h-[44px] flex-1 rounded-xl bg-rose-600 px-4 text-sm font-medium text-white transition-transform duration-100 ease-out hover:bg-rose-700 active:scale-[0.97] cursor-pointer"
-                >
-                  Stop &amp; Save
-                </button>
+              {review ? (
+                <>
+                  <button type="button" onClick={() => void togglePreview()} className={quiet}>
+                    {previewing ? 'Pause' : 'Play'}
+                  </button>
+                  <div className="flex gap-2">
+                    <button type="button" disabled={saving} onClick={discardVoice} className={quiet}>
+                      Discard
+                    </button>
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={() => void commitVoiceResult(review)}
+                      className={primary}
+                    >
+                      {saving ? 'Saving...' : 'Save'}
+                    </button>
+                  </div>
+                </>
               ) : (
-                <button
-                  type="button"
-                  disabled={saving || recStatus === 'processing'}
-                  onClick={() => void startRecording()}
-                  className="min-h-[44px] flex-1 rounded-xl marge-primary px-4 text-sm font-medium transition-transform duration-100 ease-out active:scale-[0.97] disabled:opacity-40 cursor-pointer"
-                >
-                  Start Mic
-                </button>
+                <>
+                  <button type="button" onClick={discardVoice} className={quiet}>
+                    {recStatus === 'recording' ? 'Discard' : 'Cancel'}
+                  </button>
+                  {recStatus === 'recording' ? (
+                    <button
+                      type="button"
+                      onClick={() => void handleStopVoice()}
+                      className="min-h-[44px] flex-1 rounded-xl bg-rose-600 px-4 text-sm font-medium text-white transition-transform duration-100 ease-out hover:bg-rose-700 active:scale-[0.97] cursor-pointer"
+                    >
+                      Stop
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={recStatus === 'processing'}
+                      onClick={() => void startRecording()}
+                      className={`${primary} flex-1`}
+                    >
+                      Start Mic
+                    </button>
+                  )}
+                  {micError && (
+                    <button
+                      type="button"
+                      disabled={recStatus === 'recording'}
+                      onClick={() => setReview(simulateVoiceNote())}
+                      className="min-h-[44px] rounded-xl border marge-field px-3 text-xs font-medium transition-transform duration-100 ease-out marge-hover active:scale-[0.97] disabled:opacity-40 cursor-pointer"
+                    >
+                      Simulate 3s Voice Note
+                    </button>
+                  )}
+                </>
               )}
-              {micError && (
-                <button
-                  type="button"
-                  disabled={saving || recStatus === 'recording'}
-                  onClick={() => void handleSimulateVoice()}
-                  className="min-h-[44px] rounded-xl border marge-field px-3 text-xs font-medium transition-transform duration-100 ease-out marge-hover active:scale-[0.97] disabled:opacity-40 cursor-pointer"
-                >
-                  Simulate 3s Voice Note
-                </button>
-              )}
-            </div>
-          </div>
-        )}
-
-        {mode === 'scribble' && (
-          <div className="space-y-3">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold uppercase tracking-wider marge-muted">
-                Margin Scribble
-              </span>
-              <button
-                type="button"
-                onClick={onCancel}
-                className="min-h-[44px] px-2 text-xs font-medium marge-muted marge-hover active:scale-95 cursor-pointer"
-              >
-                Cancel
-              </button>
-            </div>
-            <svg
-              viewBox="0 0 280 120"
-              onPointerDown={handleScribbleDown}
-              onPointerMove={handleScribbleMove}
-              onPointerUp={handleScribbleUp}
-              onPointerCancel={handleScribbleUp}
-              style={{ touchAction: 'none' }}
-              className="h-40 w-full rounded-2xl border marge-field cursor-crosshair"
-            >
-              {strokes.map((pts, idx) => (
-                <polyline
-                  key={idx}
-                  fill="none"
-                  stroke="var(--reader-accent)"
-                  strokeWidth="2.5"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  points={pts.map(([x, y]) => `${x},${y}`).join(' ')}
-                />
-              ))}
-            </svg>
-            <div className="flex items-center justify-between gap-2">
-              <button
-                type="button"
-                onClick={() => setMode('menu')}
-                className="min-h-[44px] rounded-xl px-4 text-sm font-medium marge-muted marge-hover transition-transform duration-100 ease-out active:scale-[0.97] cursor-pointer"
-              >
-                Back
-              </button>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setStrokes([])}
-                  className="min-h-[44px] rounded-xl px-4 text-sm font-medium marge-muted marge-hover transition-transform duration-100 ease-out active:scale-[0.97] cursor-pointer"
-                >
-                  Clear
-                </button>
-                <button
-                  type="button"
-                  disabled={saving || strokes.length === 0}
-                  onClick={saveScribble}
-                  className="min-h-[44px] rounded-xl marge-primary px-5 text-sm font-medium transition-transform duration-100 ease-out active:scale-[0.97] disabled:opacity-40 cursor-pointer"
-                >
-                  {saving ? 'Saving...' : 'Save Scribble'}
-                </button>
-              </div>
             </div>
           </div>
         )}

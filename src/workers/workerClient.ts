@@ -111,6 +111,9 @@ function createStorageClient() {
       storageRpc.call('getPosition', input),
     saveAnnotation: (annotation: StorageRpcMap['saveAnnotation']['params']) =>
       storageRpc.call('saveAnnotation', annotation),
+    deleteAnnotation: (id: string) => storageRpc.call('deleteAnnotation', { id }),
+    restoreAnnotation: (id: string) => storageRpc.call('restoreAnnotation', { id }),
+    purgeAnnotation: (id: string) => storageRpc.call('purgeAnnotation', { id }),
     getVisibleAnnotations: (input: StorageRpcMap['getVisibleAnnotations']['params']) =>
       storageRpc.call('getVisibleAnnotations', input),
     getUpcomingVoicePrefetch: (input: StorageRpcMap['getUpcomingVoicePrefetch']['params']) =>
@@ -138,6 +141,8 @@ function createMediaClient() {
       mediaRpc.call('writeAudioBlob', { annotation_id, buffer }, [buffer]),
     readAudioBlob: (audio_opfs_path: string) =>
       mediaRpc.call('readAudioBlob', { audio_opfs_path }),
+    deleteAudioBlob: (audio_opfs_path: string) =>
+      mediaRpc.call('deleteAudioBlob', { audio_opfs_path }),
     readAssetBlob: (opfs_path: string, mime_type: string) =>
       mediaRpc.call('readAssetBlob', { opfs_path, mime_type }),
     evictOldAudio: (maxBytes?: number) =>

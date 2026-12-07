@@ -80,7 +80,7 @@ export function NoteSheet({ note, language, onClose, onJumpToLocation }: NoteShe
       title={note?.kind === 'endnote' ? 'Endnote' : 'Footnote'}
       maxHeightClass="max-h-[60dvh]"
     >
-      <div lang={language} className="marge-font-serif marge-prose space-y-3 pb-2 text-base leading-relaxed">
+      <div lang={language} className="marge-font-newsreader marge-prose space-y-3 pb-2 text-base leading-relaxed">
         {note?.paragraphs.map((paragraph, i) => (
           <p key={i}>{renderNoteInlines(paragraph, onJumpToLocation)}</p>
         ))}

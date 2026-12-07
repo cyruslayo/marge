@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef } from 'react';
 import type { CanonicalDocument, SyncedAnnotationAnchor } from '../core/types';
+import type { VisibleAnnotation } from '../workers/rpcTypes';
 import { computeOffsetInBlock, contentTextNodes } from './domOffsets';
 import { extractCtsAnchor } from './readerHelpers';
 
@@ -19,6 +20,8 @@ export interface SelectionResult {
   rect: SelectionRect;
   /** Chosen with the keyboard, so the action menu should take focus. */
   viaKeyboard?: boolean;
+  /** The reader's own plain highlights under a tap; the menu then offers to remove them. */
+  highlights?: VisibleAnnotation[];
 }
 
 interface CaretPositionLike {

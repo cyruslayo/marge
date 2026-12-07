@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { createContext, useContext, useEffect, useRef } from 'react';
 import type { VisibleAnnotation } from '../workers/rpcTypes';
 import { scrollBehavior } from './motion';
 import { getAuthorMeta } from './readerHelpers';
@@ -11,22 +11,22 @@ interface InlineThreadProps {
   bare?: boolean;
 }
 
-interface ScribblePayload {
-  strokes?: Array<Array<[number, number]>>;
-}
+/** Lets the reader delete their own entries wherever a thread is shown. */
+export const ThreadActionsContext = createContext<{
+  canDelete: (annotation: VisibleAnnotation) => boolean;
+  onDelete: (annotation: VisibleAnnotation) => void;
+} | null>(null);
 
-function parseScribbleStrokes(bodyText?: string): Array<Array<[number, number]>> {
-  if (!bodyText) return [];
-  try {
-    const parsed = JSON.parse(bodyText) as ScribblePayload;
-    return Array.isArray(parsed.strokes) ? parsed.strokes : [];
-  } catch {
-    return [];
-  }
-}
+const KIND_LABEL: Record<VisibleAnnotation['type'], string> = {
+  highlight: 'highlight',
+  comment: 'note',
+  voice: 'voice memo',
+  scribble: 'scribble',
+};
 
 export function InlineThread({ annotations, onClose, bare = false }: InlineThreadProps) {
   const asideRef = useRef<HTMLElement | null>(null);
+  const actions = useContext(ThreadActionsContext);
 
   useEffect(() => {
     const el = asideRef.current;
@@ -125,24 +125,27 @@ export function InlineThread({ annotations, onClose, bare = false }: InlineThrea
 
               {ann.type === 'voice' && <VoicePill annotation={ann} />}
 
+              {/* Drawing was removed; older records stay readable as a label. */}
               {ann.type === 'scribble' && (
-                <svg
-                  viewBox="0 0 280 120"
-                  className="marge-field h-24 w-full max-w-[280px] rounded-xl border"
-                >
-                  {parseScribbleStrokes(ann.body_text).map((pts, idx) => (
-                    <polyline
-                      key={idx}
-                      fill="none"
-                      stroke="var(--reader-accent, #92400e)"
-                      strokeWidth="2.5"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      points={pts.map(([x, y]) => `${x},${y}`).join(' ')}
-                    />
-                  ))}
-                </svg>
+                <p style={{ color: 'var(--reader-muted, #78716C)' }} className="text-xs">
+                  Scribble from an earlier version (no longer shown).
+                </p>
               )}
+
+              {actions?.canDelete(ann) && (
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    onClick={() => actions.onDelete(ann)}
+                    aria-label={`Delete ${KIND_LABEL[ann.type]}`}
+                    style={{ color: 'var(--reader-muted, #78716C)' }}
+                    className="min-h-[44px] min-w-[44px] rounded-xl px-3 text-xs font-medium transition-transform duration-100 ease-out hover:opacity-80 active:scale-95 cursor-pointer"
+                  >
+                    Delete
+                  </button>
+                </div>
+              )}
+
             </div>
           );
         })}

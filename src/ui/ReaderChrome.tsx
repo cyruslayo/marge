@@ -6,6 +6,8 @@ interface ReaderChromeProps {
   readingMode: ReaderReadingMode;
   bookTitle: string;
   chapterTitle?: string;
+  /** Set when the title only repeats the page's own words. */
+  hideRunningTitle?: boolean;
   currentPage: number;
   totalPages: number;
   progressPct: number;
@@ -34,6 +36,7 @@ export function ReaderChrome({
   readingMode,
   bookTitle,
   chapterTitle,
+  hideRunningTitle = false,
   currentPage,
   totalPages,
   progressPct,
@@ -57,7 +60,7 @@ export function ReaderChrome({
   const showHud = visible && !selectionActive;
   const safeTotalPages = Math.max(1, totalPages);
   const clampedPage = Math.max(0, Math.min(safeTotalPages - 1, currentPage));
-  const runningHeaderTitle = chapterTitle || bookTitle;
+  const runningHeaderTitle = (!hideRunningTitle && chapterTitle) || bookTitle;
   const chapterPct = Math.round(Math.max(0, Math.min(1, chapterFraction)) * 100);
   // Scrolling prose passes under the quiet lines, so they need paper behind them.
   const isScroll = readingMode === 'scroll';
@@ -75,7 +78,7 @@ export function ReaderChrome({
           style={{ color: 'var(--reader-muted)' }}
           className="mx-auto max-w-2xl truncate px-6 pt-2 pb-1 text-center text-[11px] font-medium tracking-wide"
         >
-          {runningHeaderTitle}
+          {hideRunningTitle ? '\u00a0' : runningHeaderTitle}
         </p>
       </div>
 

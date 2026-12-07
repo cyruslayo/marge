@@ -349,6 +349,18 @@ export function sanitizeChapterTitle(
   return trimmed;
 }
 
+/** True when a chapter title is only the start of its own first line, copied or cut off. */
+export function isTitleEchoOfOpening(
+  title: string | undefined,
+  blocks: CanonicalBlock[]
+): boolean {
+  const words = (text: string) => text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+  const wanted = words(title ?? '');
+  const first = blocks.find((b) => b.text.trim().length > 0);
+  // Short real titles ("Home") may well begin a first line; a copied sentence is longer.
+  return wanted.length >= 12 && Boolean(first) && words(first!.text).startsWith(wanted);
+}
+
 /**
  * Classify whether a chapter is an epigraph or title-page front matter for centered framing.
  */
@@ -362,7 +374,21 @@ export function classifyFrontMatterChapter(
   const totalLen = nonEmpty.reduce((sum, b) => sum + b.text.length, 0);
   const firstText = nonEmpty[0]?.text.trim() ?? '';
 
+  // A lone sentence with its source, no quotation marks: the importer titled the
+  // chapter from the sentence itself.
+  const isQuotedSentence =
+    !hasImages &&
+    nonEmpty.length >= 2 &&
+    nonEmpty.length <= 3 &&
+    totalLen < 450 &&
+    nonEmpty[0].kind !== 'heading' &&
+    firstText.split(/\s+/).length >= 8 &&
+    /[.!?…]$/.test(firstText) &&
+    nonEmpty[nonEmpty.length - 1].text.trim().length <= 60 &&
+    isTitleEchoOfOpening(chapterTitle, blocks);
+
   if (
+    isQuotedSentence ||
     chapterTitle === 'Epigraph' ||
     (!hasImages &&
       nonEmpty.length > 0 &&
