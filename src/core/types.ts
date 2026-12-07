@@ -5,7 +5,8 @@ export type BlockKind =
   | 'list_item'
   | 'scene_break'
   | 'pre'
-  | 'image';
+  | 'image'
+  | 'table';
 
 export type InlineNode =
   | { type: 'text'; text: string }
@@ -15,14 +16,49 @@ export type InlineNode =
   | { type: 'sup'; children: InlineNode[] }
   | { type: 'sub'; children: InlineNode[] }
   | { type: 'br' }
+  | { type: 'small_caps'; children: InlineNode[] }
+  | { type: 'u'; children: InlineNode[] }
+  | { type: 's'; children: InlineNode[] }
+  | { type: 'span'; lang: string; children: InlineNode[] }
   | {
       type: 'link';
       href: string;
       target_chapter?: number;
       target_anchor?: string;
       target_block?: number;
+      /** The publisher marked this link as a note reference. */
+      noteref?: boolean;
+      /** Key into CanonicalDocument.notes when the target was lifted out of body flow. */
+      note_key?: string;
       children: InlineNode[];
     };
+
+/** One level of list nesting, outermost first. */
+export interface ListLevel {
+  list_id: number;
+  ordered: boolean;
+  /** Zero-based index of the <li> within its list. */
+  item: number;
+  start?: number;
+}
+
+export interface TableCell {
+  inlines: InlineNode[];
+  header?: boolean;
+  colspan?: number;
+  rowspan?: number;
+}
+
+export interface TableData {
+  headers: TableCell[][];
+  rows: TableCell[][];
+}
+
+export interface NoteEntry {
+  id: string;
+  kind: 'footnote' | 'endnote';
+  paragraphs: InlineNode[][];
+}
 
 export interface TocEntry {
   label: string;
@@ -57,6 +93,13 @@ export interface CanonicalBlock {
   chapter_title?: string;
   inlines?: InlineNode[];
   anchor_ids?: string[];
+  /** Set when the block's language differs from the document language. */
+  lang?: string;
+  list?: ListLevel[];
+  /** Ids of the enclosing blockquotes, outermost first. */
+  quote?: { path: number[]; attribution?: boolean };
+  /** For table blocks, `text` joins cells with a tab and rows with a newline. */
+  table?: TableData;
   image?: {
     asset_id: string;
     alt: string;
@@ -82,6 +125,9 @@ export interface CanonicalDocument {
   cts_hash: string;
   shingle_signature: number[];
   title: string;
+  language?: string;
+  author?: string;
+  notes?: Record<string, NoteEntry>;
   total_blocks: number;
   blocks: CanonicalBlock[];
   chapters?: ChapterMeta[];

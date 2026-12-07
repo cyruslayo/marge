@@ -1,0 +1,372 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { type CanonicalBlock, type CanonicalDocument } from '../core/types';
+import type { StoredDocumentWithProgress, VisibleAnnotation } from '../workers/rpcTypes';
+import { mediaClient, storageClient } from '../workers/workerClient';
+import type { ChapterNavTarget } from './ReaderCanvas';
+import { CURRENT_USER_ID, DEFAULT_GROUP_ID, sanitizeChapterTitle } from './readerHelpers';
+import type { ReadingPosition } from './readingPosition';
+import type { ReaderReadingMode } from './readerPrefs';
+
+interface UseReaderDocumentOptions {
+  docMeta: StoredDocumentWithProgress;
+  debriefMode: boolean;
+  canvasEl: HTMLElement | null;
+  readingMode: ReaderReadingMode;
+  groupId?: string;
+  userId?: string;
+}
+
+export function useReaderDocument({
+  docMeta,
+  debriefMode,
+  canvasEl,
+  readingMode,
+  groupId = DEFAULT_GROUP_ID,
+  userId = CURRENT_USER_ID,
+}: UseReaderDocumentOptions) {
+  const [doc, setDoc] = useState<CanonicalDocument | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [annotations, setAnnotations] = useState<VisibleAnnotation[]>([]);
+  const [highWaterBlock, setHighWaterBlock] = useState(docMeta.high_water_block);
+  const [annotationVersion, setAnnotationVersion] = useState(0);
+  const [activeChapterIndex, setActiveChapterIndex] = useState(0);
+  const [assetUrls, setAssetUrls] = useState<Record<string, string>>({});
+
+  const pendingMaxBlockRef = useRef<number>(docMeta.high_water_block);
+  const progressTimerRef = useRef<number | null>(null);
+  const hasUserScrolledRef = useRef<boolean>(false);
+
+  const [position, setPosition] = useState<ReadingPosition | null>(null);
+  const positionRef = useRef<ReadingPosition | null>(null);
+  const positionTimerRef = useRef<number | null>(null);
+  const flushPositionRef = useRef<() => void>(() => {});
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    setLoadError(null);
+    Promise.all([
+      mediaClient.readCanonicalDocument(docMeta.opfs_cts_path),
+      storageClient.getPosition({ cts_hash: docMeta.cts_hash }).catch(() => null),
+    ])
+      .then(([loaded, saved]) => {
+        if (cancelled) return;
+        setDoc(loaded);
+        const savedBlock = saved && loaded.blocks.find((b) => b.block_index === saved.block_index);
+        const restored = savedBlock
+          ? {
+              chapterIndex: savedBlock.chapter_index,
+              blockIndex: savedBlock.block_index,
+              chapterRatio: saved.chapter_ratio,
+            }
+          : null;
+        positionRef.current = restored;
+        setPosition(restored);
+        // Books last opened before positions were saved resume at the high-water mark.
+        const initialBlock =
+          savedBlock ??
+          loaded.blocks.find((b) => b.block_index === docMeta.high_water_block) ??
+          loaded.blocks[0];
+        if (initialBlock) setActiveChapterIndex(initialBlock.chapter_index);
+        setLoading(false);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setLoadError(err instanceof Error ? err.message : 'Failed to load book');
+          setLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [docMeta.cts_hash, docMeta.opfs_cts_path, docMeta.high_water_block]);
+
+  const reportPosition = useCallback(
+    (next: ReadingPosition) => {
+      positionRef.current = next;
+      setPosition(next);
+      if (positionTimerRef.current !== null) window.clearTimeout(positionTimerRef.current);
+      flushPositionRef.current = () => {
+        if (positionTimerRef.current === null) return;
+        window.clearTimeout(positionTimerRef.current);
+        positionTimerRef.current = null;
+        void storageClient
+          .savePosition({
+            cts_hash: docMeta.cts_hash,
+            chapter_index: next.chapterIndex,
+            block_index: next.blockIndex,
+            chapter_ratio: next.chapterRatio,
+          })
+          .catch((err) => console.warn('Failed to persist reading position:', err));
+      };
+      positionTimerRef.current = window.setTimeout(() => flushPositionRef.current(), 300);
+    },
+    [docMeta.cts_hash]
+  );
+
+  // Do not lose the last move when the book is closed or the tab is backgrounded.
+  useEffect(() => {
+    const flush = () => flushPositionRef.current();
+    window.addEventListener('pagehide', flush);
+    document.addEventListener('visibilitychange', flush);
+    return () => {
+      window.removeEventListener('pagehide', flush);
+      document.removeEventListener('visibilitychange', flush);
+      flush();
+    };
+  }, []);
+
+  const refreshAnnotations = useCallback(async () => {
+    if (!doc) return;
+    const rows = await storageClient.getVisibleAnnotations({
+      local_doc_hash: doc.cts_hash,
+      group_id: groupId,
+      current_user_id: userId,
+      start_block: 0,
+      end_block: Math.max(0, doc.total_blocks - 1),
+      debrief_mode: debriefMode,
+    });
+    setAnnotations(rows);
+  }, [doc, debriefMode, groupId, userId]);
+
+  useEffect(() => {
+    void refreshAnnotations();
+  }, [refreshAnnotations, highWaterBlock, annotationVersion]);
+
+  const chapterBlocks = useMemo(
+    () => (doc ? doc.blocks.filter((b) => b.chapter_index === activeChapterIndex) : []),
+    [doc, activeChapterIndex]
+  );
+
+  useEffect(() => {
+    if (!doc || !doc.assets) {
+      setAssetUrls({});
+      return;
+    }
+    const imageBlocks = chapterBlocks.filter(
+      (b): b is CanonicalBlock & { image: NonNullable<CanonicalBlock['image']> } =>
+        b.kind === 'image' && Boolean(b.image?.asset_id)
+    );
+    if (imageBlocks.length === 0) {
+      setAssetUrls({});
+      return;
+    }
+
+    let cancelled = false;
+    const createdUrls: string[] = [];
+    (async () => {
+      const nextUrls: Record<string, string> = {};
+      for (const blk of imageBlocks) {
+        const assetId = blk.image.asset_id;
+        if (nextUrls[assetId]) continue;
+        const meta = doc.assets?.[assetId];
+        if (!meta) continue;
+        try {
+          const { buffer, mime_type } = await mediaClient.readAssetBlob(meta.opfs_path, meta.mime_type);
+          if (cancelled) return;
+          const url = URL.createObjectURL(new Blob([buffer], { type: mime_type }));
+          createdUrls.push(url);
+          nextUrls[assetId] = url;
+        } catch {
+          // Skip unreadable asset
+        }
+      }
+      if (!cancelled) setAssetUrls(nextUrls);
+      else createdUrls.forEach((u) => URL.revokeObjectURL(u));
+    })();
+
+    return () => {
+      cancelled = true;
+      createdUrls.forEach((u) => URL.revokeObjectURL(u));
+    };
+  }, [doc, chapterBlocks]);
+
+  useEffect(() => {
+    if (!doc || !canvasEl || readingMode !== 'scroll') return;
+    const markScrolled = () => {
+      hasUserScrolledRef.current = true;
+    };
+    window.addEventListener('scroll', markScrolled, { passive: true });
+    window.addEventListener('wheel', markScrolled, { passive: true });
+    window.addEventListener('touchmove', markScrolled, { passive: true });
+
+    const flushProgress = () => {
+      progressTimerRef.current = null;
+      const targetIdx = pendingMaxBlockRef.current;
+      const targetBlock = doc.blocks.find((b) => b.block_index === targetIdx);
+      void storageClient
+        .updateProgress({
+          cts_hash: doc.cts_hash,
+          high_water_block: targetIdx,
+          high_water_offset: targetBlock ? targetBlock.text.length : 0,
+        })
+        .then((res) => setHighWaterBlock((prev) => Math.max(prev, res.high_water_block)))
+        .catch((err) => console.warn('Failed to persist reading progress:', err));
+    };
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (!hasUserScrolledRef.current) return;
+        let advanced = false;
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          const idx = Number((entry.target as HTMLElement).dataset.blockIndex);
+          if (Number.isFinite(idx) && idx > pendingMaxBlockRef.current) {
+            pendingMaxBlockRef.current = idx;
+            advanced = true;
+          }
+        }
+        if (advanced) {
+          if (progressTimerRef.current !== null) window.clearTimeout(progressTimerRef.current);
+          progressTimerRef.current = window.setTimeout(flushProgress, 300);
+        }
+      },
+      { rootMargin: '0px 0px -30% 0px', threshold: 0.5 }
+    );
+    canvasEl.querySelectorAll<HTMLElement>('[data-block-index]').forEach((n) => observer.observe(n));
+
+    return () => {
+      window.removeEventListener('scroll', markScrolled);
+      window.removeEventListener('wheel', markScrolled);
+      window.removeEventListener('touchmove', markScrolled);
+      observer.disconnect();
+      if (progressTimerRef.current !== null) {
+        window.clearTimeout(progressTimerRef.current);
+        progressTimerRef.current = null;
+      }
+    };
+  }, [doc, canvasEl, activeChapterIndex, readingMode]);
+
+  const advanceProgressToBlock = useCallback(
+    (blockIndex: number) => {
+      if (!doc || !Number.isFinite(blockIndex)) return;
+      if (blockIndex <= pendingMaxBlockRef.current) return;
+      pendingMaxBlockRef.current = blockIndex;
+      if (progressTimerRef.current !== null) {
+        window.clearTimeout(progressTimerRef.current);
+      }
+      progressTimerRef.current = window.setTimeout(() => {
+        progressTimerRef.current = null;
+        const targetIdx = pendingMaxBlockRef.current;
+        const targetBlock = doc.blocks.find((b) => b.block_index === targetIdx);
+        void storageClient
+          .updateProgress({
+            cts_hash: doc.cts_hash,
+            high_water_block: targetIdx,
+            high_water_offset: targetBlock ? targetBlock.text.length : 0,
+          })
+          .then((res) => setHighWaterBlock((prev) => Math.max(prev, res.high_water_block)))
+          .catch((err) => console.warn('Failed to persist reading progress:', err));
+      }, 250);
+    },
+    [doc]
+  );
+
+  const annotationsById = useMemo(
+    () => new Map(annotations.map((ann) => [ann.id, ann])),
+    [annotations]
+  );
+
+  const annotationsByBlock = useMemo(() => {
+    const map = new Map<number, VisibleAnnotation[]>();
+    for (const ann of annotations) {
+      const list = map.get(ann.local_block_index) ?? [];
+      list.push(ann);
+      map.set(ann.local_block_index, list);
+    }
+    return map;
+  }, [annotations]);
+
+  const chapterList = useMemo<ChapterNavTarget[]>(() => {
+    if (!doc) return [];
+    const blocksByChapter = new Map<number, CanonicalBlock[]>();
+    for (const b of doc.blocks) {
+      const list = blocksByChapter.get(b.chapter_index) ?? [];
+      list.push(b);
+      blocksByChapter.set(b.chapter_index, list);
+    }
+
+    if (doc.chapters && doc.chapters.length > 0) {
+      return doc.chapters.map((ch) => ({
+        ...ch,
+        title: sanitizeChapterTitle(
+          ch.title,
+          ch.chapter_index,
+          blocksByChapter.get(ch.chapter_index)
+        ),
+      }));
+    }
+
+    const derived: ChapterNavTarget[] = [];
+    let lastCh = -1;
+    for (const b of doc.blocks) {
+      if (b.chapter_index !== lastCh) {
+        lastCh = b.chapter_index;
+        derived.push({
+          chapter_index: b.chapter_index,
+          title: sanitizeChapterTitle(
+            b.chapter_title,
+            b.chapter_index,
+            blocksByChapter.get(b.chapter_index)
+          ),
+          start_block: b.block_index,
+        });
+      }
+    }
+    return derived;
+  }, [doc]);
+
+  const currentChapterPos = useMemo(() => {
+    if (chapterList.length === 0) return -1;
+    const idx = chapterList.findIndex((c) => c.chapter_index === activeChapterIndex);
+    return idx >= 0 ? idx : 0;
+  }, [chapterList, activeChapterIndex]);
+
+  const prevChapter = currentChapterPos > 0 ? chapterList[currentChapterPos - 1] : null;
+  const nextChapter =
+    currentChapterPos >= 0 && currentChapterPos < chapterList.length - 1
+      ? chapterList[currentChapterPos + 1]
+      : null;
+  const currentChapter = currentChapterPos >= 0 ? chapterList[currentChapterPos] : null;
+
+  const markChapterRead = useCallback(async () => {
+    if (!doc || chapterBlocks.length === 0) return;
+    const targetBlock = chapterBlocks[chapterBlocks.length - 1];
+    pendingMaxBlockRef.current = Math.max(pendingMaxBlockRef.current, targetBlock.block_index);
+    const res = await storageClient.updateProgress({
+      cts_hash: doc.cts_hash,
+      high_water_block: targetBlock.block_index,
+      high_water_offset: targetBlock.text.length,
+    });
+    setHighWaterBlock(res.high_water_block);
+  }, [doc, chapterBlocks]);
+
+  const bumpAnnotations = useCallback(() => {
+    setAnnotationVersion((v) => v + 1);
+  }, []);
+
+  return {
+    doc,
+    loading,
+    loadError,
+    activeChapterIndex,
+    setActiveChapterIndex,
+    chapterBlocks,
+    chapterList,
+    prevChapter,
+    nextChapter,
+    currentChapter,
+    assetUrls,
+    annotationsById,
+    annotationsByBlock,
+    highWaterBlock,
+    position,
+    positionRef,
+    reportPosition,
+    currentChapterNumber: currentChapterPos + 1,
+    markChapterRead,
+    advanceProgressToBlock,
+    bumpAnnotations,
+  };
+}

@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
+import { prefersReducedMotion } from './motion';
+import { useFocusTrap } from './useFocusTrap';
 
 interface BottomSheetProps {
   open: boolean;
@@ -23,6 +25,8 @@ export function BottomSheet({
   const [dragging, setDragging] = useState(false);
   const dragStartYRef = useRef<number | null>(null);
   const pointerIdRef = useRef<number | null>(null);
+  const sheetRef = useRef<HTMLDivElement | null>(null);
+  useFocusTrap(open, sheetRef);
 
   useEffect(() => {
     if (!open) {
@@ -87,12 +91,17 @@ export function BottomSheet({
       />
 
       <div
+        ref={sheetRef}
+        tabIndex={-1}
         data-interactive="true"
         style={{
           transform: dragOffsetY > 0 ? `translateY(${dragOffsetY}px)` : undefined,
-          transition: dragging ? 'none' : 'transform 180ms cubic-bezier(0.22, 1, 0.36, 1)',
+          transition:
+            dragging || prefersReducedMotion()
+              ? 'none'
+              : 'transform 180ms cubic-bezier(0.22, 1, 0.36, 1)',
           paddingBottom: 'calc(1rem + env(safe-area-inset-bottom, 0px))',
-          backgroundColor: 'var(--reader-bg, #FAF8F4)',
+          backgroundColor: 'var(--reader-bg, #FAF8F5)',
           borderColor: 'var(--reader-border, #E7E5E4)',
           color: 'var(--reader-text, #1C1917)',
         }}

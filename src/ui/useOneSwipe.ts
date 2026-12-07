@@ -1,5 +1,6 @@
-import { useEffect, useRef } from 'react';
+import { useCallback, useEffect, useRef } from 'react';
 import type { CanonicalDocument, SyncedAnnotationAnchor } from '../core/types';
+import { computeOffsetInBlock, contentTextNodes } from './domOffsets';
 import { extractCtsAnchor } from './readerHelpers';
 
 export type SwipeState = 'IDLE' | 'PENDING' | 'SCROLLING' | 'SELECTING';
@@ -16,6 +17,8 @@ export interface SelectionRect {
 export interface SelectionResult {
   anchor: SyncedAnnotationAnchor;
   rect: SelectionRect;
+  /** Chosen with the keyboard, so the action menu should take focus. */
+  viaKeyboard?: boolean;
 }
 
 interface CaretPositionLike {
@@ -51,6 +54,13 @@ export function clearActiveSwipeHighlight(): void {
     return;
   }
   window.getSelection()?.removeAllRanges();
+}
+
+/** Mark a whole passage, for selections made without a swipe. */
+export function highlightPassage(element: Element): void {
+  const range = element.ownerDocument.createRange();
+  range.selectNodeContents(element);
+  setActiveSwipeHighlight(range);
 }
 
 function setActiveSwipeHighlight(range: Range): void {
@@ -98,19 +108,11 @@ function findBlockElement(node: Node | null): HTMLElement | null {
 }
 
 function getFirstTextNode(root: Node): Text | null {
-  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-  return walker.nextNode() as Text | null;
+  return contentTextNodes(root)[0] ?? null;
 }
 
 function getLastTextNode(root: Node): Text | null {
-  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-  let last: Text | null = null;
-  let n = walker.nextNode() as Text | null;
-  while (n) {
-    last = n;
-    n = walker.nextNode() as Text | null;
-  }
-  return last;
+  return contentTextNodes(root).at(-1) ?? null;
 }
 
 function resolveTextPointInBlock(
@@ -129,20 +131,6 @@ function resolveTextPointInBlock(
     return { node: first, offset: 0 };
   }
   return null;
-}
-
-function computeOffsetInBlock(blockEl: HTMLElement, targetNode: Node, targetOffset: number): number {
-  const walker = document.createTreeWalker(blockEl, NodeFilter.SHOW_TEXT);
-  let total = 0;
-  let current = walker.nextNode() as Text | null;
-  while (current) {
-    if (current === targetNode) {
-      return total + Math.max(0, Math.min(current.length, targetOffset));
-    }
-    total += current.length;
-    current = walker.nextNode() as Text | null;
-  }
-  return total;
 }
 
 function buildNormalizedRange(
@@ -206,6 +194,19 @@ function isInteractiveTarget(target: EventTarget | null): boolean {
   );
 }
 
+/** True when a gesture here belongs to a sideways-scrolling table or code block. */
+function startsInHorizontalScroller(target: EventTarget | null, container: Element): boolean {
+  let el = target instanceof Element ? target : null;
+  // The container itself is excluded: paginated columns always overflow it.
+  for (; el && el !== container; el = el.parentElement) {
+    if (el.scrollWidth <= el.clientWidth + 1) continue;
+    if (el.getAttribute('data-horizontal-scroll') === 'true') return true;
+    const { overflowX } = getComputedStyle(el);
+    if (overflowX === 'auto' || overflowX === 'scroll') return true;
+  }
+  return false;
+}
+
 export interface UseOneSwipeOptions {
   container: HTMLElement | null;
   doc: CanonicalDocument | null;
@@ -213,18 +214,23 @@ export interface UseOneSwipeOptions {
   onSelect: (result: SelectionResult) => void;
 }
 
+export interface UseOneSwipeReturn {
+  wasRecentSwipe: () => boolean;
+}
+
 export function useOneSwipe({
   container,
   doc,
   enabled,
   onSelect,
-}: UseOneSwipeOptions): void {
+}: UseOneSwipeOptions): UseOneSwipeReturn {
   const docRef = useRef(doc);
   docRef.current = doc;
   const onSelectRef = useRef(onSelect);
   onSelectRef.current = onSelect;
   const enabledRef = useRef(enabled);
   enabledRef.current = enabled;
+  const lastSwipeCommitAtRef = useRef(0);
 
   useEffect(() => {
     if (!container) return;
@@ -239,7 +245,6 @@ export function useOneSwipe({
     let activeBlockEl: HTMLElement | null = null;
     let startPoint: { node: Text; offset: number } | null = null;
     let currentRange: Range | null = null;
-    let lastSwipeCommitAt = 0;
 
     const reset = (keepHighlight = false) => {
       if (rafId !== null) {
@@ -285,6 +290,7 @@ export function useOneSwipe({
       }
 
       if (isInteractiveTarget(e.target)) return;
+      if (startsInHorizontalScroller(e.target, container)) return;
 
       const blockEl = findBlockElement(e.target as Node | null);
       if (!blockEl) return;
@@ -359,6 +365,7 @@ export function useOneSwipe({
       if (e.pointerId !== pointerId) return;
 
       if (state === 'SELECTING' && activeBlockEl && startPoint && docRef.current) {
+        lastSwipeCommitAtRef.current = performance.now();
         if (rafId !== null) {
           cancelAnimationFrame(rafId);
           rafId = null;
@@ -393,7 +400,7 @@ export function useOneSwipe({
             const rectSource =
               domRect.width > 0 || domRect.height > 0 ? domRect : fallbackRect;
 
-            lastSwipeCommitAt = performance.now();
+            lastSwipeCommitAtRef.current = performance.now();
             navigator.vibrate?.(10);
             onSelectRef.current({
               anchor,
@@ -421,7 +428,7 @@ export function useOneSwipe({
     };
 
     const handleCaptureClick = (e: MouseEvent) => {
-      if (performance.now() - lastSwipeCommitAt < 350) {
+      if (performance.now() - lastSwipeCommitAtRef.current < 350) {
         e.stopPropagation();
         e.preventDefault();
       }
@@ -444,4 +451,11 @@ export function useOneSwipe({
       container.removeEventListener('click', handleCaptureClick, true);
     };
   }, [container]);
+
+  const wasRecentSwipe = useCallback(
+    () => performance.now() - lastSwipeCommitAtRef.current < 400,
+    []
+  );
+
+  return { wasRecentSwipe };
 }

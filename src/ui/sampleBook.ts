@@ -1,7 +1,50 @@
 import { strToU8, zipSync } from 'fflate';
 import type { CanonicalDocument } from '../core/types';
-import { storageClient } from '../workers/workerClient';
+import type { StoredDocumentWithProgress } from '../workers/rpcTypes';
+import { mediaClient, storageClient } from '../workers/workerClient';
 import { DEFAULT_GROUP_ID, extractCtsAnchor } from './readerHelpers';
+
+export const SAMPLE_BOOK_ID = 'glass-archipelago';
+const SAMPLE_BOOK_TITLE = 'The Glass Archipelago';
+
+/** The marked sample, else one seeded before markers existed; the most recently read wins. */
+function findSampleBook(
+  documents: StoredDocumentWithProgress[]
+): StoredDocumentWithProgress | undefined {
+  const recent = [...documents].sort((a, b) => b.progress_updated_at - a.progress_updated_at);
+  return (
+    recent.find((d) => d.sample_id === SAMPLE_BOOK_ID) ??
+    recent.find((d) => d.title === SAMPLE_BOOK_TITLE)
+  );
+}
+
+export interface SampleBookDeps {
+  storage: Pick<typeof storageClient, 'listDocuments' | 'upsertDocument'>;
+  media: Pick<typeof mediaClient, 'ingestEpub' | 'readCanonicalDocument'>;
+  seed: (doc: CanonicalDocument) => Promise<void>;
+}
+
+/** Returns the hash of the one sample book, importing it only when none is on the shelf. */
+export async function loadSampleBook(
+  { storage, media, seed }: SampleBookDeps = {
+    storage: storageClient,
+    media: mediaClient,
+    seed: seedSampleAnnotations,
+  }
+): Promise<string> {
+  const existing = findSampleBook(await storage.listDocuments());
+  if (existing) {
+    if (!existing.sample_id) {
+      await storage.upsertDocument({ ...existing, sample_id: SAMPLE_BOOK_ID });
+    }
+    return existing.cts_hash;
+  }
+
+  const ingested = await media.ingestEpub(buildSampleBookEpub());
+  await storage.upsertDocument({ ...ingested, sample_id: SAMPLE_BOOK_ID });
+  await seed(await media.readCanonicalDocument(ingested.opfs_cts_path));
+  return ingested.cts_hash;
+}
 
 export function buildSampleBookEpub(): Uint8Array {
   const containerXml = `<?xml version="1.0" encoding="UTF-8"?>
@@ -15,14 +58,19 @@ export function buildSampleBookEpub(): Uint8Array {
 <package xmlns="http://www.idpf.org/2007/opf" version="3.0">
   <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
     <dc:title>The Glass Archipelago</dc:title>
+    <dc:language>en</dc:language>
+    <dc:creator>Marge Specimen Press</dc:creator>
   </metadata>
   <manifest>
     <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
     <item id="ch2" href="ch2.xhtml" media-type="application/xhtml+xml"/>
+    <item id="ch3" href="ch3.xhtml" media-type="application/xhtml+xml"/>
+    <item id="tide-chart" href="images/tide-chart.svg" media-type="image/svg+xml"/>
   </manifest>
   <spine>
     <itemref idref="ch1"/>
     <itemref idref="ch2"/>
+    <itemref idref="ch3"/>
   </spine>
 </package>`;
 
@@ -52,12 +100,69 @@ export function buildSampleBookEpub(): Uint8Array {
   </body>
 </html>`;
 
+  // A typographic specimen: every structure the reader renders appears once.
+  const ch3 = `<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+  <body>
+    <h1>Chapter III: The Printer’s Appendix</h1>
+    <p>“You kept the type cases?” Tomas asked, lifting the lid of a shallow oak drawer. “All of them—even after the flood of 1894?”</p>
+    <p>“Especially after.” Maren brushed the silt from a row of sorts… then counted them again, 1,207 pieces, none of them quite dry.</p>
+    <p>Above the press hung a card in her grandfather’s hand: <span lang="fr" xml:lang="fr">«&nbsp;L’art typographique&nbsp;»</span>, and beneath it, smaller, the words <small>set by hand</small>.<sup><a epub:type="noteref" href="#fn-card">1</a></sup></p>
+    <aside epub:type="footnote" id="fn-card">
+      <p>The card is dated November 1894, three weeks after the water went down.</p>
+    </aside>
+    <h2>The composing stick</h2>
+    <p>Every line was justified by feel, with slivers of brass slipped between words until nothing rattled.</p>
+    <blockquote>
+      <p>A page should be so quiet that the reader forgets anyone arranged it.</p>
+      <p>When they notice the printer, the printer has spoken too loudly.</p>
+      <cite>Ledger of the Glassmakers Guild</cite>
+    </blockquote>
+    <h3>Order of work</h3>
+    <ol>
+      <li>Distribute the sorts back to their case.</li>
+      <li>Compose the line, then proof it.
+        <ul>
+          <li>Read it once for sense.</li>
+          <li>Read it backwards for spelling.</li>
+        </ul>
+      </li>
+      <li>Lock the forme and pull a first impression.</li>
+    </ol>
+    <table>
+      <thead><tr><th>Face</th><th>Size</th><th>Sorts</th><th>Foundry</th><th>Cabinet</th><th>Condition</th></tr></thead>
+      <tbody>
+        <tr><td>Roman</td><td>11 pt</td><td>1,207</td><td>Stephenson-Blake</td><td>Lighthouse</td><td>Distributed</td></tr>
+        <tr><td>Italic</td><td>11 pt</td><td>388</td><td>Observatory</td><td>Undercroft</td><td>Salt-pitted</td></tr>
+      </tbody>
+    </table>
+    <pre>    high water   04:12
+  low water    10:31
+    high water   16:47</pre>
+    <p>The tide tables are in ink,<br/>the margins are in pencil,<br/>the sea keeps neither promise,<br/>and the bell is never early.</p>
+    <hr/>
+    <figure>
+      <img src="images/tide-chart.svg" alt="Chart of two tides between the sea-stacks"/>
+      <figcaption>Fig. 1. The causeway tides, redrawn from the vault notebooks.</figcaption>
+    </figure>
+    <p>By evening the case was full again, and the first proof lay drying beside the stove.</p>
+  </body>
+</html>`;
+
+  const tideChart = `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="140" viewBox="0 0 320 140">
+  <rect width="320" height="140" fill="#fff"/>
+  <path d="M10 70 C50 10 90 10 130 70 S210 130 250 70 S295 30 310 45" fill="none" stroke="#7c4a12" stroke-width="3"/>
+  <path d="M10 70 H310" stroke="#999" stroke-dasharray="4 4"/>
+</svg>`;
+
   return zipSync({
     mimetype: strToU8('application/epub+zip'),
     'META-INF/container.xml': strToU8(containerXml),
     'OEBPS/content.opf': strToU8(contentOpf),
     'OEBPS/ch1.xhtml': strToU8(ch1),
     'OEBPS/ch2.xhtml': strToU8(ch2),
+    'OEBPS/ch3.xhtml': strToU8(ch3),
+    'OEBPS/images/tide-chart.svg': strToU8(tideChart),
   });
 }
 

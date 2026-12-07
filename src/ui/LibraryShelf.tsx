@@ -2,14 +2,18 @@ import { useMemo, useRef, useState } from 'react';
 import type { StorageMode, StoredDocumentWithProgress } from '../workers/rpcTypes';
 import { mediaClient, storageClient } from '../workers/workerClient';
 import { BottomSheet } from './BottomSheet';
-import { buildSampleBookEpub, seedSampleAnnotations } from './sampleBook';
+import { scrollBehavior } from './motion';
+import { loadSampleBook } from './sampleBook';
 
 interface LibraryShelfProps {
   documents: StoredDocumentWithProgress[];
   storageMode: StorageMode;
   loading: boolean;
   onOpenBook: (doc: StoredDocumentWithProgress) => void;
+  onShareBook: (doc: StoredDocumentWithProgress) => void;
   onDocumentsChanged: () => Promise<StoredDocumentWithProgress[]>;
+  bannerMessage?: string | null;
+  onDismissBanner?: () => void;
 }
 
 function getProgressPercent(doc: StoredDocumentWithProgress): number {
@@ -32,7 +36,10 @@ export function LibraryShelf({
   storageMode,
   loading,
   onOpenBook,
+  onShareBook,
   onDocumentsChanged,
+  bannerMessage,
+  onDismissBanner,
 }: LibraryShelfProps) {
   const [ingesting, setIngesting] = useState(false);
   const [dragActive, setDragActive] = useState(false);
@@ -52,7 +59,23 @@ export function LibraryShelf({
   const remainingDocs = sortedDocs.slice(1);
   const isOfflineReady = storageMode === 'opfs-sahpool';
 
-  async function ingestAndOpen(bytes: Uint8Array, seedSample: boolean) {
+  async function openSample() {
+    setIngesting(true);
+    setError(null);
+    setInfoOpen(false);
+    try {
+      const ctsHash = await loadSampleBook();
+      const updatedDocs = await onDocumentsChanged();
+      const opened = updatedDocs.find((d) => d.cts_hash === ctsHash);
+      if (opened) onOpenBook(opened);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load the sample book');
+    } finally {
+      setIngesting(false);
+    }
+  }
+
+  async function ingestAndOpen(bytes: Uint8Array) {
     setIngesting(true);
     setError(null);
     setInfoOpen(false);
@@ -66,11 +89,6 @@ export function LibraryShelf({
         total_blocks: ingested.total_blocks,
         shingle_signature: ingested.shingle_signature,
       });
-
-      if (seedSample) {
-        const canonical = await mediaClient.readCanonicalDocument(ingested.opfs_cts_path);
-        await seedSampleAnnotations(canonical);
-      }
 
       const updatedDocs = await onDocumentsChanged();
       const opened =
@@ -100,7 +118,7 @@ export function LibraryShelf({
     }
     const arrayBuf = await file.arrayBuffer();
     const bytes = new Uint8Array(arrayBuf);
-    await ingestAndOpen(bytes, false);
+    await ingestAndOpen(bytes);
   }
 
   function handleDrop(e: React.DragEvent<HTMLDivElement>) {
@@ -193,6 +211,22 @@ export function LibraryShelf({
           </p>
         </section>
 
+        {bannerMessage && (
+          <div className="flex items-center justify-between gap-2 rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900">
+            <span>{bannerMessage}</span>
+            {onDismissBanner && (
+              <button
+                type="button"
+                onClick={onDismissBanner}
+                aria-label="Dismiss message"
+                className="min-h-[36px] min-w-[36px] rounded-xl text-xs font-semibold hover:bg-emerald-100 cursor-pointer"
+              >
+                ✕
+              </button>
+            )}
+          </div>
+        )}
+
         {error && (
           <div className="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">
             {error}
@@ -218,7 +252,7 @@ export function LibraryShelf({
               <button
                 type="button"
                 disabled={ingesting}
-                onClick={() => void ingestAndOpen(buildSampleBookEpub(), true)}
+                onClick={() => void openSample()}
                 className="min-h-[44px] rounded-xl bg-stone-900 px-5 text-sm font-medium text-white shadow-xs transition-transform duration-100 ease-out hover:bg-stone-800 active:scale-[0.97] disabled:opacity-50 cursor-pointer"
               >
                 {ingesting ? 'Loading...' : 'Load Sample Book'}
@@ -240,23 +274,36 @@ export function LibraryShelf({
               <h2 className="text-xs font-semibold uppercase tracking-wider text-stone-500">
                 Continue Reading
               </h2>
-              <button
-                type="button"
-                onClick={() => onOpenBook(heroDoc)}
-                className="group flex w-full flex-col justify-between rounded-2xl border border-stone-200 bg-white p-5 text-left shadow-xs transition-all duration-100 ease-out hover:border-stone-300 hover:shadow-md active:scale-[0.985] cursor-pointer"
-              >
+              <div className="group flex w-full flex-col justify-between rounded-2xl border border-stone-200 bg-white p-5 text-left shadow-xs transition-all duration-100 ease-out hover:border-stone-300 hover:shadow-md">
                 <div className="flex items-start justify-between gap-3">
-                  <div className="space-y-1 min-w-0">
+                  <button
+                    type="button"
+                    onClick={() => onOpenBook(heroDoc)}
+                    className="min-w-0 flex-1 space-y-1 text-left cursor-pointer"
+                  >
                     <h3 className="marge-serif text-xl font-semibold leading-snug text-stone-900 group-hover:text-amber-900">
                       {heroDoc.title}
                     </h3>
                     <p className="text-xs text-stone-500">
                       {formatProgressLabel(heroDoc)}
                     </p>
+                  </button>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => onShareBook(heroDoc)}
+                      className="min-h-[36px] rounded-full border border-stone-200 bg-stone-50 px-3 py-1 text-xs font-medium text-stone-700 hover:bg-stone-100 active:scale-95 cursor-pointer"
+                    >
+                      Circle
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onOpenBook(heroDoc)}
+                      className="min-h-[36px] rounded-full bg-amber-100 px-3 py-1 text-xs font-semibold text-amber-900 active:scale-95 cursor-pointer"
+                    >
+                      Resume
+                    </button>
                   </div>
-                  <span className="shrink-0 rounded-full bg-amber-100 px-3 py-1 text-xs font-semibold text-amber-900">
-                    Resume
-                  </span>
                 </div>
 
                 <div className="mt-5 space-y-1.5">
@@ -267,7 +314,7 @@ export function LibraryShelf({
                     />
                   </div>
                 </div>
-              </button>
+              </div>
             </section>
 
             {remainingDocs.length > 0 && (
@@ -279,19 +326,30 @@ export function LibraryShelf({
                   {remainingDocs.map((doc) => {
                     const pct = getProgressPercent(doc);
                     return (
-                      <button
+                      <div
                         key={doc.cts_hash}
-                        type="button"
-                        onClick={() => onOpenBook(doc)}
-                        className="group flex flex-col justify-between rounded-2xl border border-stone-200 bg-white p-5 text-left shadow-xs transition-all duration-100 ease-out hover:border-stone-300 hover:shadow-md active:scale-[0.985] cursor-pointer"
+                        className="group flex flex-col justify-between rounded-2xl border border-stone-200 bg-white p-5 text-left shadow-xs transition-all duration-100 ease-out hover:border-stone-300 hover:shadow-md"
                       >
-                        <div className="space-y-1.5">
-                          <h3 className="marge-serif text-lg font-semibold leading-snug text-stone-900 group-hover:text-amber-900">
-                            {doc.title}
-                          </h3>
-                          <p className="text-xs text-stone-500">
-                            {formatProgressLabel(doc)}
-                          </p>
+                        <div className="flex items-start justify-between gap-2">
+                          <button
+                            type="button"
+                            onClick={() => onOpenBook(doc)}
+                            className="min-w-0 flex-1 space-y-1.5 text-left cursor-pointer"
+                          >
+                            <h3 className="marge-serif text-lg font-semibold leading-snug text-stone-900 group-hover:text-amber-900">
+                              {doc.title}
+                            </h3>
+                            <p className="text-xs text-stone-500">
+                              {formatProgressLabel(doc)}
+                            </p>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onShareBook(doc)}
+                            className="min-h-[34px] shrink-0 rounded-full border border-stone-200 bg-stone-50 px-2.5 text-[11px] font-medium text-stone-700 hover:bg-stone-100 active:scale-95 cursor-pointer"
+                          >
+                            Circle
+                          </button>
                         </div>
 
                         <div className="mt-4 h-1.5 w-full overflow-hidden rounded-full bg-stone-100">
@@ -300,7 +358,7 @@ export function LibraryShelf({
                             className="h-full rounded-full bg-amber-700 transition-all"
                           />
                         </div>
-                      </button>
+                      </div>
                     );
                   })}
                 </div>
@@ -318,7 +376,7 @@ export function LibraryShelf({
         <div className="grid grid-cols-3 gap-1 px-2 py-1">
           <button
             type="button"
-            onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}
+            onClick={() => window.scrollTo({ top: 0, behavior: scrollBehavior() })}
             className="flex min-h-[52px] flex-col items-center justify-center gap-0.5 rounded-xl text-[11px] font-semibold text-amber-900 active:scale-[0.97] cursor-pointer"
           >
             <svg viewBox="0 0 20 20" className="h-5 w-5 stroke-current" fill="none" strokeWidth="1.8">
@@ -384,7 +442,7 @@ export function LibraryShelf({
           <button
             type="button"
             disabled={ingesting}
-            onClick={() => void ingestAndOpen(buildSampleBookEpub(), true)}
+            onClick={() => void openSample()}
             className="flex min-h-[44px] w-full items-center justify-center rounded-xl bg-stone-900 px-4 text-sm font-medium text-white transition-transform duration-100 ease-out hover:bg-stone-800 active:scale-[0.98] disabled:opacity-50 cursor-pointer"
           >
             {ingesting ? 'Loading Sample Book...' : 'Load Sample Book'}

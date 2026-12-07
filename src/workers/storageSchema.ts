@@ -7,6 +7,7 @@ import type {
   MarkAudioCachedInput,
   SaveAnnotationInput,
   StoredDocumentWithProgress,
+  StoredReadingPosition,
   UpdateProgressInput,
   VisibleAnnotation,
   VoicePrefetchItem,
@@ -33,6 +34,14 @@ CREATE TABLE IF NOT EXISTS reading_progress (
   cts_hash TEXT PRIMARY KEY,
   high_water_block INTEGER NOT NULL DEFAULT 0,
   high_water_offset INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS reading_position (
+  cts_hash TEXT PRIMARY KEY,
+  chapter_index INTEGER NOT NULL,
+  block_index INTEGER NOT NULL,
+  chapter_ratio REAL NOT NULL DEFAULT 0,
   updated_at INTEGER NOT NULL
 );
 
@@ -72,6 +81,12 @@ CREATE TABLE IF NOT EXISTS local_resolved_anchors (
 
 CREATE INDEX IF NOT EXISTS idx_resolved_anchors_lookup
   ON local_resolved_anchors(local_doc_hash, local_block_index, local_end_offset);
+
+-- A separate table, because existing databases never gain new columns on documents.
+CREATE TABLE IF NOT EXISTS sample_books (
+  sample_id TEXT PRIMARY KEY,
+  cts_hash TEXT NOT NULL
+);
 `;
 
 export function buildUpsertDocumentSql(doc: DocumentMetaInput, now = Date.now()): SqlQuery {
@@ -96,6 +111,16 @@ export function buildUpsertDocumentSql(doc: DocumentMetaInput, now = Date.now())
   };
 }
 
+export function buildMarkSampleSql(sampleId: string, ctsHash: string): SqlQuery {
+  return {
+    sql: `
+      INSERT INTO sample_books (sample_id, cts_hash) VALUES (?, ?)
+      ON CONFLICT(sample_id) DO UPDATE SET cts_hash = excluded.cts_hash
+    `,
+    params: [sampleId, ctsHash],
+  };
+}
+
 export function buildInitProgressSql(ctsHash: string, now = Date.now()): SqlQuery {
   return {
     sql: `
@@ -116,9 +141,11 @@ export const SQL_LIST_DOCUMENTS = `
     d.created_at,
     COALESCE(rp.high_water_block, 0) AS high_water_block,
     COALESCE(rp.high_water_offset, 0) AS high_water_offset,
-    COALESCE(rp.updated_at, d.created_at) AS progress_updated_at
+    COALESCE(rp.updated_at, d.created_at) AS progress_updated_at,
+    sb.sample_id
   FROM documents d
   LEFT JOIN reading_progress rp ON rp.cts_hash = d.cts_hash
+  LEFT JOIN sample_books sb ON sb.cts_hash = d.cts_hash
   ORDER BY d.created_at DESC
 `;
 
@@ -158,6 +185,41 @@ export function buildUpdateProgressSql(input: UpdateProgressInput, now = Date.no
         END
     `,
     params: [input.cts_hash, input.high_water_block, input.high_water_offset, now],
+  };
+}
+
+/** The current spot moves both ways, unlike the high-water mark. */
+export function buildSavePositionSql(input: StoredReadingPosition, now = Date.now()): SqlQuery {
+  return {
+    sql: `
+      INSERT INTO reading_position (cts_hash, chapter_index, block_index, chapter_ratio, updated_at)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(cts_hash) DO UPDATE SET
+        chapter_index = excluded.chapter_index,
+        block_index = excluded.block_index,
+        chapter_ratio = excluded.chapter_ratio,
+        updated_at = excluded.updated_at
+    `,
+    params: [input.cts_hash, input.chapter_index, input.block_index, input.chapter_ratio, now],
+  };
+}
+
+export function buildGetPositionSql(ctsHash: string): SqlQuery {
+  return {
+    sql: `
+      SELECT cts_hash, chapter_index, block_index, chapter_ratio
+      FROM reading_position WHERE cts_hash = ?
+    `,
+    params: [ctsHash],
+  };
+}
+
+export function mapRowToReadingPosition(row: Record<string, unknown>): StoredReadingPosition {
+  return {
+    cts_hash: String(row.cts_hash),
+    chapter_index: Number(row.chapter_index),
+    block_index: Number(row.block_index),
+    chapter_ratio: Number(row.chapter_ratio ?? 0),
   };
 }
 
@@ -370,6 +432,7 @@ export function mapRowToStoredDocument(row: Record<string, unknown>): StoredDocu
     high_water_block: Number(row.high_water_block ?? 0),
     high_water_offset: Number(row.high_water_offset ?? 0),
     progress_updated_at: Number(row.progress_updated_at ?? row.created_at),
+    ...(typeof row.sample_id === 'string' ? { sample_id: row.sample_id } : {}),
   };
 }
 

@@ -1,0 +1,1405 @@
+import type React from 'react';
+import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { flattenInlineText } from '../core/contentParser';
+import { partitionBlockIntervals } from '../core/intervalPartitioner';
+import type { CanonicalBlock, InlineNode, TextSpan } from '../core/types';
+import type { VisibleAnnotation } from '../workers/rpcTypes';
+import { type BlockNode, groupBlocks } from './blockGroups';
+import { prefersReducedMotion } from './motion';
+import { sliceInlines } from './domOffsets';
+import { InlineThread } from './InlineThread';
+import {
+  classifyFrontMatterChapter,
+  classifyTapZone,
+  computePageCount,
+  CURRENT_USER_ID,
+  getAuthorMeta,
+} from './readerHelpers';
+import { LINE_HEIGHT_VALUES, type ReaderPrefs } from './readerPrefs';
+import { blockPageSpan, pickRestorePosition, type ReadingPosition } from './readingPosition';
+
+export interface ChapterNavTarget {
+  chapter_index: number;
+  title: string;
+  start_block: number;
+}
+
+export interface ActiveThreadState {
+  blockIndex: number;
+  annotationIds: string[];
+}
+
+export interface LightboxPayload {
+  src: string;
+  alt: string;
+  caption?: string;
+}
+
+export type PendingPageTarget =
+  | 'first'
+  | 'last'
+  | { blockIndex?: number; anchorId?: string }
+  | { page: number }
+  | null;
+
+const PAGE_GAP_PX = 32;
+/** Matches scroll-mt-20 on blocks: the space the top bar covers. */
+const SCROLL_TOP_OFFSET_PX = 80;
+
+function maxScrollY(): number {
+  return Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+}
+
+interface ReaderCanvasProps {
+  loading: boolean;
+  loadError: string | null;
+  hasDoc: boolean;
+  chapterTitle?: string;
+  language?: string;
+  activeChapterIndex: number;
+  chapterBlocks: CanonicalBlock[];
+  prefs: ReaderPrefs;
+  assetUrls: Record<string, string>;
+  annotationsById: Map<string, VisibleAnnotation>;
+  annotationsByBlock: Map<number, VisibleAnnotation[]>;
+  activeThread: ActiveThreadState | null;
+  hasSelection: boolean;
+  isLegacyDoc: boolean;
+  legacyBannerDismissed: boolean;
+  hintDismissed: boolean;
+  currentPage: number;
+  animateTurn: boolean;
+  keyboardEnabled: boolean;
+  pendingPageTargetRef: React.MutableRefObject<PendingPageTarget>;
+  wasRecentSwipe: () => boolean;
+  onCanvasRef: (el: HTMLElement | null) => void;
+  onCenterTap: () => void;
+  onTurnPage: (delta: -1 | 1) => void;
+  onPageMetricsChange: (totalPages: number, resolvedPage?: number) => void;
+  onAdvanceProgress: (blockIndex: number) => void;
+  onToggleThread: (next: ActiveThreadState | null) => void;
+  onJumpToLocation: (
+    chapterIndex: number,
+    blockIndex?: number,
+    anchorId?: string,
+    recordReturn?: boolean
+  ) => void;
+  onOpenLightbox: (img: LightboxPayload) => void;
+  onOpenNote: (noteKey: string) => void;
+  onDismissLegacyBanner: () => void;
+  onDismissHint: () => void;
+  positionRef: React.MutableRefObject<ReadingPosition | null>;
+  onPositionChange: (position: ReadingPosition) => void;
+  prevChapter: ChapterNavTarget | null;
+  nextChapter: ChapterNavTarget | null;
+  onGoToChapter: (chapter: ChapterNavTarget, finishedCurrent: boolean) => void;
+  /** Keyboard annotation of a whole passage. */
+  onSelectBlock: (blockIndex: number, element: HTMLElement) => void;
+  pulsedBlockIndex?: number | null;
+}
+
+function isTocLinkOnlyBlock(block: CanonicalBlock): boolean {
+  if (!block.inlines || block.inlines.length === 0) return false;
+  let hasLink = false;
+  for (const node of block.inlines) {
+    if (node.type === 'link') {
+      hasLink = true;
+    } else if (node.type === 'text' && node.text.trim() === '') {
+      continue;
+    } else {
+      return false;
+    }
+  }
+  return hasLink;
+}
+
+export function ReaderCanvas({
+  loading,
+  loadError,
+  hasDoc,
+  chapterTitle,
+  language,
+  activeChapterIndex,
+  chapterBlocks,
+  prefs,
+  assetUrls,
+  annotationsById,
+  annotationsByBlock,
+  activeThread,
+  hasSelection,
+  isLegacyDoc,
+  legacyBannerDismissed,
+  hintDismissed,
+  currentPage,
+  animateTurn,
+  keyboardEnabled,
+  pendingPageTargetRef,
+  wasRecentSwipe,
+  onCanvasRef,
+  onCenterTap,
+  onTurnPage,
+  onPageMetricsChange,
+  onAdvanceProgress,
+  onToggleThread,
+  onJumpToLocation,
+  onOpenLightbox,
+  onOpenNote,
+  onDismissLegacyBanner,
+  onDismissHint,
+  positionRef,
+  onPositionChange,
+  prevChapter,
+  nextChapter,
+  onGoToChapter,
+  onSelectBlock,
+  pulsedBlockIndex = null,
+}: ReaderCanvasProps) {
+  const isPaginated = prefs.readingMode === 'paginated';
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const articleRef = useRef<HTMLElement | null>(null);
+  const [pageWidth, setPageWidth] = useState(0);
+  const [layoutTick, setLayoutTick] = useState(0);
+  const bumpLayout = useCallback(() => setLayoutTick((t) => t + 1), []);
+
+  const setArticleRef = useCallback(
+    (el: HTMLElement | null) => {
+      articleRef.current = el;
+      onCanvasRef(el);
+    },
+    [onCanvasRef]
+  );
+
+  useLayoutEffect(() => {
+    if (!isPaginated) {
+      setPageWidth(0);
+      return;
+    }
+    const vp = viewportRef.current;
+    if (!vp) return;
+
+    const measureWidth = () => {
+      const nextWidth = Math.floor(vp.clientWidth);
+      if (nextWidth > 0) {
+        setPageWidth((prev) => (prev === nextWidth ? prev : nextWidth));
+      }
+      // Height changes (rotation, collapsing URL bar) alter the page count at the same width.
+      bumpLayout();
+    };
+
+    measureWidth();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => measureWidth());
+    ro.observe(vp);
+    return () => ro.disconnect();
+  }, [isPaginated, prefs.margins, prefs.fontSize, prefs.fontFamily, loading, hasDoc, bumpLayout]);
+
+  // Web fonts swap in after first layout and change line breaks, so count pages again.
+  useEffect(() => {
+    if (typeof document === 'undefined' || !('fonts' in document)) return;
+    const fonts: FontFaceSet | undefined = document.fonts;
+    if (!fonts) return;
+    let cancelled = false;
+    void fonts.ready.then(() => {
+      if (!cancelled) bumpLayout();
+    });
+    fonts.addEventListener?.('loadingdone', bumpLayout);
+    return () => {
+      cancelled = true;
+      fonts.removeEventListener?.('loadingdone', bumpLayout);
+    };
+  }, [bumpLayout]);
+
+  useLayoutEffect(() => {
+    if (!isPaginated || pageWidth <= 0) return;
+    const articleEl = articleRef.current;
+    if (!articleEl) return;
+
+    const measuredTotal = computePageCount(articleEl.scrollWidth, pageWidth, PAGE_GAP_PX);
+    const pending = pendingPageTargetRef.current;
+    let resolvedPage: number | undefined;
+
+    if (pending !== null) {
+      pendingPageTargetRef.current = null;
+      if (pending === 'first') {
+        resolvedPage = 0;
+      } else if (pending === 'last') {
+        resolvedPage = Math.max(0, measuredTotal - 1);
+      } else if ('page' in pending) {
+        resolvedPage = Math.max(0, Math.min(measuredTotal - 1, pending.page));
+      } else {
+        const selector = pending.anchorId
+          ? `[data-anchor-ids~="${CSS.escape(pending.anchorId)}"]`
+          : typeof pending.blockIndex === 'number'
+            ? `[data-block-index="${pending.blockIndex}"]`
+            : null;
+        const targetEl = selector ? articleEl.querySelector<HTMLElement>(selector) : null;
+        if (targetEl) {
+          const articleRect = articleEl.getBoundingClientRect();
+          const elRect = targetEl.getBoundingClientRect();
+          const relLeft = Math.max(0, elRect.left - articleRect.left);
+          const stride = pageWidth + PAGE_GAP_PX;
+          resolvedPage = Math.max(
+            0,
+            Math.min(measuredTotal - 1, Math.floor((relLeft + 1) / stride))
+          );
+        } else {
+          resolvedPage = 0;
+        }
+      }
+    }
+
+    const saved = positionRef.current;
+    if (pending === null && saved && saved.chapterIndex === activeChapterIndex) {
+      const blockEl = articleEl.querySelector(`[data-block-index="${saved.blockIndex}"]`);
+      if (blockEl) {
+        const [first, last] = blockPageSpan(
+          blockEl.getBoundingClientRect(),
+          articleEl.getBoundingClientRect().left,
+          pageWidth + PAGE_GAP_PX
+        );
+        resolvedPage = pickRestorePosition(
+          Math.floor(saved.chapterRatio * measuredTotal + 1e-6),
+          first,
+          Math.min(last, measuredTotal - 1)
+        );
+      }
+    }
+
+    onPageMetricsChange(measuredTotal, resolvedPage);
+  }, [
+    isPaginated,
+    pageWidth,
+    chapterBlocks,
+    activeChapterIndex,
+    prefs.fontFamily,
+    prefs.fontSize,
+    prefs.lineHeight,
+    prefs.align,
+    prefs.margins,
+    prefs.bookIndent,
+    assetUrls,
+    hintDismissed,
+    legacyBannerDismissed,
+    layoutTick,
+    pendingPageTargetRef,
+    onPageMetricsChange,
+  ]);
+
+  // Only a table or code block that overflows may take horizontal touch panning;
+  // one that fits stays swipeable for annotation.
+  useEffect(() => {
+    const markOverflow = () => {
+      articleRef.current
+        ?.querySelectorAll<HTMLElement>('[data-horizontal-scroll="true"]')
+        .forEach((el) => {
+          el.toggleAttribute('data-overflowing', el.scrollWidth > el.clientWidth + 1);
+        });
+    };
+    markOverflow();
+    window.addEventListener('resize', markOverflow);
+    return () => window.removeEventListener('resize', markOverflow);
+  }, [
+    isPaginated,
+    loading,
+    hasDoc,
+    chapterBlocks,
+    pageWidth,
+    layoutTick,
+    prefs.fontSize,
+    prefs.fontFamily,
+    prefs.margins,
+    assetUrls,
+  ]);
+
+  useEffect(() => {
+    if (!isPaginated || pageWidth <= 0 || currentPage <= 0) return;
+    const articleEl = articleRef.current;
+    if (!articleEl) return;
+
+    const articleRect = articleEl.getBoundingClientRect();
+    const stride = pageWidth + PAGE_GAP_PX;
+    const threshold = (currentPage + 1) * stride - PAGE_GAP_PX + 2;
+
+    let maxBlock = -1;
+    articleEl.querySelectorAll<HTMLElement>('[data-block-index]').forEach((el) => {
+      const relLeft = el.getBoundingClientRect().left - articleRect.left;
+      if (relLeft < threshold) {
+        const idx = Number(el.dataset.blockIndex);
+        if (Number.isFinite(idx) && idx > maxBlock) {
+          maxBlock = idx;
+        }
+      }
+    });
+
+    if (maxBlock >= 0) {
+      onAdvanceProgress(maxBlock);
+    }
+  }, [isPaginated, currentPage, pageWidth, activeChapterIndex, chapterBlocks, onAdvanceProgress]);
+
+  useEffect(() => {
+    if (!isPaginated || pageWidth <= 0 || loading) return;
+    // A frame later, so a page resolved by the layout effect above cancels a stale report.
+    const frame = requestAnimationFrame(() => {
+      const articleEl = articleRef.current;
+      if (!articleEl || pendingPageTargetRef.current !== null) return;
+      const trackLeft = articleEl.getBoundingClientRect().left;
+      const first = Array.from(
+        articleEl.querySelectorAll<HTMLElement>('[data-block-index]')
+      ).find(
+        (el) =>
+          blockPageSpan(el.getBoundingClientRect(), trackLeft, pageWidth + PAGE_GAP_PX)[1] >=
+          currentPage
+      );
+      if (!first) return;
+      onPositionChange({
+        chapterIndex: activeChapterIndex,
+        blockIndex: Number(first.dataset.blockIndex),
+        chapterRatio:
+          currentPage / computePageCount(articleEl.scrollWidth, pageWidth, PAGE_GAP_PX),
+      });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [
+    isPaginated,
+    loading,
+    currentPage,
+    pageWidth,
+    activeChapterIndex,
+    chapterBlocks,
+    onPositionChange,
+    pendingPageTargetRef,
+  ]);
+
+  // Entering the scroll view (open, or switch from pages): return to the saved block.
+  useLayoutEffect(() => {
+    if (isPaginated || loading || !hasDoc) return;
+    const saved = positionRef.current;
+    if (!saved || saved.chapterIndex !== activeChapterIndex) return;
+    const blockEl = articleRef.current?.querySelector(
+      `[data-block-index="${saved.blockIndex}"]`
+    );
+    if (!blockEl) return;
+    const rect = blockEl.getBoundingClientRect();
+    const top = Math.max(0, rect.top + window.scrollY - SCROLL_TOP_OFFSET_PX);
+    window.scrollTo({
+      top: pickRestorePosition(saved.chapterRatio * maxScrollY(), top, top + rect.height),
+      behavior: 'auto',
+    });
+    // Chapter changes are positioned by navigation, so they are not dependencies here.
+  }, [isPaginated, loading, hasDoc]);
+
+  useEffect(() => {
+    if (isPaginated || loading || !hasDoc) return;
+    let frame = 0;
+    const report = () => {
+      frame = 0;
+      const first = Array.from(
+        articleRef.current?.querySelectorAll<HTMLElement>('[data-block-index]') ?? []
+      ).find((el) => el.getBoundingClientRect().bottom > SCROLL_TOP_OFFSET_PX);
+      if (!first) return;
+      const max = maxScrollY();
+      onPositionChange({
+        chapterIndex: activeChapterIndex,
+        blockIndex: Number(first.dataset.blockIndex),
+        chapterRatio: max > 0 ? Math.max(0, Math.min(1, window.scrollY / max)) : 1,
+      });
+    };
+    const schedule = () => {
+      if (!frame) frame = requestAnimationFrame(report);
+    };
+    schedule();
+    window.addEventListener('scroll', schedule, { passive: true });
+    window.addEventListener('resize', schedule);
+    return () => {
+      cancelAnimationFrame(frame);
+      window.removeEventListener('scroll', schedule);
+      window.removeEventListener('resize', schedule);
+    };
+  }, [isPaginated, loading, hasDoc, activeChapterIndex, chapterBlocks, onPositionChange]);
+
+  useEffect(() => {
+    if (!isPaginated || !keyboardEnabled) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      const target = e.target;
+      if (
+        target instanceof HTMLElement &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (e.key === 'ArrowRight' || e.key === 'PageDown') {
+        e.preventDefault();
+        onTurnPage(1);
+      } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
+        e.preventDefault();
+        onTurnPage(-1);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isPaginated, keyboardEnabled, onTurnPage]);
+
+  const fontClass =
+    prefs.fontFamily === 'sans'
+      ? 'marge-font-sans'
+      : prefs.fontFamily === 'mono'
+        ? 'marge-font-mono'
+        : 'marge-font-serif';
+
+  const alignClass = prefs.align === 'justify' ? 'marge-prose-justified' : 'text-left';
+
+  const measureClass =
+    prefs.margins === 'tight'
+      ? 'max-w-[70ch] px-4 sm:px-6'
+      : prefs.margins === 'wide'
+        ? 'max-w-[56ch] px-7 sm:px-10'
+        : 'max-w-[64ch] px-5 sm:px-8';
+
+  // ch units resolve against this element, so it must carry the reading font and size.
+  const measureStyle = {
+    fontSize: `${prefs.fontSize}px`,
+    lineHeight: LINE_HEIGHT_VALUES[prefs.lineHeight],
+  };
+  const frontMatterKind = classifyFrontMatterChapter(chapterTitle, chapterBlocks);
+
+  function handleCanvasClick(e: React.MouseEvent<HTMLElement>) {
+    if (hasSelection || wasRecentSwipe()) return;
+    if (
+      e.target instanceof Element &&
+      e.target.closest(
+        'button, a, img, figure, [role="button"], [data-interactive="true"], [data-annotation-span="true"]'
+      )
+    ) {
+      return;
+    }
+    if (window.getSelection()?.toString()) return;
+
+    if (isPaginated) {
+      const zone = classifyTapZone(e.clientX, window.innerWidth);
+      if (zone === 'prev') {
+        onTurnPage(-1);
+        return;
+      }
+      if (zone === 'next') {
+        onTurnPage(1);
+        return;
+      }
+    }
+    onCenterTap();
+  }
+
+  function toggleThread(blockIndex: number, annotationIds: string[]) {
+    const isOpen =
+      activeThread?.blockIndex === blockIndex &&
+      activeThread.annotationIds.join(',') === annotationIds.join(',');
+    onToggleThread(isOpen ? null : { blockIndex, annotationIds });
+  }
+
+  /** Keyboard and screen-reader entry to a block's annotations; keeps the prose unbroken. */
+  function renderThreadTrigger(block: CanonicalBlock) {
+    const anns = annotationsByBlock.get(block.block_index);
+    if (!anns?.length) return null;
+    const count = anns.length;
+    return (
+      <button
+        type="button"
+        data-cts-skip="true"
+        data-interactive="true"
+        aria-expanded={activeThread?.blockIndex === block.block_index}
+        onClick={(e) => {
+          e.stopPropagation();
+          toggleThread(
+            block.block_index,
+            anns.map((a) => a.id)
+          );
+        }}
+        className="marge-thread-trigger"
+      >
+        {`Open ${count} margin ${count === 1 ? 'note' : 'notes'}`}
+      </button>
+    );
+  }
+
+  /** Focusing something on another page must turn to it rather than scroll the viewport. */
+  function handleTrackFocus(e: React.FocusEvent<HTMLElement>) {
+    const articleEl = articleRef.current;
+    const viewport = viewportRef.current;
+    if (!articleEl || !viewport || pageWidth <= 0) return;
+    viewport.scrollLeft = 0;
+    // Pointer focus is already on screen; only keyboard focus may need a page turn.
+    if (e.target === articleEl || !e.target.matches(':focus-visible')) return;
+    const relLeft =
+      e.target.getBoundingClientRect().left - articleEl.getBoundingClientRect().left;
+    const page = Math.max(0, Math.floor((relLeft + 1) / (pageWidth + PAGE_GAP_PX)));
+    if (page !== currentPage) {
+      onPageMetricsChange(
+        computePageCount(articleEl.scrollWidth, pageWidth, PAGE_GAP_PX),
+        page
+      );
+    }
+  }
+
+  /** Up/Down choose a passage; Enter opens the annotation menu for it. */
+  function handleArticleKeyDown(e: React.KeyboardEvent<HTMLElement>) {
+    const articleEl = articleRef.current;
+    if (!articleEl) return;
+    const passages = Array.from(
+      articleEl.querySelectorAll<HTMLElement>('[data-block-index]:not(hr):not(figure)')
+    );
+    const focused = passages.indexOf(e.target as HTMLElement);
+    if (focused < 0 && e.target !== articleEl) return;
+
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      const wanted =
+        focused >= 0
+          ? focused + (e.key === 'ArrowDown' ? 1 : -1)
+          : passages.findIndex(
+              (p) => Number(p.dataset.blockIndex) === positionRef.current?.blockIndex
+            );
+      const next = passages[Math.max(0, Math.min(passages.length - 1, wanted))];
+      if (!next) return;
+      next.tabIndex = -1;
+      next.focus({ preventScroll: isPaginated });
+    } else if (e.key === 'Enter' && focused >= 0) {
+      e.preventDefault();
+      onSelectBlock(Number(passages[focused].dataset.blockIndex), passages[focused]);
+    }
+  }
+
+  function renderAnnotatedTextSlice(
+    text: string,
+    startPos: number,
+    blockIndex: number,
+    spans: TextSpan[],
+    keyPrefix: string
+  ): React.ReactNode {
+    if (!text) return null;
+    if (spans.length === 0) return text;
+
+    const endPos = startPos + text.length;
+    const parts: React.ReactNode[] = [];
+    let partIdx = 0;
+
+    for (const span of spans) {
+      if (span.end <= startPos) continue;
+      if (span.start >= endPos) break;
+      const overlapStart = Math.max(startPos, span.start);
+      const overlapEnd = Math.min(endPos, span.end);
+      if (overlapStart >= overlapEnd) continue;
+
+      const slice = text.slice(overlapStart - startPos, overlapEnd - startPos);
+      if (span.annotation_ids.length === 0) {
+        parts.push(<span key={`${keyPrefix}-${partIdx++}`}>{slice}</span>);
+      } else {
+        // Anything with a body (comment, voice, scribble) is a thread, not a plain highlight.
+        const threaded = span.annotation_ids
+          .map((id) => annotationsById.get(id))
+          .find((a) => a && a.type !== 'highlight');
+        const author = getAuthorMeta(threaded?.author_id ?? CURRENT_USER_ID);
+        const isMulti = span.annotation_ids.length > 1;
+        const isSelected =
+          activeThread?.blockIndex === blockIndex &&
+          span.annotation_ids.some((id) => activeThread.annotationIds.includes(id));
+
+        parts.push(
+          <mark
+            key={`${keyPrefix}-${partIdx++}`}
+            data-annotation-span="true"
+            data-threaded={threaded ? 'true' : undefined}
+            data-active={isSelected ? 'true' : undefined}
+            onClick={(e) => {
+              e.stopPropagation();
+              toggleThread(blockIndex, span.annotation_ids);
+            }}
+            style={
+              threaded
+                ? {
+                    textDecorationColor: author.underlineColor,
+                    textDecorationStyle: isMulti ? 'double' : 'solid',
+                  }
+                : undefined
+            }
+            className="marge-mark"
+          >
+            {slice}
+          </mark>
+        );
+      }
+    }
+
+    return parts.length === 1 ? parts[0] : parts;
+  }
+
+  function renderInlinesWithSpans(
+    nodes: InlineNode[],
+    blockIndex: number,
+    spans: TextSpan[],
+    cursor: { pos: number },
+    keyPrefix: string
+  ): React.ReactNode {
+    return nodes.map((node, i) => {
+      const k = `${keyPrefix}-${i}`;
+      switch (node.type) {
+        case 'text': {
+          const start = cursor.pos;
+          cursor.pos += node.text.length;
+          return (
+            <span key={k}>
+              {renderAnnotatedTextSlice(node.text, start, blockIndex, spans, k)}
+            </span>
+          );
+        }
+        case 'code': {
+          const start = cursor.pos;
+          cursor.pos += node.text.length;
+          return (
+            <code
+              key={k}
+              style={{ backgroundColor: 'var(--reader-surface)' }}
+              className="rounded px-1 py-0.5 font-mono text-[0.86em]"
+            >
+              {renderAnnotatedTextSlice(node.text, start, blockIndex, spans, k)}
+            </code>
+          );
+        }
+        case 'br': {
+          cursor.pos += 1;
+          return <br key={k} />;
+        }
+        case 'em':
+        case 'strong':
+        case 'sup':
+        case 'sub':
+        case 'u':
+        case 's': {
+          const Tag = node.type;
+          return (
+            <Tag key={k}>
+              {renderInlinesWithSpans(node.children, blockIndex, spans, cursor, k)}
+            </Tag>
+          );
+        }
+        case 'small_caps':
+        case 'span':
+          return (
+            <span
+              key={k}
+              lang={node.type === 'span' ? node.lang : undefined}
+              className={node.type === 'small_caps' ? 'marge-small-caps' : undefined}
+            >
+              {renderInlinesWithSpans(node.children, blockIndex, spans, cursor, k)}
+            </span>
+          );
+        case 'link': {
+          const inner = renderInlinesWithSpans(
+            node.children,
+            blockIndex,
+            spans,
+            cursor,
+            k
+          );
+          if (node.note_key) {
+            return (
+              <a
+                key={k}
+                href={node.href}
+                role="doc-noteref"
+                data-interactive="true"
+                onClick={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  onOpenNote(node.note_key!);
+                }}
+                className="marge-internal-link hover:opacity-80"
+              >
+                {inner}
+              </a>
+            );
+          }
+          if (node.target_chapter !== undefined) {
+            return (
+              <a
+                key={k}
+                href={`#${node.target_anchor ?? ''}`}
+                data-interactive="true"
+                onClick={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  onJumpToLocation(
+                    node.target_chapter!,
+                    node.target_block,
+                    node.target_anchor,
+                    true
+                  );
+                }}
+                className="marge-internal-link hover:opacity-80"
+              >
+                {inner}
+              </a>
+            );
+          }
+          if (/^(https?:|mailto:)/i.test(node.href)) {
+            return (
+              <a
+                key={k}
+                href={node.href}
+                target="_blank"
+                rel="noopener noreferrer"
+                data-interactive="true"
+                className="marge-internal-link hover:opacity-80"
+              >
+                {inner}
+              </a>
+            );
+          }
+          return <span key={k}>{inner}</span>;
+        }
+      }
+    });
+  }
+
+  function blockSpans(block: CanonicalBlock): TextSpan[] {
+    const blockAnns = annotationsByBlock.get(block.block_index) ?? [];
+    return blockAnns.length > 0
+      ? partitionBlockIntervals(
+          block.text,
+          blockAnns.map((a) => ({
+            id: a.id,
+            start: a.local_start_offset,
+            end: a.local_end_offset,
+          }))
+        )
+      : [];
+  }
+
+  function renderBlockContent(block: CanonicalBlock) {
+    const spans = blockSpans(block);
+
+    if (block.inlines && block.inlines.length > 0) {
+      return renderInlinesWithSpans(
+        block.inlines,
+        block.block_index,
+        spans,
+        { pos: 0 },
+        `b${block.block_index}`
+      );
+    }
+
+    if (spans.length === 0) {
+      return block.text;
+    }
+
+    return renderAnnotatedTextSlice(
+      block.text,
+      0,
+      block.block_index,
+      spans,
+      `b${block.block_index}`
+    );
+  }
+
+  function renderTable(block: CanonicalBlock, pulse: string) {
+    const { headers, rows } = block.table!;
+    const spans = blockSpans(block);
+    // Cells are joined by a tab and rows by a newline in block.text.
+    let offset = 0;
+    const renderRows = (section: typeof rows, prefix: string) =>
+      section.map((row, r) => (
+        <tr key={r}>
+          {row.map((cell, c) => {
+            const start = offset;
+            offset += flattenInlineText(cell.inlines).length + 1;
+            const Cell = cell.header ? 'th' : 'td';
+            return (
+              <Cell key={c} colSpan={cell.colspan} rowSpan={cell.rowspan} data-cts-start={start}>
+                {renderInlinesWithSpans(
+                  cell.inlines,
+                  block.block_index,
+                  spans,
+                  { pos: start },
+                  `b${block.block_index}-${prefix}${r}-${c}`
+                )}
+              </Cell>
+            );
+          })}
+        </tr>
+      ));
+    const head = headers.length > 0 ? <thead>{renderRows(headers, 'h')}</thead> : null;
+    const body = <tbody>{renderRows(rows, 'r')}</tbody>;
+
+    return (
+      <div
+        data-block-index={block.block_index}
+        data-chapter-index={block.chapter_index}
+        data-anchor-ids={block.anchor_ids?.join(' ')}
+        lang={block.lang}
+        data-horizontal-scroll="true"
+        className={`marge-table-wrap scroll-mt-20${pulse}`}
+      >
+        <table className="marge-table marge-tabular">
+          {head}
+          {body}
+        </table>
+        {renderThreadTrigger(block)}
+      </div>
+    );
+  }
+
+  function renderNode(node: BlockNode): React.ReactNode {
+    if (node.type === 'list') {
+      const Tag = node.ordered ? 'ol' : 'ul';
+      return (
+        <Tag key={node.key} start={node.start} className="marge-list">
+          {node.items.map((item) => (
+            <li key={item.key} value={node.ordered ? item.value : undefined}>
+              {item.children.map(renderNode)}
+            </li>
+          ))}
+        </Tag>
+      );
+    }
+
+    if (node.type === 'quote') {
+      return (
+        <blockquote
+          key={node.key}
+          style={{ borderColor: frontMatterKind ? 'transparent' : 'var(--reader-accent)' }}
+          className={`marge-prose marge-blockquote my-6 italic ${
+            frontMatterKind ? 'text-center px-4' : 'marge-quote border-l-2 py-0.5 pl-4'
+          }`}
+        >
+          {node.children.map(renderNode)}
+        </blockquote>
+      );
+    }
+
+    const { block, index } = node;
+    const threadAnnotations =
+      !isPaginated && activeThread?.blockIndex === block.block_index
+        ? activeThread.annotationIds
+            .map((id) => annotationsById.get(id))
+            .filter((a): a is VisibleAnnotation => Boolean(a))
+        : [];
+
+    return (
+      <Fragment key={block.block_index}>
+        {renderSemanticBlock(block, index, index === 0, pulsedBlockIndex === block.block_index)}
+        {threadAnnotations.length > 0 && (
+          <InlineThread annotations={threadAnnotations} onClose={() => onToggleThread(null)} />
+        )}
+      </Fragment>
+    );
+  }
+
+  function renderSemanticBlock(
+    block: CanonicalBlock,
+    idx: number,
+    isNewChapter: boolean,
+    isPulsed: boolean
+  ) {
+    const kind = block.kind;
+    const pulse = isPulsed ? ' marge-host-focus-pulse rounded-lg' : '';
+    const anchorAttr = block.anchor_ids?.join(' ');
+
+    if (kind === 'image' && block.image) {
+      const src = assetUrls[block.image.asset_id];
+      const w = block.image.width;
+      const h = block.image.height;
+      return (
+        <figure
+          data-block-index={block.block_index}
+          data-chapter-index={block.chapter_index}
+          data-anchor-ids={anchorAttr}
+          data-interactive="true"
+          lang={block.lang}
+          className={`scroll-mt-20 my-6 flex flex-col items-center${pulse}`}
+        >
+          <button
+            type="button"
+            disabled={!src}
+            onClick={(e) => {
+              e.stopPropagation();
+              if (src) {
+                onOpenLightbox({
+                  src,
+                  alt: block.image!.alt,
+                  caption: block.image!.caption,
+                });
+              }
+            }}
+            className="w-full overflow-hidden rounded-xl transition-transform duration-150 active:scale-[0.99] cursor-zoom-in"
+          >
+            {src ? (
+              <img
+                src={src}
+                alt={block.image.alt}
+                width={w}
+                height={h}
+                loading="lazy"
+                decoding="async"
+                onLoad={bumpLayout}
+                style={{ aspectRatio: w && h ? `${w} / ${h}` : undefined }}
+                className={`mx-auto ${isPaginated ? 'max-h-[58dvh]' : 'max-h-[65dvh]'} w-auto max-w-full rounded-xl object-contain ${
+                  prefs.theme === 'night'
+                    ? 'brightness-90 contrast-105'
+                    : 'mix-blend-multiply'
+                }`}
+              />
+            ) : (
+              <div
+                style={{
+                  aspectRatio: w && h ? `${w} / ${h}` : '4 / 3',
+                  backgroundColor: 'var(--reader-surface)',
+                  borderColor: 'var(--reader-border)',
+                }}
+                className="mx-auto flex max-h-[45dvh] w-full items-center justify-center rounded-xl border text-xs opacity-60"
+              >
+                Loading image...
+              </div>
+            )}
+          </button>
+          {block.image.caption && (
+            <figcaption
+              style={{ color: 'var(--reader-muted)' }}
+              className="mt-2 max-w-[28em] text-center text-[0.78em] italic leading-relaxed"
+            >
+              {block.image.caption}
+            </figcaption>
+          )}
+        </figure>
+      );
+    }
+
+    if (kind === 'scene_break') {
+      return (
+        <hr
+          data-block-index={block.block_index}
+          data-chapter-index={block.chapter_index}
+          data-anchor-ids={anchorAttr}
+          className={`marge-scene-break${pulse}`}
+        />
+      );
+    }
+
+    const isLegacyHeading =
+      !kind && (idx === 0 || isNewChapter || /^Chapter\b/i.test(block.text));
+
+    if (kind === 'heading' || isLegacyHeading) {
+      const level = block.heading_level ?? 1;
+      const content = renderBlockContent(block);
+
+      if (level === 1) {
+        // Later level-1 headings in the same chapter keep the look but not the rank.
+        const firstTitle = chapterBlocks.find(
+          (b) => (!b.kind || b.kind === 'heading') && (b.heading_level ?? 1) === 1
+        );
+        const Title = block === firstTitle ? 'h1' : 'h2';
+        const chapterMatch = block.text.match(
+          /^((?:Chapter|Part)\s+[IVXLCDM\d]+)(\s*[:—-]\s*)(.+)$/i
+        );
+        const spans = chapterMatch ? blockSpans(block) : [];
+        const renderRange = (from: number, to: number) =>
+          renderInlinesWithSpans(
+            sliceInlines(block.inlines ?? [{ type: 'text', text: block.text }], from, to),
+            block.block_index,
+            spans,
+            { pos: from },
+            `b${block.block_index}-${from}`
+          );
+        const labelEnd = chapterMatch?.[1].length ?? 0;
+        const titleStart = labelEnd + (chapterMatch?.[2].length ?? 0);
+
+        return (
+          <header
+            data-block-index={block.block_index}
+            data-chapter-index={block.chapter_index}
+            data-anchor-ids={anchorAttr}
+            className={`scroll-mt-20 pt-6 pb-7 text-center sm:pt-10 sm:pb-9${pulse}`}
+          >
+            <Title className="marge-heading text-[1.75em] font-semibold leading-tight tracking-tight">
+              {chapterMatch ? (
+                <>
+                  <span className="marge-chapter-label">{renderRange(0, labelEnd)}</span>
+                  {/* Kept in the DOM so offsets match block.text exactly. */}
+                  <span className="sr-only">{renderRange(labelEnd, titleStart)}</span>
+                  {renderRange(titleStart, block.text.length)}
+                </>
+              ) : (
+                content
+              )}
+            </Title>
+            {renderThreadTrigger(block)}
+            <div
+              aria-hidden="true"
+              style={{ backgroundColor: 'var(--reader-border)' }}
+              className="mx-auto mt-6 h-px w-12"
+            />
+          </header>
+        );
+      }
+
+      if (level === 2) {
+        return (
+          <h2
+            data-block-index={block.block_index}
+            data-chapter-index={block.chapter_index}
+            data-anchor-ids={anchorAttr}
+            className={`marge-heading scroll-mt-20 mt-8 mb-3 text-[1.28em] font-semibold leading-snug tracking-tight${pulse}`}
+          >
+            {content}
+            {renderThreadTrigger(block)}
+          </h2>
+        );
+      }
+
+      return (
+        <h3
+          data-block-index={block.block_index}
+          data-chapter-index={block.chapter_index}
+          data-anchor-ids={anchorAttr}
+          className={`marge-heading scroll-mt-20 mt-6 mb-2 text-[1.1em] font-semibold leading-snug${pulse}`}
+        >
+          {content}
+          {renderThreadTrigger(block)}
+        </h3>
+      );
+    }
+
+    if (kind === 'table' && block.table) {
+      return renderTable(block, pulse);
+    }
+
+    if (kind === 'blockquote' && block.quote) {
+      const quoteProps = {
+        'data-block-index': block.block_index,
+        'data-chapter-index': block.chapter_index,
+        'data-anchor-ids': anchorAttr,
+        lang: block.lang,
+      };
+      return block.quote.attribution ? (
+        <footer {...quoteProps} className={`marge-attribution scroll-mt-20${pulse}`}>
+          <cite>{renderBlockContent(block)}</cite>
+          {renderThreadTrigger(block)}
+        </footer>
+      ) : (
+        <p {...quoteProps} className={`marge-quote-p scroll-mt-20 whitespace-pre-line${pulse}`}>
+          {renderBlockContent(block)}
+          {renderThreadTrigger(block)}
+        </p>
+      );
+    }
+
+    // Books imported before quote grouping: one blockquote element per block.
+    if (kind === 'blockquote') {
+      return (
+        <blockquote
+          data-block-index={block.block_index}
+          data-chapter-index={block.chapter_index}
+          data-anchor-ids={anchorAttr}
+          style={{ borderColor: frontMatterKind ? 'transparent' : 'var(--reader-accent)' }}
+          className={`marge-prose scroll-mt-20 my-6 italic whitespace-pre-line ${
+            frontMatterKind ? 'text-center px-4' : 'marge-quote border-l-2 py-0.5 pl-4'
+          }${pulse}`}
+        >
+          {renderBlockContent(block)}
+          {renderThreadTrigger(block)}
+        </blockquote>
+      );
+    }
+
+    if (kind === 'list_item') {
+      return (
+        <p
+          data-block-index={block.block_index}
+          data-chapter-index={block.chapter_index}
+          data-anchor-ids={anchorAttr}
+          lang={block.lang}
+          className={`marge-prose scroll-mt-20 ${alignClass} whitespace-pre-line${pulse}`}
+        >
+          {renderBlockContent(block)}
+          {renderThreadTrigger(block)}
+        </p>
+      );
+    }
+
+    if (kind === 'pre') {
+      return (
+        <pre
+          data-horizontal-scroll="true"
+          data-block-index={block.block_index}
+          data-chapter-index={block.chapter_index}
+          data-anchor-ids={anchorAttr}
+          style={{
+            backgroundColor: 'var(--reader-surface)',
+            borderColor: 'var(--reader-border)',
+          }}
+          className={`scroll-mt-20 my-5 overflow-x-auto rounded-lg border p-3.5 font-mono text-[0.8em]${pulse}`}
+        >
+          {renderBlockContent(block)}
+          {renderThreadTrigger(block)}
+        </pre>
+      );
+    }
+
+    if (frontMatterKind !== null) {
+      const isEpigraph = frontMatterKind === 'epigraph';
+      return (
+        <p
+          data-block-index={block.block_index}
+          data-chapter-index={block.chapter_index}
+          data-anchor-ids={anchorAttr}
+          style={
+            isEpigraph && idx > 0
+              ? { color: 'var(--reader-muted)' }
+              : undefined
+          }
+          className={`marge-prose scroll-mt-20 text-center whitespace-pre-line ${
+            isEpigraph
+              ? idx === 0
+                ? 'mt-16 italic text-[1.04em] leading-relaxed'
+                : 'mt-4 text-[0.8em] tracking-wide'
+              : idx === 0
+                ? 'mt-16 text-[1.1em] font-medium tracking-wide'
+                : 'mt-4 text-[0.8em]'
+          }${pulse}`}
+        >
+          {renderBlockContent(block)}
+          {renderThreadTrigger(block)}
+        </p>
+      );
+    }
+
+    if (isTocLinkOnlyBlock(block)) {
+      return (
+        <p
+          data-block-index={block.block_index}
+          data-chapter-index={block.chapter_index}
+          data-anchor-ids={anchorAttr}
+          className={`marge-prose scroll-mt-20 mt-2.5 text-left${pulse}`}
+        >
+          {renderBlockContent(block)}
+          {renderThreadTrigger(block)}
+        </p>
+      );
+    }
+
+    return (
+      <p
+        data-block-index={block.block_index}
+        data-chapter-index={block.chapter_index}
+        data-anchor-ids={anchorAttr}
+        className={`marge-prose marge-body-p scroll-mt-20 ${alignClass} whitespace-pre-line${pulse}`}
+      >
+        {renderBlockContent(block)}
+        {renderThreadTrigger(block)}
+      </p>
+    );
+  }
+
+  const chapterControls = (placement: 'top' | 'bottom') => {
+    if (!prevChapter && !nextChapter) return null;
+    const link = (chapter: ChapterNavTarget, label: string, finished: boolean) => (
+      <button
+        type="button"
+        title={chapter.title}
+        onClick={() => onGoToChapter(chapter, finished)}
+        className="marge-muted min-h-[44px] px-2 hover:opacity-80 cursor-pointer"
+      >
+        {label}
+      </button>
+    );
+    return (
+      <nav
+        aria-label={`Chapter navigation, ${placement}`}
+        className="flex justify-between gap-3 font-sans text-xs font-medium"
+      >
+        {prevChapter ? link(prevChapter, '← Previous chapter', false) : <span />}
+        {nextChapter ? (
+          // Only the control below the text means the chapter was read.
+          link(nextChapter, 'Next chapter →', placement === 'bottom')
+        ) : (
+          <span />
+        )}
+      </nav>
+    );
+  };
+
+  const bannersAndBlocks = (
+    <>
+      {isLegacyDoc && !legacyBannerDismissed && (
+        <div
+          data-interactive="true"
+          style={{
+            backgroundColor: 'var(--reader-surface)',
+            borderColor: 'var(--reader-accent)',
+            color: 'var(--reader-text)',
+          }}
+          className="mb-4 flex items-center justify-between gap-2 rounded-2xl border pl-3.5 pr-1.5 py-2 text-xs leading-snug"
+        >
+          <span>
+            This book was imported with an older format. Re-import the EPUB on the
+            Shelf to enable embedded images, rich formatting, and active Table of
+            Contents links.
+          </span>
+          <button
+            type="button"
+            onClick={onDismissLegacyBanner}
+            aria-label="Dismiss format notice"
+            className="flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-xl opacity-70 hover:opacity-100 active:scale-95 cursor-pointer"
+          >
+            ✕
+          </button>
+        </div>
+      )}
+
+      {!hintDismissed && (
+        <div
+          data-interactive="true"
+          style={{
+            backgroundColor: 'var(--reader-surface)',
+            borderColor: 'var(--reader-border)',
+            color: 'var(--reader-muted)',
+          }}
+          className="mb-6 flex items-center justify-between gap-2 rounded-2xl border pl-3.5 pr-1.5 py-2 text-xs leading-snug"
+        >
+          <span>
+            {isPaginated
+              ? 'Tap left/right edges to turn pages, center for bars, or swipe across text to annotate.'
+              : 'Swipe across any phrase to annotate. Tap marked passages for notes, or tap the page to toggle bars.'}
+          </span>
+          <button
+            type="button"
+            onClick={onDismissHint}
+            aria-label="Dismiss tip"
+            className="flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-xl opacity-70 hover:opacity-100 active:scale-95 cursor-pointer"
+          >
+            ✕
+          </button>
+        </div>
+      )}
+
+      {groupBlocks(chapterBlocks).map(renderNode)}
+    </>
+  );
+
+  if (isPaginated) {
+    return (
+      <main
+        className="flex h-dvh w-full flex-col overflow-hidden"
+        style={{
+          paddingTop: 'calc(env(safe-area-inset-top, 0px) + 34px)',
+          paddingBottom: 'calc(env(safe-area-inset-bottom, 0px) + 34px)',
+        }}
+      >
+        {loading && (
+          <p
+            style={{ color: 'var(--reader-muted)' }}
+            className="m-auto py-12 text-center text-sm"
+          >
+            Opening book from local storage...
+          </p>
+        )}
+
+        {loadError && (
+          <div className="mx-auto my-8 max-w-md rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800">
+            {loadError}
+          </div>
+        )}
+
+        {!loading && !loadError && hasDoc && (
+          <div
+            data-measure="true"
+            style={measureStyle}
+            className={`mx-auto flex-1 min-h-0 w-full ${fontClass} ${measureClass}`}
+          >
+            {/* Taps are handled here: on later pages the translated article box is off screen. */}
+            <div
+              ref={viewportRef}
+              onClick={handleCanvasClick}
+              className="relative h-full w-full overflow-hidden"
+            >
+              <article
+                ref={setArticleRef}
+                onFocus={handleTrackFocus}
+                onKeyDown={handleArticleKeyDown}
+                tabIndex={0}
+                aria-label="Book text. Up and down arrows choose a passage, Enter annotates it."
+                lang={language || undefined}
+                style={{
+                  columnWidth: pageWidth > 0 ? `${pageWidth}px` : undefined,
+                  columnGap: `${PAGE_GAP_PX}px`,
+                  width: pageWidth > 0 ? `${pageWidth}px` : '100%',
+                  transform:
+                    pageWidth > 0
+                      ? `translateX(-${currentPage * (pageWidth + PAGE_GAP_PX)}px)`
+                      : undefined,
+                  transition: animateTurn && !prefersReducedMotion()
+                    ? 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1)'
+                    : 'none',
+                }}
+                className={`marge-reader-canvas marge-paginated-track ${
+                  prefs.bookIndent ? 'marge-book-indent-enabled' : ''
+                }`}
+              >
+                {bannersAndBlocks}
+              </article>
+            </div>
+          </div>
+        )}
+      </main>
+    );
+  }
+
+  return (
+    <main
+      data-measure="true"
+      style={{
+        ...measureStyle,
+        // Keep the first and last lines clear of the quiet running header and footer.
+        paddingTop: 'calc(env(safe-area-inset-top, 0px) + 5rem)',
+        paddingBottom: 'calc(env(safe-area-inset-bottom, 0px) + 9rem)',
+      }}
+      className={`mx-auto ${fontClass} ${measureClass}`}
+    >
+      {loading && (
+        <p
+          style={{ color: 'var(--reader-muted)' }}
+          className="py-12 text-center text-sm"
+        >
+          Opening book from local storage...
+        </p>
+      )}
+
+      {loadError && (
+        <div className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800">
+          {loadError}
+        </div>
+      )}
+
+      {!loading && !loadError && hasDoc && chapterControls('top')}
+
+      {!loading && !loadError && hasDoc && (
+        <article
+          ref={setArticleRef}
+          onClick={handleCanvasClick}
+          onKeyDown={handleArticleKeyDown}
+          tabIndex={0}
+          aria-label="Book text. Up and down arrows choose a passage, Enter annotates it."
+          lang={language || undefined}
+          className={`marge-reader-canvas ${
+            prefs.bookIndent ? 'marge-book-indent-enabled' : ''
+          }`}
+        >
+          {bannersAndBlocks}
+        </article>
+      )}
+
+      {!loading && !loadError && hasDoc && <div className="mt-10">{chapterControls('bottom')}</div>}
+    </main>
+  );
+}

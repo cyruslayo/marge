@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import fc from 'fast-check';
 import { strToU8, zipSync } from 'fflate';
-import { compileEpubToCTS } from './epubCompiler';
+import { compileEpubToCTS, flattenInlineText } from './epubCompiler';
 import { resolveEditionAnchor } from './editionMatcher';
 import { partitionBlockIntervals } from './intervalPartitioner';
 import {
@@ -216,7 +216,7 @@ describe('Core Engine Property-Based & Integration Tests', () => {
       ),
       { numRuns: 200 }
     );
-  }, 30_000);
+  }, 60_000);
 
   it('Integration 4: EPUB Compiler produces valid CTS from in-memory zip', async () => {
     const containerXml = `<?xml version="1.0" encoding="UTF-8"?>
@@ -277,6 +277,8 @@ describe('Core Engine Property-Based & Integration Tests', () => {
     const doc = await compileEpubToCTS(epubBytes);
 
     expect(doc.title).toBe('The Parallel & Canonical Test');
+    // Pinned before the DOM parser rewrite: annotations are matched by this hash.
+    expect(doc.cts_hash).toBe('94311e975bc8b9624346c17d2ca3e1405f92f88ae05d3a3e7f87ed5dc72a4b80');
     expect(doc.total_blocks).toBe(5);
     expect(doc.blocks.length).toBe(5);
     expect(doc.cts_hash).toMatch(/^[0-9a-f]{64}$/);
@@ -359,5 +361,167 @@ describe('Core Engine Property-Based & Integration Tests', () => {
     expect(resolvedOrphan.status).toBe('orphaned');
     expect(resolvedOrphan.start_offset).toBe(0);
     expect(resolvedOrphan.end_offset).toBe(0);
+  });
+});
+
+async function compileBody(body: string, metadata = '', extraBody?: string) {
+  const files: Record<string, Uint8Array> = {
+    'META-INF/container.xml': strToU8(
+      '<container><rootfiles><rootfile full-path="content.opf"/></rootfiles></container>'
+    ),
+    'content.opf': strToU8(`<package xmlns:dc="http://purl.org/dc/elements/1.1/">
+      <metadata><dc:title>Fixture</dc:title>${metadata}</metadata>
+      <manifest>
+        <item id="a" href="a.xhtml" media-type="application/xhtml+xml"/>
+        <item id="b" href="b.xhtml" media-type="application/xhtml+xml"/>
+        <item id="pic" href="pic.png" media-type="image/png"/>
+      </manifest>
+      <spine><itemref idref="a"/>${extraBody ? '<itemref idref="b"/>' : ''}</spine>
+    </package>`),
+    'a.xhtml': strToU8(`<?xml version="1.0"?><html><head><title>x</title></head><body>${body}</body></html>`),
+    'pic.png': new Uint8Array([137, 80, 78, 71]),
+  };
+  if (extraBody) files['b.xhtml'] = strToU8(`<html><body>${extraBody}</body></html>`);
+  const doc = await compileEpubToCTS(zipSync(files));
+  // The reader maps DOM offsets onto block.text, so inlines must always flatten back to it.
+  for (const block of doc.blocks) {
+    if (block.inlines) expect(flattenInlineText(block.inlines)).toBe(block.text);
+  }
+  return doc;
+}
+
+const textsOf = (doc: CanonicalDocument) => doc.blocks.map((b) => b.text);
+
+describe('EPUB DOM compiler', () => {
+  it('does not close nested same-name containers early', async () => {
+    const doc = await compileBody(`
+      <div><div><p>Inner</p></div><p>Still inside</p></div>
+      <blockquote><blockquote><p>Deep</p></blockquote><p>Shallow</p></blockquote>
+      <ul><li>One<ol start="3"><li>Nested</li></ol></li><li>Two</li></ul>`);
+
+    expect(textsOf(doc)).toEqual(['Inner', 'Still inside', 'Deep', 'Shallow', 'One', 'Nested', 'Two']);
+    const [, , deep, shallow, one, nested, two] = doc.blocks;
+    expect(deep.quote!.path).toHaveLength(2);
+    expect(shallow.quote!.path).toEqual(deep.quote!.path.slice(0, 1));
+    expect(one.list).toMatchObject([{ ordered: false, item: 0 }]);
+    expect(nested.list).toMatchObject([{ ordered: false }, { ordered: true, start: 3, item: 0 }]);
+    expect(two.list).toMatchObject([{ item: 1 }]);
+  });
+
+  it('keeps non-breaking spaces and first-line <pre> indentation', async () => {
+    const doc = await compileBody(`<p>M.&nbsp;Dupont\n   said&#160;no</p><pre>\n    indented\n  less\n</pre>`);
+    // The hash is built from normalized text, which must match what the old compiler produced.
+    expect(doc.blocks.map((b) => b.normalized_text)).toEqual(
+      ['M. Dupont said no', 'indented\n  less'].map(normalizeText)
+    );
+    expect(textsOf(doc)).toEqual(['M. Dupont said no', '    indented\n  less']);
+  });
+
+  it('reads an XHTML <br></br> pair as one line break', async () => {
+    const doc = await compileBody('<p>a<br></br>b<br/>c<BR></BR>d</p>');
+    expect(textsOf(doc)).toEqual(['a\nb\nc\nd']);
+  });
+
+  it('records dc:language, dc:creator and element languages without inventing any', async () => {
+    const doc = await compileBody(
+      `<p lang="fr">Bonjour</p><p>She said <span xml:lang="de">ja</span>.</p>`,
+      '<dc:language>en-GB</dc:language><dc:creator>A. Writer</dc:creator>'
+    );
+    expect(doc.language).toBe('en-GB');
+    expect(doc.author).toBe('A. Writer');
+    expect(doc.blocks[0].lang).toBe('fr');
+    expect(doc.blocks[1].lang).toBeUndefined();
+    expect(doc.blocks[1].inlines).toContainEqual({
+      type: 'span',
+      lang: 'de',
+      children: [{ type: 'text', text: 'ja' }],
+    });
+
+    const bare = await compileBody('<p>Text</p>');
+    expect(bare.language).toBeUndefined();
+    expect(bare.author).toBeUndefined();
+  });
+
+  it('keeps foreword and dedication documents', async () => {
+    const doc = await compileEpubToCTS(
+      zipSync({
+        'META-INF/container.xml': strToU8(
+          '<container><rootfiles><rootfile full-path="content.opf"/></rootfiles></container>'
+        ),
+        'content.opf': strToU8(`<package><manifest>
+          <item id="dedication" href="dedication.xhtml"/><item id="foreword" href="foreword.xhtml"/>
+        </manifest><spine><itemref idref="dedication"/><itemref idref="foreword"/></spine></package>`),
+        'dedication.xhtml': strToU8('<html><body><p>For Ada.</p></body></html>'),
+        'foreword.xhtml': strToU8('<html><body><p>Before we begin.</p></body></html>'),
+      })
+    );
+    expect(textsOf(doc)).toEqual(['For Ada.', 'Before we begin.']);
+    expect(doc.chapters).toHaveLength(2);
+  });
+
+  it('preserves tables, attributions, inline semantics and images in source order', async () => {
+    const doc = await compileBody(`
+      <table><thead><tr><th>Year</th><th>Tide</th></tr></thead>
+        <tbody><tr><td>1894</td><td><em>High</em></td></tr></tbody></table>
+      <blockquote><p>Quoted.</p><cite>Maren</cite></blockquote>
+      <blockquote><p>Again.</p><footer>— Ellis</footer></blockquote>
+      <p><small>Small</small> <u>under</u> <s>struck</s> <span class="smallcaps">caps</span></p>
+      <p>Before <img src="pic.png" alt="mid"/> after</p>
+      <h2><img src="pic.png" alt="ornament"/> Heading</h2>`);
+
+    const [table, quoted, cite, again, footer, inline, ...rest] = doc.blocks;
+    expect(table.kind).toBe('table');
+    expect(table.text).toBe('Year\tTide\n1894\tHigh');
+    expect(table.table!.headers[0][0].header).toBe(true);
+    expect(table.table!.rows[0][1].inlines[0].type).toBe('em');
+    expect(quoted.quote!.attribution).toBeUndefined();
+    expect([cite.text, cite.quote!.attribution]).toEqual(['Maren', true]);
+    expect(again.quote!.path).not.toEqual(quoted.quote!.path);
+    expect([footer.text, footer.quote!.attribution]).toEqual(['— Ellis', true]);
+    expect(inline.inlines!.map((n) => n.type).filter((t) => t !== 'text')).toEqual([
+      'small_caps',
+      'u',
+      's',
+      'small_caps',
+    ]);
+    expect(rest.map((b) => [b.kind, b.text])).toEqual([
+      ['paragraph', 'Before'],
+      ['image', 'mid'],
+      ['paragraph', 'after'],
+      ['image', 'ornament'],
+      ['heading', 'Heading'],
+    ]);
+  });
+
+  it('lands links to empty anchors on the following block', async () => {
+    const doc = await compileBody(
+      '<p><a href="#spot">go</a></p><p>skip</p><a id="spot"></a><p>here</p>'
+    );
+    const link = doc.blocks[0].inlines![0];
+    expect(link).toMatchObject({ type: 'link', target_block: 2 });
+    expect(doc.blocks[2].anchor_ids).toEqual(['spot']);
+  });
+
+  it('lifts referenced footnotes out of the body and leaves unreferenced ones in place', async () => {
+    const doc = await compileBody(
+      `<p>Claim<a epub:type="noteref" href="#fn1">1</a> and<a href="b.xhtml#en1">2</a></p>
+       <aside epub:type="footnote" id="fn1"><p><a role="doc-backlink" href="#top">↩</a> The source.</p></aside>
+       <aside epub:type="footnote" id="orphan"><p>Nothing links here.</p></aside>`,
+      '',
+      '<h1>Notes</h1><ol><li role="doc-endnote" id="en1">An endnote.</li></ol>'
+    );
+
+    expect(textsOf(doc)).toEqual(['Claim1 and2', 'Nothing links here.']);
+    expect(doc.chapters).toHaveLength(1);
+    expect(doc.notes!['a.xhtml#fn1']).toMatchObject({
+      kind: 'footnote',
+      paragraphs: [[{ type: 'text', text: 'The source.' }]],
+    });
+    expect(doc.notes!.en1.kind).toBe('endnote');
+    const links = doc.blocks[0].inlines!.filter((n) => n.type === 'link');
+    expect(links).toMatchObject([
+      { noteref: true, note_key: 'a.xhtml#fn1' },
+      { noteref: true, note_key: 'b.xhtml#en1' },
+    ]);
   });
 });

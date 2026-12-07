@@ -1,4 +1,5 @@
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
+import { useFocusTrap } from './useFocusTrap';
 
 interface ImageLightboxProps {
   src: string | null;
@@ -8,6 +9,9 @@ interface ImageLightboxProps {
 }
 
 export function ImageLightbox({ src, alt, caption, onClose }: ImageLightboxProps) {
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useFocusTrap(Boolean(src), dialogRef);
+
   useEffect(() => {
     if (!src) return;
     const prevOverflow = document.body.style.overflow;
@@ -29,6 +33,8 @@ export function ImageLightbox({ src, alt, caption, onClose }: ImageLightboxProps
 
   return (
     <div
+      ref={dialogRef}
+      tabIndex={-1}
       role="dialog"
       aria-modal="true"
       aria-label={alt || 'Image preview'}

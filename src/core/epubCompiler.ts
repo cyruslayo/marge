@@ -1,16 +1,26 @@
 import { strFromU8, unzipSync } from 'fflate';
 import { computeMinHashSignature, computeSha256, normalizeText } from './textNormalize';
 import {
+  collectReferencedAnchors,
+  type ExtractedBlock,
+  extractBlocks,
+  flattenInlineText,
+  type InternalLinkMeta,
+  parseXhtml,
+  resolveRelativePath,
+} from './contentParser';
+import {
   type AssetMeta,
-  type BlockKind,
   type CanonicalBlock,
   type CanonicalDocument,
   type ChapterMeta,
   type CompileDiagnostics,
   CTS_SCHEMA_VERSION,
-  type InlineNode,
+  type NoteEntry,
   type TocEntry,
 } from './types';
+
+export { flattenInlineText };
 
 export interface ExtractedAsset {
   id: string;
@@ -25,12 +35,10 @@ export interface CompiledEpubPackage {
 }
 
 const FRONT_MATTER_PATTERN =
-  /(?:^|[/_.-])(cover|titlepage|copyright|dedication|toc|nav|foreword)(?:$|[/_.-])/i;
-
-const SCENE_BREAK_TEXT_PATTERN = /^[*•—–\-\s]{3,}$/;
+  /(?:^|[/_.-])(cover|titlepage|copyright|toc|nav)(?:$|[/_.-])/i;
 
 const NAMED_ENTITIES: Record<string, string> = {
-  nbsp: ' ',
+  nbsp: '\u00A0',
   lt: '<',
   gt: '>',
   quot: '"',
@@ -111,28 +119,6 @@ function normalizeArchivePath(path: string): string {
   return path.replace(/\\/g, '/').replace(/^\/+/, '');
 }
 
-function resolveRelativePath(baseDir: string, href: string): string {
-  const cleanHref = href.split('#')[0].split('?')[0];
-  let decodedHref = cleanHref;
-  try {
-    decodedHref = decodeURIComponent(cleanHref);
-  } catch {
-    // Keep original if malformed URI sequence
-  }
-  const combined = baseDir ? `${baseDir}/${decodedHref}` : decodedHref;
-  const parts = combined.replace(/\\/g, '/').split('/');
-  const stack: string[] = [];
-  for (const part of parts) {
-    if (!part || part === '.') continue;
-    if (part === '..') {
-      stack.pop();
-    } else {
-      stack.push(part);
-    }
-  }
-  return stack.join('/');
-}
-
 function parseAttributes(tagAttrs: string): Record<string, string> {
   const attrs: Record<string, string> = {};
   const attrRegex = /([a-zA-Z0-9_:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
@@ -162,287 +148,10 @@ function stripTagsAndClean(html: string, preserveBreaks = true): string {
     .trim();
 }
 
-export function flattenInlineText(nodes: InlineNode[]): string {
-  let out = '';
-  for (const node of nodes) {
-    switch (node.type) {
-      case 'text':
-      case 'code':
-        out += node.text;
-        break;
-      case 'br':
-        out += '\n';
-        break;
-      case 'em':
-      case 'strong':
-      case 'sup':
-      case 'sub':
-      case 'link':
-        out += flattenInlineText(node.children);
-        break;
-    }
-  }
-  return out;
-}
-
-interface InternalLinkMeta {
-  node: Extract<InlineNode, { type: 'link' }>;
-  targetFile: string;
-  targetAnchor?: string;
-}
-
-function isSafeHref(href: string): boolean {
-  const trimmed = href.trim().toLowerCase();
-  if (!trimmed) return false;
-  if (
-    trimmed.startsWith('javascript:') ||
-    trimmed.startsWith('vbscript:') ||
-    trimmed.startsWith('data:')
-  ) {
-    return false;
-  }
-  return true;
-}
-
-function isExternalHref(href: string): boolean {
-  return /^(https?:|mailto:)/i.test(href.trim());
-}
-
-function trimEdgeWhitespace(nodes: InlineNode[]): InlineNode[] {
-  const clone = [...nodes];
-  while (clone.length > 0) {
-    const first = clone[0];
-    if (first.type === 'text') {
-      const t = first.text.replace(/^\s+/, '');
-      if (!t) {
-        clone.shift();
-        continue;
-      }
-      clone[0] = { type: 'text', text: t };
-      break;
-    }
-    if (first.type === 'br') {
-      clone.shift();
-      continue;
-    }
-    break;
-  }
-
-  while (clone.length > 0) {
-    const last = clone[clone.length - 1];
-    if (last.type === 'text') {
-      const t = last.text.replace(/\s+$/, '');
-      if (!t) {
-        clone.pop();
-        continue;
-      }
-      clone[clone.length - 1] = { type: 'text', text: t };
-      break;
-    }
-    if (last.type === 'br') {
-      clone.pop();
-      continue;
-    }
-    break;
-  }
-
-  return clone;
-}
-
-function parseInlineNodes(
-  html: string,
-  chapterPath: string,
-  chapterBaseDir: string,
-  preserveBreaks = true
-): {
-  inlines: InlineNode[];
-  anchorIds: string[];
-  pendingLinks: InternalLinkMeta[];
-} {
-  const anchorIds: string[] = [];
-  const pendingLinks: InternalLinkMeta[] = [];
-
-  type StackFrame = {
-    tag: string;
-    children: InlineNode[];
-    linkMeta?: { href: string; targetFile: string; targetAnchor?: string };
-  };
-
-  const root: InlineNode[] = [];
-  const stack: StackFrame[] = [{ tag: '__root__', children: root }];
-  const currentChildren = () => stack[stack.length - 1].children;
-
-  const pushText = (raw: string) => {
-    const decoded = decodeHtmlEntities(raw).replace(/[ \t\r\n\f\v]+/g, ' ');
-    if (!decoded) return;
-    const list = currentChildren();
-    const prev = list[list.length - 1];
-    if (prev && prev.type === 'text') {
-      if (prev.text.endsWith(' ') && decoded.startsWith(' ')) {
-        prev.text += decoded.slice(1);
-      } else {
-        prev.text += decoded;
-      }
-    } else {
-      list.push({ type: 'text', text: decoded });
-    }
-  };
-
-  const tokenRegex = /<(\/?)([a-zA-Z0-9_:-]+)([^>]*)>|([^<]+)/g;
-  let match: RegExpExecArray | null;
-
-  while ((match = tokenRegex.exec(html)) !== null) {
-    if (match[4] !== undefined) {
-      pushText(match[4]);
-      continue;
-    }
-
-    const isClose = match[1] === '/';
-    const rawTag = match[2];
-    const tag = rawTag.includes(':')
-      ? rawTag.split(':').pop()!.toLowerCase()
-      : rawTag.toLowerCase();
-    const attrStr = match[3] ?? '';
-    const isSelfClosing = /\/\s*$/.test(attrStr);
-
-    if (!isClose) {
-      const attrs = parseAttributes(attrStr);
-      if (attrs.id) {
-        anchorIds.push(attrs.id);
-      }
-
-      if (tag === 'br') {
-        if (preserveBreaks) {
-          currentChildren().push({ type: 'br' });
-        } else {
-          pushText(' ');
-        }
-        continue;
-      }
-
-      if (tag === 'img' || tag === 'svg' || tag === 'script' || tag === 'style') {
-        continue;
-      }
-
-      if (isSelfClosing) {
-        continue;
-      }
-
-      if (
-        tag === 'em' ||
-        tag === 'i' ||
-        tag === 'strong' ||
-        tag === 'b' ||
-        tag === 'code' ||
-        tag === 'sup' ||
-        tag === 'sub'
-      ) {
-        stack.push({ tag, children: [] });
-      } else if (tag === 'a' && attrs.href && isSafeHref(attrs.href)) {
-        const rawHref = attrs.href.trim();
-        let targetFile = '';
-        let targetAnchor: string | undefined;
-        if (!isExternalHref(rawHref)) {
-          const hashIdx = rawHref.indexOf('#');
-          const filePart = hashIdx >= 0 ? rawHref.slice(0, hashIdx) : rawHref;
-          const fragPart = hashIdx >= 0 ? rawHref.slice(hashIdx + 1) : '';
-          targetFile = filePart
-            ? resolveRelativePath(chapterBaseDir, filePart)
-            : chapterPath;
-          targetAnchor = fragPart || undefined;
-        }
-        stack.push({
-          tag: 'a',
-          children: [],
-          linkMeta: { href: rawHref, targetFile, targetAnchor },
-        });
-      }
-      continue;
-    }
-
-    // Closing tag
-    let closeIdx = -1;
-    for (let i = stack.length - 1; i >= 1; i--) {
-      if (stack[i].tag === tag) {
-        closeIdx = i;
-        break;
-      }
-    }
-    if (closeIdx < 1) continue;
-
-    while (stack.length - 1 >= closeIdx) {
-      const frame = stack.pop()!;
-      const kids = frame.children;
-      if (kids.length === 0) continue;
-
-      if (frame.tag === 'em' || frame.tag === 'i') {
-        currentChildren().push({ type: 'em', children: kids });
-      } else if (frame.tag === 'strong' || frame.tag === 'b') {
-        currentChildren().push({ type: 'strong', children: kids });
-      } else if (frame.tag === 'sup') {
-        currentChildren().push({ type: 'sup', children: kids });
-      } else if (frame.tag === 'sub') {
-        currentChildren().push({ type: 'sub', children: kids });
-      } else if (frame.tag === 'code') {
-        const codeText = flattenInlineText(kids);
-        if (codeText) {
-          currentChildren().push({ type: 'code', text: codeText });
-        }
-      } else if (frame.tag === 'a' && frame.linkMeta) {
-        const linkNode: Extract<InlineNode, { type: 'link' }> = {
-          type: 'link',
-          href: frame.linkMeta.href,
-          children: kids,
-        };
-        if (frame.linkMeta.targetFile) {
-          pendingLinks.push({
-            node: linkNode,
-            targetFile: frame.linkMeta.targetFile,
-            targetAnchor: frame.linkMeta.targetAnchor,
-          });
-        }
-        currentChildren().push(linkNode);
-      }
-    }
-  }
-
-  // Unwind any unclosed inline tags
-  while (stack.length > 1) {
-    const frame = stack.pop()!;
-    if (frame.children.length === 0) continue;
-    if (frame.tag === 'em' || frame.tag === 'i') {
-      currentChildren().push({ type: 'em', children: frame.children });
-    } else if (frame.tag === 'strong' || frame.tag === 'b') {
-      currentChildren().push({ type: 'strong', children: frame.children });
-    } else if (frame.tag === 'sup') {
-      currentChildren().push({ type: 'sup', children: frame.children });
-    } else if (frame.tag === 'sub') {
-      currentChildren().push({ type: 'sub', children: frame.children });
-    } else if (frame.tag === 'code') {
-      const codeText = flattenInlineText(frame.children);
-      if (codeText) currentChildren().push({ type: 'code', text: codeText });
-    } else if (frame.tag === 'a' && frame.linkMeta) {
-      const linkNode: Extract<InlineNode, { type: 'link' }> = {
-        type: 'link',
-        href: frame.linkMeta.href,
-        children: frame.children,
-      };
-      if (frame.linkMeta.targetFile) {
-        pendingLinks.push({
-          node: linkNode,
-          targetFile: frame.linkMeta.targetFile,
-          targetAnchor: frame.linkMeta.targetAnchor,
-        });
-      }
-      currentChildren().push(linkNode);
-    }
-  }
-
-  return {
-    inlines: trimEdgeWhitespace(root),
-    anchorIds,
-    pendingLinks,
-  };
+function isFrontMatter(id: string, href: string): boolean {
+  const filePart = href.split('/').pop() ?? href;
+  const stem = filePart.replace(/\.[^.]+$/, '');
+  return FRONT_MATTER_PATTERN.test(id) || FRONT_MATTER_PATTERN.test(stem);
 }
 
 function guessMimeType(path: string, fallback = 'application/octet-stream'): string {
@@ -465,23 +174,6 @@ function guessMimeType(path: string, fallback = 'application/octet-stream'): str
       return fallback;
   }
 }
-
-interface ExtractedBlock {
-  text: string;
-  kind: BlockKind;
-  heading_level?: number;
-  inlines?: InlineNode[];
-  anchor_ids?: string[];
-  pendingLinks?: InternalLinkMeta[];
-  image?: {
-    asset_id: string;
-    alt: string;
-    caption?: string;
-  };
-}
-
-const NESTED_BLOCK_CHECK =
-  /<(?:[a-z0-9_-]+:)?(?:div|p|h[1-6]|blockquote|ul|ol|li|section|article|aside|table|hr|pre|figure|svg)\b/i;
 
 function deriveUntitledSectionLabel(
   rawBlocks: ExtractedBlock[],
@@ -506,288 +198,6 @@ function deriveUntitledSectionLabel(
   if (firstLine.length <= 42) return firstLine;
   const clipped = firstLine.slice(0, 42).replace(/\s+\S*$/, '');
   return `${clipped || firstLine.slice(0, 42)}…`;
-}
-
-function extractBlocksFromHtml(
-  html: string,
-  chapterPath: string,
-  chapterBaseDir: string,
-  registerImage: (src: string) => string | null
-): ExtractedBlock[] {
-  let content = html
-    .replace(/<!--[\s\S]*?-->/g, '')
-    .replace(/<(?:[a-z0-9_-]+:)?head\b[^>]*>[\s\S]*?<\/(?:[a-z0-9_-]+:)?head>/gi, '')
-    .replace(/<(?:[a-z0-9_-]+:)?script\b[^>]*>[\s\S]*?<\/(?:[a-z0-9_-]+:)?script>/gi, '')
-    .replace(/<(?:[a-z0-9_-]+:)?style\b[^>]*>[\s\S]*?<\/(?:[a-z0-9_-]+:)?style>/gi, '');
-
-  const pendingContainerIds: string[] = [];
-
-  const bodyMatch = /<(?:[a-z0-9_-]+:)?body\b([^>]*)>([\s\S]*?)<\/(?:[a-z0-9_-]+:)?body>/i.exec(
-    content
-  );
-  if (bodyMatch) {
-    const bodyAttrs = parseAttributes(bodyMatch[1] ?? '');
-    if (bodyAttrs.id) {
-      pendingContainerIds.push(bodyAttrs.id);
-    }
-    content = bodyMatch[2];
-  }
-
-  const blockRegex =
-    /<(?:[a-z0-9_-]+:)?(hr|img)\b([^>]*?)\/?>|<(?:[a-z0-9_-]+:)?(figure|svg|p|h[1-6]|li|dt|dd|figcaption|pre|blockquote|div|section|article|aside)\b([^>]*)>([\s\S]*?)<\/(?:[a-z0-9_-]+:)?\3>/gi;
-  const extracted: ExtractedBlock[] = [];
-  let match: RegExpExecArray | null;
-
-  const pushBlock = (block: ExtractedBlock) => {
-    if (pendingContainerIds.length > 0) {
-      const merged = [...pendingContainerIds, ...(block.anchor_ids ?? [])];
-      block.anchor_ids = Array.from(new Set(merged));
-      pendingContainerIds.length = 0;
-    }
-    extracted.push(block);
-  };
-
-  const extractAllImagesFromHtml = (fragment: string, extraAnchor?: string) => {
-    const imgRegex = /<(?:[a-z0-9_-]+:)?img\b([^>]*?)\/?>/gi;
-    let imgM: RegExpExecArray | null;
-    while ((imgM = imgRegex.exec(fragment)) !== null) {
-      const imgAttrs = parseAttributes(imgM[1] ?? '');
-      if (!imgAttrs.src) continue;
-      const assetId = registerImage(imgAttrs.src);
-      if (!assetId) continue;
-      const anchors = [extraAnchor, imgAttrs.id].filter((x): x is string =>
-        Boolean(x)
-      );
-      pushBlock({
-        text: imgAttrs.alt ?? '',
-        kind: 'image',
-        anchor_ids: anchors.length > 0 ? anchors : undefined,
-        image: { asset_id: assetId, alt: imgAttrs.alt ?? '' },
-      });
-    }
-  };
-
-  const pushInlineBlock = (
-    innerHtml: string,
-    openAttrsStr: string,
-    kind: BlockKind,
-    heading_level?: number,
-    preserveBreaks = true
-  ) => {
-    const openAttrs = parseAttributes(openAttrsStr);
-    const parsed = parseInlineNodes(
-      innerHtml,
-      chapterPath,
-      chapterBaseDir,
-      preserveBreaks
-    );
-    const anchors = openAttrs.id
-      ? [openAttrs.id, ...parsed.anchorIds]
-      : parsed.anchorIds;
-    const text = flattenInlineText(parsed.inlines);
-    if (text.length > 0) {
-      const resolvedKind =
-        kind === 'paragraph' && SCENE_BREAK_TEXT_PATTERN.test(text)
-          ? 'scene_break'
-          : kind;
-      pushBlock({
-        text,
-        kind: resolvedKind,
-        heading_level,
-        inlines: parsed.inlines,
-        anchor_ids: anchors.length > 0 ? anchors : undefined,
-        pendingLinks: parsed.pendingLinks,
-      });
-    } else if (openAttrs.id) {
-      pendingContainerIds.push(openAttrs.id);
-    }
-  };
-
-  while ((match = blockRegex.exec(content)) !== null) {
-    const voidTag = match[1]?.toLowerCase();
-    if (voidTag === 'hr') {
-      pushBlock({ text: '* * *', kind: 'scene_break' });
-      continue;
-    }
-    if (voidTag === 'img') {
-      const attrs = parseAttributes(match[2] ?? '');
-      if (attrs.src) {
-        const assetId = registerImage(attrs.src);
-        if (assetId) {
-          pushBlock({
-            text: attrs.alt ?? '',
-            kind: 'image',
-            anchor_ids: attrs.id ? [attrs.id] : undefined,
-            image: {
-              asset_id: assetId,
-              alt: attrs.alt ?? '',
-            },
-          });
-        }
-      }
-      continue;
-    }
-
-    const tag = match[3].toLowerCase();
-    const openAttrsStr = match[4] ?? '';
-    const inner = match[5] ?? '';
-
-    if (tag === 'svg') {
-      const openAttrs = parseAttributes(openAttrsStr);
-      const imageRegex = /<(?:[a-z0-9_-]+:)?image\b([^>]*?)\/?>/gi;
-      let svgImgMatch: RegExpExecArray | null;
-      while ((svgImgMatch = imageRegex.exec(inner)) !== null) {
-        const imgAttrs = parseAttributes(svgImgMatch[1] ?? '');
-        const src = imgAttrs['xlink:href'] ?? imgAttrs.href;
-        if (!src) continue;
-        const assetId = registerImage(src);
-        if (assetId) {
-          const anchors = [openAttrs.id, imgAttrs.id].filter((x): x is string =>
-            Boolean(x)
-          );
-          pushBlock({
-            text: imgAttrs.alt ?? '',
-            kind: 'image',
-            anchor_ids: anchors.length > 0 ? anchors : undefined,
-            image: {
-              asset_id: assetId,
-              alt: imgAttrs.alt ?? '',
-            },
-          });
-        }
-      }
-      continue;
-    }
-
-    if (tag === 'figure') {
-      const openAttrs = parseAttributes(openAttrsStr);
-      const imgMatch = /<(?:[a-z0-9_-]+:)?img\b([^>]*?)\/?>/i.exec(inner);
-      if (imgMatch) {
-        const imgAttrs = parseAttributes(imgMatch[1] ?? '');
-        if (imgAttrs.src) {
-          const assetId = registerImage(imgAttrs.src);
-          if (assetId) {
-            const capMatch =
-              /<(?:[a-z0-9_-]+:)?figcaption\b[^>]*>([\s\S]*?)<\/(?:[a-z0-9_-]+:)?figcaption>/i.exec(
-                inner
-              );
-            const caption = capMatch ? stripTagsAndClean(capMatch[1], false) : undefined;
-            const anchors = [openAttrs.id, imgAttrs.id].filter((x): x is string =>
-              Boolean(x)
-            );
-            pushBlock({
-              text: imgAttrs.alt || caption || '',
-              kind: 'image',
-              anchor_ids: anchors.length > 0 ? anchors : undefined,
-              image: {
-                asset_id: assetId,
-                alt: imgAttrs.alt ?? '',
-                caption: caption || undefined,
-              },
-            });
-            continue;
-          }
-        }
-      }
-      if (openAttrs.id) {
-        pendingContainerIds.push(openAttrs.id);
-      }
-      const openTagEnd = content.indexOf('>', match.index);
-      if (openTagEnd >= 0) {
-        blockRegex.lastIndex = openTagEnd + 1;
-      }
-      continue;
-    }
-
-    if (tag === 'section' || tag === 'article' || tag === 'aside') {
-      const openAttrs = parseAttributes(openAttrsStr);
-      if (openAttrs.id) {
-        pendingContainerIds.push(openAttrs.id);
-      }
-      const openTagEnd = content.indexOf('>', match.index);
-      if (openTagEnd >= 0) {
-        blockRegex.lastIndex = openTagEnd + 1;
-      }
-      continue;
-    }
-
-    if (tag === 'div') {
-      const openAttrs = parseAttributes(openAttrsStr);
-      if (NESTED_BLOCK_CHECK.test(inner)) {
-        if (openAttrs.id) {
-          pendingContainerIds.push(openAttrs.id);
-        }
-        const openTagEnd = content.indexOf('>', match.index);
-        if (openTagEnd >= 0) {
-          blockRegex.lastIndex = openTagEnd + 1;
-        }
-        continue;
-      }
-      if (stripTagsAndClean(inner, false).length === 0) {
-        extractAllImagesFromHtml(inner, openAttrs.id);
-        continue;
-      }
-      extractAllImagesFromHtml(inner);
-      pushInlineBlock(inner, openAttrsStr, 'paragraph', undefined, true);
-      continue;
-    }
-
-    if (tag === 'blockquote' || tag === 'li') {
-      const kind: BlockKind = tag === 'blockquote' ? 'blockquote' : 'list_item';
-      const openAttrs = parseAttributes(openAttrsStr);
-      if (openAttrs.id) {
-        pendingContainerIds.push(openAttrs.id);
-      }
-      const nestedPRegex =
-        /<(?:[a-z0-9_-]+:)?p\b([^>]*)>([\s\S]*?)<\/(?:[a-z0-9_-]+:)?p>/gi;
-      if (nestedPRegex.test(inner)) {
-        nestedPRegex.lastIndex = 0;
-        let pMatch: RegExpExecArray | null;
-        while ((pMatch = nestedPRegex.exec(inner)) !== null) {
-          pushInlineBlock(pMatch[2], pMatch[1] ?? '', kind, undefined, true);
-        }
-        continue;
-      }
-      pushInlineBlock(inner, openAttrsStr, kind, undefined, true);
-      continue;
-    }
-
-    if (tag.startsWith('h') && tag.length === 2) {
-      const level = Number(tag[1]);
-      pushInlineBlock(
-        inner,
-        openAttrsStr,
-        'heading',
-        Number.isFinite(level) ? level : 1,
-        false
-      );
-      continue;
-    }
-
-    if (tag === 'pre') {
-      const openAttrs = parseAttributes(openAttrsStr);
-      const cleaned = decodeHtmlEntities(inner.replace(/<[^>]+>/g, '')).trim();
-      if (cleaned.length > 0) {
-        pushBlock({
-          text: cleaned,
-          kind: 'pre',
-          anchor_ids: openAttrs.id ? [openAttrs.id] : undefined,
-        });
-      }
-      continue;
-    }
-
-    extractAllImagesFromHtml(inner);
-    pushInlineBlock(inner, openAttrsStr, 'paragraph', undefined, true);
-  }
-
-  return extracted;
-}
-
-function isFrontMatter(id: string, href: string): boolean {
-  const filePart = href.split('/').pop() ?? href;
-  const stem = filePart.replace(/\.[^.]+$/, '');
-  return FRONT_MATTER_PATTERN.test(id) || FRONT_MATTER_PATTERN.test(stem);
 }
 
 interface RawTocEntry {
@@ -923,7 +333,7 @@ function parseNcxTocEntries(ncxXml: string, ncxBaseDir: string): RawTocEntry[] {
 
 /**
  * Compile an EPUB archive (Uint8Array) into a CanonicalDocument + extracted OPFS image assets.
- * Pure TypeScript — uses fflate and lightweight XML/HTML tokenization (no DOMParser).
+ * Pure TypeScript — uses fflate and htmlparser2, which runs in workers and Node (no DOMParser).
  */
 export async function compileEpubPackage(
   epubBytes: Uint8Array
@@ -984,6 +394,17 @@ export async function compileEpubPackage(
     );
   const rawTitle = dcTitleMatch?.[1] ?? '';
   const title = stripTagsAndClean(rawTitle, false) || 'Untitled';
+
+  // Optional Dublin Core metadata. Absent values stay absent.
+  const readDc = (name: string): string | undefined => {
+    const match = new RegExp(
+      `<(?:[a-z0-9_-]+:)?${name}\\b[^>]*>([\\s\\S]*?)</(?:[a-z0-9_-]+:)?${name}>`,
+      'i'
+    ).exec(opfXml);
+    return (match && stripTagsAndClean(match[1], false)) || undefined;
+  };
+  const language = readDc('language');
+  const author = readDc('creator');
 
   // Detect meta cover id (EPUB 2)
   let coverMetaId: string | null = null;
@@ -1129,6 +550,8 @@ export async function compileEpubPackage(
 
   let chapterIndex = 0;
 
+  // Parse every spine document first: a note is only lifted out of the body if something links to it.
+  const spineDocs: Array<{ path: string; baseDir: string; dom: ReturnType<typeof parseXhtml> }> = [];
   for (const idref of spineIds) {
     const item = manifest.get(idref);
     if (!item) continue;
@@ -1138,26 +561,47 @@ export async function compileEpubPackage(
       continue;
     }
 
-    const resolvedPath = resolveRelativePath(opfDir, item.href);
-    const chapterBytes =
-      files.get(resolvedPath) ?? filesLower.get(resolvedPath.toLowerCase());
-    if (!chapterBytes) {
+    const path = resolveRelativePath(opfDir, item.href);
+    const bytes = files.get(path) ?? filesLower.get(path.toLowerCase());
+    if (!bytes) {
       diagnostics.spine_items_empty++;
       continue;
     }
 
-    const chapterBaseDir = resolvedPath.includes('/')
-      ? resolvedPath.slice(0, resolvedPath.lastIndexOf('/'))
-      : '';
-    const chapterHtml = strFromU8(chapterBytes);
-    const rawBlocks = extractBlocksFromHtml(
-      chapterHtml,
-      resolvedPath,
-      chapterBaseDir,
-      (src) => registerImagePath(resolveRelativePath(chapterBaseDir, src))
-    );
-    if (rawBlocks.length === 0) {
-      diagnostics.spine_items_empty++;
+    spineDocs.push({
+      path,
+      baseDir: path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '',
+      dom: parseXhtml(strFromU8(bytes)),
+    });
+  }
+
+  const referencedAnchors = collectReferencedAnchors(spineDocs);
+  const notes: Record<string, NoteEntry> = {};
+  const bareIdNotes: Record<string, NoteEntry> = {};
+  const idCounter = { value: 0 };
+
+  for (const { path: resolvedPath, baseDir, dom } of spineDocs) {
+    const extraction = extractBlocks(dom, {
+      chapterPath: resolvedPath,
+      chapterBaseDir: baseDir,
+      documentLanguage: language,
+      referencedAnchors,
+      idCounter,
+      registerImage: (src) => registerImagePath(resolveRelativePath(baseDir, src)),
+    });
+    const rawBlocks: ExtractedBlock[] = extraction.blocks;
+    allPendingLinks.push(...extraction.noteLinks);
+    for (const { ids, entry } of extraction.notes) {
+      for (const id of ids) {
+        notes[`${resolvedPath}#${id}`] = entry;
+        bareIdNotes[id] ??= entry;
+      }
+    }
+    // A file left with only a heading after note extraction would be an empty page.
+    const onlyNoteShell =
+      extraction.notes.length > 0 && rawBlocks.every((b) => b.kind === 'heading');
+    if (rawBlocks.length === 0 || onlyNoteShell) {
+      if (extraction.notes.length === 0) diagnostics.spine_items_empty++;
       continue;
     }
 
@@ -1207,6 +651,10 @@ export async function compileEpubPackage(
         inlines: rawBlock.inlines,
         anchor_ids: rawBlock.anchor_ids,
         image: rawBlock.image,
+        lang: rawBlock.lang,
+        list: rawBlock.list,
+        quote: rawBlock.quote,
+        table: rawBlock.table,
       });
     }
 
@@ -1226,6 +674,12 @@ export async function compileEpubPackage(
 
   // Pass 2: Resolve internal links
   for (const pending of allPendingLinks) {
+    const noteKey = `${pending.targetFile}#${pending.targetAnchor}`;
+    if (pending.targetAnchor && notes[noteKey]) {
+      pending.node.noteref = true;
+      pending.node.note_key = noteKey;
+      continue;
+    }
     if (pending.targetAnchor) {
       const anchorHit = anchorToTargetMap.get(
         `${pending.targetFile}#${pending.targetAnchor}`
@@ -1319,6 +773,9 @@ export async function compileEpubPackage(
     cts_hash,
     shingle_signature,
     title,
+    language,
+    author,
+    notes: Object.keys(notes).length > 0 ? { ...bareIdNotes, ...notes } : undefined,
     total_blocks: blocks.length,
     blocks,
     chapters,

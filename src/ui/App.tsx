@@ -1,6 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { StorageMode, StoredDocumentWithProgress } from '../workers/rpcTypes';
+import {
+  getClientUserId,
+  getSavedGroupForDoc,
+  setSavedGroupForDoc,
+  verifyPaystack,
+} from '../workers/syncClient';
 import { storageClient } from '../workers/workerClient';
+import { GroupSheet } from './GroupSheet';
 import { LibraryShelf } from './LibraryShelf';
 import { ReaderView } from './ReaderView';
 
@@ -10,10 +17,18 @@ interface HistoryState {
 }
 
 export default function App() {
+  const [userId] = useState(() => getClientUserId());
   const [storageMode, setStorageMode] = useState<StorageMode>('memory');
   const [documents, setDocuments] = useState<StoredDocumentWithProgress[]>([]);
   const [loading, setLoading] = useState(true);
   const [activeBook, setActiveBook] = useState<StoredDocumentWithProgress | null>(null);
+  const [activeGroupId, setActiveGroupId] = useState<string | null>(null);
+  const [shareDoc, setShareDoc] = useState<StoredDocumentWithProgress | null>(null);
+  const [joinGroupId, setJoinGroupId] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    return new URLSearchParams(window.location.search).get('join');
+  });
+  const [bannerMessage, setBannerMessage] = useState<string | null>(null);
   const [initError, setInitError] = useState<string | null>(null);
 
   const documentsRef = useRef<StoredDocumentWithProgress[]>([]);
@@ -25,7 +40,13 @@ export default function App() {
     return list;
   }, []);
 
-  const openBook = useCallback((doc: StoredDocumentWithProgress) => {
+  const openBook = useCallback((doc: StoredDocumentWithProgress, explicitGroupId?: string) => {
+    const resolvedGroupId = explicitGroupId ?? getSavedGroupForDoc(doc.cts_hash);
+    if (explicitGroupId) {
+      setSavedGroupForDoc(doc.cts_hash, explicitGroupId);
+    }
+    setActiveGroupId(resolvedGroupId);
+
     const targetHash = '#read/' + encodeURIComponent(doc.cts_hash);
     if (window.location.hash !== targetHash) {
       window.history.pushState(
@@ -67,10 +88,33 @@ export default function App() {
           setDocuments(docs);
           setLoading(false);
 
+          const params = new URLSearchParams(window.location.search);
+          const payRef = params.get('reference') ?? params.get('trxref');
+          if (payRef) {
+            verifyPaystack(payRef)
+              .then((res) => {
+                if (res.verified) {
+                  setBannerMessage(
+                    `Payment verified — circle upgraded to ${res.plan_tier.replace(/_/g, ' ')}.`
+                  );
+                }
+              })
+              .catch(() => {});
+            params.delete('reference');
+            params.delete('trxref');
+            const nextSearch = params.toString();
+            window.history.replaceState(
+              window.history.state,
+              '',
+              `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`
+            );
+          }
+
           if (window.location.hash.startsWith('#read/')) {
             const hashId = decodeURIComponent(window.location.hash.slice('#read/'.length));
             const matched = docs.find((d) => d.cts_hash === hashId);
             if (matched) {
+              setActiveGroupId(getSavedGroupForDoc(matched.cts_hash));
               window.history.replaceState(
                 { view: 'reader', cts_hash: matched.cts_hash } satisfies HistoryState,
                 '',
@@ -101,6 +145,7 @@ export default function App() {
       if (state?.view === 'reader' && state.cts_hash) {
         const matched = documentsRef.current.find((d) => d.cts_hash === state.cts_hash);
         if (matched) {
+          setActiveGroupId(getSavedGroupForDoc(matched.cts_hash));
           setActiveBook(matched);
           return;
         }
@@ -133,18 +178,56 @@ export default function App() {
       <ReaderView
         docMeta={activeBook}
         storageMode={storageMode}
+        groupId={activeGroupId}
+        onGroupChanged={(gid) => {
+          setSavedGroupForDoc(activeBook.cts_hash, gid);
+          setActiveGroupId(gid);
+        }}
         onBack={closeBook}
       />
     );
   }
 
   return (
-    <LibraryShelf
-      documents={documents}
-      storageMode={storageMode}
-      loading={loading}
-      onOpenBook={openBook}
-      onDocumentsChanged={refreshDocuments}
-    />
+    <>
+      <LibraryShelf
+        documents={documents}
+        storageMode={storageMode}
+        loading={loading}
+        onOpenBook={(doc) => openBook(doc)}
+        onShareBook={(doc) => setShareDoc(doc)}
+        onDocumentsChanged={refreshDocuments}
+        bannerMessage={bannerMessage}
+        onDismissBanner={() => setBannerMessage(null)}
+      />
+
+      <GroupSheet
+        open={Boolean(joinGroupId || shareDoc)}
+        onClose={() => {
+          setShareDoc(null);
+          if (joinGroupId) {
+            setJoinGroupId(null);
+            const params = new URLSearchParams(window.location.search);
+            params.delete('join');
+            const nextSearch = params.toString();
+            window.history.replaceState(
+              window.history.state,
+              '',
+              `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`
+            );
+          }
+        }}
+        userId={userId}
+        documents={documents}
+        targetDoc={shareDoc}
+        activeGroupId={shareDoc ? getSavedGroupForDoc(shareDoc.cts_hash) : null}
+        joinGroupId={joinGroupId}
+        onDocumentsChanged={refreshDocuments}
+        onJoinedBook={(doc, gid) => {
+          setJoinGroupId(null);
+          openBook(doc, gid);
+        }}
+      />
+    </>
   );
 }

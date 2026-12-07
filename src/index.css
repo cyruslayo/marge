@@ -1,19 +1,53 @@
 @import "tailwindcss";
 
+@font-face {
+  font-family: "Literata";
+  src: url("/fonts/Literata-Variable.woff2") format("woff2");
+  font-weight: 200 900;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Literata";
+  src: url("/fonts/Literata-Italic-Variable.woff2") format("woff2");
+  font-weight: 200 900;
+  font-style: italic;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Atkinson Hyperlegible Next";
+  src: url("/fonts/AtkinsonHyperlegibleNext-Variable.woff2") format("woff2");
+  font-weight: 200 800;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Atkinson Hyperlegible Next";
+  src: url("/fonts/AtkinsonHyperlegibleNext-Italic-Variable.woff2") format("woff2");
+  font-weight: 200 800;
+  font-style: italic;
+  font-display: swap;
+}
+
 @layer base {
   html {
     -webkit-tap-highlight-color: transparent;
     -webkit-text-size-adjust: 100%;
+    overscroll-behavior-y: none;
     overscroll-behavior: none;
   }
 
   html,
   body {
-    background-color: #faf8f4;
-    color: #1c1917;
+    background-color: #FAF8F5;
+    color: #1C1917;
     font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
+    overscroll-behavior-y: none;
     overscroll-behavior: none;
   }
 
@@ -42,6 +76,17 @@
   padding-bottom: env(safe-area-inset-bottom, 0px);
 }
 
+/* Scroll mode only: opaque behind the running line, fading over the last 16px. */
+.marge-quiet-band-top {
+  padding-bottom: 14px;
+  background: linear-gradient(to bottom, var(--reader-bg) calc(100% - 16px), transparent);
+}
+
+.marge-quiet-band-bottom {
+  padding-top: 14px;
+  background: linear-gradient(to top, var(--reader-bg) calc(100% - 16px), transparent);
+}
+
 .sheet-scroll {
   overscroll-behavior: contain;
   -webkit-overflow-scrolling: touch;
@@ -65,6 +110,21 @@
   }
 }
 
+@keyframes host-focus-pulse {
+  0% {
+    background-color: var(--reader-highlight, rgba(217, 119, 6, 0.28));
+    box-shadow: 0 0 0 4px var(--reader-highlight, rgba(217, 119, 6, 0.22));
+  }
+  100% {
+    background-color: transparent;
+    box-shadow: 0 0 0 0 transparent;
+  }
+}
+
+.marge-host-focus-pulse {
+  animation: host-focus-pulse 2.2s ease-out both;
+}
+
 .animate-sheet-up {
   animation: sheet-up 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
@@ -73,11 +133,43 @@
   animation: fade-in 160ms ease-out both;
 }
 
+/* One switch for all CSS motion: bar fades and slides, sheets, pulses, page turns. */
 @media (prefers-reduced-motion: reduce) {
-  .animate-sheet-up,
-  .animate-fade-in {
-    animation: none;
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
   }
+}
+
+:focus-visible {
+  outline: 2px solid var(--reader-accent, #B45309);
+  outline-offset: 2px;
+}
+
+[role="dialog"]:focus-visible,
+[role="dialog"] > [tabindex="-1"]:focus-visible {
+  outline: none;
+}
+
+.marge-scene-break {
+  /* Browsers give <hr> no height and hidden overflow, which would clip the ornament. */
+  height: auto;
+  overflow: visible;
+  margin: 2em 0;
+  border: 0;
+  color: var(--reader-muted);
+  text-align: center;
+  user-select: none;
+}
+
+.marge-scene-break::after {
+  content: "* * *";
+  font-size: 0.8em;
+  letter-spacing: 0.55em;
 }
 
 .marge-reader-canvas {
@@ -96,25 +188,32 @@
   font-family: Georgia, Cambria, "Times New Roman", Times, serif;
 }
 
-.marge-font-book {
-  font-family: "Iowan Old Style", "Palatino Linotype", "Book Antiqua", Palatino, Georgia, serif;
-}
-
-.marge-font-editorial {
-  font-family: "Charter", "Bitstream Charter", "Sitka Text", Cambria, Georgia, serif;
+.marge-font-serif {
+  font-family: "Literata", "Iowan Old Style", Georgia, Cambria, serif;
 }
 
 .marge-font-sans {
-  font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-family: "Atkinson Hyperlegible Next", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+}
+
+.marge-font-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
 .marge-prose {
   font-kerning: normal;
-  font-variant-ligatures: common-ligatures;
+  font-synthesis: none;
+  font-variant-ligatures: common-ligatures contextual;
   font-variant-numeric: oldstyle-nums proportional-nums;
   font-optical-sizing: auto;
   text-wrap: pretty;
   hanging-punctuation: first last;
+  orphans: 2;
+  widows: 2;
+}
+
+.marge-theme-night .marge-prose {
+  font-weight: 375;
 }
 
 .marge-prose-justified {
@@ -128,8 +227,241 @@
   text-wrap: balance;
 }
 
-.marge-book-indent {
+.marge-body-p {
+  margin-top: 0.9em;
+  text-indent: 0;
+}
+
+.marge-book-indent-enabled p.marge-body-p {
+  margin-top: 0;
+}
+
+.marge-book-indent-enabled p.marge-body-p + p.marge-body-p {
   text-indent: 1.5em;
+}
+
+.marge-book-indent-enabled :not(p.marge-body-p) + p.marge-body-p {
+  margin-top: 0.9em;
+  text-indent: 0;
+}
+
+.marge-quote {
+  color: color-mix(in srgb, var(--reader-text) 88%, var(--reader-bg));
+}
+
+.marge-chapter-label {
+  display: block;
+  margin-bottom: 0.9em;
+  color: var(--reader-muted);
+  font-size: 0.36em;
+  font-weight: 600;
+  letter-spacing: 0.22em;
+  line-height: 1.5;
+  text-transform: uppercase;
+}
+
+/* No padding or line-height change: marking a passage must never move text. */
+.marge-mark {
+  padding: 0;
+  background-color: var(--reader-highlight-rest);
+  color: inherit;
+  cursor: pointer;
+  transition: background-color 300ms;
+}
+
+.marge-mark[data-threaded] {
+  background-color: transparent;
+  text-decoration-line: underline;
+  text-decoration-thickness: 2px;
+  text-underline-offset: 3px;
+}
+
+.marge-mark[data-active] {
+  background-color: var(--reader-highlight);
+}
+
+/* Out of flow in both states, so revealing it on focus does not repaginate. */
+.marge-thread-trigger {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.marge-thread-trigger:focus-visible {
+  width: auto;
+  height: auto;
+  clip-path: none;
+  z-index: 10;
+  padding: 0.3em 0.8em;
+  border: 1px solid var(--reader-border);
+  border-radius: 999px;
+  background-color: var(--reader-surface);
+  color: var(--reader-text);
+  font: 600 12px/1.4 ui-sans-serif, system-ui, sans-serif;
+  font-style: normal;
+  text-indent: 0;
+  letter-spacing: normal;
+  text-transform: none;
+}
+
+.marge-small-caps {
+  font-variant-caps: small-caps;
+  font-synthesis: small-caps;
+}
+
+.marge-list {
+  margin-top: 0.9em;
+  padding-left: 1.6em;
+}
+
+ul.marge-list {
+  list-style: disc;
+}
+
+ol.marge-list {
+  list-style: decimal;
+}
+
+.marge-list li::marker {
+  color: var(--reader-muted);
+}
+
+.marge-list li + li {
+  margin-top: 0.35em;
+}
+
+.marge-list .marge-list {
+  margin-top: 0.35em;
+}
+
+ul.marge-list ul.marge-list {
+  list-style: circle;
+}
+
+.marge-quote-p + .marge-quote-p {
+  margin-top: 0.7em;
+}
+
+.marge-attribution {
+  margin-top: 0.6em;
+  text-align: right;
+  font-size: 0.85em;
+  color: var(--reader-muted);
+}
+
+.marge-attribution cite {
+  font-style: normal;
+}
+
+.marge-table-wrap {
+  margin: 1.25em 0;
+  overflow-x: auto;
+}
+
+/* Tables and code that fit keep pan-y, so a swipe annotates them; overflowing ones pan sideways. */
+[data-horizontal-scroll='true'] {
+  touch-action: pan-y;
+}
+
+[data-horizontal-scroll='true'][data-overflowing] {
+  touch-action: pan-x pan-y;
+}
+
+.marge-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.88em;
+  text-align: left;
+}
+
+.marge-table th,
+.marge-table td {
+  border-bottom: 1px solid var(--reader-border);
+  padding: 0.35em 0.6em;
+  vertical-align: top;
+}
+
+.marge-table th {
+  font-weight: 600;
+  text-align: left;
+}
+
+.marge-internal-link {
+  color: inherit;
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+  text-decoration-color: color-mix(in srgb, currentColor 35%, transparent);
+  cursor: pointer;
+}
+
+.marge-internal-link:hover {
+  text-decoration-color: color-mix(in srgb, currentColor 70%, transparent);
+}
+
+.marge-paginated-track {
+  height: 100%;
+  column-fill: auto;
+  will-change: transform;
+}
+
+.marge-paginated-track figure,
+.marge-paginated-track blockquote[data-block-index],
+.marge-paginated-track .marge-quote-p,
+.marge-paginated-track tr,
+.marge-paginated-track pre {
+  break-inside: avoid;
+}
+
+.marge-paginated-track .marge-attribution {
+  break-before: avoid;
+}
+
+.marge-paginated-track h1,
+.marge-paginated-track h2,
+.marge-paginated-track h3,
+.marge-paginated-track header {
+  break-inside: avoid;
+  break-after: avoid;
+}
+
+.marge-panel {
+  background-color: var(--reader-surface);
+  border-color: var(--reader-border);
+  color: var(--reader-text);
+}
+
+.marge-field {
+  background-color: var(--reader-bg);
+  border-color: var(--reader-border);
+  color: var(--reader-text);
+}
+
+.marge-muted {
+  color: var(--reader-muted);
+}
+
+.marge-track {
+  background-color: var(--reader-border);
+}
+
+.marge-primary {
+  background-color: var(--reader-text);
+  color: var(--reader-bg);
+}
+
+.marge-hover:hover,
+.marge-hover:active {
+  background-color: var(--reader-highlight-rest);
+}
+
+.marge-scrubber {
+  accent-color: var(--reader-accent);
+  height: 28px;
+  cursor: pointer;
 }
 
 .marge-tabular {
@@ -137,34 +469,37 @@
 }
 
 .marge-theme-paper {
-  --reader-bg: #FAF8F4;
-  --reader-chrome-bg: rgba(250, 248, 244, 0.95);
-  --reader-surface: #FFFFFF;
+  --reader-bg: #FAF8F5;
+  --reader-chrome-bg: rgba(250, 248, 245, 0.90);
+  --reader-surface: #F3EFEA;
   --reader-text: #1C1917;
-  --reader-muted: #78716C;
-  --reader-border: #E7E5E4;
+  --reader-muted: #6B645F;
+  --reader-border: #E5DFD5;
   --reader-accent: #B45309;
-  --reader-highlight: rgba(217, 119, 6, 0.28);
+  --reader-highlight: rgba(217, 119, 6, 0.26);
+  --reader-highlight-rest: rgba(217, 119, 6, 0.15);
 }
 
 .marge-theme-sepia {
   --reader-bg: #F4ECD8;
-  --reader-chrome-bg: rgba(244, 236, 216, 0.95);
-  --reader-surface: #FBF6E9;
-  --reader-text: #3B2D1F;
-  --reader-muted: #7A6652;
-  --reader-border: #E2D5B8;
+  --reader-chrome-bg: rgba(244, 236, 216, 0.90);
+  --reader-surface: #EAE0C8;
+  --reader-text: #3B2F23;
+  --reader-muted: #685845;
+  --reader-border: #DDD0B4;
   --reader-accent: #9A4D10;
   --reader-highlight: rgba(180, 83, 9, 0.24);
+  --reader-highlight-rest: rgba(180, 83, 9, 0.14);
 }
 
 .marge-theme-night {
-  --reader-bg: #141413;
-  --reader-chrome-bg: rgba(20, 20, 19, 0.95);
-  --reader-surface: #1E1D1B;
-  --reader-text: #DFDCD5;
-  --reader-muted: #9C968C;
-  --reader-border: #2E2C29;
+  --reader-bg: #121214;
+  --reader-chrome-bg: rgba(18, 18, 20, 0.90);
+  --reader-surface: #1C1C1F;
+  --reader-text: #D6D3CD;
+  --reader-muted: #96928B;
+  --reader-border: #2A2A2E;
   --reader-accent: #D97706;
   --reader-highlight: rgba(217, 119, 6, 0.35);
+  --reader-highlight-rest: rgba(217, 119, 6, 0.18);
 }

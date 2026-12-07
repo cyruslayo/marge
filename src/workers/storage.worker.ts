@@ -3,10 +3,14 @@ import type { RpcRequest, RpcResponse, StorageMode, StorageRpcMap } from './rpcT
 import {
   buildChapterHotspotsSql,
   buildInitProgressSql,
+  buildMarkSampleSql,
   buildMarkAudioCachedSql,
   buildSaveAnnotationSql,
   buildUpcomingVoicePrefetchSql,
+  buildGetPositionSql,
+  buildSavePositionSql,
   buildUpdateProgressSql,
+  mapRowToReadingPosition,
   buildUpsertDocumentSql,
   buildUpsertResolvedAnchorSql,
   buildVisibleAnnotationsSql,
@@ -114,6 +118,10 @@ async function handleRpc<M extends keyof StorageRpcMap>(
       db.transaction(() => {
         runStatement(db, upsertQ.sql, upsertQ.params);
         runStatement(db, progQ.sql, progQ.params);
+        if (docMeta.sample_id) {
+          const sampleQ = buildMarkSampleSql(docMeta.sample_id, docMeta.cts_hash);
+          runStatement(db, sampleQ.sql, sampleQ.params);
+        }
       });
       return { ok: true };
     }
@@ -139,6 +147,24 @@ async function handleRpc<M extends keyof StorageRpcMap>(
         high_water_block: Number(row?.high_water_block ?? input.high_water_block),
         high_water_offset: Number(row?.high_water_offset ?? input.high_water_offset),
       };
+    }
+
+    case 'savePosition': {
+      const db = await ensureDb();
+      const q = buildSavePositionSql(
+        params as StorageRpcMap['savePosition']['params'],
+        Date.now()
+      );
+      runStatement(db, q.sql, q.params);
+      return { ok: true } as StorageRpcMap[M]['result'];
+    }
+
+    case 'getPosition': {
+      const db = await ensureDb();
+      const { cts_hash } = params as StorageRpcMap['getPosition']['params'];
+      const q = buildGetPositionSql(cts_hash);
+      const row = queryRows(db, q.sql, q.params)[0];
+      return (row ? mapRowToReadingPosition(row) : null) as StorageRpcMap[M]['result'];
     }
 
     case 'saveAnnotation': {

@@ -1,4 +1,4 @@
-import type { CanonicalDocument, SyncedAnnotationAnchor } from '../core/types';
+import type { CanonicalBlock, CanonicalDocument, SyncedAnnotationAnchor } from '../core/types';
 
 export const DEFAULT_GROUP_ID = 'local-circle';
 export const CURRENT_USER_ID = 'reader-you';
@@ -254,4 +254,140 @@ export function synthesizeWavVoiceNote(
     durationMs: Math.round(durationSeconds * 1000),
     waveformPeaks: downsampleWaveformPeaks(floatSamples, 64),
   };
+}
+
+/**
+ * Compute total pages in a CSS multi-column container from its scrollWidth,
+ * measured pageWidth, and column gap.
+ */
+export function computePageCount(
+  scrollWidth: number,
+  pageWidth: number,
+  pageGap: number
+): number {
+  if (!Number.isFinite(pageWidth) || pageWidth <= 0) return 1;
+  const gap = Math.max(0, Number.isFinite(pageGap) ? pageGap : 0);
+  const sw = Math.max(0, Number.isFinite(scrollWidth) ? scrollWidth : 0);
+  if (sw <= pageWidth + 1) return 1;
+  return Math.max(1, Math.round((sw + gap) / (pageWidth + gap)));
+}
+
+export type TapZone = 'prev' | 'center' | 'next';
+
+/**
+ * Classify a horizontal tap coordinate into left (22%), center (56%), or right (22%).
+ */
+export function classifyTapZone(clientX: number, viewportWidth: number): TapZone {
+  if (!Number.isFinite(viewportWidth) || viewportWidth <= 0) return 'center';
+  const ratio = clientX / viewportWidth;
+  if (ratio < 0.22) return 'prev';
+  if (ratio > 0.78) return 'next';
+  return 'center';
+}
+
+function isEpigraphLikeBlocks(blocks: CanonicalBlock[] | undefined): boolean {
+  if (!blocks || blocks.length === 0) return false;
+  const nonEmpty = blocks.filter((b) => b.text.trim().length > 0);
+  if (nonEmpty.length === 0 || nonEmpty.length > 3) return false;
+  if (blocks.some((b) => b.kind === 'image')) return false;
+  const totalLen = nonEmpty.reduce((sum, b) => sum + b.text.length, 0);
+  if (totalLen >= 450) return false;
+  const combined = nonEmpty.map((b) => b.text.trim()).join(' ');
+  return (
+    nonEmpty.some((b) => b.kind === 'blockquote') ||
+    /^[“"‘']/.test(combined) ||
+    /[—–]|--/.test(combined)
+  );
+}
+
+function isFrontMatterLikeBlocks(
+  chapterIndex: number,
+  blocks: CanonicalBlock[] | undefined
+): boolean {
+  if (chapterIndex !== 0 || !blocks || blocks.length === 0) return false;
+  const nonEmpty = blocks.filter((b) => b.text.trim().length > 0);
+  if (nonEmpty.length > 4) return false;
+  return !nonEmpty.some((b) => /^Chapter\b/i.test(b.text.trim()));
+}
+
+/**
+ * Ensure chapter and TOC titles never display a stuffed first sentence of prose.
+ */
+export function sanitizeChapterTitle(
+  rawTitle: string | undefined,
+  chapterIndex: number,
+  chapterBlocks?: CanonicalBlock[]
+): string {
+  const trimmed = (rawTitle ?? '').trim();
+  const fallbackLabel = isEpigraphLikeBlocks(chapterBlocks)
+    ? 'Epigraph'
+    : isFrontMatterLikeBlocks(chapterIndex, chapterBlocks)
+      ? 'Front Matter'
+      : `Chapter ${chapterIndex + 1}`;
+
+  if (!trimmed) return fallbackLabel;
+
+  const wordCount = trimmed.split(/\s+/).filter(Boolean).length;
+  const startsWithQuote = /^[“"‘']/.test(trimmed);
+  const isStructuralPrefix =
+    /^(Chapter|Part|Book|Section|Prologue|Epilogue|Appendix|Introduction|Preface)\b/i.test(
+      trimmed
+    );
+
+  const isProseStuffed =
+    (startsWithQuote && trimmed.length > 30) ||
+    trimmed.length > 75 ||
+    (wordCount >= 10 && /[.!?…"”]$/.test(trimmed) && !isStructuralPrefix);
+
+  if (isProseStuffed) {
+    if (startsWithQuote || /[—–]|--/.test(trimmed) || isEpigraphLikeBlocks(chapterBlocks)) {
+      return 'Epigraph';
+    }
+    return fallbackLabel;
+  }
+
+  return trimmed;
+}
+
+/**
+ * Classify whether a chapter is an epigraph or title-page front matter for centered framing.
+ */
+export function classifyFrontMatterChapter(
+  chapterTitle: string | undefined,
+  blocks: CanonicalBlock[]
+): 'epigraph' | 'title_page' | null {
+  if (blocks.length === 0) return null;
+  const hasImages = blocks.some((b) => b.kind === 'image');
+  const nonEmpty = blocks.filter((b) => b.text.trim().length > 0);
+  const totalLen = nonEmpty.reduce((sum, b) => sum + b.text.length, 0);
+  const firstText = nonEmpty[0]?.text.trim() ?? '';
+
+  if (
+    chapterTitle === 'Epigraph' ||
+    (!hasImages &&
+      nonEmpty.length > 0 &&
+      nonEmpty.length <= 3 &&
+      totalLen < 450 &&
+      (nonEmpty.some((b) => b.kind === 'blockquote') ||
+        /^[“"‘']/.test(firstText) ||
+        nonEmpty.some((b) => b.text.includes('—'))))
+  ) {
+    return 'epigraph';
+  }
+
+  if (
+    /^(Front Matter|Title Page|Half Title|Dedication|Copyright)$/i.test(
+      (chapterTitle ?? '').trim()
+    ) ||
+    (!hasImages &&
+      nonEmpty.length > 0 &&
+      nonEmpty.length <= 5 &&
+      totalLen < 320 &&
+      nonEmpty.every((b) => b.text.length < 160) &&
+      !blocks.some((b) => b.kind === 'list_item' || b.kind === 'pre'))
+  ) {
+    return 'title_page';
+  }
+
+  return null;
 }

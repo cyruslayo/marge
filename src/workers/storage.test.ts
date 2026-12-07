@@ -3,6 +3,10 @@ import { DatabaseSync } from 'node:sqlite';
 import type { RpcRequest, RpcResponse, StorageRpcMap } from './rpcTypes';
 import {
   buildChapterHotspotsSql,
+  buildMarkSampleSql,
+  buildGetPositionSql,
+  buildSavePositionSql,
+  mapRowToReadingPosition,
   buildInitProgressSql,
   buildMarkAudioCachedSql,
   buildSaveAnnotationSql,
@@ -20,6 +24,9 @@ import {
   type SqlQuery,
 } from './storageSchema';
 import { WorkerRpcClient, type WorkerLike } from './workerClient';
+import { compileEpubToCTS } from '../core/epubCompiler';
+import type { CanonicalDocument } from '../core/types';
+import { loadSampleBook, SAMPLE_BOOK_ID, type SampleBookDeps } from '../ui/sampleBook';
 
 class MockWorker implements WorkerLike {
   private messageListeners: Array<(event: MessageEvent<unknown>) => void> = [];
@@ -411,5 +418,102 @@ describe('SQLite Storage Schema & Spoiler-Shield Queries', () => {
       distinct_authors: 1,
       annotation_count: 1,
     });
+  });
+});
+
+describe('Reading position storage', () => {
+  it('is added to an existing database and moves backwards without touching the high-water mark', () => {
+    const db = new DatabaseSync(':memory:');
+    // A database created before reading_position existed.
+    db.exec(
+      'CREATE TABLE reading_progress (cts_hash TEXT PRIMARY KEY, high_water_block INTEGER NOT NULL DEFAULT 0, high_water_offset INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL)'
+    );
+    execQuery(db, buildUpdateProgressSql({ cts_hash: 'h', high_water_block: 40, high_water_offset: 7 }));
+    db.exec(SCHEMA_MIGRATION_SQL);
+    expect(allQuery(db, buildGetPositionSql('h'))).toEqual([]);
+
+    const spot = { cts_hash: 'h', chapter_index: 2, block_index: 31, chapter_ratio: 0.5 };
+    execQuery(db, buildSavePositionSql(spot));
+    execQuery(db, buildSavePositionSql({ ...spot, chapter_index: 0, block_index: 3, chapter_ratio: 0.25 }));
+
+    expect(mapRowToReadingPosition(allQuery(db, buildGetPositionSql('h'))[0])).toEqual({
+      cts_hash: 'h',
+      chapter_index: 0,
+      block_index: 3,
+      chapter_ratio: 0.25,
+    });
+    expect(db.prepare('SELECT high_water_block FROM reading_progress').get()).toMatchObject({
+      high_water_block: 40,
+    });
+  });
+});
+
+describe('Bundled sample book', () => {
+  function shelf() {
+    const db = new DatabaseSync(':memory:');
+    db.exec(SCHEMA_MIGRATION_SQL);
+    const run = ({ sql, params }: SqlQuery) => db.prepare(sql).run(...params);
+    const list = () =>
+      db
+        .prepare(SQL_LIST_DOCUMENTS)
+        .all()
+        .map((row) => mapRowToStoredDocument(row as Record<string, unknown>));
+    let compiled: CanonicalDocument;
+    let imports = 0;
+    let seeds = 0;
+    const deps: SampleBookDeps = {
+      storage: {
+        listDocuments: async () => list(),
+        upsertDocument: async (meta) => {
+          run(buildUpsertDocumentSql(meta));
+          run(buildInitProgressSql(meta.cts_hash));
+          if (meta.sample_id) run(buildMarkSampleSql(meta.sample_id, meta.cts_hash));
+          return { ok: true };
+        },
+      },
+      media: {
+        ingestEpub: async (bytes) => {
+          imports += 1;
+          compiled = await compileEpubToCTS(bytes);
+          return { ...compiled, opfs_cts_path: `/docs/${compiled.cts_hash}.cts.json` };
+        },
+        readCanonicalDocument: async () => compiled,
+      },
+      seed: async () => {
+        seeds += 1;
+      },
+    };
+    return { deps, list, run, counts: () => ({ imports, seeds }) };
+  }
+
+  it('keeps a single library entry across repeated loads', async () => {
+    const { deps, list, counts } = shelf();
+    const first = await loadSampleBook(deps);
+    expect(await loadSampleBook(deps)).toBe(first);
+
+    expect(list()).toHaveLength(1);
+    expect(list()[0].sample_id).toBe(SAMPLE_BOOK_ID);
+    expect(counts()).toEqual({ imports: 1, seeds: 1 });
+  });
+
+  it('adopts a sample stored before markers existed instead of adding another', async () => {
+    const { deps, list, run, counts } = shelf();
+    run(
+      buildUpsertDocumentSql(
+        {
+          cts_hash: 'older-specimen',
+          title: 'The Glass Archipelago',
+          opfs_cts_path: '/docs/older-specimen.cts.json',
+          total_blocks: 12,
+          shingle_signature: [1, 2],
+        },
+        1000
+      )
+    );
+
+    expect(await loadSampleBook(deps)).toBe('older-specimen');
+    expect(list()).toHaveLength(1);
+    expect(list()[0]).toMatchObject({ sample_id: SAMPLE_BOOK_ID, created_at: 1000 });
+    expect(counts()).toEqual({ imports: 0, seeds: 0 });
   });
 });

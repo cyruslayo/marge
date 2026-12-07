@@ -24,6 +24,8 @@ export interface DocumentMetaInput {
   total_blocks: number;
   shingle_signature: number[];
   created_at?: number;
+  /** Set only for a book bundled with the app. */
+  sample_id?: string;
 }
 
 export interface StoredDocumentWithProgress {
@@ -36,6 +38,7 @@ export interface StoredDocumentWithProgress {
   high_water_block: number;
   high_water_offset: number;
   progress_updated_at: number;
+  sample_id?: string;
 }
 
 export interface UpdateProgressInput {
@@ -43,6 +46,13 @@ export interface UpdateProgressInput {
   high_water_block: number;
   high_water_offset: number;
   force?: boolean;
+}
+
+export interface StoredReadingPosition {
+  cts_hash: string;
+  chapter_index: number;
+  block_index: number;
+  chapter_ratio: number;
 }
 
 export interface SaveAnnotationInput extends Annotation {
@@ -119,6 +129,14 @@ export interface StorageRpcMap {
   updateProgress: {
     params: UpdateProgressInput;
     result: { high_water_block: number; high_water_offset: number };
+  };
+  savePosition: {
+    params: StoredReadingPosition;
+    result: { ok: true };
+  };
+  getPosition: {
+    params: { cts_hash: string };
+    result: StoredReadingPosition | null;
   };
   saveAnnotation: {
     params: SaveAnnotationInput;

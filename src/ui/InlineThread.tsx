@@ -1,11 +1,14 @@
 import { useEffect, useRef } from 'react';
 import type { VisibleAnnotation } from '../workers/rpcTypes';
+import { scrollBehavior } from './motion';
 import { getAuthorMeta } from './readerHelpers';
 import { VoicePill } from './VoicePill';
 
 interface InlineThreadProps {
   annotations: VisibleAnnotation[];
   onClose: () => void;
+  /** Content only, for hosts that supply their own title and close control. */
+  bare?: boolean;
 }
 
 interface ScribblePayload {
@@ -22,14 +25,14 @@ function parseScribbleStrokes(bodyText?: string): Array<Array<[number, number]>>
   }
 }
 
-export function InlineThread({ annotations, onClose }: InlineThreadProps) {
+export function InlineThread({ annotations, onClose, bare = false }: InlineThreadProps) {
   const asideRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     const el = asideRef.current;
-    if (!el) return;
-    el.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-  }, [annotations]);
+    if (!el || bare) return;
+    el.scrollIntoView({ behavior: scrollBehavior(), block: 'nearest' });
+  }, [annotations, bare]);
 
   if (annotations.length === 0) return null;
 
@@ -37,16 +40,22 @@ export function InlineThread({ annotations, onClose }: InlineThreadProps) {
     <aside
       ref={asideRef}
       data-interactive="true"
-      style={{
-        backgroundColor: 'var(--reader-surface, #FFFFFF)',
-        borderColor: 'var(--reader-border, #E7E5E4)',
-        color: 'var(--reader-text, #1C1917)',
-      }}
-      className="my-4 scroll-mb-24 rounded-2xl border p-3.5 shadow-sm space-y-3"
+      style={
+        bare
+          ? undefined
+          : {
+              backgroundColor: 'var(--reader-surface, #FFFFFF)',
+              borderColor: 'var(--reader-border, #E7E5E4)',
+              color: 'var(--reader-text, #1C1917)',
+            }
+      }
+      aria-label="Margin thread"
+      className={bare ? 'space-y-3 pb-2' : 'my-4 scroll-mb-24 rounded-2xl border p-3.5 shadow-sm space-y-3'}
     >
       <div
+        hidden={bare}
         style={{ borderColor: 'var(--reader-border, #F5F5F4)' }}
-        className="flex items-center justify-between border-b pb-2"
+        className={bare ? undefined : 'flex items-center justify-between border-b pb-2'}
       >
         <span
           style={{ color: 'var(--reader-muted, #78716C)' }}
@@ -119,13 +128,13 @@ export function InlineThread({ annotations, onClose }: InlineThreadProps) {
               {ann.type === 'scribble' && (
                 <svg
                   viewBox="0 0 280 120"
-                  className="h-24 w-full max-w-[280px] rounded-xl border border-stone-200 bg-stone-50"
+                  className="marge-field h-24 w-full max-w-[280px] rounded-xl border"
                 >
                   {parseScribbleStrokes(ann.body_text).map((pts, idx) => (
                     <polyline
                       key={idx}
                       fill="none"
-                      stroke="#92400e"
+                      stroke="var(--reader-accent, #92400e)"
                       strokeWidth="2.5"
                       strokeLinecap="round"
                       strokeLinejoin="round"

@@ -105,6 +105,10 @@ function createStorageClient() {
     listDocuments: () => storageRpc.call('listDocuments', undefined),
     updateProgress: (input: StorageRpcMap['updateProgress']['params']) =>
       storageRpc.call('updateProgress', input),
+    savePosition: (input: StorageRpcMap['savePosition']['params']) =>
+      storageRpc.call('savePosition', input),
+    getPosition: (input: StorageRpcMap['getPosition']['params']) =>
+      storageRpc.call('getPosition', input),
     saveAnnotation: (annotation: StorageRpcMap['saveAnnotation']['params']) =>
       storageRpc.call('saveAnnotation', annotation),
     getVisibleAnnotations: (input: StorageRpcMap['getVisibleAnnotations']['params']) =>

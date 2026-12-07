@@ -31,6 +31,19 @@ function formatDuration(seconds: number): string {
   return `${mins}:${secs.toString().padStart(2, '0')}`;
 }
 
+/** Keyboard seek for the scrubber, or null for keys it does not handle. */
+export function seekTarget(key: string, current: number, duration: number): number | null {
+  const step: Record<string, number> = {
+    ArrowLeft: current - 2,
+    ArrowRight: current + 2,
+    PageDown: current - 10,
+    PageUp: current + 10,
+    Home: 0,
+    End: duration,
+  };
+  return key in step ? Math.max(0, Math.min(duration, step[key])) : null;
+}
+
 export function VoicePill({ annotation }: VoicePillProps) {
   const [playing, setPlaying] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -160,12 +173,26 @@ export function VoicePill({ annotation }: VoicePillProps) {
     scrubbingPointerIdRef.current = null;
   }
 
+  async function handleScrubKeyDown(e: React.KeyboardEvent) {
+    if (seekTarget(e.key, 0, 1) === null) return;
+    // Keep arrows and page keys from also turning the reader's page.
+    e.preventDefault();
+    e.stopPropagation();
+    const audio = await ensureAudioLoaded();
+    if (!audio) return;
+    const duration =
+      Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : durationSec;
+    const next = seekTarget(e.key, audio.currentTime, duration)!;
+    audio.currentTime = next;
+    setProgress(duration > 0 ? next / duration : 0);
+  }
+
   const activeBars = Math.round(progress * bars.length);
 
   return (
     <div
       data-interactive="true"
-      className="flex items-center gap-2.5 rounded-xl border border-stone-200 bg-stone-50 px-3 py-2"
+      className="marge-field flex items-center gap-2.5 rounded-xl border px-3 py-2"
     >
       <button
         type="button"
@@ -199,6 +226,8 @@ export function VoicePill({ annotation }: VoicePillProps) {
         aria-valuemin={0}
         aria-valuemax={100}
         aria-valuenow={Math.round(progress * 100)}
+        aria-valuetext={`${formatDuration(progress * durationSec)} of ${formatDuration(durationSec)}`}
+        onKeyDown={(e) => void handleScrubKeyDown(e)}
         tabIndex={0}
         className="flex h-10 flex-1 items-center gap-[1.5px] cursor-pointer select-none"
       >
@@ -210,14 +239,14 @@ export function VoicePill({ annotation }: VoicePillProps) {
               key={idx}
               style={{ height: `${heightPct}%` }}
               className={`flex-1 rounded-full transition-colors ${
-                played ? 'bg-amber-700' : 'bg-stone-300'
+                played ? 'bg-amber-700' : 'marge-track'
               }`}
             />
           );
         })}
       </div>
 
-      <span className="shrink-0 font-mono text-[11px] text-stone-500">
+      <span className="marge-muted shrink-0 font-mono text-[11px]">
         {formatDuration(playing ? progress * durationSec : durationSec)}
       </span>
 

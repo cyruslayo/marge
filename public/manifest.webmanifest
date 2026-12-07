@@ -1,0 +1,8 @@
+{
+  "name": "Marge",
+  "short_name": "Marge",
+  "display": "standalone",
+  "start_url": "/",
+  "background_color": "#FAF8F5",
+  "theme_color": "#FAF8F5"
+}
