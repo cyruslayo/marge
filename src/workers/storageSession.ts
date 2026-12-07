@@ -35,9 +35,18 @@ function reasonFor(err: unknown): StorageReason {
   return 'init_error';
 }
 
+interface StorageSessionOptions {
+  sleep?: (ms: number) => Promise<void>;
+  /** Run once, on the first opening of the saved library; never on a temporary one. */
+  onFirstSavedOpen?: (db: Database) => Promise<void>;
+}
+
 export function createStorageSession(
   loadSqlite: () => Promise<Sqlite3Static>,
-  sleep: (ms: number) => Promise<void> = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+  {
+    sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    onFirstSavedOpen,
+  }: StorageSessionOptions = {}
 ) {
   let sqlitePromise: Promise<Sqlite3Static> | null = null;
   let pool: SAHPoolUtil | null = null;
@@ -47,6 +56,8 @@ export function createStorageSession(
   let releasing: Promise<void> | null = null;
   // Set when the saved library was released and no caller has been told otherwise since.
   let expectOpfs = false;
+  // Reopening is not a fresh start: a page restored by Back may still be offering Undo.
+  let firstSavedOpenDone = false;
 
   function loadModule(): Promise<Sqlite3Static> {
     sqlitePromise ??= loadSqlite().catch((err) => {
@@ -84,10 +95,23 @@ export function createStorageSession(
     }
   }
 
+  async function runFirstSavedOpen(saved: Database): Promise<void> {
+    if (firstSavedOpenDone) return;
+    firstSavedOpenDone = true;
+    try {
+      await onFirstSavedOpen?.(saved);
+    } catch (err) {
+      console.warn('Startup cleanup failed:', err);
+    }
+  }
+
   async function open(): Promise<StorageStatus> {
     const sqlite3 = await loadModule();
     try {
-      db = await openSaved(sqlite3);
+      const saved = await openSaved(sqlite3);
+      // Before `db` is set, so no other call reads while the cleanup runs.
+      await runFirstSavedOpen(saved);
+      db = saved;
       status = { storageMode: 'opfs' };
     } catch (err) {
       console.warn('Saved storage is unavailable, using a temporary database:', err);

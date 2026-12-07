@@ -306,6 +306,12 @@ export function buildRestoreAnnotationSql(id: string): SqlQuery {
   return { sql: 'DELETE FROM deleted_annotations WHERE annotation_id = ?', params: [id] };
 }
 
+export const SQL_LIST_HIDDEN_ANNOTATIONS = `
+  SELECT a.id, a.audio_opfs_path
+  FROM annotations a
+  JOIN deleted_annotations d ON d.annotation_id = a.id
+`;
+
 /** Erase the content of a deleted record. A record that was restored is left alone. */
 export function buildPurgeAnnotationSql(id: string): SqlQuery[] {
   const stillDeleted = 'EXISTS (SELECT 1 FROM deleted_annotations WHERE annotation_id = ?)';

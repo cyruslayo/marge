@@ -32,6 +32,7 @@ import {
   SQL_LIST_DOCUMENTS,
   type SqlQuery,
 } from './storageSchema';
+import { purgeHiddenAnnotations } from './annotationSweep';
 import { createStorageSession, LOCK_RETRY_DELAYS_MS } from './storageSession';
 import {
   attachStorageLifecycle,
@@ -629,7 +630,7 @@ const lockError = () =>
   );
 
 /** A stand-in for the SQLite module whose saved file outlives every connection. */
-function fakeSqlite() {
+function fakeSqlite(onFirstSavedOpen?: Parameters<typeof createStorageSession>[1]) {
   const disk = new DatabaseSync(':memory:');
   const state = { locks: 0, failure: lockError as () => Error, paused: false, events: [] as string[] };
   const takeLock = () => {
@@ -640,7 +641,13 @@ function fakeSqlite() {
     state.paused = false;
   };
   const connection = (db: DatabaseSync, name: string) => ({
-    exec: (sql: string) => db.exec(sql),
+    exec: (query: string | { sql: string; bind?: never[]; returnValue?: string }) => {
+      if (typeof query === 'string') return db.exec(query);
+      const statement = db.prepare(query.sql);
+      const bind = query.bind ?? [];
+      return query.returnValue ? statement.all(...bind) : statement.run(...bind);
+    },
+    transaction: (work: () => void) => work(),
     close: () => void state.events.push(`close ${name}`),
   });
   const pool = {
@@ -671,7 +678,10 @@ function fakeSqlite() {
         },
       }) as never
   );
-  const session = createStorageSession(load, async (ms) => void sleeps.push(ms));
+  const session = createStorageSession(load, {
+    ...onFirstSavedOpen,
+    sleep: async (ms) => void sleeps.push(ms),
+  });
   const titles = (db: DatabaseSync = disk) =>
     db.prepare('SELECT title FROM documents').all().map((row) => row.title);
   return { disk, state, pool, install, load, sleeps, session, titles };
@@ -848,5 +858,109 @@ describe('Storage lifecycle across pages and tabs', () => {
     await expect(client.init()).rejects.toThrow('shut down');
     expect(worker.terminate).toHaveBeenCalledTimes(1);
     expect(create).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('Startup sweep of hidden annotations', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  /** Three records: one kept, one deleted with audio, one deleted without. */
+  function seed(disk: DatabaseSync) {
+    disk.exec(SCHEMA_MIGRATION_SQL);
+    for (const [id, audio] of [
+      ['kept', '/audio/kept.opus'],
+      ['gone-voice', '/audio/gone-voice.opus'],
+      ['gone-note', null],
+    ]) {
+      disk
+        .prepare(
+          `INSERT INTO annotations (id, doc_hash, group_id, author_id, type, source_cts_hash,
+             block_index, start_offset, end_offset, relative_progress, exact, prefix, suffix,
+             audio_opfs_path, created_at)
+           VALUES (?, 'd', 'g', 'u', 'voice', 'd', 0, 0, 1, 0, 'x', '', '', ?, 0)`
+        )
+        .run(id, audio);
+      disk
+        .prepare(
+          `INSERT INTO local_resolved_anchors (annotation_id, local_doc_hash, local_block_index,
+             local_start_offset, local_end_offset, resolution_status)
+           VALUES (?, 'd', 0, 0, 1, 'exact')`
+        )
+        .run(id);
+    }
+    for (const id of ['gone-voice', 'gone-note']) {
+      const q = buildDeleteAnnotationSql(id);
+      disk.prepare(q.sql).run(...q.params);
+    }
+  }
+
+  const ids = (disk: DatabaseSync, table: string, column: string) =>
+    disk
+      .prepare(`SELECT ${column} AS id FROM ${table} ORDER BY ${column}`)
+      .all()
+      .map((row) => row.id);
+
+  function setup(removeFile: (path: string) => Promise<void>) {
+    const fake = fakeSqlite({
+      onFirstSavedOpen: (db) => purgeHiddenAnnotations(db, removeFile),
+    });
+    seed(fake.disk);
+    return fake;
+  }
+
+  it('purges them on boot and keeps the tombstones', async () => {
+    const removeFile = vi.fn(async (_path: string) => {});
+    const { session, disk } = setup(removeFile);
+    await session.init();
+
+    expect(removeFile.mock.calls).toEqual([['/audio/gone-voice.opus']]);
+    expect(ids(disk, 'annotations', 'id')).toEqual(['kept']);
+    expect(ids(disk, 'local_resolved_anchors', 'annotation_id')).toEqual(['kept']);
+    expect(ids(disk, 'deleted_annotations', 'annotation_id')).toEqual([
+      'gone-note',
+      'gone-voice',
+    ]);
+  });
+
+  it('treats audio that is already gone as removed', async () => {
+    const { session, disk } = setup(async () => {
+      throw Object.assign(new Error('missing'), { name: 'NotFoundError' });
+    });
+    await session.init();
+    expect(ids(disk, 'annotations', 'id')).toEqual(['kept']);
+  });
+
+  it('keeps the row when audio cannot be removed, and still starts', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const { session, disk } = setup(async () => {
+      throw new Error('busy');
+    });
+    await expect(session.init()).resolves.toEqual({ storageMode: 'opfs' });
+    expect(ids(disk, 'annotations', 'id')).toEqual(['gone-voice', 'kept']);
+  });
+
+  it('starts even when the whole sweep fails', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const { session } = fakeSqlite({
+      onFirstSavedOpen: async () => {
+        throw new Error('broken');
+      },
+    });
+    await expect(session.init()).resolves.toEqual({ storageMode: 'opfs' });
+  });
+
+  it('never runs on a temporary database, nor again on reopening', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const sweep = vi.fn(async () => {});
+    const { session, state } = fakeSqlite({ onFirstSavedOpen: sweep });
+    state.locks = Infinity;
+    await session.init();
+    expect(sweep).not.toHaveBeenCalled();
+
+    state.locks = 0;
+    await session.retry();
+    await session.release();
+    await session.init();
+    expect(sweep).toHaveBeenCalledTimes(1);
   });
 });

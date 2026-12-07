@@ -1,4 +1,6 @@
 import sqlite3InitModule, { type Database } from '@sqlite.org/sqlite-wasm';
+import { purgeHiddenAnnotations } from './annotationSweep';
+import { removeOpfsFile } from './opfsPath';
 import type { RpcRequest, RpcResponse, StorageRpcMap } from './rpcTypes';
 import { createStorageSession } from './storageSession';
 import {
@@ -26,7 +28,9 @@ import {
   type SqlBindValue,
 } from './storageSchema';
 
-const session = createStorageSession(sqlite3InitModule);
+const session = createStorageSession(sqlite3InitModule, {
+  onFirstSavedOpen: (db) => purgeHiddenAnnotations(db, removeOpfsFile),
+});
 const ensureDb = () => session.database();
 
 function postRpcResponse(response: RpcResponse): void {

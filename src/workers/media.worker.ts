@@ -1,6 +1,7 @@
 import { compileEpubPackage } from '../core/epubCompiler';
 import type { CanonicalDocument } from '../core/types';
 import type { MediaRpcMap, RpcRequest, RpcResponse } from './rpcTypes';
+import { splitOpfsPath } from './opfsPath';
 
 interface SyncAccessHandleLike {
   getSize(): number;
@@ -41,19 +42,6 @@ function postRpcResponse(response: RpcResponse, transfer: Transferable[] = []): 
       postMessage(data: unknown, transfer?: Transferable[]): void;
     }
   ).postMessage(response, transfer);
-}
-
-function splitOpfsPath(opfsPath: string): { dirs: string[]; fileName: string } {
-  const parts = opfsPath
-    .replace(/\\/g, '/')
-    .split('/')
-    .filter((p) => p.length > 0 && p !== '.');
-  if (parts.length === 0) {
-    throw new Error(`Invalid OPFS path: "${opfsPath}"`);
-  }
-  const fileName = parts[parts.length - 1];
-  const dirs = parts.slice(0, -1);
-  return { dirs, fileName };
 }
 
 async function getDirectory(
