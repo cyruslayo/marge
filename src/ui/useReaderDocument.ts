@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { type CanonicalBlock, type CanonicalDocument } from '../core/types';
-import type { StoredDocumentWithProgress, VisibleAnnotation } from '../workers/rpcTypes';
+import {
+  BEFORE_STORAGE_RELEASE,
+  type StoredDocumentWithProgress,
+  type VisibleAnnotation,
+} from '../workers/rpcTypes';
 import { mediaClient, storageClient } from '../workers/workerClient';
 import type { ChapterNavTarget } from './ReaderCanvas';
 import { CURRENT_USER_ID, DEFAULT_GROUP_ID, sanitizeChapterTitle } from './readerHelpers';
@@ -109,9 +113,11 @@ export function useReaderDocument({
   useEffect(() => {
     const flush = () => flushPositionRef.current();
     window.addEventListener('pagehide', flush);
+    window.addEventListener(BEFORE_STORAGE_RELEASE, flush);
     document.addEventListener('visibilitychange', flush);
     return () => {
       window.removeEventListener('pagehide', flush);
+      window.removeEventListener(BEFORE_STORAGE_RELEASE, flush);
       document.removeEventListener('visibilitychange', flush);
       flush();
     };

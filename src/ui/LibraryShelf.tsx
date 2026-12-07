@@ -1,13 +1,22 @@
 import { useMemo, useRef, useState } from 'react';
-import type { StorageMode, StoredDocumentWithProgress } from '../workers/rpcTypes';
+import type {
+  StorageMode,
+  StorageReason,
+  StoredDocumentWithProgress,
+} from '../workers/rpcTypes';
 import { mediaClient, storageClient } from '../workers/workerClient';
 import { BottomSheet } from './BottomSheet';
 import { scrollBehavior } from './motion';
 import { loadSampleBook } from './sampleBook';
+import { StorageBanner } from './StorageBanner';
 
 interface LibraryShelfProps {
   documents: StoredDocumentWithProgress[];
-  storageMode: StorageMode;
+  /** Null until storage has answered. */
+  storageMode: StorageMode | null;
+  storageReason?: StorageReason;
+  retrying: boolean;
+  onRetryStorage: () => void;
   loading: boolean;
   onOpenBook: (doc: StoredDocumentWithProgress) => void;
   onShareBook: (doc: StoredDocumentWithProgress) => void;
@@ -34,6 +43,9 @@ function formatProgressLabel(doc: StoredDocumentWithProgress): string {
 export function LibraryShelf({
   documents,
   storageMode,
+  storageReason,
+  retrying,
+  onRetryStorage,
   loading,
   onOpenBook,
   onShareBook,
@@ -57,9 +69,16 @@ export function LibraryShelf({
 
   const heroDoc = sortedDocs[0] ?? null;
   const remainingDocs = sortedDocs.slice(1);
-  const isOfflineReady = storageMode === 'opfs-sahpool';
+  // A book imported into a temporary database would vanish on reload.
+  const canImport = storageMode === 'opfs';
+  const temporary = storageMode === 'memory';
+  const importDisabled = ingesting || !canImport;
+  const openPicker = () => {
+    if (canImport) fileInputRef.current?.click();
+  };
 
   async function openSample() {
+    if (!canImport) return;
     setIngesting(true);
     setError(null);
     setInfoOpen(false);
@@ -112,6 +131,7 @@ export function LibraryShelf({
   }
 
   async function handleFile(file: File) {
+    if (!canImport) return;
     if (!file.name.toLowerCase().endsWith('.epub')) {
       setError('Please select a valid .epub file.');
       return;
@@ -137,6 +157,7 @@ export function LibraryShelf({
         type="file"
         accept=".epub,application/epub+zip"
         className="hidden"
+        disabled={!canImport}
         onChange={(e) => {
           const file = e.target.files?.[0];
           if (file) void handleFile(file);
@@ -146,6 +167,9 @@ export function LibraryShelf({
 
       {/* Compact Sticky Top Bar */}
       <header className="sticky top-0 z-20 safe-top border-b border-stone-200/80 bg-[#FAF8F4]/95 backdrop-blur-md">
+        {temporary && (
+          <StorageBanner reason={storageReason} retrying={retrying} onRetry={onRetryStorage} />
+        )}
         <div className="mx-auto flex h-14 max-w-3xl items-center justify-between gap-3 px-4 sm:px-6">
           <div className="flex items-center gap-2.5">
             <h1 className="marge-serif text-2xl font-semibold tracking-tight text-stone-900">
@@ -156,8 +180,8 @@ export function LibraryShelf({
           <div className="flex items-center gap-1.5">
             <button
               type="button"
-              disabled={ingesting}
-              onClick={() => fileInputRef.current?.click()}
+              disabled={importDisabled}
+              onClick={openPicker}
               className="flex min-h-[44px] items-center gap-1.5 rounded-xl bg-stone-900 px-3.5 text-sm font-medium text-white shadow-xs transition-transform duration-100 ease-out hover:bg-stone-800 active:scale-[0.97] disabled:opacity-50 cursor-pointer"
             >
               <span>+</span>
@@ -187,27 +211,38 @@ export function LibraryShelf({
           }}
           onDragLeave={() => setDragActive(false)}
           onDrop={handleDrop}
-          onClick={() => fileInputRef.current?.click()}
+          onClick={openPicker}
           role="button"
+          aria-disabled={!canImport}
           tabIndex={0}
           onKeyDown={(e) => {
             if (e.key === 'Enter' || e.key === ' ') {
               e.preventDefault();
-              fileInputRef.current?.click();
+              openPicker();
             }
           }}
-          className={`hidden sm:block rounded-2xl border-2 border-dashed p-6 text-center transition-colors cursor-pointer ${
-            dragActive
+          className={`hidden sm:block rounded-2xl border-2 border-dashed p-6 text-center transition-colors ${
+            temporary ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'
+          } ${
+            dragActive && canImport
               ? 'border-amber-600 bg-amber-50/70'
               : 'border-stone-300 bg-white/70 hover:border-stone-400 hover:bg-white'
           }`}
         >
           <p className="text-sm font-medium text-stone-800">
-            Drop an <code className="font-mono text-xs">.epub</code> file here, or click to
-            browse
+            {temporary ? (
+              'Importing is off while books cannot be saved'
+            ) : (
+              <>
+                Drop an <code className="font-mono text-xs">.epub</code> file here, or click to
+                browse
+              </>
+            )}
           </p>
           <p className="mt-1 text-xs text-stone-500">
-            Stored privately on this device with spoiler-shielded margin notes &amp; voice memos.
+            {temporary
+              ? 'See the notice at the top of the page.'
+              : 'Stored privately on this device with spoiler-shielded margin notes & voice memos.'}
           </p>
         </section>
 
@@ -241,17 +276,23 @@ export function LibraryShelf({
           <section className="rounded-3xl border border-stone-200 bg-white p-7 text-center shadow-xs space-y-5">
             <div className="space-y-2">
               <h2 className="marge-serif text-2xl font-semibold text-stone-900">
-                Your shelf is empty
+                {temporary ? 'Importing is paused' : 'Your shelf is empty'}
               </h2>
               <p className="mx-auto max-w-md text-sm leading-relaxed text-stone-600">
-                Import any DRM-free <code className="font-mono text-xs">.epub</code> or load the
-                sample book to try swipe annotations, voice memos, and Spoiler Shield.
+                {temporary ? (
+                  'A book added now would be lost on reload. See the notice at the top of the page.'
+                ) : (
+                  <>
+                    Import any DRM-free <code className="font-mono text-xs">.epub</code> or load
+                    the sample book to try swipe annotations, voice memos, and Spoiler Shield.
+                  </>
+                )}
               </p>
             </div>
             <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-center gap-2.5">
               <button
                 type="button"
-                disabled={ingesting}
+                disabled={importDisabled}
                 onClick={() => void openSample()}
                 className="min-h-[44px] rounded-xl bg-stone-900 px-5 text-sm font-medium text-white shadow-xs transition-transform duration-100 ease-out hover:bg-stone-800 active:scale-[0.97] disabled:opacity-50 cursor-pointer"
               >
@@ -259,8 +300,8 @@ export function LibraryShelf({
               </button>
               <button
                 type="button"
-                disabled={ingesting}
-                onClick={() => fileInputRef.current?.click()}
+                disabled={importDisabled}
+                onClick={openPicker}
                 className="min-h-[44px] rounded-xl border border-stone-300 bg-white px-5 text-sm font-medium text-stone-800 transition-transform duration-100 ease-out hover:bg-stone-50 active:scale-[0.97] disabled:opacity-50 cursor-pointer"
               >
                 Import EPUB
@@ -387,8 +428,8 @@ export function LibraryShelf({
 
           <button
             type="button"
-            disabled={ingesting}
-            onClick={() => fileInputRef.current?.click()}
+            disabled={importDisabled}
+            onClick={openPicker}
             className="flex min-h-[52px] flex-col items-center justify-center gap-0.5 rounded-xl text-[11px] font-medium text-stone-700 active:scale-[0.97] active:bg-stone-200/60 disabled:opacity-50 cursor-pointer"
           >
             <svg viewBox="0 0 20 20" className="h-5 w-5 stroke-current" fill="none" strokeWidth="1.8">
@@ -424,16 +465,16 @@ export function LibraryShelf({
               <span className="text-sm font-medium text-stone-800">Device Storage</span>
               <span
                 className={`rounded-full border px-2.5 py-0.5 text-xs font-medium ${
-                  isOfflineReady
+                  canImport
                     ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
                     : 'border-amber-200 bg-amber-50 text-amber-800'
                 }`}
               >
-                {isOfflineReady ? 'Offline Ready (OPFS)' : 'Temporary Session (Memory)'}
+                {canImport ? 'Offline Ready (OPFS)' : 'Temporary Session (Memory)'}
               </span>
             </div>
             <p className="text-xs leading-relaxed text-stone-600">
-              {isOfflineReady
+              {canImport
                 ? 'Books, margin notes, and voice memos are saved privately in your browser’s local storage and work offline.'
                 : 'Persistent offline storage is unavailable in this browser context. Data will reset when you close the tab.'}
             </p>
@@ -441,7 +482,7 @@ export function LibraryShelf({
 
           <button
             type="button"
-            disabled={ingesting}
+            disabled={importDisabled}
             onClick={() => void openSample()}
             className="flex min-h-[44px] w-full items-center justify-center rounded-xl bg-stone-900 px-4 text-sm font-medium text-white transition-transform duration-100 ease-out hover:bg-stone-800 active:scale-[0.98] disabled:opacity-50 cursor-pointer"
           >

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { StorageMode, StoredDocumentWithProgress } from '../workers/rpcTypes';
+import type { StorageStatus, StoredDocumentWithProgress } from '../workers/rpcTypes';
 import {
   getClientUserId,
   getSavedGroupForDoc,
@@ -18,7 +18,11 @@ interface HistoryState {
 
 export default function App() {
   const [userId] = useState(() => getClientUserId());
-  const [storageMode, setStorageMode] = useState<StorageMode>('memory');
+  // Unknown until storage answers, so the warning does not flash on every start.
+  const [storage, setStorage] = useState<StorageStatus | null>(null);
+  const [retrying, setRetrying] = useState(false);
+  const storageRef = useRef<StorageStatus | null>(null);
+  const storageMode = storage?.storageMode ?? null;
   const [documents, setDocuments] = useState<StoredDocumentWithProgress[]>([]);
   const [loading, setLoading] = useState(true);
   const [activeBook, setActiveBook] = useState<StoredDocumentWithProgress | null>(null);
@@ -39,6 +43,48 @@ export default function App() {
     setDocuments(list);
     return list;
   }, []);
+
+  /** Reopens the book named in the address, if it is on the shelf. */
+  const openFromHash = useCallback((docs: StoredDocumentWithProgress[]) => {
+    if (!window.location.hash.startsWith('#read/')) return;
+    const hashId = decodeURIComponent(window.location.hash.slice('#read/'.length));
+    const matched = docs.find((d) => d.cts_hash === hashId);
+    if (!matched) return;
+    setActiveGroupId(getSavedGroupForDoc(matched.cts_hash));
+    window.history.replaceState(
+      { view: 'reader', cts_hash: matched.cts_hash } satisfies HistoryState,
+      '',
+      window.location.hash
+    );
+    setActiveBook(matched);
+  }, []);
+
+  /** Follows storage changing hands after startup. */
+  const applyStorageStatus = useCallback(
+    async (next: StorageStatus) => {
+      const regained =
+        storageRef.current?.storageMode === 'memory' && next.storageMode === 'opfs';
+      storageRef.current = next;
+      setStorage(next);
+      // Nothing written to a temporary database survives, so do not leave a book open on it.
+      if (next.storageMode === 'memory') setActiveBook(null);
+      const docs = await refreshDocuments();
+      if (regained) openFromHash(docs);
+    },
+    [refreshDocuments, openFromHash]
+  );
+
+  async function retryStorage() {
+    setRetrying(true);
+    try {
+      // The status listener applies the answer.
+      await storageClient.retryStorage();
+    } catch (err) {
+      console.warn('Retrying storage failed:', err);
+    } finally {
+      setRetrying(false);
+    }
+  }
 
   const openBook = useCallback((doc: StoredDocumentWithProgress, explicitGroupId?: string) => {
     const resolvedGroupId = explicitGroupId ?? getSavedGroupForDoc(doc.cts_hash);
@@ -78,13 +124,18 @@ export default function App() {
   }, [refreshDocuments]);
 
   useEffect(() => {
-    let cancelled = false;
+    let active = true;
+    const unsubscribe = storageClient.onStatusChange((next) => {
+      // The first answer belongs to boot below.
+      if (active && storageRef.current) void applyStorageStatus(next);
+    });
     async function boot() {
       try {
-        const { storageMode: mode } = await storageClient.init();
+        const status = await storageClient.init();
         const docs = await storageClient.listDocuments();
-        if (!cancelled) {
-          setStorageMode(mode);
+        if (active) {
+          storageRef.current = status;
+          setStorage(status);
           setDocuments(docs);
           setLoading(false);
 
@@ -110,22 +161,10 @@ export default function App() {
             );
           }
 
-          if (window.location.hash.startsWith('#read/')) {
-            const hashId = decodeURIComponent(window.location.hash.slice('#read/'.length));
-            const matched = docs.find((d) => d.cts_hash === hashId);
-            if (matched) {
-              setActiveGroupId(getSavedGroupForDoc(matched.cts_hash));
-              window.history.replaceState(
-                { view: 'reader', cts_hash: matched.cts_hash } satisfies HistoryState,
-                '',
-                window.location.hash
-              );
-              setActiveBook(matched);
-            }
-          }
+          openFromHash(docs);
         }
       } catch (err) {
-        if (!cancelled) {
+        if (active) {
           setInitError(
             err instanceof Error ? err.message : 'Failed to initialize storage'
           );
@@ -135,9 +174,10 @@ export default function App() {
     }
     void boot();
     return () => {
-      cancelled = true;
+      active = false;
+      unsubscribe();
     };
-  }, []);
+  }, [applyStorageStatus, openFromHash]);
 
   useEffect(() => {
     const handlePopState = (e: PopStateEvent) => {
@@ -177,7 +217,7 @@ export default function App() {
     return (
       <ReaderView
         docMeta={activeBook}
-        storageMode={storageMode}
+        storageMode={storageMode ?? 'memory'}
         groupId={activeGroupId}
         onGroupChanged={(gid) => {
           setSavedGroupForDoc(activeBook.cts_hash, gid);
@@ -193,6 +233,9 @@ export default function App() {
       <LibraryShelf
         documents={documents}
         storageMode={storageMode}
+        storageReason={storage?.storageReason}
+        retrying={retrying}
+        onRetryStorage={() => void retryStorage()}
         loading={loading}
         onOpenBook={(doc) => openBook(doc)}
         onShareBook={(doc) => setShareDoc(doc)}
@@ -202,7 +245,8 @@ export default function App() {
       />
 
       <GroupSheet
-        open={Boolean(joinGroupId || shareDoc)}
+        // Joining imports a book, so an invite waits until it can be saved.
+        open={storageMode === 'opfs' && Boolean(joinGroupId || shareDoc)}
         onClose={() => {
           setShareDoc(null);
           if (joinGroupId) {

@@ -1,5 +1,6 @@
 import sqlite3InitModule, { type Database } from '@sqlite.org/sqlite-wasm';
-import type { RpcRequest, RpcResponse, StorageMode, StorageRpcMap } from './rpcTypes';
+import type { RpcRequest, RpcResponse, StorageRpcMap } from './rpcTypes';
+import { createStorageSession } from './storageSession';
 import {
   buildChapterHotspotsSql,
   buildDeleteAnnotationSql,
@@ -21,66 +22,15 @@ import {
   mapRowToStoredDocument,
   mapRowToVisibleAnnotation,
   mapRowToVoicePrefetch,
-  SCHEMA_MIGRATION_SQL,
   SQL_LIST_DOCUMENTS,
   type SqlBindValue,
 } from './storageSchema';
 
-let dbInstance: Database | null = null;
-let activeStorageMode: StorageMode = 'memory';
-let initPromise: Promise<{ storageMode: StorageMode }> | null = null;
+const session = createStorageSession(sqlite3InitModule);
+const ensureDb = () => session.database();
 
 function postRpcResponse(response: RpcResponse): void {
   (globalThis as unknown as { postMessage(data: unknown): void }).postMessage(response);
-}
-
-async function initDatabase(): Promise<{ storageMode: StorageMode }> {
-  if (dbInstance) {
-    return { storageMode: activeStorageMode };
-  }
-  if (initPromise) {
-    return initPromise;
-  }
-
-  initPromise = (async () => {
-    const sqlite3 = await sqlite3InitModule();
-    let db: Database;
-    let mode: StorageMode = 'memory';
-
-    try {
-      const poolUtil = await sqlite3.installOpfsSAHPoolVfs({
-        directory: '/marge-db',
-        initialCapacity: 6,
-      });
-      db = new poolUtil.OpfsSAHPoolDb('/marge.sqlite3');
-      mode = 'opfs-sahpool';
-    } catch {
-      db = new sqlite3.oo1.DB(':memory:', 'ct');
-      mode = 'memory';
-    }
-
-    db.exec(SCHEMA_MIGRATION_SQL);
-    dbInstance = db;
-    activeStorageMode = mode;
-    return { storageMode: mode };
-  })();
-
-  try {
-    return await initPromise;
-  } catch (err) {
-    initPromise = null;
-    throw err;
-  }
-}
-
-async function ensureDb(): Promise<Database> {
-  if (!dbInstance) {
-    await initDatabase();
-  }
-  if (!dbInstance) {
-    throw new Error('SQLite database failed to initialize');
-  }
-  return dbInstance;
 }
 
 function queryRows(
@@ -109,7 +59,20 @@ async function handleRpc<M extends keyof StorageRpcMap>(
 ): Promise<StorageRpcMap[M]['result']> {
   switch (method) {
     case 'init': {
-      return await initDatabase();
+      return await session.init();
+    }
+
+    case 'getStorageStatus': {
+      return await session.status();
+    }
+
+    case 'retryStorage': {
+      return await session.retry();
+    }
+
+    case 'releaseStorage': {
+      await session.release();
+      return { ok: true } as StorageRpcMap[M]['result'];
     }
 
     case 'upsertDocument': {

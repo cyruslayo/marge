@@ -1,7 +1,16 @@
-import type { MediaRpcMap, RpcRequest, RpcResponse, StorageRpcMap } from './rpcTypes';
+/// <reference types="vite/client" />
+import {
+  BEFORE_STORAGE_RELEASE,
+  type MediaRpcMap,
+  type RpcRequest,
+  type RpcResponse,
+  type StorageRpcMap,
+  type StorageStatus,
+} from './rpcTypes';
 
 export interface WorkerLike {
   postMessage(message: unknown, transfer?: Transferable[]): void;
+  terminate?(): void;
   addEventListener(
     type: 'message' | 'error',
     listener: (event: MessageEvent<unknown> | ErrorEvent) => void
@@ -22,13 +31,28 @@ export class WorkerRpcClient<
 > {
   private readonly pending = new Map<string, PendingCall>();
   private worker: WorkerLike | null = null;
+  private disposed = false;
   private readonly createWorker: () => WorkerLike;
 
   constructor(createWorker: () => WorkerLike) {
     this.createWorker = createWorker;
   }
 
+  get started(): boolean {
+    return this.worker !== null;
+  }
+
+  /** Terminates the worker for good; a replacement needs a new client. */
+  dispose(): void {
+    this.disposed = true;
+    this.worker?.terminate?.();
+    this.worker = null;
+    for (const entry of this.pending.values()) entry.reject(new Error('Worker was shut down'));
+    this.pending.clear();
+  }
+
   private getWorker(): WorkerLike {
+    if (this.disposed) throw new Error('Worker was shut down');
     if (this.worker) return this.worker;
     const w = this.createWorker();
     w.addEventListener('message', (event) => {
@@ -91,15 +115,38 @@ export class WorkerRpcClient<
   }
 }
 
-function createStorageClient() {
-  const storageRpc = new WorkerRpcClient<StorageRpcMap>(
+export function createStorageClient(
+  storageRpc = new WorkerRpcClient<StorageRpcMap>(
     () =>
       new Worker(new URL('./storage.worker.ts', import.meta.url), {
         type: 'module',
       }) as unknown as WorkerLike
-  );
+  )
+) {
+  const listeners = new Set<(status: StorageStatus) => void>();
+  let lastStatus: StorageStatus | null = null;
+
+  async function report(method: 'init' | 'getStorageStatus' | 'retryStorage') {
+    const status = await storageRpc.call(method, undefined);
+    lastStatus = status;
+    listeners.forEach((listener) => listener(status));
+    return status;
+  }
+
   return {
-    init: () => storageRpc.call('init', undefined),
+    init: () => report('init'),
+    getStorageStatus: () => report('getStorageStatus'),
+    retryStorage: () => report('retryStorage'),
+    lastStatus: () => lastStatus,
+    onStatusChange: (listener: (status: StorageStatus) => void) => {
+      listeners.add(listener);
+      return () => void listeners.delete(listener);
+    },
+    releaseStorage: async () => {
+      // No worker means nothing is held, and starting one just to say so would be wasteful.
+      if (storageRpc.started) await storageRpc.call('releaseStorage', undefined);
+    },
+    dispose: () => storageRpc.dispose(),
     upsertDocument: (docMeta: StorageRpcMap['upsertDocument']['params']) =>
       storageRpc.call('upsertDocument', docMeta),
     listDocuments: () => storageRpc.call('listDocuments', undefined),
@@ -150,16 +197,105 @@ function createMediaClient() {
   };
 }
 
+const CHANNEL_NAME = 'marge:storage-lifecycle';
+/** Gives a tab that is only reloading the chance to take its own storage back. */
+const TAKEOVER_DELAY_MS = 1500;
+
+type LifecycleClient = Pick<
+  ReturnType<typeof createStorageClient>,
+  'init' | 'retryStorage' | 'releaseStorage' | 'dispose' | 'lastStatus'
+>;
+
+export interface ChannelLike {
+  postMessage(message: unknown): void;
+  onmessage: ((event: MessageEvent) => void) | null;
+  close(): void;
+}
+
+/**
+ * Releases storage as the page goes away and takes it back when the page returns
+ * or another tab lets go. Lives outside React so StrictMode cannot tear it down.
+ */
+export function attachStorageLifecycle(
+  client: LifecycleClient,
+  page: EventTarget,
+  channel: ChannelLike | null
+): () => void {
+  let takeover: ReturnType<typeof setTimeout> | undefined;
+
+  const handlePageHide = (event: Event) => {
+    page.dispatchEvent(new Event(BEFORE_STORAGE_RELEASE));
+    const owned = client.lastStatus()?.storageMode === 'opfs';
+    const { persisted } = event as PageTransitionEvent;
+    // A page kept for Back/Forward keeps its worker, ready to reopen.
+    client.releaseStorage().then(
+      () => {
+        if (!persisted) client.dispose();
+      },
+      () => {}
+    );
+    if (owned) channel?.postMessage('released');
+  };
+
+  const handlePageShow = (event: Event) => {
+    if ((event as PageTransitionEvent).persisted) void client.init().catch(() => {});
+  };
+
+  if (channel) {
+    channel.onmessage = () => {
+      if (client.lastStatus()?.storageReason !== 'locked_by_another_tab') return;
+      clearTimeout(takeover);
+      takeover = setTimeout(() => void client.retryStorage().catch(() => {}), TAKEOVER_DELAY_MS);
+    };
+  }
+  page.addEventListener('pagehide', handlePageHide);
+  page.addEventListener('pageshow', handlePageShow);
+
+  return () => {
+    clearTimeout(takeover);
+    page.removeEventListener('pagehide', handlePageHide);
+    page.removeEventListener('pageshow', handlePageShow);
+    channel?.close();
+  };
+}
+
 interface GlobalWithMargeClients {
   __margeStorageClient?: ReturnType<typeof createStorageClient>;
+  __margeDetachStorage?: () => void;
   __margeMediaClient?: ReturnType<typeof createMediaClient>;
 }
 
 const globalClients = globalThis as unknown as GlobalWithMargeClients;
 
+function startStorageClient() {
+  const client = createStorageClient();
+  if (typeof window !== 'undefined') {
+    globalClients.__margeDetachStorage = attachStorageLifecycle(
+      client,
+      window,
+      typeof BroadcastChannel === 'undefined' ? null : new BroadcastChannel(CHANNEL_NAME)
+    );
+  }
+  return client;
+}
+
 export const storageClient =
   globalClients.__margeStorageClient ??
-  (globalClients.__margeStorageClient = createStorageClient());
+  (globalClients.__margeStorageClient = startStorageClient());
+
+if (import.meta.hot) {
+  // The replacement module needs its own worker, so this one must let go of the files.
+  import.meta.hot.dispose(async () => {
+    globalClients.__margeDetachStorage?.();
+    await Promise.race([
+      storageClient.releaseStorage().catch(() => {}),
+      new Promise((resolve) => setTimeout(resolve, 500)),
+    ]);
+    storageClient.dispose();
+    delete globalClients.__margeStorageClient;
+  });
+  import.meta.hot.accept(() => import.meta.hot?.invalidate());
+}
 
 export const mediaClient =
   globalClients.__margeMediaClient ??

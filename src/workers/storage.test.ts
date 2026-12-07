@@ -1,6 +1,12 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DatabaseSync } from 'node:sqlite';
-import type { RpcRequest, RpcResponse, StorageRpcMap } from './rpcTypes';
+import {
+  BEFORE_STORAGE_RELEASE,
+  type RpcRequest,
+  type RpcResponse,
+  type StorageRpcMap,
+  type StorageStatus,
+} from './rpcTypes';
 import {
   buildChapterHotspotsSql,
   buildDeleteAnnotationSql,
@@ -26,7 +32,14 @@ import {
   SQL_LIST_DOCUMENTS,
   type SqlQuery,
 } from './storageSchema';
-import { WorkerRpcClient, type WorkerLike } from './workerClient';
+import { createStorageSession, LOCK_RETRY_DELAYS_MS } from './storageSession';
+import {
+  attachStorageLifecycle,
+  createStorageClient,
+  WorkerRpcClient,
+  type ChannelLike,
+  type WorkerLike,
+} from './workerClient';
 import { compileEpubToCTS } from '../core/epubCompiler';
 import type { CanonicalDocument } from '../core/types';
 import { extractCtsAnchor } from '../ui/readerHelpers';
@@ -104,10 +117,10 @@ describe('WorkerRpcClient Framing & Error Handling', () => {
 
     // Respond out of order: req2 first, then req1
     mock.emitMessage({ id: req2.id, ok: true, result: [] });
-    mock.emitMessage({ id: req1.id, ok: true, result: { storageMode: 'opfs-sahpool' } });
+    mock.emitMessage({ id: req1.id, ok: true, result: { storageMode: 'opfs' } });
 
     await expect(p2).resolves.toEqual([]);
-    await expect(p1).resolves.toEqual({ storageMode: 'opfs-sahpool' });
+    await expect(p1).resolves.toEqual({ storageMode: 'opfs' });
   });
 
   it('propagates RPC errors and uncaught worker errors', async () => {
@@ -606,5 +619,234 @@ describe('Deleted annotations across a group', () => {
 
     await receive(wire, ['reader-them']);
     expect(visible()).toHaveLength(0);
+  });
+});
+
+const lockError = () =>
+  Object.assign(
+    new Error("Failed to execute 'createSyncAccessHandle': Access Handles cannot be created."),
+    { name: 'NoModificationAllowedError' }
+  );
+
+/** A stand-in for the SQLite module whose saved file outlives every connection. */
+function fakeSqlite() {
+  const disk = new DatabaseSync(':memory:');
+  const state = { locks: 0, failure: lockError as () => Error, paused: false, events: [] as string[] };
+  const takeLock = () => {
+    if (state.locks > 0) {
+      state.locks -= 1;
+      throw state.failure();
+    }
+    state.paused = false;
+  };
+  const connection = (db: DatabaseSync, name: string) => ({
+    exec: (sql: string) => db.exec(sql),
+    close: () => void state.events.push(`close ${name}`),
+  });
+  const pool = {
+    OpfsSAHPoolDb: function () {
+      return connection(disk, 'saved');
+    },
+    isPaused: () => state.paused,
+    pauseVfs: () => {
+      state.paused = true;
+      state.events.push('pause');
+    },
+    unpauseVfs: async () => takeLock(),
+    removeVfs: vi.fn(),
+  };
+  const install = vi.fn(async (_options: Record<string, unknown>) => {
+    takeLock();
+    return pool;
+  });
+  const sleeps: number[] = [];
+  const load = vi.fn(
+    async () =>
+      ({
+        installOpfsSAHPoolVfs: install,
+        oo1: {
+          DB: function () {
+            return connection(new DatabaseSync(':memory:'), 'temporary');
+          },
+        },
+      }) as never
+  );
+  const session = createStorageSession(load, async (ms) => void sleeps.push(ms));
+  const titles = (db: DatabaseSync = disk) =>
+    db.prepare('SELECT title FROM documents').all().map((row) => row.title);
+  return { disk, state, pool, install, load, sleeps, session, titles };
+}
+
+const insertBook = (title: string) =>
+  `INSERT INTO documents (cts_hash, title, opfs_cts_path, total_blocks, shingle_signature, created_at)
+   VALUES ('${title}', '${title}', '/x', 1, '[]', 0)`;
+
+describe('Storage session and OPFS locks', () => {
+  it('shares one opening between concurrent callers', async () => {
+    const { session, install, load } = fakeSqlite();
+    const [a, , b] = await Promise.all([
+      session.init(),
+      session.database(),
+      session.init(),
+      session.database(),
+    ]);
+    expect(a).toEqual({ storageMode: 'opfs' });
+    expect(b).toEqual(a);
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(install).toHaveBeenCalledTimes(1);
+  });
+
+  it('retries a passing lock without touching saved data', async () => {
+    const { session, state, install, sleeps, disk, pool, titles } = fakeSqlite();
+    disk.exec(SCHEMA_MIGRATION_SQL);
+    disk.exec(insertBook('Kept'));
+    state.locks = 2;
+
+    await expect(session.init()).resolves.toEqual({ storageMode: 'opfs' });
+    expect(install).toHaveBeenCalledTimes(3);
+    expect(sleeps).toEqual(LOCK_RETRY_DELAYS_MS.slice(0, 2));
+    expect(titles()).toEqual(['Kept']);
+    expect(pool.removeVfs).not.toHaveBeenCalled();
+    const options = install.mock.calls[0][0];
+    // The library deletes the pool on a failed start unless told to keep it.
+    expect(options.preserveOnInitFailure).toBe(true);
+    expect(options.forceReinitIfPreviouslyFailed).toBe(true);
+    expect(options.clearOnInit).toBeUndefined();
+  });
+
+  it('reports a held lock, then takes the saved library on retry', async () => {
+    const { session, state, install, disk, titles } = fakeSqlite();
+    disk.exec(SCHEMA_MIGRATION_SQL);
+    disk.exec(insertBook('Kept'));
+    state.locks = Infinity;
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    await expect(session.init()).resolves.toEqual({
+      storageMode: 'memory',
+      storageReason: 'locked_by_another_tab',
+    });
+    expect(install).toHaveBeenCalledTimes(LOCK_RETRY_DELAYS_MS.length + 1);
+    (await session.database()).exec(insertBook('Temporary'));
+
+    state.locks = 0;
+    await expect(session.retry()).resolves.toEqual({ storageMode: 'opfs' });
+    expect(state.events).toContain('close temporary');
+    expect(titles()).toEqual(['Kept']);
+    vi.restoreAllMocks();
+  });
+
+  it('does not retry other failures, and says storage is unavailable', async () => {
+    const { session, state, install } = fakeSqlite();
+    state.locks = Infinity;
+    state.failure = () => new Error('Missing required OPFS APIs.');
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    await expect(session.init()).resolves.toEqual({
+      storageMode: 'memory',
+      storageReason: 'opfs_unavailable',
+    });
+    expect(install).toHaveBeenCalledTimes(1);
+    vi.restoreAllMocks();
+  });
+
+  it('closes before pausing, and reopens the same pool afterwards', async () => {
+    const { session, state, install, titles } = fakeSqlite();
+    await session.init();
+    await session.release();
+    expect(state.events).toEqual(['close saved', 'pause']);
+
+    (await session.database()).exec(insertBook('After'));
+    expect(install).toHaveBeenCalledTimes(1);
+    expect(titles()).toEqual(['After']);
+  });
+
+  it('refuses a write when the released library is now held elsewhere', async () => {
+    const { session, state } = fakeSqlite();
+    await session.init();
+    await session.release();
+    state.locks = Infinity;
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    await expect(session.database()).rejects.toThrow('not saved');
+    await expect(session.init()).resolves.toMatchObject({ storageMode: 'memory' });
+    vi.restoreAllMocks();
+  });
+
+  it('lets a call waiting on the first opening finish before releasing', async () => {
+    const { session, titles } = fakeSqlite();
+    const write = session.database().then((db) => db.exec(insertBook('Early')));
+    await Promise.all([write, session.release()]);
+    expect(titles()).toEqual(['Early']);
+  });
+});
+
+describe('Storage lifecycle across pages and tabs', () => {
+  afterEach(() => vi.useRealTimers());
+
+  function setup(status: StorageStatus) {
+    const log: string[] = [];
+    const client = {
+      lastStatus: () => status,
+      init: vi.fn(async () => status),
+      retryStorage: vi.fn(async () => status),
+      releaseStorage: vi.fn(async () => void log.push('release')),
+      dispose: vi.fn(() => void log.push('dispose')),
+    };
+    const page = new EventTarget();
+    page.addEventListener(BEFORE_STORAGE_RELEASE, () => log.push('flush'));
+    const channel: ChannelLike & { sent: unknown[] } = {
+      sent: [],
+      postMessage: (message) => void channel.sent.push(message),
+      onmessage: null,
+      close: () => {},
+    };
+    attachStorageLifecycle(client, page, channel);
+    const turn = (type: 'pagehide' | 'pageshow', persisted: boolean) =>
+      page.dispatchEvent(Object.assign(new Event(type), { persisted }));
+    return { client, channel, log, turn };
+  }
+
+  it('sends pending writes, releases, then terminates an unloading page', async () => {
+    const { log, channel, turn } = setup({ storageMode: 'opfs' });
+    turn('pagehide', false);
+    await Promise.resolve();
+    expect(log).toEqual(['flush', 'release', 'dispose']);
+    expect(channel.sent).toEqual(['released']);
+  });
+
+  it('keeps the worker of a page held for Back, and reopens on return', async () => {
+    const { client, turn } = setup({ storageMode: 'opfs' });
+    turn('pagehide', true);
+    await Promise.resolve();
+    expect(client.dispose).not.toHaveBeenCalled();
+    turn('pageshow', true);
+    expect(client.init).toHaveBeenCalledTimes(1);
+  });
+
+  it('has a locked-out tab claim storage once the owner lets go', () => {
+    vi.useFakeTimers();
+    const waiting = setup({ storageMode: 'memory', storageReason: 'locked_by_another_tab' });
+    waiting.channel.onmessage!({ data: 'released' } as MessageEvent);
+    expect(waiting.client.retryStorage).not.toHaveBeenCalled();
+    vi.runAllTimers();
+    expect(waiting.client.retryStorage).toHaveBeenCalledTimes(1);
+
+    const owner = setup({ storageMode: 'opfs' });
+    owner.channel.onmessage!({ data: 'released' } as MessageEvent);
+    vi.runAllTimers();
+    expect(owner.client.retryStorage).not.toHaveBeenCalled();
+  });
+
+  it('terminates the worker, fails pending calls and starts no other one', async () => {
+    const worker = Object.assign(new MockWorker(), { terminate: vi.fn() });
+    const create = vi.fn(() => worker);
+    const client = createStorageClient(new WorkerRpcClient<StorageRpcMap>(create));
+    const pending = client.init();
+    client.dispose();
+
+    await expect(pending).rejects.toThrow('shut down');
+    await expect(client.init()).rejects.toThrow('shut down');
+    expect(worker.terminate).toHaveBeenCalledTimes(1);
+    expect(create).toHaveBeenCalledTimes(1);
   });
 });

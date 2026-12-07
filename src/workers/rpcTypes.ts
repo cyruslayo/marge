@@ -1,6 +1,17 @@
 import type { Annotation, CanonicalDocument } from '../core/types';
 
-export type StorageMode = 'opfs-sahpool' | 'memory';
+export type StorageMode = 'opfs' | 'memory';
+
+export type StorageReason = 'locked_by_another_tab' | 'opfs_unavailable' | 'init_error';
+
+export interface StorageStatus {
+  storageMode: StorageMode;
+  /** Why the session is temporary; absent in 'opfs' mode. */
+  storageReason?: StorageReason;
+}
+
+/** Fired on `window` just before storage is released, so pending writes can be sent first. */
+export const BEFORE_STORAGE_RELEASE = 'marge:before-storage-release';
 
 export interface RpcRequest<M extends string = string, P = unknown> {
   id: string;
@@ -116,7 +127,19 @@ export interface ChapterHotspot {
 export interface StorageRpcMap {
   init: {
     params: undefined;
-    result: { storageMode: StorageMode };
+    result: StorageStatus;
+  };
+  getStorageStatus: {
+    params: undefined;
+    result: StorageStatus;
+  };
+  retryStorage: {
+    params: undefined;
+    result: StorageStatus;
+  };
+  releaseStorage: {
+    params: undefined;
+    result: { ok: true };
   };
   upsertDocument: {
     params: DocumentMetaInput;
