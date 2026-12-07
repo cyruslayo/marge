@@ -1,0 +1,170 @@
+@import "tailwindcss";
+
+@layer base {
+  html {
+    -webkit-tap-highlight-color: transparent;
+    -webkit-text-size-adjust: 100%;
+    overscroll-behavior: none;
+  }
+
+  html,
+  body {
+    background-color: #faf8f4;
+    color: #1c1917;
+    font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    overscroll-behavior: none;
+  }
+
+  input,
+  textarea,
+  select {
+    font-size: 16px;
+  }
+
+  button,
+  a,
+  [role="button"],
+  [role="slider"] {
+    touch-action: manipulation;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+  }
+}
+
+.safe-top {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+.safe-bottom {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.sheet-scroll {
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
+
+@keyframes sheet-up {
+  from {
+    transform: translateY(100%);
+  }
+  to {
+    transform: translateY(0);
+  }
+}
+
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.animate-sheet-up {
+  animation: sheet-up 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-fade-in {
+  animation: fade-in 160ms ease-out both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-sheet-up,
+  .animate-fade-in {
+    animation: none;
+  }
+}
+
+.marge-reader-canvas {
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  touch-action: pan-y;
+}
+
+::highlight(active-swipe) {
+  background-color: var(--reader-highlight, rgba(217, 119, 6, 0.28));
+  color: inherit;
+}
+
+.marge-serif {
+  font-family: Georgia, Cambria, "Times New Roman", Times, serif;
+}
+
+.marge-font-book {
+  font-family: "Iowan Old Style", "Palatino Linotype", "Book Antiqua", Palatino, Georgia, serif;
+}
+
+.marge-font-editorial {
+  font-family: "Charter", "Bitstream Charter", "Sitka Text", Cambria, Georgia, serif;
+}
+
+.marge-font-sans {
+  font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+}
+
+.marge-prose {
+  font-kerning: normal;
+  font-variant-ligatures: common-ligatures;
+  font-variant-numeric: oldstyle-nums proportional-nums;
+  font-optical-sizing: auto;
+  text-wrap: pretty;
+  hanging-punctuation: first last;
+}
+
+.marge-prose-justified {
+  text-align: justify;
+  hyphens: auto;
+  -webkit-hyphens: auto;
+  hyphenate-limit-chars: 6 3 2;
+}
+
+.marge-heading {
+  text-wrap: balance;
+}
+
+.marge-book-indent {
+  text-indent: 1.5em;
+}
+
+.marge-tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+.marge-theme-paper {
+  --reader-bg: #FAF8F4;
+  --reader-chrome-bg: rgba(250, 248, 244, 0.95);
+  --reader-surface: #FFFFFF;
+  --reader-text: #1C1917;
+  --reader-muted: #78716C;
+  --reader-border: #E7E5E4;
+  --reader-accent: #B45309;
+  --reader-highlight: rgba(217, 119, 6, 0.28);
+}
+
+.marge-theme-sepia {
+  --reader-bg: #F4ECD8;
+  --reader-chrome-bg: rgba(244, 236, 216, 0.95);
+  --reader-surface: #FBF6E9;
+  --reader-text: #3B2D1F;
+  --reader-muted: #7A6652;
+  --reader-border: #E2D5B8;
+  --reader-accent: #9A4D10;
+  --reader-highlight: rgba(180, 83, 9, 0.24);
+}
+
+.marge-theme-night {
+  --reader-bg: #141413;
+  --reader-chrome-bg: rgba(20, 20, 19, 0.95);
+  --reader-surface: #1E1D1B;
+  --reader-text: #DFDCD5;
+  --reader-muted: #9C968C;
+  --reader-border: #2E2C29;
+  --reader-accent: #D97706;
+  --reader-highlight: rgba(217, 119, 6, 0.35);
+}

@@ -1,0 +1,415 @@
+import { describe, expect, it } from 'vitest';
+import { DatabaseSync } from 'node:sqlite';
+import type { RpcRequest, RpcResponse, StorageRpcMap } from './rpcTypes';
+import {
+  buildChapterHotspotsSql,
+  buildInitProgressSql,
+  buildMarkAudioCachedSql,
+  buildSaveAnnotationSql,
+  buildUpcomingVoicePrefetchSql,
+  buildUpdateProgressSql,
+  buildUpsertDocumentSql,
+  buildUpsertResolvedAnchorSql,
+  buildVisibleAnnotationsSql,
+  mapRowToHotspot,
+  mapRowToStoredDocument,
+  mapRowToVisibleAnnotation,
+  mapRowToVoicePrefetch,
+  SCHEMA_MIGRATION_SQL,
+  SQL_LIST_DOCUMENTS,
+  type SqlQuery,
+} from './storageSchema';
+import { WorkerRpcClient, type WorkerLike } from './workerClient';
+
+class MockWorker implements WorkerLike {
+  private messageListeners: Array<(event: MessageEvent<unknown>) => void> = [];
+  private errorListeners: Array<(event: ErrorEvent) => void> = [];
+  public posted: Array<{ message: unknown; transfer?: Transferable[] }> = [];
+
+  postMessage(message: unknown, transfer?: Transferable[]): void {
+    this.posted.push({ message, transfer });
+  }
+
+  addEventListener(
+    type: 'message' | 'error',
+    listener: (event: MessageEvent<unknown> | ErrorEvent) => void
+  ): void {
+    if (type === 'message') {
+      this.messageListeners.push(listener as (event: MessageEvent<unknown>) => void);
+    } else {
+      this.errorListeners.push(listener as (event: ErrorEvent) => void);
+    }
+  }
+
+  emitMessage(data: RpcResponse): void {
+    const ev = { data } as MessageEvent<unknown>;
+    for (const listener of this.messageListeners) {
+      listener(ev);
+    }
+  }
+
+  emitError(message: string): void {
+    const ev = { message } as ErrorEvent;
+    for (const listener of this.errorListeners) {
+      listener(ev);
+    }
+  }
+}
+
+function execQuery(db: InstanceType<typeof DatabaseSync>, q: SqlQuery): void {
+  db.prepare(q.sql).run(...q.params);
+}
+
+function allQuery(
+  db: InstanceType<typeof DatabaseSync>,
+  q: SqlQuery
+): Record<string, unknown>[] {
+  return db.prepare(q.sql).all(...q.params) as Record<string, unknown>[];
+}
+
+describe('WorkerRpcClient Framing & Error Handling', () => {
+  it('correlates out-of-order responses by UUID and forwards Transferable[]', async () => {
+    const mock = new MockWorker();
+    const client = new WorkerRpcClient<StorageRpcMap>(() => mock);
+
+    const buf = new ArrayBuffer(16);
+    const p1 = client.call('init', undefined);
+    const p2 = client.call('listDocuments', undefined, [buf]);
+
+    expect(mock.posted.length).toBe(2);
+    const req1 = mock.posted[0].message as RpcRequest;
+    const req2 = mock.posted[1].message as RpcRequest;
+
+    expect(req1.id).toBeTypeOf('string');
+    expect(req2.id).toBeTypeOf('string');
+    expect(req1.id).not.toBe(req2.id);
+    expect(mock.posted[1].transfer).toEqual([buf]);
+
+    // Respond out of order: req2 first, then req1
+    mock.emitMessage({ id: req2.id, ok: true, result: [] });
+    mock.emitMessage({ id: req1.id, ok: true, result: { storageMode: 'opfs-sahpool' } });
+
+    await expect(p2).resolves.toEqual([]);
+    await expect(p1).resolves.toEqual({ storageMode: 'opfs-sahpool' });
+  });
+
+  it('propagates RPC errors and uncaught worker errors', async () => {
+    const mock = new MockWorker();
+    const client = new WorkerRpcClient<StorageRpcMap>(() => mock);
+
+    const pErr = client.call('init', undefined);
+    const req = mock.posted[0].message as RpcRequest;
+    mock.emitMessage({
+      id: req.id,
+      ok: false,
+      error: { message: 'OPFS quota exceeded' },
+    });
+    await expect(pErr).rejects.toThrow('OPFS quota exceeded');
+
+    const pCrash = client.call('listDocuments', undefined);
+    mock.emitError('Worker crashed unexpectedly');
+    await expect(pCrash).rejects.toThrow('Worker crashed unexpectedly');
+  });
+});
+
+describe('SQLite Storage Schema & Spoiler-Shield Queries', () => {
+  function setupDb() {
+    const db = new DatabaseSync(':memory:');
+    db.exec(SCHEMA_MIGRATION_SQL);
+
+    const docHash = 'doc_hash_alpha';
+    execQuery(
+      db,
+      buildUpsertDocumentSql(
+        {
+          cts_hash: docHash,
+          title: 'Test Novel',
+          opfs_cts_path: `/docs/${docHash}.cts.json`,
+          total_blocks: 100,
+          shingle_signature: [1, 2, 3, 4],
+        },
+        1000
+      )
+    );
+    execQuery(db, buildInitProgressSql(docHash, 1000));
+    return { db, docHash };
+  }
+
+  it('stores documents and enforces monotonic reading progress', () => {
+    const { db, docHash } = setupDb();
+
+    const initialDocs = (db.prepare(SQL_LIST_DOCUMENTS).all() as Record<string, unknown>[]).map(
+      mapRowToStoredDocument
+    );
+    expect(initialDocs).toHaveLength(1);
+    expect(initialDocs[0].high_water_block).toBe(0);
+    expect(initialDocs[0].high_water_offset).toBe(0);
+
+    // Advance forward to block 10, offset 25
+    execQuery(
+      db,
+      buildUpdateProgressSql({
+        cts_hash: docHash,
+        high_water_block: 10,
+        high_water_offset: 25,
+      })
+    );
+
+    // Attempt backward move to block 5 -> must be ignored
+    execQuery(
+      db,
+      buildUpdateProgressSql({
+        cts_hash: docHash,
+        high_water_block: 5,
+        high_water_offset: 99,
+      })
+    );
+
+    // Same block with smaller offset -> must be ignored
+    execQuery(
+      db,
+      buildUpdateProgressSql({
+        cts_hash: docHash,
+        high_water_block: 10,
+        high_water_offset: 12,
+      })
+    );
+
+    let docs = (db.prepare(SQL_LIST_DOCUMENTS).all() as Record<string, unknown>[]).map(
+      mapRowToStoredDocument
+    );
+    expect(docs[0].high_water_block).toBe(10);
+    expect(docs[0].high_water_offset).toBe(25);
+
+    // Force rewind to block 3, offset 0
+    execQuery(
+      db,
+      buildUpdateProgressSql({
+        cts_hash: docHash,
+        high_water_block: 3,
+        high_water_offset: 0,
+        force: true,
+      })
+    );
+    docs = (db.prepare(SQL_LIST_DOCUMENTS).all() as Record<string, unknown>[]).map(
+      mapRowToStoredDocument
+    );
+    expect(docs[0].high_water_block).toBe(3);
+    expect(docs[0].high_water_offset).toBe(0);
+  });
+
+  it('enforces Spoiler Shield: hides unread annotations, shows own, reveals on advance or debrief_mode', () => {
+    const { db, docHash } = setupDb();
+
+    // Reader is at block 5, offset 20
+    execQuery(
+      db,
+      buildUpdateProgressSql({
+        cts_hash: docHash,
+        high_water_block: 5,
+        high_water_offset: 20,
+      })
+    );
+
+    const insertAnn = (
+      id: string,
+      author_id: string,
+      block: number,
+      start: number,
+      end: number
+    ) => {
+      const input = {
+        id,
+        doc_hash: docHash,
+        group_id: 'group-1',
+        author_id,
+        type: 'comment' as const,
+        anchor: {
+          source_cts_hash: docHash,
+          block_index: block,
+          start_offset: start,
+          end_offset: end,
+          relative_progress: block / 100,
+          exact: 'sample',
+          prefix: 'pre ',
+          suffix: ' post',
+        },
+        body_text: `Note ${id}`,
+        created_at: 2000,
+      };
+      execQuery(db, buildSaveAnnotationSql(input));
+      execQuery(db, buildUpsertResolvedAnchorSql(input));
+    };
+
+    insertAnn('read-past', 'friend-1', 4, 0, 10); // block < 5 -> visible
+    insertAnn('same-block-before', 'friend-1', 5, 5, 20); // block == 5, end <= 20 -> visible
+    insertAnn('same-block-ahead', 'friend-1', 5, 15, 25); // block == 5, end > 20 -> HIDDEN
+    insertAnn('future-other', 'friend-2', 8, 0, 10); // block > 5 -> HIDDEN
+    insertAnn('future-own', 'me', 12, 0, 10); // own annotation -> ALWAYS visible
+
+    const visibleBefore = allQuery(
+      db,
+      buildVisibleAnnotationsSql({
+        local_doc_hash: docHash,
+        group_id: 'group-1',
+        current_user_id: 'me',
+        start_block: 0,
+        end_block: 20,
+        debrief_mode: false,
+      })
+    ).map(mapRowToVisibleAnnotation);
+
+    expect(visibleBefore.map((a) => a.id)).toEqual([
+      'read-past',
+      'same-block-before',
+      'future-own',
+    ]);
+
+    // Advance progress to block 8, offset 10 -> reveals same-block-ahead and future-other
+    execQuery(
+      db,
+      buildUpdateProgressSql({
+        cts_hash: docHash,
+        high_water_block: 8,
+        high_water_offset: 10,
+      })
+    );
+
+    const visibleAfterAdvance = allQuery(
+      db,
+      buildVisibleAnnotationsSql({
+        local_doc_hash: docHash,
+        group_id: 'group-1',
+        current_user_id: 'me',
+        start_block: 0,
+        end_block: 20,
+        debrief_mode: false,
+      })
+    ).map(mapRowToVisibleAnnotation);
+
+    expect(visibleAfterAdvance.map((a) => a.id)).toEqual([
+      'read-past',
+      'same-block-before',
+      'same-block-ahead',
+      'future-other',
+      'future-own',
+    ]);
+
+    // Reset progress to 0, but enable debrief_mode -> all visible
+    execQuery(
+      db,
+      buildUpdateProgressSql({
+        cts_hash: docHash,
+        high_water_block: 0,
+        high_water_offset: 0,
+        force: true,
+      })
+    );
+
+    const visibleDebrief = allQuery(
+      db,
+      buildVisibleAnnotationsSql({
+        local_doc_hash: docHash,
+        group_id: 'group-1',
+        current_user_id: 'me',
+        start_block: 0,
+        end_block: 20,
+        debrief_mode: true,
+      })
+    ).map(mapRowToVisibleAnnotation);
+
+    expect(visibleDebrief).toHaveLength(5);
+  });
+
+  it('supports voice prefetch lookahead, cache marking, and chapter hotspots', () => {
+    const { db, docHash } = setupDb();
+    execQuery(
+      db,
+      buildUpdateProgressSql({
+        cts_hash: docHash,
+        high_water_block: 10,
+        high_water_offset: 0,
+      })
+    );
+
+    const saveVoice = (id: string, author_id: string, block: number, remoteUrl: string) => {
+      const input = {
+        id,
+        doc_hash: docHash,
+        group_id: 'g1',
+        author_id,
+        type: 'voice' as const,
+        anchor: {
+          source_cts_hash: docHash,
+          block_index: block,
+          start_offset: 0,
+          end_offset: 5,
+          relative_progress: block / 100,
+          exact: 'voice',
+          prefix: '',
+          suffix: '',
+        },
+        audio_remote_url: remoteUrl,
+        created_at: 3000,
+      };
+      execQuery(db, buildSaveAnnotationSql(input));
+      execQuery(db, buildUpsertResolvedAnchorSql(input));
+    };
+
+    saveVoice('v1', 'u1', 12, 'https://cdn.example/v1.opus');
+    saveVoice('v2', 'u2', 12, 'https://cdn.example/v2.opus');
+    saveVoice('v3', 'u1', 20, 'https://cdn.example/v3.opus');
+    saveVoice('v4-far', 'u3', 40, 'https://cdn.example/v4.opus');
+
+    const prefetch = allQuery(
+      db,
+      buildUpcomingVoicePrefetchSql({
+        local_doc_hash: docHash,
+        group_id: 'g1',
+        lookahead_blocks: 15,
+      })
+    ).map(mapRowToVoicePrefetch);
+    expect(prefetch.map((p) => p.annotation_id)).toEqual(['v1', 'v2', 'v3']);
+
+    // Mark v1 cached -> no longer returned in prefetch
+    execQuery(
+      db,
+      buildMarkAudioCachedSql({
+        annotation_id: 'v1',
+        audio_opfs_path: '/audio/v1.opus',
+      })
+    );
+    const prefetchAfter = allQuery(
+      db,
+      buildUpcomingVoicePrefetchSql({
+        local_doc_hash: docHash,
+        group_id: 'g1',
+        lookahead_blocks: 15,
+      })
+    ).map(mapRowToVoicePrefetch);
+    expect(prefetchAfter.map((p) => p.annotation_id)).toEqual(['v2', 'v3']);
+
+    // Hotspots: block 12 has 2 distinct authors (u1, u2), block 20 has 1 author
+    const hotspots = allQuery(
+      db,
+      buildChapterHotspotsSql({
+        local_doc_hash: docHash,
+        group_id: 'g1',
+        start_block: 0,
+        end_block: 50,
+        limit: 8,
+      })
+    ).map(mapRowToHotspot);
+
+    expect(hotspots[0]).toEqual({
+      local_block_index: 12,
+      distinct_authors: 2,
+      annotation_count: 2,
+    });
+    expect(hotspots[1]).toEqual({
+      local_block_index: 20,
+      distinct_authors: 1,
+      annotation_count: 1,
+    });
+  });
+});

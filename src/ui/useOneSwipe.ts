@@ -1,0 +1,447 @@
+import { useEffect, useRef } from 'react';
+import type { CanonicalDocument, SyncedAnnotationAnchor } from '../core/types';
+import { extractCtsAnchor } from './readerHelpers';
+
+export type SwipeState = 'IDLE' | 'PENDING' | 'SCROLLING' | 'SELECTING';
+
+export interface SelectionRect {
+  top: number;
+  bottom: number;
+  left: number;
+  right: number;
+  width: number;
+  height: number;
+}
+
+export interface SelectionResult {
+  anchor: SyncedAnnotationAnchor;
+  rect: SelectionRect;
+}
+
+interface CaretPositionLike {
+  offsetNode: Node;
+  offset: number;
+}
+
+interface DocumentWithCaretApis {
+  caretPositionFromPoint?: (x: number, y: number) => CaretPositionLike | null;
+  caretRangeFromPoint?: (x: number, y: number) => Range | null;
+}
+
+interface HighlightConstructorLike {
+  new (...ranges: AbstractRange[]): unknown;
+}
+
+interface CssWithHighlights {
+  highlights?: {
+    set(name: string, highlight: unknown): void;
+    delete(name: string): boolean;
+  };
+}
+
+const EDGE_GUARD_PX = 24;
+const SLOP_PX = 10;
+const DIAGONAL_FALLBACK_PX = 18;
+const ANGLE_RATIO = 1.15;
+
+export function clearActiveSwipeHighlight(): void {
+  const cssObj = (globalThis as unknown as { CSS?: CssWithHighlights }).CSS;
+  if (cssObj?.highlights) {
+    cssObj.highlights.delete('active-swipe');
+    return;
+  }
+  window.getSelection()?.removeAllRanges();
+}
+
+function setActiveSwipeHighlight(range: Range): void {
+  const cssObj = (globalThis as unknown as { CSS?: CssWithHighlights }).CSS;
+  const HighlightCtor = (
+    globalThis as unknown as { Highlight?: HighlightConstructorLike }
+  ).Highlight;
+  if (cssObj?.highlights && HighlightCtor) {
+    cssObj.highlights.set('active-swipe', new HighlightCtor(range));
+    return;
+  }
+  const sel = window.getSelection();
+  if (sel) {
+    sel.removeAllRanges();
+    sel.addRange(range);
+  }
+}
+
+function getCaretPoint(x: number, y: number): { node: Node; offset: number } | null {
+  const doc = document as unknown as DocumentWithCaretApis;
+  if (typeof doc.caretPositionFromPoint === 'function') {
+    const pos = doc.caretPositionFromPoint(x, y);
+    if (pos && pos.offsetNode) {
+      return { node: pos.offsetNode, offset: pos.offset };
+    }
+  }
+  if (typeof doc.caretRangeFromPoint === 'function') {
+    const range = doc.caretRangeFromPoint(x, y);
+    if (range) {
+      return { node: range.startContainer, offset: range.startOffset };
+    }
+  }
+  return null;
+}
+
+function findBlockElement(node: Node | null): HTMLElement | null {
+  let curr: Node | null = node;
+  while (curr) {
+    if (curr instanceof HTMLElement && curr.dataset.blockIndex !== undefined) {
+      return curr;
+    }
+    curr = curr.parentNode;
+  }
+  return null;
+}
+
+function getFirstTextNode(root: Node): Text | null {
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  return walker.nextNode() as Text | null;
+}
+
+function getLastTextNode(root: Node): Text | null {
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  let last: Text | null = null;
+  let n = walker.nextNode() as Text | null;
+  while (n) {
+    last = n;
+    n = walker.nextNode() as Text | null;
+  }
+  return last;
+}
+
+function resolveTextPointInBlock(
+  blockEl: HTMLElement,
+  rawNode: Node,
+  rawOffset: number
+): { node: Text; offset: number } | null {
+  if (rawNode.nodeType === Node.TEXT_NODE && blockEl.contains(rawNode)) {
+    const textNode = rawNode as Text;
+    const clamped = Math.max(0, Math.min(textNode.length, rawOffset));
+    return { node: textNode, offset: clamped };
+  }
+  if (blockEl.contains(rawNode)) {
+    const first = getFirstTextNode(rawNode) ?? getFirstTextNode(blockEl);
+    if (!first) return null;
+    return { node: first, offset: 0 };
+  }
+  return null;
+}
+
+function computeOffsetInBlock(blockEl: HTMLElement, targetNode: Node, targetOffset: number): number {
+  const walker = document.createTreeWalker(blockEl, NodeFilter.SHOW_TEXT);
+  let total = 0;
+  let current = walker.nextNode() as Text | null;
+  while (current) {
+    if (current === targetNode) {
+      return total + Math.max(0, Math.min(current.length, targetOffset));
+    }
+    total += current.length;
+    current = walker.nextNode() as Text | null;
+  }
+  return total;
+}
+
+function buildNormalizedRange(
+  blockEl: HTMLElement,
+  startPoint: { node: Text; offset: number },
+  endX: number,
+  endY: number
+): Range | null {
+  let endPoint: { node: Text; offset: number } | null = null;
+  const caret = getCaretPoint(endX, endY);
+  if (caret) {
+    const caretBlock = findBlockElement(caret.node);
+    if (caretBlock === blockEl) {
+      endPoint = resolveTextPointInBlock(blockEl, caret.node, caret.offset);
+    }
+  }
+
+  if (!endPoint) {
+    const rect = blockEl.getBoundingClientRect();
+    if (endY < rect.top) {
+      const first = getFirstTextNode(blockEl);
+      if (first) endPoint = { node: first, offset: 0 };
+    } else if (endY > rect.bottom) {
+      const last = getLastTextNode(blockEl);
+      if (last) endPoint = { node: last, offset: last.length };
+    } else if (endX >= rect.left + rect.width / 2) {
+      const last = getLastTextNode(blockEl);
+      if (last) endPoint = { node: last, offset: last.length };
+    } else {
+      const first = getFirstTextNode(blockEl);
+      if (first) endPoint = { node: first, offset: 0 };
+    }
+  }
+
+  if (!endPoint) return null;
+
+  const cmp = startPoint.node.compareDocumentPosition(endPoint.node);
+  let orderedStart = startPoint;
+  let orderedEnd = endPoint;
+
+  if (startPoint.node === endPoint.node) {
+    if (endPoint.offset < startPoint.offset) {
+      orderedStart = endPoint;
+      orderedEnd = startPoint;
+    }
+  } else if (cmp & Node.DOCUMENT_POSITION_PRECEDING) {
+    orderedStart = endPoint;
+    orderedEnd = startPoint;
+  }
+
+  const range = document.createRange();
+  range.setStart(orderedStart.node, orderedStart.offset);
+  range.setEnd(orderedEnd.node, orderedEnd.offset);
+  return range;
+}
+
+function isInteractiveTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return false;
+  return Boolean(
+    target.closest('button, input, textarea, select, a, svg, [data-interactive="true"]')
+  );
+}
+
+export interface UseOneSwipeOptions {
+  container: HTMLElement | null;
+  doc: CanonicalDocument | null;
+  enabled: boolean;
+  onSelect: (result: SelectionResult) => void;
+}
+
+export function useOneSwipe({
+  container,
+  doc,
+  enabled,
+  onSelect,
+}: UseOneSwipeOptions): void {
+  const docRef = useRef(doc);
+  docRef.current = doc;
+  const onSelectRef = useRef(onSelect);
+  onSelectRef.current = onSelect;
+  const enabledRef = useRef(enabled);
+  enabledRef.current = enabled;
+
+  useEffect(() => {
+    if (!container) return;
+
+    let state: SwipeState = 'IDLE';
+    let pointerId = -1;
+    let startX = 0;
+    let startY = 0;
+    let lastX = 0;
+    let lastY = 0;
+    let rafId: number | null = null;
+    let activeBlockEl: HTMLElement | null = null;
+    let startPoint: { node: Text; offset: number } | null = null;
+    let currentRange: Range | null = null;
+    let lastSwipeCommitAt = 0;
+
+    const reset = (keepHighlight = false) => {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      if (!keepHighlight) {
+        clearActiveSwipeHighlight();
+      }
+      state = 'IDLE';
+      pointerId = -1;
+      activeBlockEl = null;
+      startPoint = null;
+      currentRange = null;
+    };
+
+    const scheduleHighlightPaint = () => {
+      if (rafId !== null) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        if (state !== 'SELECTING' || !activeBlockEl || !startPoint) return;
+        const range = buildNormalizedRange(activeBlockEl, startPoint, lastX, lastY);
+        if (range) {
+          currentRange = range;
+          if (!range.collapsed) {
+            setActiveSwipeHighlight(range);
+          } else {
+            clearActiveSwipeHighlight();
+          }
+        }
+      });
+    };
+
+    const handlePointerDown = (e: PointerEvent) => {
+      if (!enabledRef.current || !docRef.current) return;
+      if (!e.isPrimary) return;
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+
+      // Edge Guard: preserve OS back-swipe gestures
+      const vw = window.innerWidth;
+      if (e.clientX < EDGE_GUARD_PX || e.clientX > vw - EDGE_GUARD_PX) {
+        return;
+      }
+
+      if (isInteractiveTarget(e.target)) return;
+
+      const blockEl = findBlockElement(e.target as Node | null);
+      if (!blockEl) return;
+
+      const caret = getCaretPoint(e.clientX, e.clientY);
+      if (!caret) return;
+      const caretBlock = findBlockElement(caret.node);
+      if (caretBlock !== blockEl) return;
+
+      const resolvedStart = resolveTextPointInBlock(blockEl, caret.node, caret.offset);
+      if (!resolvedStart) return;
+
+      clearActiveSwipeHighlight();
+      state = 'PENDING';
+      pointerId = e.pointerId;
+      startX = e.clientX;
+      startY = e.clientY;
+      lastX = e.clientX;
+      lastY = e.clientY;
+      activeBlockEl = blockEl;
+      startPoint = resolvedStart;
+      currentRange = null;
+    };
+
+    const handlePointerMove = (e: PointerEvent) => {
+      if (e.pointerId !== pointerId) return;
+      if (state === 'IDLE' || state === 'SCROLLING') return;
+
+      lastX = e.clientX;
+      lastY = e.clientY;
+
+      if (state === 'PENDING') {
+        const dx = Math.abs(e.clientX - startX);
+        const dy = Math.abs(e.clientY - startY);
+        const dist = Math.hypot(dx, dy);
+
+        if (dist < SLOP_PX) return;
+
+        if (dy > dx * ANGLE_RATIO) {
+          state = 'SCROLLING';
+          return;
+        }
+        if (dx > dy * ANGLE_RATIO || dist >= DIAGONAL_FALLBACK_PX) {
+          if (dx >= dy) {
+            state = 'SELECTING';
+            try {
+              container.setPointerCapture(e.pointerId);
+            } catch {
+              // Ignore if pointer capture is unsupported
+            }
+          } else {
+            state = 'SCROLLING';
+            return;
+          }
+        } else {
+          return;
+        }
+      }
+
+      if (state === 'SELECTING') {
+        scheduleHighlightPaint();
+      }
+    };
+
+    const handleTouchMove = (e: TouchEvent) => {
+      if (state === 'SELECTING') {
+        e.preventDefault();
+      }
+    };
+
+    const handlePointerUp = (e: PointerEvent) => {
+      if (e.pointerId !== pointerId) return;
+
+      if (state === 'SELECTING' && activeBlockEl && startPoint && docRef.current) {
+        if (rafId !== null) {
+          cancelAnimationFrame(rafId);
+          rafId = null;
+        }
+        const finalRange =
+          buildNormalizedRange(activeBlockEl, startPoint, e.clientX, e.clientY) ??
+          currentRange;
+
+        if (finalRange && !finalRange.collapsed) {
+          setActiveSwipeHighlight(finalRange);
+          const blockIndex = Number(activeBlockEl.dataset.blockIndex);
+          const startOffset = computeOffsetInBlock(
+            activeBlockEl,
+            finalRange.startContainer,
+            finalRange.startOffset
+          );
+          const endOffset = computeOffsetInBlock(
+            activeBlockEl,
+            finalRange.endContainer,
+            finalRange.endOffset
+          );
+          const anchor = extractCtsAnchor(
+            docRef.current,
+            blockIndex,
+            startOffset,
+            endOffset
+          );
+
+          if (anchor) {
+            const domRect = finalRange.getBoundingClientRect();
+            const fallbackRect = activeBlockEl.getBoundingClientRect();
+            const rectSource =
+              domRect.width > 0 || domRect.height > 0 ? domRect : fallbackRect;
+
+            lastSwipeCommitAt = performance.now();
+            navigator.vibrate?.(10);
+            onSelectRef.current({
+              anchor,
+              rect: {
+                top: rectSource.top,
+                bottom: rectSource.bottom,
+                left: rectSource.left,
+                right: rectSource.right,
+                width: rectSource.width,
+                height: rectSource.height,
+              },
+            });
+            reset(true);
+            return;
+          }
+        }
+      }
+
+      reset(false);
+    };
+
+    const handlePointerCancel = (e: PointerEvent) => {
+      if (e.pointerId !== pointerId) return;
+      reset(false);
+    };
+
+    const handleCaptureClick = (e: MouseEvent) => {
+      if (performance.now() - lastSwipeCommitAt < 350) {
+        e.stopPropagation();
+        e.preventDefault();
+      }
+    };
+
+    container.addEventListener('pointerdown', handlePointerDown);
+    container.addEventListener('pointermove', handlePointerMove);
+    container.addEventListener('pointerup', handlePointerUp);
+    container.addEventListener('pointercancel', handlePointerCancel);
+    container.addEventListener('touchmove', handleTouchMove, { passive: false });
+    container.addEventListener('click', handleCaptureClick, true);
+
+    return () => {
+      reset(false);
+      container.removeEventListener('pointerdown', handlePointerDown);
+      container.removeEventListener('pointermove', handlePointerMove);
+      container.removeEventListener('pointerup', handlePointerUp);
+      container.removeEventListener('pointercancel', handlePointerCancel);
+      container.removeEventListener('touchmove', handleTouchMove);
+      container.removeEventListener('click', handleCaptureClick, true);
+    };
+  }, [container]);
+}

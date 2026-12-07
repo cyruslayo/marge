@@ -1,0 +1,227 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import type { VisibleAnnotation } from '../workers/rpcTypes';
+import { mediaClient } from '../workers/workerClient';
+import { sniffAudioMimeType } from './readerHelpers';
+
+interface VoicePillProps {
+  annotation: VisibleAnnotation;
+}
+
+interface VoiceMeta {
+  mimeType?: string;
+  durationMs?: number;
+}
+
+function parseVoiceMeta(bodyText?: string): VoiceMeta {
+  if (!bodyText) return {};
+  try {
+    const parsed = JSON.parse(bodyText) as VoiceMeta;
+    if (parsed && typeof parsed === 'object') return parsed;
+  } catch {
+    // Ignore non-JSON body_text
+  }
+  return {};
+}
+
+function formatDuration(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return '0:00';
+  const s = Math.round(seconds);
+  const mins = Math.floor(s / 60);
+  const secs = s % 60;
+  return `${mins}:${secs.toString().padStart(2, '0')}`;
+}
+
+export function VoicePill({ annotation }: VoicePillProps) {
+  const [playing, setPlaying] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [progress, setProgress] = useState(0);
+  const [durationSec, setDurationSec] = useState<number>(() => {
+    const meta = parseVoiceMeta(annotation.body_text);
+    return meta.durationMs ? meta.durationMs / 1000 : 3;
+  });
+  const [error, setError] = useState<string | null>(null);
+
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const blobUrlRef = useRef<string | null>(null);
+
+  const bars = useMemo(() => {
+    const peaks = annotation.waveform_peaks;
+    if (peaks && peaks.length > 0) {
+      return Array.from(peaks.slice(0, 64));
+    }
+    return new Array<number>(64).fill(64);
+  }, [annotation.waveform_peaks]);
+
+  useEffect(() => {
+    return () => {
+      if (audioRef.current) {
+        audioRef.current.pause();
+        audioRef.current = null;
+      }
+      if (blobUrlRef.current) {
+        URL.revokeObjectURL(blobUrlRef.current);
+        blobUrlRef.current = null;
+      }
+    };
+  }, []);
+
+  async function ensureAudioLoaded(): Promise<HTMLAudioElement | null> {
+    if (audioRef.current) return audioRef.current;
+    if (!annotation.audio_opfs_path) {
+      setError('Audio file not cached locally');
+      return null;
+    }
+
+    setLoading(true);
+    setError(null);
+    try {
+      const { buffer } = await mediaClient.readAudioBlob(annotation.audio_opfs_path);
+      const meta = parseVoiceMeta(annotation.body_text);
+      const mimeType = sniffAudioMimeType(buffer, meta.mimeType ?? 'audio/webm;codecs=opus');
+      const blob = new Blob([buffer], { type: mimeType });
+      const url = URL.createObjectURL(blob);
+      blobUrlRef.current = url;
+
+      const audio = new Audio(url);
+      audio.addEventListener('loadedmetadata', () => {
+        if (Number.isFinite(audio.duration) && audio.duration > 0) {
+          setDurationSec(audio.duration);
+        }
+      });
+      audio.addEventListener('timeupdate', () => {
+        if (audio.duration > 0) {
+          setProgress(Math.min(1, audio.currentTime / audio.duration));
+        }
+      });
+      audio.addEventListener('ended', () => {
+        setPlaying(false);
+        setProgress(0);
+      });
+      audio.addEventListener('error', () => {
+        setPlaying(false);
+        setError('Unable to decode voice memo');
+      });
+
+      audioRef.current = audio;
+      return audio;
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load audio');
+      return null;
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function togglePlay() {
+    if (loading) return;
+    if (playing && audioRef.current) {
+      audioRef.current.pause();
+      setPlaying(false);
+      return;
+    }
+    const audio = await ensureAudioLoaded();
+    if (!audio) return;
+    try {
+      await audio.play();
+      setPlaying(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Playback blocked');
+    }
+  }
+
+  const scrubbingPointerIdRef = useRef<number | null>(null);
+
+  function scrubToClientX(el: HTMLDivElement, clientX: number) {
+    const audio = audioRef.current;
+    if (!audio || !Number.isFinite(audio.duration) || audio.duration <= 0) return;
+    const rect = el.getBoundingClientRect();
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
+    audio.currentTime = ratio * audio.duration;
+    setProgress(ratio);
+  }
+
+  function handleScrubPointerDown(e: React.PointerEvent<HTMLDivElement>) {
+    scrubbingPointerIdRef.current = e.pointerId;
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore if unsupported
+    }
+    scrubToClientX(e.currentTarget, e.clientX);
+  }
+
+  function handleScrubPointerMove(e: React.PointerEvent<HTMLDivElement>) {
+    if (scrubbingPointerIdRef.current !== e.pointerId) return;
+    scrubToClientX(e.currentTarget, e.clientX);
+  }
+
+  function handleScrubPointerUp(e: React.PointerEvent<HTMLDivElement>) {
+    if (scrubbingPointerIdRef.current !== e.pointerId) return;
+    scrubbingPointerIdRef.current = null;
+  }
+
+  const activeBars = Math.round(progress * bars.length);
+
+  return (
+    <div
+      data-interactive="true"
+      className="flex items-center gap-2.5 rounded-xl border border-stone-200 bg-stone-50 px-3 py-2"
+    >
+      <button
+        type="button"
+        onClick={togglePlay}
+        disabled={loading}
+        aria-label={playing ? 'Pause voice memo' : 'Play voice memo'}
+        className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-amber-700 text-white transition-transform duration-100 ease-out hover:bg-amber-800 active:scale-95 disabled:opacity-50 cursor-pointer"
+      >
+        {loading ? (
+          <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-white border-t-transparent" />
+        ) : playing ? (
+          <svg viewBox="0 0 16 16" className="h-4 w-4 fill-current">
+            <rect x="3" y="2.5" width="3.5" height="11" rx="0.8" />
+            <rect x="9.5" y="2.5" width="3.5" height="11" rx="0.8" />
+          </svg>
+        ) : (
+          <svg viewBox="0 0 16 16" className="h-4 w-4 fill-current translate-x-0.5">
+            <path d="M4 2.8a.6.6 0 0 1 .9-.52l8.5 5.2a.6.6 0 0 1 0 1.04l-8.5 5.2A.6.6 0 0 1 4 13.2V2.8z" />
+          </svg>
+        )}
+      </button>
+
+      <div
+        onPointerDown={handleScrubPointerDown}
+        onPointerMove={handleScrubPointerMove}
+        onPointerUp={handleScrubPointerUp}
+        onPointerCancel={handleScrubPointerUp}
+        style={{ touchAction: 'none' }}
+        role="slider"
+        aria-label="Voice memo scrubber"
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={Math.round(progress * 100)}
+        tabIndex={0}
+        className="flex h-10 flex-1 items-center gap-[1.5px] cursor-pointer select-none"
+      >
+        {bars.map((peak, idx) => {
+          const heightPct = Math.max(18, Math.round((peak / 255) * 100));
+          const played = idx < activeBars;
+          return (
+            <span
+              key={idx}
+              style={{ height: `${heightPct}%` }}
+              className={`flex-1 rounded-full transition-colors ${
+                played ? 'bg-amber-700' : 'bg-stone-300'
+              }`}
+            />
+          );
+        })}
+      </div>
+
+      <span className="shrink-0 font-mono text-[11px] text-stone-500">
+        {formatDuration(playing ? progress * durationSec : durationSec)}
+      </span>
+
+      {error && <span className="text-[11px] text-rose-600">{error}</span>}
+    </div>
+  );
+}
