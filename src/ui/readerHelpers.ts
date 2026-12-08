@@ -493,3 +493,25 @@ export function applyHostFocus(
   broadcast?.({ ...target, ...(typeof exact === 'string' ? { exact } : {}) });
   return true;
 }
+
+/**
+ * True when `targetBlockIndex` lies past the reader's high-water block, i.e. text this reader
+ * has not reached yet. A block at the watermark counts as reached.
+ */
+export function isAheadOfWatermark(targetBlockIndex: number, highWaterBlock: number): boolean {
+  return targetBlockIndex > highWaterBlock;
+}
+
+export type FocusJumpDecision = 'jump' | 'confirm';
+
+/**
+ * Whether a focus jump may happen at once. Only a jump that would switch the shield off for a
+ * block past the watermark needs the reader's confirmation. Everything else jumps as before.
+ */
+export function decideFocusJump(
+  shieldOn: boolean,
+  targetBlockIndex: number,
+  highWaterBlock: number
+): FocusJumpDecision {
+  return shieldOn && isAheadOfWatermark(targetBlockIndex, highWaterBlock) ? 'confirm' : 'jump';
+}

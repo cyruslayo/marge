@@ -5,10 +5,11 @@ import type {
   StoredDocumentWithProgress,
   VisibleAnnotation,
 } from '../workers/rpcTypes';
-import { getClientUserId, getOwnUserIds, type HostFocusPayload } from '../workers/syncClient';
+import { getClientUserId, getOwnUserIds } from '../workers/syncClient';
 import { ActionDock } from './ActionDock';
 import { ChapterPulseSheet } from './ChapterPulseSheet';
 import { GroupSheet } from './GroupSheet';
+import { HostJumpToast } from './HostJumpToast';
 import { ImageLightbox } from './ImageLightbox';
 import { RosterContext, ThreadActionsContext } from './InlineThread';
 import { NoteSheet } from './NoteSheet';
@@ -20,7 +21,6 @@ import {
 } from './ReaderCanvas';
 import { ReaderChrome } from './ReaderChrome';
 import {
-  applyHostFocus,
   classifyFrontMatterChapter,
   DEFAULT_GROUP_ID,
   extractCtsAnchor,
@@ -28,6 +28,7 @@ import {
 } from './readerHelpers';
 import { applyDocumentTheme, loadReaderPrefs, type ReaderPrefs, saveReaderPrefs } from './readerPrefs';
 import { computeProgressPct } from './readingPosition';
+import { ShieldJumpPrompt } from './ShieldJumpPrompt';
 import { ThreadPanel, useSidePanelFits } from './ThreadPanel';
 import { TocSheet } from './TocSheet';
 import { TypographySheet } from './TypographySheet';
@@ -42,6 +43,7 @@ import {
 } from './useOneSwipe';
 import { usePaginatedNavigation } from './usePaginatedNavigation';
 import { useReaderDocument } from './useReaderDocument';
+import { useShieldGuardedFocus } from './useShieldGuardedFocus';
 
 /** A block to scroll to and pulse when the book opens, such as from a notebook entry. */
 export interface PendingJump {
@@ -217,13 +219,13 @@ export function ReaderView({
     return () => window.cancelAnimationFrame(frame);
   }, [pendingJump, loading, doc, pulseBlock, onPendingJumpHandled]);
 
-  // An incoming focus is checked against this reader's own copy; a bad block is ignored.
-  const handleHostFocus = useCallback(
-    (payload: HostFocusPayload) => {
-      applyHostFocus(doc, payload?.blockIndex, payload?.exact, focusAndPulseBlock);
-    },
-    [doc, focusAndPulseBlock]
-  );
+  // Jumps past the watermark wait for the reader while the shield is on. Others jump at once.
+  const shieldGuard = useShieldGuardedFocus({
+    doc,
+    shieldOn: !debriefMode,
+    highWaterBlock,
+    focus: focusAndPulseBlock,
+  });
 
   const {
     connectionStatus,
@@ -238,7 +240,7 @@ export function ReaderView({
     userId,
     highWaterBlock,
     onAnnotationsUpdated: bumpAnnotations,
-    onHostFocus: handleHostFocus,
+    onHostFocus: shieldGuard.receiveHostFocus,
     progressPctRef,
   });
 
@@ -482,7 +484,7 @@ export function ReaderView({
         chapterStartBlock={chapterStartBlock}
         chapterEndBlock={chapterEndBlock}
         onZoomForContext={(blockIndex, exact) => {
-          applyHostFocus(doc, blockIndex, exact, focusAndPulseBlock, broadcastHostFocus);
+          shieldGuard.requestLocalFocus(blockIndex, exact, broadcastHostFocus);
         }}
         onOpenGroupSheet={() => setActiveSheet('group')}
       />
@@ -537,6 +539,19 @@ export function ReaderView({
         raised={chromeVisible && !selection}
         onUndo={() => void undoLast()}
         onDismiss={dismissToast}
+      />
+
+      <HostJumpToast
+        pending={shieldGuard.hostPrompt}
+        raised={chromeVisible && !selection}
+        onJump={shieldGuard.jumpHostAhead}
+        onDismiss={shieldGuard.dismissHostPrompt}
+      />
+
+      <ShieldJumpPrompt
+        open={shieldGuard.localPrompt !== null}
+        onJump={() => shieldGuard.confirmLocalJump(broadcastHostFocus)}
+        onStay={shieldGuard.stayLocal}
       />
     </div>
     </ThreadActionsContext.Provider>
