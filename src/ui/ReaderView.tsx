@@ -7,7 +7,7 @@ import type {
 } from '../workers/rpcTypes';
 import { getClientUserId, getOwnUserIds, type HostFocusPayload } from '../workers/syncClient';
 import { ActionDock } from './ActionDock';
-import { FacilitatorSheet } from './FacilitatorSheet';
+import { ChapterPulseSheet } from './ChapterPulseSheet';
 import { GroupSheet } from './GroupSheet';
 import { ImageLightbox } from './ImageLightbox';
 import { RosterContext, ThreadActionsContext } from './InlineThread';
@@ -20,6 +20,7 @@ import {
 } from './ReaderCanvas';
 import { ReaderChrome } from './ReaderChrome';
 import {
+  applyHostFocus,
   classifyFrontMatterChapter,
   DEFAULT_GROUP_ID,
   extractCtsAnchor,
@@ -60,7 +61,7 @@ interface ReaderViewProps {
 /** How long the pulse on a jumped-to block lasts. */
 const PULSE_MS = 2400;
 
-type ActiveSheet = 'none' | 'toc' | 'typography' | 'group' | 'facilitator';
+type ActiveSheet = 'none' | 'toc' | 'typography' | 'group' | 'pulse';
 const HINT_DISMISSED_KEY = 'marge:reader-hint-dismissed';
 
 export function ReaderView({
@@ -216,19 +217,18 @@ export function ReaderView({
     return () => window.cancelAnimationFrame(frame);
   }, [pendingJump, loading, doc, pulseBlock, onPendingJumpHandled]);
 
+  // An incoming focus is checked against this reader's own copy; a bad block is ignored.
   const handleHostFocus = useCallback(
     (payload: HostFocusPayload) => {
-      focusAndPulseBlock(payload.chapterIndex, payload.blockIndex);
+      applyHostFocus(doc, payload?.blockIndex, payload?.exact, focusAndPulseBlock);
     },
-    [focusAndPulseBlock]
+    [doc, focusAndPulseBlock]
   );
 
   const {
-    groupMeta,
     connectionStatus,
     roster,
     isSyncedGroup,
-    refreshGroupMeta,
     syncOutgoingAnnotation,
     syncOutgoingDeletion,
     broadcastHostFocus,
@@ -384,7 +384,7 @@ export function ReaderView({
         onOpenToc={() => setActiveSheet('toc')}
         onOpenTypography={() => setActiveSheet('typography')}
         onOpenGroup={() => setActiveSheet('group')}
-        onOpenFacilitator={() => setActiveSheet('facilitator')}
+        onOpenPulse={() => setActiveSheet('pulse')}
         onToggleSpoilerShield={() => setDebriefMode((prev) => !prev)}
         onScrubPage={nav.handleScrubPage}
         onReturnToPreviousSpot={nav.returnToPreviousSpot}
@@ -471,25 +471,20 @@ export function ReaderView({
         onGroupCreated={(group) => onGroupChanged?.(group.id)}
       />
 
-      <FacilitatorSheet
-        open={activeSheet === 'facilitator'}
+      <ChapterPulseSheet
+        open={activeSheet === 'pulse'}
         onClose={() => setActiveSheet('none')}
         doc={doc}
         groupId={activeGroupId}
-        groupMeta={groupMeta}
         connectionStatus={connectionStatus}
         isSyncedGroup={isSyncedGroup}
         chapterTitle={currentChapter?.title ?? bookTitle}
         chapterStartBlock={chapterStartBlock}
         chapterEndBlock={chapterEndBlock}
         onZoomForContext={(blockIndex, exact) => {
-          const targetChapter =
-            doc?.blocks.find((b) => b.block_index === blockIndex)?.chapter_index ?? activeChapterIndex;
-          focusAndPulseBlock(targetChapter, blockIndex);
-          broadcastHostFocus({ chapterIndex: targetChapter, blockIndex, exact });
+          applyHostFocus(doc, blockIndex, exact, focusAndPulseBlock, broadcastHostFocus);
         }}
         onOpenGroupSheet={() => setActiveSheet('group')}
-        onPlanUpgraded={() => void refreshGroupMeta()}
       />
 
       {selection && (

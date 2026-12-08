@@ -9,7 +9,6 @@ import {
   type GroupMode,
   type PlanTier,
   type ServerRepository,
-  type SyncedAnnotationRecord,
 } from './db';
 
 export interface MargeServerOptions {
@@ -17,46 +16,7 @@ export interface MargeServerOptions {
   blobsDir?: string;
   port?: number;
   paystackSecretKey?: string;
-  openaiApiKey?: string;
   r2BucketUrl?: string;
-}
-
-export interface HotspotInput {
-  local_block_index: number;
-  distinct_authors: number;
-  annotation_count: number;
-  sample_text?: string;
-}
-
-export interface DiscussionPrompt {
-  topic_title: string;
-  discussion_question: string;
-  hands_on_nudge: string;
-  cts_anchor: {
-    block_index: number;
-    exact: string;
-  };
-  referenced_annotation_ids: string[];
-}
-
-export interface EditorialInsight {
-  category: 'confusion' | 'engagement' | 'pacing';
-  title: string;
-  detail: string;
-  cts_anchor: {
-    block_index: number;
-    exact: string;
-  };
-  referenced_annotation_ids: string[];
-}
-
-export interface SynthesisResult {
-  mode: 'book_club' | 'author_editorial';
-  chapter_title: string;
-  provider: 'openai' | 'local';
-  prompts: DiscussionPrompt[];
-  editorial_summary?: string;
-  insights?: EditorialInsight[];
 }
 
 const PAYSTACK_PRICING_KOBO: Record<Exclude<PlanTier, 'free'>, number> = {
@@ -119,201 +79,6 @@ function validateMemberFields(input: { display_name?: unknown; color?: unknown }
 function normalizeProgressPct(value: unknown): number | null {
   if (typeof value !== 'number' || !Number.isFinite(value)) return null;
   return Math.min(100, Math.max(0, value));
-}
-
-interface ParsedAnnotationPayload {
-  id: string;
-  author_id: string;
-  type: string;
-  body_text?: string;
-  anchor: {
-    block_index: number;
-    exact: string;
-  };
-}
-
-function parseAnnotations(records: SyncedAnnotationRecord[]): ParsedAnnotationPayload[] {
-  const out: ParsedAnnotationPayload[] = [];
-  for (const rec of records) {
-    try {
-      const parsed = JSON.parse(rec.payload_json) as Partial<ParsedAnnotationPayload> & {
-        deleted_at?: number;
-      };
-      if (parsed.deleted_at) continue;
-      out.push({
-        id: rec.id,
-        author_id: rec.author_id,
-        type: String(parsed.type ?? 'comment'),
-        body_text: typeof parsed.body_text === 'string' ? parsed.body_text : undefined,
-        anchor: {
-          block_index: Number(parsed.anchor?.block_index ?? 0),
-          exact: String(parsed.anchor?.exact ?? ''),
-        },
-      });
-    } catch {
-      // Skip malformed annotation payload
-    }
-  }
-  return out;
-}
-
-function synthesizeLocally(
-  mode: 'book_club' | 'author_editorial',
-  chapterTitle: string,
-  hotspots: HotspotInput[],
-  annotations: ParsedAnnotationPayload[]
-): SynthesisResult {
-  const byBlock = new Map<number, ParsedAnnotationPayload[]>();
-  for (const ann of annotations) {
-    const list = byBlock.get(ann.anchor.block_index) ?? [];
-    list.push(ann);
-    byBlock.set(ann.anchor.block_index, list);
-  }
-
-  const rankedBlocks: HotspotInput[] =
-    hotspots.length > 0
-      ? hotspots
-      : Array.from(byBlock.entries())
-          .map(([blockIdx, anns]) => ({
-            local_block_index: blockIdx,
-            distinct_authors: new Set(anns.map((a) => a.author_id)).size,
-            annotation_count: anns.length,
-          }))
-          .sort((a, b) => b.distinct_authors - a.distinct_authors || b.annotation_count - a.annotation_count)
-          .slice(0, 5);
-
-  const prompts: DiscussionPrompt[] = rankedBlocks.slice(0, 3).map((spot, idx) => {
-    const anns = byBlock.get(spot.local_block_index) ?? [];
-    const exact =
-      anns.find((a) => a.anchor.exact)?.anchor.exact ??
-      spot.sample_text ??
-      `${chapterTitle} (paragraph ${spot.local_block_index + 1})`;
-    const snippet = exact.length > 110 ? `${exact.slice(0, 107)}...` : exact;
-    const ids = anns.map((a) => a.id);
-
-    if (mode === 'author_editorial') {
-      return {
-        topic_title: `Editorial Hotspot #${idx + 1} (Block ${spot.local_block_index + 1})`,
-        discussion_question: `${spot.distinct_authors || 1} reader(s) left ${spot.annotation_count || 1} note(s) around "${snippet}". Does this passage land with the clarity and pacing you intended?`,
-        hands_on_nudge: `Ask beta readers whether "${snippet}" felt earned or needed an extra beat of setup.`,
-        cts_anchor: {
-          block_index: spot.local_block_index,
-          exact: snippet,
-        },
-        referenced_annotation_ids: ids,
-      };
-    }
-
-    return {
-      topic_title: `Passage Moment #${idx + 1}: "${snippet.slice(0, 36)}${snippet.length > 36 ? '...' : ''}"`,
-      discussion_question: `Multiple readers paused at "${snippet}". What tension or turning point did this line surface for you?`,
-      hands_on_nudge: `Tap "Zoom for Context" and have each person share one sentence or voice memo reacting to this exact line before moving on.`,
-      cts_anchor: {
-        block_index: spot.local_block_index,
-        exact: snippet,
-      },
-      referenced_annotation_ids: ids,
-    };
-  });
-
-  if (prompts.length === 0) {
-    prompts.push({
-      topic_title: `Opening Reflections on ${chapterTitle}`,
-      discussion_question: `What moment in ${chapterTitle} surprised you most, or shifted how you read the narrator?`,
-      hands_on_nudge: `Swipe across your favorite sentence in ${chapterTitle} and drop a 10-second voice memo before the group debrief.`,
-      cts_anchor: {
-        block_index: 0,
-        exact: chapterTitle,
-      },
-      referenced_annotation_ids: [],
-    });
-  }
-
-  if (mode === 'author_editorial') {
-    const insights: EditorialInsight[] = prompts.map((p, idx) => ({
-      category: idx === 0 ? 'engagement' : idx === 1 ? 'confusion' : 'pacing',
-      title: p.topic_title,
-      detail: p.discussion_question,
-      cts_anchor: p.cts_anchor,
-      referenced_annotation_ids: p.referenced_annotation_ids,
-    }));
-
-    return {
-      mode,
-      chapter_title: chapterTitle,
-      provider: 'local',
-      prompts,
-      editorial_summary: `Synthesized ${annotations.length} reader note(s) across ${rankedBlocks.length} hotspot(s) in ${chapterTitle}.`,
-      insights,
-    };
-  }
-
-  return {
-    mode,
-    chapter_title: chapterTitle,
-    provider: 'local',
-    prompts,
-  };
-}
-
-async function synthesizeWithOpenAI(
-  apiKey: string,
-  mode: 'book_club' | 'author_editorial',
-  chapterTitle: string,
-  hotspots: HotspotInput[],
-  annotations: ParsedAnnotationPayload[]
-): Promise<SynthesisResult> {
-  const systemPrompt =
-    mode === 'author_editorial'
-      ? 'You are an editorial synthesizer for an author beta-reading platform. Return strict JSON with keys: editorial_summary (string), prompts (array of {topic_title, discussion_question, hands_on_nudge, cts_anchor: {block_index, exact}, referenced_annotation_ids}), and insights (array of {category: "confusion"|"engagement"|"pacing", title, detail, cts_anchor: {block_index, exact}, referenced_annotation_ids}). Ground every anchor and annotation id in the provided data.'
-      : 'You are a literary book-club facilitator. Return strict JSON with key prompts: array of {topic_title, discussion_question, hands_on_nudge, cts_anchor: {block_index, exact}, referenced_annotation_ids}. Ground every anchor and annotation id in the provided data.';
-
-  const userPayload = JSON.stringify({
-    chapterTitle,
-    hotspots,
-    annotations: annotations.slice(0, 40),
-  });
-
-  const resp = await fetch('https://api.openai.com/v1/chat/completions', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      model: 'gpt-4o-mini',
-      response_format: { type: 'json_object' },
-      messages: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: userPayload },
-      ],
-      temperature: 0.4,
-    }),
-  });
-
-  if (!resp.ok) {
-    throw new Error(`OpenAI API returned ${resp.status}`);
-  }
-
-  const data = (await resp.json()) as {
-    choices?: Array<{ message?: { content?: string } }>;
-  };
-  const content = data.choices?.[0]?.message?.content;
-  if (!content) throw new Error('Empty OpenAI response');
-
-  const parsed = JSON.parse(content) as Partial<SynthesisResult>;
-  if (!Array.isArray(parsed.prompts) || parsed.prompts.length === 0) {
-    throw new Error('OpenAI response missing prompts');
-  }
-
-  return {
-    mode,
-    chapter_title: chapterTitle,
-    provider: 'openai',
-    prompts: parsed.prompts,
-    editorial_summary: parsed.editorial_summary,
-    insights: parsed.insights,
-  };
 }
 
 export function createMargeServer(options: MargeServerOptions = {}) {
@@ -626,7 +391,7 @@ export function createMargeServer(options: MargeServerOptions = {}) {
               Math.round(((r.high_water_block + 1) / Math.max(1, r.total_blocks)) * 100)
             );
             return {
-              // Kept for existing clients (FacilitatorSheet, syncClient).
+              // Kept for older clients; Chapter Pulse prefers display_name.
               reader_label: `Reader ${idx + 1}`,
               high_water_block: r.high_water_block,
               total_blocks: r.total_blocks,
@@ -642,43 +407,6 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           sendJson(res, 200, { snapshots });
           return;
         }
-      }
-
-      // POST /api/groups/:id/synthesize
-      const synthMatch = pathname.match(/^\/api\/groups\/([^/]+)\/synthesize$/);
-      if (method === 'POST' && synthMatch) {
-        const groupId = decodeURIComponent(synthMatch[1]);
-        const raw = await readRawBody(req);
-        const body = JSON.parse(raw.toString('utf8') || '{}') as {
-          mode?: 'book_club' | 'author_editorial';
-          chapterTitle?: string;
-          hotspots?: HotspotInput[];
-        };
-        const mode = body.mode === 'author_editorial' ? 'author_editorial' : 'book_club';
-        const chapterTitle = body.chapterTitle?.trim() || 'Current Chapter';
-        const hotspots = Array.isArray(body.hotspots) ? body.hotspots : [];
-        const annotations = parseAnnotations(repo.listAnnotations(groupId));
-        const openaiKey = options.openaiApiKey ?? process.env.OPENAI_API_KEY;
-
-        if (openaiKey) {
-          try {
-            const result = await synthesizeWithOpenAI(
-              openaiKey,
-              mode,
-              chapterTitle,
-              hotspots,
-              annotations
-            );
-            sendJson(res, 200, result);
-            return;
-          } catch {
-            // Fall back to deterministic local synthesizer if OpenAI fails
-          }
-        }
-
-        const localResult = synthesizeLocally(mode, chapterTitle, hotspots, annotations);
-        sendJson(res, 200, localResult);
-        return;
       }
 
       // PUT/GET /api/blobs/:key

@@ -32,63 +32,16 @@ export interface SyncedAnnotationWire extends Omit<Annotation, 'waveform_peaks'>
 }
 
 export interface ProgressSnapshot {
+  /** Positional "Reader N" label from the server. */
   reader_label: string;
   high_water_block: number;
   total_blocks: number;
+  /** Whole-book progress derived from high_water_block / total_blocks. */
   percent: number;
   updated_at: number;
-}
-
-export interface DiscussionPrompt {
-  topic_title: string;
-  discussion_question: string;
-  hands_on_nudge: string;
-  cts_anchor: {
-    block_index: number;
-    exact: string;
-  };
-  referenced_annotation_ids: string[];
-}
-
-export interface EditorialInsight {
-  category: 'confusion' | 'engagement' | 'pacing';
-  title: string;
-  detail: string;
-  cts_anchor: {
-    block_index: number;
-    exact: string;
-  };
-  referenced_annotation_ids: string[];
-}
-
-export interface SynthesisResponse {
-  mode: 'book_club' | 'author_editorial';
-  chapter_title: string;
-  provider: 'openai' | 'local';
-  prompts: DiscussionPrompt[];
-  editorial_summary?: string;
-  insights?: EditorialInsight[];
-}
-
-export interface HotspotPayload {
-  local_block_index: number;
-  distinct_authors: number;
-  annotation_count: number;
-  sample_text?: string;
-}
-
-export interface PaystackInitResponse {
-  authorization_url: string | null;
-  reference: string;
-  devUpgraded: boolean;
-  plan_tier: PlanTier;
-}
-
-export interface PaystackVerifyResponse {
-  verified: boolean;
-  status: string;
-  groupId: string | null;
-  plan_tier: PlanTier;
+  user_id?: string;
+  display_name?: string | null;
+  color?: string | null;
 }
 
 export interface HostFocusPayload {
@@ -458,43 +411,6 @@ export async function getGroupProgress(groupId: string): Promise<ProgressSnapsho
     `/api/groups/${encodeURIComponent(groupId)}/progress`
   );
   return res.snapshots;
-}
-
-export async function synthesizeGroup(
-  groupId: string,
-  input: {
-    mode: 'book_club' | 'author_editorial';
-    chapterTitle: string;
-    hotspots: HotspotPayload[];
-  }
-): Promise<SynthesisResponse> {
-  return fetchJson<SynthesisResponse>(
-    `/api/groups/${encodeURIComponent(groupId)}/synthesize`,
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(input),
-    }
-  );
-}
-
-export async function initializePaystack(input: {
-  tier: Exclude<PlanTier, 'free'>;
-  groupId: string;
-  email: string;
-  callbackUrl: string;
-}): Promise<PaystackInitResponse> {
-  return fetchJson<PaystackInitResponse>('/api/paystack/initialize', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(input),
-  });
-}
-
-export async function verifyPaystack(reference: string): Promise<PaystackVerifyResponse> {
-  return fetchJson<PaystackVerifyResponse>(
-    `/api/paystack/verify/${encodeURIComponent(reference)}`
-  );
 }
 
 export type SocketStatus = 'offline' | 'connecting' | 'connected';

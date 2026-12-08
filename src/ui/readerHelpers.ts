@@ -454,3 +454,42 @@ export function classifyFrontMatterChapter(
 
   return null;
 }
+
+export interface FocusTarget {
+  chapterIndex: number;
+  blockIndex: number;
+}
+
+/**
+ * The block a focus jump may land on, or null when `blockIndex` is not a finite non-negative
+ * integer naming a block in `doc`. The chapter always comes from the document, never the caller.
+ */
+export function resolveFocusTarget(
+  doc: Pick<CanonicalDocument, 'blocks'> | null | undefined,
+  blockIndex: unknown
+): FocusTarget | null {
+  if (!doc || typeof blockIndex !== 'number' || !Number.isInteger(blockIndex) || blockIndex < 0) {
+    return null;
+  }
+  const block = doc.blocks.find((b) => b.block_index === blockIndex);
+  if (!block || !Number.isInteger(block.chapter_index)) return null;
+  return { chapterIndex: block.chapter_index, blockIndex: block.block_index };
+}
+
+/**
+ * Focuses a validated block and, when `broadcast` is given, shares the jump with the circle.
+ * An invalid block does nothing at all. Returns whether the jump happened.
+ */
+export function applyHostFocus(
+  doc: Pick<CanonicalDocument, 'blocks'> | null | undefined,
+  blockIndex: unknown,
+  exact: unknown,
+  focus: (chapterIndex: number, blockIndex: number) => void,
+  broadcast?: (payload: { chapterIndex: number; blockIndex: number; exact?: string }) => void
+): boolean {
+  const target = resolveFocusTarget(doc, blockIndex);
+  if (!target) return false;
+  focus(target.chapterIndex, target.blockIndex);
+  broadcast?.({ ...target, ...(typeof exact === 'string' ? { exact } : {}) });
+  return true;
+}

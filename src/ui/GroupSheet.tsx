@@ -405,7 +405,7 @@ export function GroupSheet({
               <div className="space-y-3 rounded-2xl border border-stone-200 bg-white/80 p-4 text-stone-900">
                 <div className="flex items-center justify-between gap-2">
                   <span className="rounded-full bg-amber-100 px-2.5 py-0.5 text-[11px] font-semibold text-amber-900">
-                    Author Beta Pass
+                    Author Beta Circle
                   </span>
                   <span className="text-[11px] text-stone-500">Hosted Manuscript</span>
                 </div>
@@ -503,10 +503,7 @@ export function GroupSheet({
           <div className="space-y-3 rounded-2xl border border-stone-200 bg-white/80 p-4 text-stone-900">
             <div className="flex items-center justify-between gap-2">
               <span className="rounded-full bg-emerald-100 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-900">
-                {createdGroup.mode === 'author_beta' ? 'Author Beta Pass' : 'BYO-EPUB Circle'}
-              </span>
-              <span className="text-[11px] font-medium uppercase tracking-wide text-stone-500">
-                {createdGroup.plan_tier.replace(/_/g, ' ')}
+                {createdGroup.mode === 'author_beta' ? 'Author Beta Circle' : 'BYO-EPUB Circle'}
               </span>
             </div>
             <p className="text-xs text-stone-600">
@@ -543,7 +540,7 @@ export function GroupSheet({
                 }`}
               >
                 <div className="text-xs font-semibold">BYO-EPUB Club</div>
-                <div className="mt-0.5 text-[11px] opacity-75">Free · Zero hosting</div>
+                <div className="mt-0.5 text-[11px] opacity-75">Each reader brings their own EPUB</div>
               </button>
               <button
                 type="button"
@@ -555,8 +552,8 @@ export function GroupSheet({
                     : 'border-stone-200 bg-white/70 text-stone-700'
                 }`}
               >
-                <div className="text-xs font-semibold">Author Beta Pass</div>
-                <div className="mt-0.5 text-[11px] opacity-75">₦15,000 · Hosts EPUB</div>
+                <div className="text-xs font-semibold">Author Beta Circle</div>
+                <div className="mt-0.5 text-[11px] opacity-75">Host shares the EPUB with the circle</div>
               </button>
             </div>
 

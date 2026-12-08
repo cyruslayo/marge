@@ -25,7 +25,7 @@ interface ReaderChromeProps {
   onReturnToPreviousSpot?: () => void;
   onDismissReturnLocation?: () => void;
   onOpenGroup?: () => void;
-  onOpenFacilitator?: () => void;
+  onOpenPulse?: () => void;
   syncStatus?: 'offline' | 'connecting' | 'connected';
   hasActiveGroup?: boolean;
 }
@@ -53,7 +53,7 @@ export function ReaderChrome({
   onReturnToPreviousSpot,
   onDismissReturnLocation,
   onOpenGroup,
-  onOpenFacilitator,
+  onOpenPulse,
   syncStatus = 'offline',
   hasActiveGroup = false,
 }: ReaderChromeProps) {
@@ -262,7 +262,8 @@ export function ReaderChrome({
 
           <button
             type="button"
-            onClick={onOpenFacilitator}
+            onClick={onOpenPulse}
+            aria-label="Chapter Pulse"
             className="flex min-h-[48px] flex-col items-center justify-center gap-0.5 rounded-xl px-1 text-[11px] font-medium transition-transform duration-100 ease-out hover:opacity-80 active:scale-[0.97] cursor-pointer"
           >
             <svg viewBox="0 0 20 20" className="h-4.5 w-4.5 stroke-current" fill="none" strokeWidth="1.7">
@@ -271,7 +272,7 @@ export function ReaderChrome({
                 strokeLinecap="round"
               />
             </svg>
-            <span>Club</span>
+            <span>Pulse</span>
           </button>
         </div>
       </nav>

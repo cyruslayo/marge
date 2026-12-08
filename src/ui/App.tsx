@@ -4,7 +4,6 @@ import {
   getClientUserId,
   getSavedGroupForDoc,
   setSavedGroupForDoc,
-  verifyPaystack,
 } from '../workers/syncClient';
 import { onBookDeleted, storageClient } from '../workers/workerClient';
 import { AllNotes } from './AllNotes';
@@ -206,28 +205,6 @@ export default function App() {
           setStorage(status);
           setDocuments(docs);
           setLoading(false);
-
-          const params = new URLSearchParams(window.location.search);
-          const payRef = params.get('reference') ?? params.get('trxref');
-          if (payRef) {
-            verifyPaystack(payRef)
-              .then((res) => {
-                if (res.verified) {
-                  setBannerMessage(
-                    `Payment verified — circle upgraded to ${res.plan_tier.replace(/_/g, ' ')}.`
-                  );
-                }
-              })
-              .catch(() => {});
-            params.delete('reference');
-            params.delete('trxref');
-            const nextSearch = params.toString();
-            window.history.replaceState(
-              window.history.state,
-              '',
-              `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`
-            );
-          }
 
           openFromHash(docs);
           openNotesFromHash(docs);

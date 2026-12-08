@@ -94,7 +94,7 @@ async function createTestGroup(base: string, id: string): Promise<void> {
   expect(res.status).toBe(201);
 }
 
-describe('Marge Sync, Blob, AI & Paystack Server', () => {
+describe('Marge Sync, Blob & Paystack Server', () => {
   let tmpDir: string;
   let baseUrl: string;
   let closeServer: () => Promise<void>;
@@ -230,7 +230,7 @@ describe('Marge Sync, Blob, AI & Paystack Server', () => {
     expect(Array.from(downloaded)).toEqual(Array.from(binary));
   });
 
-  it('produces grounded AI synthesis JSON for book_club and author_editorial', async () => {
+  it('no longer exposes a synthesis endpoint (annotations never leave for a model)', async () => {
     const groupRes = await fetch(`${baseUrl}/api/groups`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -243,67 +243,12 @@ describe('Marge Sync, Blob, AI & Paystack Server', () => {
       }),
     });
     const group = (await groupRes.json()) as { id: string };
-
-    await fetch(`${baseUrl}/api/groups/${group.id}/annotations`, {
+    const res = await fetch(`${baseUrl}/api/groups/${group.id}/synthesize`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        id: 'ann-ph-1',
-        doc_hash: 'hash-ph',
-        author_id: 'reader-1',
-        type: 'comment',
-        anchor: { block_index: 7, exact: 'Things started to fall apart at home.' },
-        body_text: 'Chilling opening line.',
-        created_at: Date.now(),
-      }),
+      body: JSON.stringify({ mode: 'book_club', chapterTitle: 'Breaking Gods', hotspots: [] }),
     });
-
-    const clubRes = await fetch(`${baseUrl}/api/groups/${group.id}/synthesize`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        mode: 'book_club',
-        chapterTitle: 'Breaking Gods',
-        hotspots: [{ local_block_index: 7, distinct_authors: 2, annotation_count: 3 }],
-      }),
-    });
-    expect(clubRes.status).toBe(200);
-    const clubJson = (await clubRes.json()) as {
-      mode: string;
-      prompts: Array<{
-        topic_title: string;
-        discussion_question: string;
-        hands_on_nudge: string;
-        cts_anchor: { block_index: number; exact: string };
-        referenced_annotation_ids: string[];
-      }>;
-    };
-    expect(clubJson.mode).toBe('book_club');
-    expect(clubJson.prompts.length).toBeGreaterThan(0);
-    expect(clubJson.prompts[0].topic_title).toBeTruthy();
-    expect(clubJson.prompts[0].discussion_question).toBeTruthy();
-    expect(clubJson.prompts[0].hands_on_nudge).toBeTruthy();
-    expect(clubJson.prompts[0].cts_anchor.block_index).toBe(7);
-    expect(clubJson.prompts[0].referenced_annotation_ids).toContain('ann-ph-1');
-
-    const editorialRes = await fetch(`${baseUrl}/api/groups/${group.id}/synthesize`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        mode: 'author_editorial',
-        chapterTitle: 'Breaking Gods',
-        hotspots: [{ local_block_index: 7, distinct_authors: 2, annotation_count: 3 }],
-      }),
-    });
-    expect(editorialRes.status).toBe(200);
-    const editorialJson = (await editorialRes.json()) as {
-      mode: string;
-      editorial_summary?: string;
-      insights?: Array<{ category: string; title: string; detail: string }>;
-    };
-    expect(editorialJson.mode).toBe('author_editorial');
-    expect(editorialJson.editorial_summary).toBeTruthy();
-    expect(editorialJson.insights?.length).toBeGreaterThan(0);
+    expect(res.status).toBe(404);
   });
 
   it('handles Paystack dev-mode initialize and HMAC-SHA512 webhook verification', async () => {
