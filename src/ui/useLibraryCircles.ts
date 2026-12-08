@@ -1,0 +1,179 @@
+import { useEffect, useMemo, useState } from 'react';
+import type { StoredDocumentWithProgress } from '../workers/rpcTypes';
+import {
+  defaultProfileColor,
+  fetchGroupSummaries,
+  getClientUserId,
+  getLastViewedNotesAt,
+  getOwnUserIds,
+  getSavedGroupForDoc,
+  type GroupSummary,
+  setLastViewedNotesAt,
+} from '../workers/syncClient';
+import { DEFAULT_GROUP_ID, getAuthorMeta } from './readerHelpers';
+
+/** Pseudo group id for the sample book's static circle; it never touches the network. */
+export const SAMPLE_CIRCLE_GROUP_ID = 'sample';
+
+const SAMPLE_MEMBER_IDS = ['friend-clara', 'friend-marcus'];
+/** Opaque colours for the sample authors, matching their preset underline hues. */
+const SAMPLE_MEMBER_COLORS: Record<string, string> = {
+  'friend-clara': '#047857',
+  'friend-marcus': '#0369a1',
+};
+
+const POLL_INTERVAL_MS = 60_000;
+
+export interface CircleMember {
+  userId: string;
+  name: string;
+  color: string;
+  progressPct: number | null;
+  online: boolean;
+}
+
+export interface CircleSummary {
+  groupId: string;
+  memberCount: number;
+  members: CircleMember[];
+  /** Online readers other than this device. */
+  othersOnline: number;
+  newNotes: number;
+}
+
+export type CircleMap = Map<string, CircleSummary>;
+
+function sampleCircle(): CircleSummary {
+  const members = SAMPLE_MEMBER_IDS.map((userId) => ({
+    userId,
+    name: getAuthorMeta(userId).name,
+    color: SAMPLE_MEMBER_COLORS[userId],
+    progressPct: null,
+    online: false,
+  }));
+  return {
+    groupId: SAMPLE_CIRCLE_GROUP_ID,
+    memberCount: members.length,
+    members,
+    othersOnline: 0,
+    newNotes: 0,
+  };
+}
+
+/** The real circle a book is shared with, or null for none and for the local placeholder. */
+function savedCircleId(doc: StoredDocumentWithProgress): string | null {
+  const groupId = getSavedGroupForDoc(doc.cts_hash);
+  return groupId && groupId !== DEFAULT_GROUP_ID ? groupId : null;
+}
+
+/**
+ * Circle activity for every book on the shelf, keyed by cts_hash.
+ *
+ * Summaries refresh on mount, when the page becomes visible, and every minute while it is
+ * visible. Presence comes from the summary's online list. The library deliberately does not
+ * open a WebSocket: the server registers every socket as a member and bumps its last_seen_at,
+ * so a watcher would make this device look like it is reading, and two library tabs could keep
+ * each other's "reading now" lit indefinitely.
+ *
+ * The circle list is read on every render, not memoised on `documents`, so a circle created from
+ * the share sheet shows up once the sheet closes and re-renders the shelf.
+ */
+export function useLibraryCircles(documents: StoredDocumentWithProgress[]): CircleMap {
+  const [summaries, setSummaries] = useState<Record<string, GroupSummary>>({});
+
+  const readerId = useMemo(() => getClientUserId(), []);
+  const ownIds = useMemo(() => new Set([readerId, ...getOwnUserIds()]), [readerId]);
+
+  const groupIds = [
+    ...new Set(
+      documents
+        .map((doc) => (doc.sample_id ? null : savedCircleId(doc)))
+        .filter((id): id is string => id !== null)
+    ),
+  ].sort();
+  const groupsKey = JSON.stringify(groupIds);
+
+  useEffect(() => {
+    const ids = JSON.parse(groupsKey) as string[];
+    if (ids.length === 0) return;
+    let cancelled = false;
+
+    const refresh = () => {
+      const since: Record<string, number> = {};
+      for (const id of ids) {
+        const seenAt = getLastViewedNotesAt(id);
+        if (seenAt !== null) since[id] = seenAt;
+      }
+      void fetchGroupSummaries(ids, since).then((result) => {
+        if (cancelled) return;
+        // A circle seen for the first time is baselined at now: its existing history is not "new".
+        const baselined: Record<string, GroupSummary> = {};
+        for (const [id, summary] of Object.entries(result)) {
+          if (getLastViewedNotesAt(id) === null) {
+            setLastViewedNotesAt(id, Date.now());
+            baselined[id] = { ...summary, new_annotation_count: 0 };
+          } else {
+            baselined[id] = summary;
+          }
+        }
+        setSummaries((prev) => ({ ...prev, ...baselined }));
+      });
+    };
+
+    let timer: number | null = null;
+    const stop = () => {
+      if (timer !== null) {
+        window.clearInterval(timer);
+        timer = null;
+      }
+    };
+    const start = () => {
+      if (timer === null) timer = window.setInterval(refresh, POLL_INTERVAL_MS);
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState !== 'hidden') {
+        refresh();
+        start();
+      } else {
+        stop();
+      }
+    };
+
+    refresh();
+    if (document.visibilityState !== 'hidden') start();
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      cancelled = true;
+      stop();
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [groupsKey]);
+
+  const circles: CircleMap = new Map();
+  for (const doc of documents) {
+    if (doc.sample_id) {
+      circles.set(doc.cts_hash, sampleCircle());
+      continue;
+    }
+    const groupId = savedCircleId(doc);
+    if (!groupId) continue;
+    const summary = summaries[groupId];
+    if (!summary) continue;
+
+    const onlineIds = new Set(summary.online_user_ids);
+    circles.set(doc.cts_hash, {
+      groupId,
+      memberCount: summary.member_count,
+      members: summary.members.map((member) => ({
+        userId: member.user_id,
+        name: member.display_name?.trim() || 'Reader',
+        color: member.color ?? defaultProfileColor(member.user_id),
+        progressPct: member.progress_pct,
+        online: onlineIds.has(member.user_id),
+      })),
+      othersOnline: [...onlineIds].filter((userId) => !ownIds.has(userId)).length,
+      newNotes: summary.new_annotation_count,
+    });
+  }
+  return circles;
+}

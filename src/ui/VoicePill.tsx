@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { VisibleAnnotation } from '../workers/rpcTypes';
 import { mediaClient } from '../workers/workerClient';
-import { sniffAudioMimeType } from './readerHelpers';
+import { DEFAULT_GROUP_ID, sniffAudioMimeType } from './readerHelpers';
+import { cacheVoiceBlob, voiceBlobSource } from './voiceCache';
 
 interface VoicePillProps {
   annotation: VisibleAnnotation;
@@ -53,6 +54,15 @@ export function VoicePill({ annotation }: VoicePillProps) {
     return meta.durationMs ? meta.durationMs / 1000 : 3;
   });
   const [error, setError] = useState<string | null>(null);
+  // The local copy: from the annotation, or fetched on demand and then kept here.
+  const [opfsPath, setOpfsPath] = useState<string | undefined>(annotation.audio_opfs_path);
+  const canDownload =
+    !opfsPath &&
+    Boolean(annotation.audio_remote_url || annotation.group_id !== DEFAULT_GROUP_ID);
+
+  useEffect(() => {
+    setOpfsPath(annotation.audio_opfs_path);
+  }, [annotation.audio_opfs_path]);
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const blobUrlRef = useRef<string | null>(null);
@@ -80,15 +90,29 @@ export function VoicePill({ annotation }: VoicePillProps) {
 
   async function ensureAudioLoaded(): Promise<HTMLAudioElement | null> {
     if (audioRef.current) return audioRef.current;
-    if (!annotation.audio_opfs_path) {
-      setError('Audio file not cached locally');
-      return null;
-    }
 
     setLoading(true);
     setError(null);
+    let path = opfsPath;
+    if (!path) {
+      if (!canDownload) {
+        setLoading(false);
+        setError('Audio file not cached locally');
+        return null;
+      }
+      // Circle memos are fetched on demand when they were not prefetched.
+      try {
+        path = await cacheVoiceBlob(annotation.id, voiceBlobSource(annotation.id, annotation.audio_remote_url));
+        setOpfsPath(path);
+      } catch {
+        setLoading(false);
+        setError('Could not download voice memo');
+        return null;
+      }
+    }
+
     try {
-      const { buffer } = await mediaClient.readAudioBlob(annotation.audio_opfs_path);
+      const { buffer } = await mediaClient.readAudioBlob(path);
       const meta = parseVoiceMeta(annotation.body_text);
       const mimeType = sniffAudioMimeType(buffer, meta.mimeType ?? 'audio/webm;codecs=opus');
       const blob = new Blob([buffer], { type: mimeType });
@@ -246,9 +270,20 @@ export function VoicePill({ annotation }: VoicePillProps) {
         })}
       </div>
 
-      <span className="marge-muted shrink-0 font-mono text-[11px]">
-        {formatDuration(playing ? progress * durationSec : durationSec)}
-      </span>
+      {canDownload && !audioRef.current ? (
+        <button
+          type="button"
+          onClick={togglePlay}
+          disabled={loading}
+          className="marge-hover shrink-0 rounded-lg px-2 text-[11px] font-semibold text-amber-800 disabled:opacity-60 cursor-pointer"
+        >
+          {loading ? 'Downloading…' : 'Download & play'}
+        </button>
+      ) : (
+        <span className="marge-muted shrink-0 font-mono text-[11px]">
+          {formatDuration(playing ? progress * durationSec : durationSec)}
+        </span>
+      )}
 
       {error && <span className="text-[11px] text-rose-600">{error}</span>}
     </div>

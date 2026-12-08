@@ -1,5 +1,6 @@
 import { createContext, useContext, useEffect, useRef } from 'react';
 import type { VisibleAnnotation } from '../workers/rpcTypes';
+import type { Roster } from '../workers/syncClient';
 import { scrollBehavior } from './motion';
 import { getAuthorMeta } from './readerHelpers';
 import { VoicePill } from './VoicePill';
@@ -17,6 +18,9 @@ export const ThreadActionsContext = createContext<{
   onDelete: (annotation: VisibleAnnotation) => void;
 } | null>(null);
 
+/** Display names and colours of circle members, so roster authors render with their own colour. */
+export const RosterContext = createContext<Roster>({});
+
 const KIND_LABEL: Record<VisibleAnnotation['type'], string> = {
   highlight: 'highlight',
   comment: 'note',
@@ -27,6 +31,7 @@ const KIND_LABEL: Record<VisibleAnnotation['type'], string> = {
 export function InlineThread({ annotations, onClose, bare = false }: InlineThreadProps) {
   const asideRef = useRef<HTMLElement | null>(null);
   const actions = useContext(ThreadActionsContext);
+  const roster = useContext(RosterContext);
 
   useEffect(() => {
     const el = asideRef.current;
@@ -75,13 +80,14 @@ export function InlineThread({ annotations, onClose, bare = false }: InlineThrea
 
       <div className="space-y-3">
         {annotations.map((ann) => {
-          const author = getAuthorMeta(ann.author_id);
+          const author = getAuthorMeta(ann.author_id, roster);
           return (
             <div key={ann.id} className="space-y-1.5">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <span
-                    className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium ${author.badgeBg}`}
+                    style={author.badgeStyle}
+                    className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium ${author.badgeStyle ? '' : author.badgeBg}`}
                   >
                     {author.name}
                   </span>

@@ -15,6 +15,8 @@ const backend = vi.hoisted(() => ({
 vi.mock('../workers/workerClient', () => ({
   storageClient: backend.storage,
   mediaClient: backend.media,
+  broadcastBookDeleted: () => undefined,
+  onBookDeleted: () => () => undefined,
 }));
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -29,6 +31,12 @@ const saved: StoredDocumentWithProgress = {
   high_water_block: 0,
   high_water_offset: 0,
   progress_updated_at: 1,
+  author: null,
+  language: null,
+  cover_asset_id: null,
+  progress_pct: null,
+  finished_at: null,
+  last_opened_at: null,
 };
 
 let status: StorageStatus;
@@ -59,6 +67,7 @@ beforeEach(() => {
       return () => void listeners.delete(listener);
     },
     listDocuments: async () => (status.storageMode === 'opfs' ? [saved] : []),
+    listDocumentsMissingMeta: async () => [],
   });
   Object.assign(backend.media, { ingestEpub: ingest });
 });

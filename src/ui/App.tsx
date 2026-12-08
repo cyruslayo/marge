@@ -6,15 +6,20 @@ import {
   setSavedGroupForDoc,
   verifyPaystack,
 } from '../workers/syncClient';
-import { storageClient } from '../workers/workerClient';
+import { onBookDeleted, storageClient } from '../workers/workerClient';
+import { AllNotes } from './AllNotes';
 import { GroupSheet } from './GroupSheet';
 import { LibraryShelf } from './LibraryShelf';
-import { ReaderView } from './ReaderView';
+import { Notebook } from './Notebook';
+import { type PendingJump, ReaderView } from './ReaderView';
 
 interface HistoryState {
-  view?: 'shelf' | 'reader';
+  view?: 'shelf' | 'reader' | 'notes' | 'allnotes';
   cts_hash?: string;
 }
+
+/** The notebook on screen: one book (by hash) or every book. */
+type NotesView = { kind: 'book'; ctsHash: string } | { kind: 'all' };
 
 export default function App() {
   const [userId] = useState(() => getClientUserId());
@@ -32,11 +37,16 @@ export default function App() {
     if (typeof window === 'undefined') return null;
     return new URLSearchParams(window.location.search).get('join');
   });
+  const [notesView, setNotesView] = useState<NotesView | null>(null);
+  // A notebook entry asked the reader to jump to this block once the book is open.
+  const [pendingJump, setPendingJump] = useState<PendingJump | null>(null);
   const [bannerMessage, setBannerMessage] = useState<string | null>(null);
   const [initError, setInitError] = useState<string | null>(null);
 
   const documentsRef = useRef<StoredDocumentWithProgress[]>([]);
   documentsRef.current = documents;
+  const activeBookRef = useRef<StoredDocumentWithProgress | null>(null);
+  activeBookRef.current = activeBook;
 
   const refreshDocuments = useCallback(async () => {
     const list = await storageClient.listDocuments();
@@ -57,6 +67,55 @@ export default function App() {
       window.location.hash
     );
     setActiveBook(matched);
+  }, []);
+
+  /** Shows a notebook for one book or for all books, from the address. Unknown books fall back to the shelf. */
+  const openNotesFromHash = useCallback((docs: StoredDocumentWithProgress[]) => {
+    const hash = window.location.hash;
+    if (hash !== '#notes' && !hash.startsWith('#notes/')) return;
+    if (hash === '#notes') {
+      window.history.replaceState({ view: 'allnotes' } satisfies HistoryState, '', '#notes');
+      setNotesView({ kind: 'all' });
+      return;
+    }
+    const ctsHash = decodeURIComponent(hash.slice('#notes/'.length));
+    if (!docs.some((d) => d.cts_hash === ctsHash)) {
+      window.history.replaceState({ view: 'shelf' } satisfies HistoryState, '', '#');
+      return;
+    }
+    window.history.replaceState(
+      { view: 'notes', cts_hash: ctsHash } satisfies HistoryState,
+      '',
+      window.location.hash
+    );
+    setNotesView({ kind: 'book', ctsHash });
+  }, []);
+
+  /** Opens a notebook as a new history entry, so Back returns to the library. */
+  const openNotes = useCallback((ctsHash: string | null) => {
+    const target = ctsHash ? '#notes/' + encodeURIComponent(ctsHash) : '#notes';
+    const state: HistoryState = ctsHash
+      ? { view: 'notes', cts_hash: ctsHash }
+      : { view: 'allnotes' };
+    if (window.location.hash !== target) {
+      window.history.pushState(state, '', target);
+    } else {
+      window.history.replaceState(state, '', target);
+    }
+    setNotesView(ctsHash ? { kind: 'book', ctsHash } : { kind: 'all' });
+  }, []);
+
+  /** Leaves a notebook for the library: Back when the notebook was pushed, otherwise replace. */
+  const closeNotes = useCallback(() => {
+    const state = window.history.state as HistoryState | null;
+    if (state?.view === 'notes' || state?.view === 'allnotes') {
+      window.history.back();
+      return;
+    }
+    if (window.location.hash.startsWith('#notes')) {
+      window.history.replaceState({ view: 'shelf' } satisfies HistoryState, '', '#');
+    }
+    setNotesView(null);
   }, []);
 
   /** Follows storage changing hands after startup. */
@@ -123,6 +182,15 @@ export default function App() {
     void refreshDocuments();
   }, [refreshDocuments]);
 
+  /** Opens a book at a notebook entry's block. The reader pulses it without turning on debrief. */
+  const openNoteInBook = useCallback(
+    (doc: StoredDocumentWithProgress, blockIndex: number) => {
+      setPendingJump({ blockIndex });
+      openBook(doc);
+    },
+    [openBook]
+  );
+
   useEffect(() => {
     let active = true;
     const unsubscribe = storageClient.onStatusChange((next) => {
@@ -162,6 +230,7 @@ export default function App() {
           }
 
           openFromHash(docs);
+          openNotesFromHash(docs);
         }
       } catch (err) {
         if (active) {
@@ -177,7 +246,19 @@ export default function App() {
       active = false;
       unsubscribe();
     };
-  }, [applyStorageStatus, openFromHash]);
+  }, [applyStorageStatus, openFromHash, openNotesFromHash]);
+
+  // A book removed in another tab cannot stay open here.
+  useEffect(() => {
+    return onBookDeleted((ctsHash) => {
+      const open = activeBookRef.current;
+      if (open?.cts_hash === ctsHash) {
+        setBannerMessage(`“${open.title}” was removed in another tab.`);
+        closeBook();
+      }
+      void refreshDocuments().catch(() => {});
+    });
+  }, [closeBook, refreshDocuments]);
 
   useEffect(() => {
     const handlePopState = (e: PopStateEvent) => {
@@ -190,6 +271,23 @@ export default function App() {
           return;
         }
       }
+      if (state?.view === 'notes' && state.cts_hash) {
+        setNotesView({ kind: 'book', ctsHash: state.cts_hash });
+        setActiveBook(null);
+        return;
+      }
+      if (state?.view === 'allnotes') {
+        setNotesView({ kind: 'all' });
+        setActiveBook(null);
+        return;
+      }
+      // A hand-typed or pasted #notes address carries no history state.
+      if (!state && window.location.hash.startsWith('#notes')) {
+        setActiveBook(null);
+        openNotesFromHash(documentsRef.current);
+        return;
+      }
+      setNotesView(null);
       setActiveBook(null);
       void refreshDocuments();
     };
@@ -198,7 +296,7 @@ export default function App() {
     return () => {
       window.removeEventListener('popstate', handlePopState);
     };
-  }, [refreshDocuments]);
+  }, [refreshDocuments, openNotesFromHash]);
 
   if (initError) {
     return (
@@ -224,8 +322,34 @@ export default function App() {
           setActiveGroupId(gid);
         }}
         onBack={closeBook}
+        pendingJump={pendingJump}
+        onPendingJumpHandled={() => setPendingJump(null)}
       />
     );
+  }
+
+  if (notesView) {
+    if (notesView.kind === 'all') {
+      return (
+        <AllNotes
+          documents={documents}
+          userId={userId}
+          onBack={closeNotes}
+          onOpenInBook={openNoteInBook}
+        />
+      );
+    }
+    const doc = documents.find((d) => d.cts_hash === notesView.ctsHash);
+    if (doc) {
+      return (
+        <Notebook
+          doc={doc}
+          userId={userId}
+          onBack={closeNotes}
+          onOpenInBook={(blockIndex) => openNoteInBook(doc, blockIndex)}
+        />
+      );
+    }
   }
 
   return (
@@ -238,6 +362,7 @@ export default function App() {
         onRetryStorage={() => void retryStorage()}
         loading={loading}
         onOpenBook={(doc) => openBook(doc)}
+        onOpenNotes={openNotes}
         onShareBook={(doc) => setShareDoc(doc)}
         onDocumentsChanged={refreshDocuments}
         bannerMessage={bannerMessage}

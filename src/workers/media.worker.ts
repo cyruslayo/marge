@@ -78,6 +78,19 @@ async function writeOpfsBytes(opfsPath: string, data: Uint8Array): Promise<void>
   });
 }
 
+function isNotFound(err: unknown): boolean {
+  return (err as { name?: string } | null)?.name === 'NotFoundError';
+}
+
+/** Removes a file, or a whole directory when `recursive`. Rejects NotFoundError when absent. */
+async function removeOpfsEntry(opfsPath: string, recursive: boolean): Promise<void> {
+  const { dirs, fileName } = splitOpfsPath(opfsPath);
+  await withFileLock(opfsPath, async () => {
+    const dir = await getDirectory(dirs, false);
+    await dir.removeEntry(fileName, { recursive });
+  });
+}
+
 async function getOpfsFile(opfsPath: string): Promise<File> {
   const { dirs, fileName } = splitOpfsPath(opfsPath);
   const dir = await getDirectory(dirs, false);
@@ -137,6 +150,9 @@ async function handleRpc<M extends keyof MediaRpcMap>(
           total_blocks: doc.total_blocks,
           shingle_signature: doc.shingle_signature,
           opfs_cts_path,
+          author: doc.author,
+          language: doc.language,
+          cover_asset_id: doc.cover_asset_id,
         },
         transfer: [],
       };
@@ -173,6 +189,28 @@ async function handleRpc<M extends keyof MediaRpcMap>(
         await dir.removeEntry(fileName);
       });
       return { result: { ok: true }, transfer: [] };
+    }
+
+    case 'deleteDocumentFiles': {
+      const { cts_hash, opfs_cts_path, audio_paths } =
+        params as MediaRpcMap['deleteDocumentFiles']['params'];
+      if (!/^[A-Za-z0-9_-]+$/.test(cts_hash)) throw new Error('Invalid book id');
+      const failed: string[] = [];
+      const files = [opfs_cts_path ?? `/docs/${cts_hash}.cts.json`, ...audio_paths];
+      for (const path of files) {
+        try {
+          await removeOpfsEntry(path, false);
+        } catch (err) {
+          if (!isNotFound(err)) failed.push(path);
+        }
+      }
+      // The book's images and other assets all live under one directory.
+      try {
+        await removeOpfsEntry(`/assets/${cts_hash}`, true);
+      } catch (err) {
+        if (!isNotFound(err)) failed.push(`/assets/${cts_hash}`);
+      }
+      return { result: { ok: failed.length === 0, failed }, transfer: [] };
     }
 
     case 'readAssetBlob': {

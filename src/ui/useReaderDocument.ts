@@ -8,7 +8,7 @@ import {
 import { mediaClient, storageClient } from '../workers/workerClient';
 import type { ChapterNavTarget } from './ReaderCanvas';
 import { CURRENT_USER_ID, DEFAULT_GROUP_ID, sanitizeChapterTitle } from './readerHelpers';
-import type { ReadingPosition } from './readingPosition';
+import { computeProgressPct, type ReadingPosition } from './readingPosition';
 import type { ReaderReadingMode } from './readerPrefs';
 
 interface UseReaderDocumentOptions {
@@ -45,6 +45,19 @@ export function useReaderDocument({
   const positionRef = useRef<ReadingPosition | null>(null);
   const positionTimerRef = useRef<number | null>(null);
   const flushPositionRef = useRef<() => void>(() => {});
+  // The percent the reader shows right now, written by ReaderView. Null until it reports.
+  const progressPctRef = useRef<number | null>(null);
+  const docRef = useRef<CanonicalDocument | null>(null);
+
+  useEffect(() => {
+    docRef.current = doc;
+  }, [doc]);
+
+  useEffect(() => {
+    void storageClient
+      .touchOpened({ cts_hash: docMeta.cts_hash })
+      .catch((err) => console.warn('Failed to record book opened:', err));
+  }, [docMeta.cts_hash]);
 
   useEffect(() => {
     let cancelled = false;
@@ -103,6 +116,18 @@ export function useReaderDocument({
             chapter_ratio: next.chapterRatio,
           })
           .catch((err) => console.warn('Failed to persist reading position:', err));
+
+        // Same percent as the reader's progress bar. Fall back to the saved spot if the
+        // view has not reported yet.
+        const blocks = docRef.current?.blocks;
+        const pct =
+          progressPctRef.current ??
+          (blocks ? computeProgressPct(blocks, next.chapterIndex, next.chapterRatio) : null);
+        if (pct !== null) {
+          void storageClient
+            .updateReadingStats({ cts_hash: docMeta.cts_hash, progress_pct: pct })
+            .catch((err) => console.warn('Failed to persist reading stats:', err));
+        }
       };
       positionTimerRef.current = window.setTimeout(() => flushPositionRef.current(), 300);
     },
@@ -346,6 +371,11 @@ export function useReaderDocument({
       high_water_offset: targetBlock.text.length,
     });
     setHighWaterBlock(res.high_water_block);
+    // Finishing a chapter means reading it to its end. On the last chapter that is 100%.
+    await storageClient.updateReadingStats({
+      cts_hash: doc.cts_hash,
+      progress_pct: computeProgressPct(doc.blocks, targetBlock.chapter_index, 1),
+    });
   }, [doc, chapterBlocks]);
 
   const bumpAnnotations = useCallback(() => {
@@ -370,6 +400,7 @@ export function useReaderDocument({
     position,
     positionRef,
     reportPosition,
+    progressPctRef,
     currentChapterNumber: currentChapterPos + 1,
     markChapterRead,
     advanceProgressToBlock,

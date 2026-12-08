@@ -4,3 +4,7 @@ dist/
 *.local
 .env
 .env.*
+
+# Local sync-server database
+server/*.db
+server/*.db-*

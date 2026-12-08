@@ -149,6 +149,17 @@ export function createStorageClient(
     dispose: () => storageRpc.dispose(),
     upsertDocument: (docMeta: StorageRpcMap['upsertDocument']['params']) =>
       storageRpc.call('upsertDocument', docMeta),
+    deleteDocument: (ctsHash: string) => storageRpc.call('deleteDocument', { cts_hash: ctsHash }),
+    restoreDocument: (ctsHash: string) => storageRpc.call('restoreDocument', { cts_hash: ctsHash }),
+    purgeDocument: (ctsHash: string) => storageRpc.call('purgeDocument', { cts_hash: ctsHash }),
+    listDeletedDocuments: () => storageRpc.call('listDeletedDocuments', undefined),
+    upsertDocumentMeta: (input: StorageRpcMap['upsertDocumentMeta']['params']) =>
+      storageRpc.call('upsertDocumentMeta', input),
+    updateReadingStats: (input: StorageRpcMap['updateReadingStats']['params']) =>
+      storageRpc.call('updateReadingStats', input),
+    touchOpened: (input: StorageRpcMap['touchOpened']['params']) =>
+      storageRpc.call('touchOpened', input),
+    listDocumentsMissingMeta: () => storageRpc.call('listDocumentsMissingMeta', undefined),
     listDocuments: () => storageRpc.call('listDocuments', undefined),
     updateProgress: (input: StorageRpcMap['updateProgress']['params']) =>
       storageRpc.call('updateProgress', input),
@@ -163,6 +174,14 @@ export function createStorageClient(
     purgeAnnotation: (id: string) => storageRpc.call('purgeAnnotation', { id }),
     getVisibleAnnotations: (input: StorageRpcMap['getVisibleAnnotations']['params']) =>
       storageRpc.call('getVisibleAnnotations', input),
+    getBookNotebook: (input: StorageRpcMap['getBookNotebook']['params']) =>
+      storageRpc.call('getBookNotebook', input),
+    listAllNotes: (input: StorageRpcMap['listAllNotes']['params']) =>
+      storageRpc.call('listAllNotes', input),
+    countHiddenAnnotations: (input: StorageRpcMap['countHiddenAnnotations']['params']) =>
+      storageRpc.call('countHiddenAnnotations', input),
+    countVisibleAnnotationsByDoc: (input: StorageRpcMap['countVisibleAnnotationsByDoc']['params']) =>
+      storageRpc.call('countVisibleAnnotationsByDoc', input),
     getUpcomingVoicePrefetch: (input: StorageRpcMap['getUpcomingVoicePrefetch']['params']) =>
       storageRpc.call('getUpcomingVoicePrefetch', input),
     markAudioCached: (input: StorageRpcMap['markAudioCached']['params']) =>
@@ -194,6 +213,41 @@ function createMediaClient() {
       mediaRpc.call('readAssetBlob', { opfs_path, mime_type }),
     evictOldAudio: (maxBytes?: number) =>
       mediaRpc.call('evictOldAudio', { maxBytes }),
+    deleteDocumentFiles: (input: MediaRpcMap['deleteDocumentFiles']['params']) =>
+      mediaRpc.call('deleteDocumentFiles', input),
+  };
+}
+
+const LIBRARY_CHANNEL_NAME = 'marge-library';
+type BookDeletedListener = (ctsHash: string) => void;
+const bookDeletedListeners = new Set<BookDeletedListener>();
+let libraryChannel: BroadcastChannel | null = null;
+
+/** Opened on first use, so a page that never removes or watches a book never opens it. */
+function getLibraryChannel(): BroadcastChannel | null {
+  if (typeof BroadcastChannel === 'undefined') return null;
+  if (!libraryChannel) {
+    libraryChannel = new BroadcastChannel(LIBRARY_CHANNEL_NAME);
+    libraryChannel.onmessage = (event: MessageEvent) => {
+      const data = event.data as { type?: unknown; cts_hash?: unknown } | null;
+      if (data?.type !== 'book-deleted' || typeof data.cts_hash !== 'string') return;
+      for (const listener of bookDeletedListeners) listener(data.cts_hash);
+    };
+  }
+  return libraryChannel;
+}
+
+/** Tells the other tabs that a book was removed here. A tab never hears its own message. */
+export function broadcastBookDeleted(ctsHash: string): void {
+  getLibraryChannel()?.postMessage({ type: 'book-deleted', cts_hash: ctsHash });
+}
+
+/** Calls `listener` with the hash of each book removed in another tab. Returns an unsubscribe. */
+export function onBookDeleted(listener: BookDeletedListener): () => void {
+  bookDeletedListeners.add(listener);
+  getLibraryChannel();
+  return () => {
+    bookDeletedListeners.delete(listener);
   };
 }
 

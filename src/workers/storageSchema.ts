@@ -1,14 +1,21 @@
 import type {
   ChapterHotspot,
+  DocumentMetaFieldsInput,
   DocumentMetaInput,
   GetChapterHotspotsInput,
   GetUpcomingVoicePrefetchInput,
+  CountHiddenAnnotationsInput,
+  CountVisibleByDocInput,
+  GetBookNotebookInput,
   GetVisibleAnnotationsInput,
+  ListAllNotesInput,
+  NotebookAnnotation,
   MarkAudioCachedInput,
   SaveAnnotationInput,
   StoredDocumentWithProgress,
   StoredReadingPosition,
   UpdateProgressInput,
+  UpdateReadingStatsInput,
   VisibleAnnotation,
   VoicePrefetchItem,
 } from './rpcTypes';
@@ -89,12 +96,40 @@ CREATE TABLE IF NOT EXISTS deleted_annotations (
   deleted_at INTEGER NOT NULL
 );
 
+-- A removed book stays hidden until its Undo window passes; then its rows are purged.
+CREATE TABLE IF NOT EXISTS deleted_documents (
+  cts_hash TEXT PRIMARY KEY,
+  deleted_at INTEGER NOT NULL
+);
+
 -- A separate table, because existing databases never gain new columns on documents.
 CREATE TABLE IF NOT EXISTS sample_books (
   sample_id TEXT PRIMARY KEY,
   cts_hash TEXT NOT NULL
 );
+
+-- EPUB facts and reading stats for the library shelf. Also a side table.
+CREATE TABLE IF NOT EXISTS document_meta (
+  cts_hash TEXT PRIMARY KEY,
+  author TEXT,
+  language TEXT,
+  cover_asset_id TEXT,
+  progress_pct REAL,
+  finished_at INTEGER,
+  last_opened_at INTEGER
+);
 `;
+
+/** Progress at or above this counts as finished. */
+export const FINISHED_PROGRESS_PCT = 99.5;
+
+function clampPct(value: number): number {
+  return Number.isFinite(value) ? Math.min(100, Math.max(0, value)) : 0;
+}
+
+function nullableString(value: unknown): string | null {
+  return value == null ? null : String(value);
+}
 
 export function buildUpsertDocumentSql(doc: DocumentMetaInput, now = Date.now()): SqlQuery {
   return {
@@ -116,6 +151,94 @@ export function buildUpsertDocumentSql(doc: DocumentMetaInput, now = Date.now())
       doc.created_at ?? now,
     ],
   };
+}
+
+/** Removing a book hides it at once; Undo or the purge settles it. */
+export function buildDeleteDocumentSql(ctsHash: string, now = Date.now()): SqlQuery {
+  return {
+    sql: 'INSERT OR REPLACE INTO deleted_documents (cts_hash, deleted_at) VALUES (?, ?)',
+    params: [ctsHash, now],
+  };
+}
+
+export function buildRestoreDocumentSql(ctsHash: string): SqlQuery {
+  return { sql: 'DELETE FROM deleted_documents WHERE cts_hash = ?', params: [ctsHash] };
+}
+
+/**
+ * A fresh import of the same book wins over a removal still waiting to be purged. Run before
+ * the purge, so the purge then finds no tombstone and leaves the new book alone.
+ */
+export function buildClearDocumentTombstoneSql(ctsHash: string): SqlQuery {
+  return { sql: 'DELETE FROM deleted_documents WHERE cts_hash = ?', params: [ctsHash] };
+}
+
+export const SQL_LIST_DELETED_DOCUMENTS = `
+  SELECT cts_hash FROM deleted_documents ORDER BY deleted_at ASC, cts_hash ASC
+`;
+
+export function buildDocumentCtsPathSql(ctsHash: string): SqlQuery {
+  return {
+    sql: 'SELECT opfs_cts_path FROM documents WHERE cts_hash = ?',
+    params: [ctsHash],
+  };
+}
+
+/** Audio files of this book's voice memos, collected before their rows are erased. */
+export function buildListDocumentAudioPathsSql(ctsHash: string): SqlQuery {
+  return {
+    sql: `
+      SELECT audio_opfs_path
+      FROM annotations
+      WHERE doc_hash = ? AND audio_opfs_path IS NOT NULL
+      ORDER BY id
+    `,
+    params: [ctsHash],
+  };
+}
+
+/**
+ * Erases every row a book owns. Each statement is guarded by its tombstone, and the tombstone
+ * goes last. Rows that find annotations by subquery go before the annotations themselves.
+ */
+export function buildPurgeDocumentSqls(ctsHash: string): SqlQuery[] {
+  const stillDeleted = 'EXISTS (SELECT 1 FROM deleted_documents WHERE cts_hash = ?)';
+  const ownAnnotations = 'SELECT id FROM annotations WHERE doc_hash = ?';
+  // deleted_annotations rows are deliberately kept: they stop a group pull from
+  // resurrecting notes the reader deleted if the same book is imported again.
+  return [
+    {
+      // Anchors of other books' annotations can also point into this book.
+      sql: `DELETE FROM local_resolved_anchors
+            WHERE (annotation_id IN (${ownAnnotations}) OR local_doc_hash = ?) AND ${stillDeleted}`,
+      params: [ctsHash, ctsHash, ctsHash],
+    },
+    {
+      sql: `DELETE FROM annotations WHERE doc_hash = ? AND ${stillDeleted}`,
+      params: [ctsHash, ctsHash],
+    },
+    {
+      sql: `DELETE FROM reading_progress WHERE cts_hash = ? AND ${stillDeleted}`,
+      params: [ctsHash, ctsHash],
+    },
+    {
+      sql: `DELETE FROM reading_position WHERE cts_hash = ? AND ${stillDeleted}`,
+      params: [ctsHash, ctsHash],
+    },
+    {
+      sql: `DELETE FROM sample_books WHERE cts_hash = ? AND ${stillDeleted}`,
+      params: [ctsHash, ctsHash],
+    },
+    {
+      sql: `DELETE FROM document_meta WHERE cts_hash = ? AND ${stillDeleted}`,
+      params: [ctsHash, ctsHash],
+    },
+    {
+      sql: `DELETE FROM documents WHERE cts_hash = ? AND ${stillDeleted}`,
+      params: [ctsHash, ctsHash],
+    },
+    { sql: 'DELETE FROM deleted_documents WHERE cts_hash = ?', params: [ctsHash] },
+  ];
 }
 
 export function buildMarkSampleSql(sampleId: string, ctsHash: string): SqlQuery {
@@ -149,12 +272,87 @@ export const SQL_LIST_DOCUMENTS = `
     COALESCE(rp.high_water_block, 0) AS high_water_block,
     COALESCE(rp.high_water_offset, 0) AS high_water_offset,
     COALESCE(rp.updated_at, d.created_at) AS progress_updated_at,
-    sb.sample_id
+    sb.sample_id,
+    dm.author,
+    dm.language,
+    dm.cover_asset_id,
+    dm.progress_pct,
+    dm.finished_at,
+    dm.last_opened_at
   FROM documents d
   LEFT JOIN reading_progress rp ON rp.cts_hash = d.cts_hash
   LEFT JOIN sample_books sb ON sb.cts_hash = d.cts_hash
+  LEFT JOIN document_meta dm ON dm.cts_hash = d.cts_hash
+  WHERE NOT EXISTS (SELECT 1 FROM deleted_documents x WHERE x.cts_hash = d.cts_hash)
   ORDER BY d.created_at DESC
 `;
+
+/**
+ * Books with no EPUB facts recorded. A row whose three facts are all empty also counts: a
+ * book opened before the backfill ran gets a stats row from the reader first.
+ */
+export const SQL_LIST_DOCUMENTS_MISSING_META = `
+  SELECT d.cts_hash
+  FROM documents d
+  LEFT JOIN document_meta dm ON dm.cts_hash = d.cts_hash
+  WHERE (dm.cts_hash IS NULL
+    OR (dm.author IS NULL AND dm.language IS NULL AND dm.cover_asset_id IS NULL))
+    AND NOT EXISTS (SELECT 1 FROM deleted_documents x WHERE x.cts_hash = d.cts_hash)
+  ORDER BY d.created_at DESC
+`;
+
+/** Writes only the EPUB facts. The progress columns are left alone. */
+export function buildUpsertDocumentMetaSql(input: DocumentMetaFieldsInput): SqlQuery {
+  return {
+    sql: `
+      INSERT INTO document_meta (cts_hash, author, language, cover_asset_id)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(cts_hash) DO UPDATE SET
+        author = excluded.author,
+        language = excluded.language,
+        cover_asset_id = excluded.cover_asset_id
+    `,
+    params: [
+      input.cts_hash,
+      input.author ?? null,
+      input.language ?? null,
+      input.cover_asset_id ?? null,
+    ],
+  };
+}
+
+/**
+ * Records the reader's current percent. finished_at is set the first time the book reaches
+ * the finish mark and is never cleared, even if progress later drops.
+ */
+export function buildUpdateReadingStatsSql(input: UpdateReadingStatsInput): SqlQuery {
+  const now = input.now ?? Date.now();
+  const pct = clampPct(input.progress_pct);
+  return {
+    sql: `
+      INSERT INTO document_meta (cts_hash, progress_pct, finished_at, last_opened_at)
+      VALUES (?, ?, CASE WHEN ? >= ${FINISHED_PROGRESS_PCT} THEN ? END, ?)
+      ON CONFLICT(cts_hash) DO UPDATE SET
+        progress_pct = excluded.progress_pct,
+        finished_at = COALESCE(
+          document_meta.finished_at,
+          CASE WHEN excluded.progress_pct >= ${FINISHED_PROGRESS_PCT} THEN ? END
+        ),
+        last_opened_at = excluded.last_opened_at
+    `,
+    params: [input.cts_hash, pct, pct, now, now, now],
+  };
+}
+
+export function buildTouchOpenedSql(ctsHash: string, now = Date.now()): SqlQuery {
+  return {
+    sql: `
+      INSERT INTO document_meta (cts_hash, last_opened_at) VALUES (?, ?)
+      ON CONFLICT(cts_hash) DO UPDATE SET last_opened_at = excluded.last_opened_at
+    `,
+    params: [ctsHash, now],
+  };
+}
 
 export function buildUpdateProgressSql(input: UpdateProgressInput, now = Date.now()): SqlQuery {
   if (input.force) {
@@ -324,11 +522,55 @@ export function buildPurgeAnnotationSql(id: string): SqlQuery[] {
   ];
 }
 
-export function buildVisibleAnnotationsSql(input: GetVisibleAnnotationsInput): SqlQuery {
-  const debriefFlag = input.debrief_mode ? 1 : 0;
+/** The per-book high-water test: a note is "read past" once the reader has reached its end. */
+const READ_PAST_SQL = `(
+  lra.local_block_index < COALESCE(rp.high_water_block, 0)
+  OR (
+    lra.local_block_index = COALESCE(rp.high_water_block, 0)
+    AND lra.local_end_offset <= COALESCE(rp.high_water_offset, 0)
+  )
+)`;
+
+/** Viewer ids as placeholders. An empty list matches nothing, rather than producing `IN ()`. */
+function viewerPlaceholders(viewerIds: string[]): { sql: string; params: SqlBindValue[] } {
+  const ids = viewerIds.length > 0 ? viewerIds : [''];
+  return { sql: ids.map(() => '?').join(', '), params: [...ids] };
+}
+
+/**
+ * The Spoiler Shield, shared by every note query. A note is visible when the viewer wrote it,
+ * when debrief mode is on, or when the reader has already reached it in that note's own book.
+ * Inverting it (see buildHiddenCountSql) gives the notes the shield hides.
+ */
+export function buildShieldPredicate(viewerIds: string[], debrief: boolean): SqlQuery {
+  const viewers = viewerPlaceholders(viewerIds);
   return {
-    sql: `
-      SELECT
+    sql: `(a.author_id IN (${viewers.sql}) OR ? = 1 OR ${READ_PAST_SQL})`,
+    params: [...viewers.params, debrief ? 1 : 0],
+  };
+}
+
+/** Annotations joined to their resolved position in a local book, and to that book's progress. */
+const RESOLVED_NOTE_FROM = `
+  FROM annotations a
+  INNER JOIN local_resolved_anchors lra
+    ON lra.annotation_id = a.id
+  LEFT JOIN reading_progress rp
+    ON rp.cts_hash = lra.local_doc_hash
+`;
+
+const NOT_TOMBSTONED_NOTE = `NOT EXISTS (SELECT 1 FROM deleted_annotations x WHERE x.annotation_id = a.id)`;
+
+/** Notes of books still on the shelf. A removed book stays hidden until its undo window passes. */
+const LIVE_BOOK_JOIN = `
+  INNER JOIN documents d
+    ON d.cts_hash = lra.local_doc_hash
+  LEFT JOIN document_meta dm
+    ON dm.cts_hash = lra.local_doc_hash
+`;
+const NOT_DELETED_BOOK = `NOT EXISTS (SELECT 1 FROM deleted_documents dd WHERE dd.cts_hash = lra.local_doc_hash)`;
+
+const VISIBLE_NOTE_COLUMNS = `
         a.id,
         a.doc_hash,
         a.group_id,
@@ -352,25 +594,19 @@ export function buildVisibleAnnotationsSql(input: GetVisibleAnnotationsInput): S
         lra.local_block_index,
         lra.local_start_offset,
         lra.local_end_offset,
-        lra.resolution_status
-      FROM annotations a
-      INNER JOIN local_resolved_anchors lra
-        ON lra.annotation_id = a.id
-      LEFT JOIN reading_progress rp
-        ON rp.cts_hash = lra.local_doc_hash
+        lra.resolution_status`;
+
+export function buildVisibleAnnotationsSql(input: GetVisibleAnnotationsInput): SqlQuery {
+  const shield = buildShieldPredicate([input.current_user_id], Boolean(input.debrief_mode));
+  return {
+    sql: `
+      SELECT ${VISIBLE_NOTE_COLUMNS}
+      ${RESOLVED_NOTE_FROM}
       WHERE lra.local_doc_hash = ?
         AND a.group_id = ?
         AND lra.local_block_index BETWEEN ? AND ?
-        AND NOT EXISTS (SELECT 1 FROM deleted_annotations x WHERE x.annotation_id = a.id)
-        AND (
-          a.author_id = ?
-          OR ? = 1
-          OR lra.local_block_index < COALESCE(rp.high_water_block, 0)
-          OR (
-            lra.local_block_index = COALESCE(rp.high_water_block, 0)
-            AND lra.local_end_offset <= COALESCE(rp.high_water_offset, 0)
-          )
-        )
+        AND ${NOT_TOMBSTONED_NOTE}
+        AND ${shield.sql}
       ORDER BY lra.local_block_index ASC, lra.local_start_offset ASC, a.created_at ASC
     `,
     params: [
@@ -378,9 +614,83 @@ export function buildVisibleAnnotationsSql(input: GetVisibleAnnotationsInput): S
       input.group_id,
       input.start_block,
       input.end_block,
-      input.current_user_id,
-      debriefFlag,
+      ...shield.params,
     ],
+  };
+}
+
+/** Every visible note in one book, across circles and the personal margin, for its notebook. */
+export function buildBookNotebookSql(input: GetBookNotebookInput): SqlQuery {
+  const shield = buildShieldPredicate(input.viewer_ids, Boolean(input.debrief));
+  return {
+    sql: `
+      SELECT ${VISIBLE_NOTE_COLUMNS}
+      ${RESOLVED_NOTE_FROM}
+      WHERE lra.local_doc_hash = ?
+        AND ${NOT_TOMBSTONED_NOTE}
+        AND ${shield.sql}
+      ORDER BY lra.local_block_index ASC, lra.local_start_offset ASC, a.created_at ASC
+    `,
+    params: [input.local_doc_hash, ...shield.params],
+  };
+}
+
+/** Visible notes across every book on the shelf. Each book is shielded by its own progress. */
+export function buildAllNotesSql(input: ListAllNotesInput): SqlQuery {
+  const shield = buildShieldPredicate(input.viewer_ids, Boolean(input.debrief));
+  return {
+    sql: `
+      SELECT ${VISIBLE_NOTE_COLUMNS},
+        d.title AS doc_title,
+        dm.author AS doc_author
+      ${RESOLVED_NOTE_FROM}
+      ${LIVE_BOOK_JOIN}
+      WHERE ${NOT_DELETED_BOOK}
+        AND ${NOT_TOMBSTONED_NOTE}
+        AND ${shield.sql}
+      ORDER BY a.created_at DESC, a.id ASC
+    `,
+    params: shield.params,
+  };
+}
+
+/** How many of a book's notes, from people other than the viewer, the shield is hiding. */
+export function buildHiddenCountSql(input: CountHiddenAnnotationsInput): SqlQuery {
+  const shield = buildShieldPredicate(input.viewer_ids, false);
+  return {
+    sql: `
+      SELECT COUNT(*) AS hidden_count
+      ${RESOLVED_NOTE_FROM}
+      WHERE lra.local_doc_hash = ?
+        AND ${NOT_TOMBSTONED_NOTE}
+        AND NOT ${shield.sql}
+    `,
+    params: [input.local_doc_hash, ...shield.params],
+  };
+}
+
+/** Visible-note totals per book, for the library chips. */
+export function buildVisibleCountsByDocSql(input: CountVisibleByDocInput): SqlQuery {
+  const shield = buildShieldPredicate(input.viewer_ids, false);
+  return {
+    sql: `
+      SELECT lra.local_doc_hash AS local_doc_hash, COUNT(*) AS note_count
+      ${RESOLVED_NOTE_FROM}
+      ${LIVE_BOOK_JOIN}
+      WHERE ${NOT_DELETED_BOOK}
+        AND ${NOT_TOMBSTONED_NOTE}
+        AND ${shield.sql}
+      GROUP BY lra.local_doc_hash
+    `,
+    params: shield.params,
+  };
+}
+
+export function mapRowToNotebookAnnotation(row: Record<string, unknown>): NotebookAnnotation {
+  return {
+    ...mapRowToVisibleAnnotation(row),
+    doc_title: String(row.doc_title ?? ''),
+    doc_author: nullableString(row.doc_author),
   };
 }
 
@@ -472,6 +782,12 @@ export function mapRowToStoredDocument(row: Record<string, unknown>): StoredDocu
     high_water_offset: Number(row.high_water_offset ?? 0),
     progress_updated_at: Number(row.progress_updated_at ?? row.created_at),
     ...(typeof row.sample_id === 'string' ? { sample_id: row.sample_id } : {}),
+    author: nullableString(row.author),
+    language: nullableString(row.language),
+    cover_asset_id: nullableString(row.cover_asset_id),
+    progress_pct: row.progress_pct == null ? null : Number(row.progress_pct),
+    finished_at: row.finished_at == null ? null : Number(row.finished_at),
+    last_opened_at: row.last_opened_at == null ? null : Number(row.last_opened_at),
   };
 }
 

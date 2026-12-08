@@ -97,20 +97,49 @@ export interface HostFocusPayload {
   exact?: string;
 }
 
+/** Sent to the whole room on connect and disconnect. */
+export interface PresencePayload {
+  online: string[];
+}
+
 export interface WsMessage<T = unknown> {
-  type: 'ANNOTATION_UPSERT' | 'PROGRESS_UPDATE' | 'HOST_FOCUS';
+  type: 'ANNOTATION_UPSERT' | 'PROGRESS_UPDATE' | 'HOST_FOCUS' | 'PRESENCE';
   groupId: string;
   userId: string;
   payload: T;
   timestamp: number;
 }
 
-const USER_ID_SESSION_KEY = 'marge:user-id';
+/** Stable per-device reader id. Previously lived in sessionStorage (one id per tab). */
+const USER_ID_KEY = 'marge:user-id';
+const PROFILE_KEY = 'marge:profile';
 const DOC_GROUP_KEY_PREFIX = 'marge:doc-group:';
 
 const OWN_IDS_KEY = 'marge:own-user-ids';
 
-/** Every reader id this device has used; the session id changes with each new tab. */
+const PROFILE_NAME_MAX = 40;
+
+/** Accessible (>= 4.5:1 on white) colours offered for a reader's margin notes. */
+export const PROFILE_COLORS: string[] = [
+  '#b45309', // amber
+  '#047857', // emerald
+  '#0369a1', // sky
+  '#7c3aed', // violet
+  '#be123c', // rose
+  '#0f766e', // teal
+  '#a21caf', // fuchsia
+  '#4d7c0f', // lime
+];
+
+export interface ReaderProfile {
+  display_name: string;
+  color: string;
+}
+
+/** Display names and colours for every member of a circle, keyed by user id. */
+export type Roster = Record<string, { display_name: string; color: string }>;
+
+/** Every reader id this device has used; the id is stable per device but may change after storage resets. */
 export function getOwnUserIds(): string[] {
   try {
     const parsed: unknown = JSON.parse(window.localStorage.getItem(OWN_IDS_KEY) ?? '[]');
@@ -122,10 +151,13 @@ export function getOwnUserIds(): string[] {
 
 export function getClientUserId(): string {
   try {
-    let id = window.sessionStorage.getItem(USER_ID_SESSION_KEY);
+    let id = window.localStorage.getItem(USER_ID_KEY);
     if (!id) {
-      id = `reader-${globalThis.crypto.randomUUID().slice(0, 8)}`;
-      window.sessionStorage.setItem(USER_ID_SESSION_KEY, id);
+      // Migrate the id from the older per-tab sessionStorage slot on first run.
+      id =
+        window.sessionStorage.getItem(USER_ID_KEY) ??
+        `reader-${globalThis.crypto.randomUUID().slice(0, 8)}`;
+      window.localStorage.setItem(USER_ID_KEY, id);
     }
     const own = getOwnUserIds();
     if (!own.includes(id)) {
@@ -134,6 +166,47 @@ export function getClientUserId(): string {
     return id;
   } catch {
     return 'reader-you';
+  }
+}
+
+/** Deterministic colour for a user id, so a reader gets the same colour on every device. */
+export function defaultProfileColor(userId: string): string {
+  let hash = 0;
+  for (let i = 0; i < userId.length; i++) {
+    hash = (hash * 31 + userId.charCodeAt(i)) | 0;
+  }
+  return PROFILE_COLORS[Math.abs(hash) % PROFILE_COLORS.length];
+}
+
+/** Read the local reader profile; null when absent, unparseable, or without a usable name. */
+export function getProfile(): ReaderProfile | null {
+  try {
+    const raw = window.localStorage.getItem(PROFILE_KEY);
+    if (!raw) return null;
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return null;
+    const record = parsed as Record<string, unknown>;
+    const name = typeof record.display_name === 'string' ? record.display_name.trim() : '';
+    if (!name) return null;
+    const color =
+      typeof record.color === 'string' && /^#[0-9a-f]{6}$/i.test(record.color)
+        ? record.color
+        : PROFILE_COLORS[0];
+    return { display_name: name.slice(0, PROFILE_NAME_MAX), color };
+  } catch {
+    return null;
+  }
+}
+
+export function setProfile(profile: ReaderProfile): void {
+  const name = profile.display_name.trim().slice(0, PROFILE_NAME_MAX);
+  try {
+    window.localStorage.setItem(
+      PROFILE_KEY,
+      JSON.stringify({ display_name: name, color: profile.color })
+    );
+  } catch {
+    // Ignore storage quota errors
   }
 }
 
@@ -150,6 +223,15 @@ export function setSavedGroupForDoc(ctsHash: string, groupId: string): void {
     window.localStorage.setItem(`${DOC_GROUP_KEY_PREFIX}${ctsHash}`, groupId);
   } catch {
     // Ignore storage quota errors
+  }
+}
+
+/** Forgets the circle a removed book belonged to. Nothing is sent to the group server. */
+export function clearSavedGroupForDoc(ctsHash: string): void {
+  try {
+    window.localStorage.removeItem(`${DOC_GROUP_KEY_PREFIX}${ctsHash}`);
+  } catch {
+    // Ignore storage errors
   }
 }
 
@@ -224,11 +306,18 @@ export async function downloadBlob(urlOrKey: string): Promise<ArrayBuffer> {
   return res.arrayBuffer();
 }
 
+export interface ProgressExtras {
+  progress_pct?: number;
+  display_name?: string;
+  color?: string;
+}
+
 export async function pushProgress(
   groupId: string,
   userId: string,
   highWaterBlock: number,
-  totalBlocks: number
+  totalBlocks: number,
+  extras: ProgressExtras = {}
 ): Promise<void> {
   await fetchJson(`/api/groups/${encodeURIComponent(groupId)}/progress`, {
     method: 'POST',
@@ -237,8 +326,131 @@ export async function pushProgress(
       user_id: userId,
       high_water_block: highWaterBlock,
       total_blocks: totalBlocks,
+      ...extras,
     }),
   });
+}
+
+export interface GroupSummaryMember {
+  user_id: string;
+  display_name: string | null;
+  color: string | null;
+  progress_pct: number | null;
+}
+
+export interface GroupSummary {
+  member_count: number;
+  /** Top 5 members only. */
+  members: GroupSummaryMember[];
+  online_user_ids: string[];
+  new_annotation_count: number;
+}
+
+export interface GroupMember {
+  user_id: string;
+  display_name: string | null;
+  color: string | null;
+  joined_at: number;
+  last_seen_at: number | null;
+  progress_pct: number | null;
+  high_water_block: number | null;
+  total_blocks: number | null;
+  online: boolean;
+}
+
+const SUMMARY_CHUNK_SIZE = 50;
+
+/**
+ * Summaries for several circles at once. `since` maps groupId to the epoch ms the reader last
+ * looked at the notes; a group without an entry counts every note as new. Never throws: an
+ * offline or failing server yields {} so the library still renders.
+ */
+export async function fetchGroupSummaries(
+  ids: string[],
+  since: Record<string, number>
+): Promise<Record<string, GroupSummary>> {
+  const unique = [...new Set(ids)];
+  const result: Record<string, GroupSummary> = {};
+  for (let i = 0; i < unique.length; i += SUMMARY_CHUNK_SIZE) {
+    const chunk = unique.slice(i, i + SUMMARY_CHUNK_SIZE);
+    const params = new URLSearchParams({ ids: chunk.join(',') });
+    const sincePairs = chunk
+      .filter((id) => typeof since[id] === 'number')
+      .map((id) => `${id}:${since[id]}`);
+    if (sincePairs.length > 0) params.set('since', sincePairs.join(','));
+    // The server drops these authors' notes from new_annotation_count (at most 20 ids).
+    const own = getOwnUserIds().slice(-20);
+    if (own.length > 0) params.set('exclude', own.join(','));
+    try {
+      const data = await fetchJson<Record<string, GroupSummary>>(
+        `/api/groups/summary?${params.toString()}`
+      );
+      Object.assign(result, data);
+    } catch {
+      // Offline or server error: this chunk stays empty.
+    }
+  }
+  return result;
+}
+
+export async function fetchGroupMembers(groupId: string): Promise<GroupMember[]> {
+  return fetchJson<GroupMember[]>(`/api/groups/${encodeURIComponent(groupId)}/members`);
+}
+
+/** Announces this reader's name and colour to the circle. */
+export async function putMember(
+  groupId: string,
+  userId: string,
+  profile: ReaderProfile
+): Promise<void> {
+  await fetchJson(`/api/groups/${encodeURIComponent(groupId)}/members/me`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      user_id: userId,
+      display_name: profile.display_name,
+      color: profile.color,
+    }),
+  });
+}
+
+const NOTES_SEEN_PREFIX = 'marge:notes-seen:';
+
+/** When the reader last had this circle's notes open, or null if never. */
+export function getLastViewedNotesAt(groupId: string): number | null {
+  try {
+    const raw = window.localStorage.getItem(`${NOTES_SEEN_PREFIX}${groupId}`);
+    if (raw === null) return null;
+    const value = Number(raw);
+    return Number.isFinite(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+export function setLastViewedNotesAt(groupId: string, ms: number): void {
+  try {
+    window.localStorage.setItem(`${NOTES_SEEN_PREFIX}${groupId}`, String(ms));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+/** Display names and colours from the member list. Members without a name are left out. */
+export function rosterFromMembers(members: GroupMember[]): Roster {
+  const roster: Roster = {};
+  for (const member of members) {
+    const name = member.display_name?.trim();
+    if (!name) continue;
+    roster[member.user_id] = {
+      display_name: name,
+      color:
+        member.color && /^#[0-9a-fA-F]{6}$/.test(member.color)
+          ? member.color
+          : defaultProfileColor(member.user_id),
+    };
+  }
+  return roster;
 }
 
 export async function getGroupProgress(groupId: string): Promise<ProgressSnapshot[]> {

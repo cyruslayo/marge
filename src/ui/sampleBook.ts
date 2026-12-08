@@ -19,7 +19,7 @@ function findSampleBook(
 }
 
 export interface SampleBookDeps {
-  storage: Pick<typeof storageClient, 'listDocuments' | 'upsertDocument'>;
+  storage: Pick<typeof storageClient, 'listDocuments' | 'upsertDocument' | 'upsertDocumentMeta'>;
   media: Pick<typeof mediaClient, 'ingestEpub' | 'readCanonicalDocument'>;
   seed: (doc: CanonicalDocument) => Promise<void>;
 }
@@ -42,6 +42,12 @@ export async function loadSampleBook(
 
   const ingested = await media.ingestEpub(buildSampleBookEpub());
   await storage.upsertDocument({ ...ingested, sample_id: SAMPLE_BOOK_ID });
+  await storage.upsertDocumentMeta({
+    cts_hash: ingested.cts_hash,
+    author: ingested.author ?? null,
+    language: ingested.language ?? null,
+    cover_asset_id: ingested.cover_asset_id ?? null,
+  });
   await seed(await media.readCanonicalDocument(ingested.opfs_cts_path));
   return ingested.cts_hash;
 }

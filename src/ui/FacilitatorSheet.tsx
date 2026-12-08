@@ -13,6 +13,7 @@ import {
 } from '../workers/syncClient';
 import { storageClient } from '../workers/workerClient';
 import { BottomSheet } from './BottomSheet';
+import { downloadMarkdown } from './downloadFile';
 
 interface FacilitatorSheetProps {
   open: boolean;
@@ -171,13 +172,10 @@ export function FacilitatorSheet({
         '',
       ]),
     ];
-    const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `editorial-report-${chapterTitle.toLowerCase().replace(/[^a-z0-9]+/g, '-')}.md`;
-    a.click();
-    URL.revokeObjectURL(url);
+    downloadMarkdown(
+      `editorial-report-${chapterTitle.toLowerCase().replace(/[^a-z0-9]+/g, '-')}.md`,
+      lines.join('\n')
+    );
   }
 
   return (

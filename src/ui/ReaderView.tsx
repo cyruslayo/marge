@@ -10,7 +10,7 @@ import { ActionDock } from './ActionDock';
 import { FacilitatorSheet } from './FacilitatorSheet';
 import { GroupSheet } from './GroupSheet';
 import { ImageLightbox } from './ImageLightbox';
-import { ThreadActionsContext } from './InlineThread';
+import { RosterContext, ThreadActionsContext } from './InlineThread';
 import { NoteSheet } from './NoteSheet';
 import {
   type ActiveThreadState,
@@ -42,13 +42,23 @@ import {
 import { usePaginatedNavigation } from './usePaginatedNavigation';
 import { useReaderDocument } from './useReaderDocument';
 
+/** A block to scroll to and pulse when the book opens, such as from a notebook entry. */
+export interface PendingJump {
+  blockIndex: number;
+}
+
 interface ReaderViewProps {
   docMeta: StoredDocumentWithProgress;
   storageMode: StorageMode;
   groupId?: string | null;
   onGroupChanged?: (groupId: string) => void;
   onBack: () => void;
+  pendingJump?: PendingJump | null;
+  onPendingJumpHandled?: () => void;
 }
+
+/** How long the pulse on a jumped-to block lasts. */
+const PULSE_MS = 2400;
 
 type ActiveSheet = 'none' | 'toc' | 'typography' | 'group' | 'facilitator';
 const HINT_DISMISSED_KEY = 'marge:reader-hint-dismissed';
@@ -59,6 +69,8 @@ export function ReaderView({
   groupId,
   onGroupChanged,
   onBack,
+  pendingJump = null,
+  onPendingJumpHandled,
 }: ReaderViewProps) {
   const [userId] = useState(() => getClientUserId());
   const activeGroupId = groupId || DEFAULT_GROUP_ID;
@@ -99,6 +111,7 @@ export function ReaderView({
     position,
     positionRef,
     reportPosition,
+    progressPctRef,
     currentChapterNumber,
     markChapterRead,
     advanceProgressToBlock,
@@ -171,17 +184,37 @@ export function ReaderView({
     }, []),
   });
 
-  const focusAndPulseBlock = useCallback(
+  /** Scroll to a block and pulse it. Leaves debrief mode as it is. */
+  const pulseBlock = useCallback(
     (targetChapter: number, blockIndex: number) => {
-      setDebriefMode(true);
       nav.jumpToLocation(targetChapter, blockIndex, undefined, true);
       setPulsedBlockIndex(blockIndex);
       window.setTimeout(() => {
         setPulsedBlockIndex((cur) => (cur === blockIndex ? null : cur));
-      }, 2400);
+      }, PULSE_MS);
     },
     [nav]
   );
+
+  const focusAndPulseBlock = useCallback(
+    (targetChapter: number, blockIndex: number) => {
+      setDebriefMode(true);
+      pulseBlock(targetChapter, blockIndex);
+    },
+    [pulseBlock]
+  );
+
+  // A notebook jump lands after the saved position is restored (that happens in a layout
+  // effect once loading ends), so it waits one frame. Debrief mode is not turned on.
+  useEffect(() => {
+    if (!pendingJump || loading || !doc) return;
+    const frame = window.requestAnimationFrame(() => {
+      const target = doc.blocks.find((b) => b.block_index === pendingJump.blockIndex);
+      if (target) pulseBlock(target.chapter_index, target.block_index);
+      onPendingJumpHandled?.();
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [pendingJump, loading, doc, pulseBlock, onPendingJumpHandled]);
 
   const handleHostFocus = useCallback(
     (payload: HostFocusPayload) => {
@@ -193,6 +226,7 @@ export function ReaderView({
   const {
     groupMeta,
     connectionStatus,
+    roster,
     isSyncedGroup,
     refreshGroupMeta,
     syncOutgoingAnnotation,
@@ -205,6 +239,7 @@ export function ReaderView({
     highWaterBlock,
     onAnnotationsUpdated: bumpAnnotations,
     onHostFocus: handleHostFocus,
+    progressPctRef,
   });
 
   const bookTitle = doc?.title ?? docMeta.title;
@@ -232,6 +267,11 @@ export function ReaderView({
   const currentProgressPct = doc
     ? computeProgressPct(doc.blocks, activeChapterIndex, chapterFraction)
     : 0;
+
+  // Lets the position flush record the percent shown here, including the paginated last page.
+  useEffect(() => {
+    if (doc) progressPctRef.current = currentProgressPct;
+  }, [doc, currentProgressPct, progressPctRef]);
 
   const {
     toast,
@@ -311,6 +351,7 @@ export function ReaderView({
   };
 
   return (
+    <RosterContext.Provider value={roster}>
     <ThreadActionsContext.Provider value={threadActions}>
     <div
       style={{ backgroundColor: 'var(--reader-bg)', color: 'var(--reader-text)' }}
@@ -504,5 +545,6 @@ export function ReaderView({
       />
     </div>
     </ThreadActionsContext.Provider>
+    </RosterContext.Provider>
   );
 }

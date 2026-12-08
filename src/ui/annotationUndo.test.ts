@@ -87,6 +87,9 @@ beforeEach(() => {
     getPosition: async () => null,
     savePosition: async () => ({ ok: true }),
     updateProgress: async () => ({ high_water_block: 0, high_water_offset: 0 }),
+    touchOpened: async () => ({ ok: true }),
+    updateReadingStats: async () => ({ ok: true }),
+    listDocumentsMissingMeta: async () => [],
     getChapterHotspots: async () => [],
     saveAnnotation: async (input: SaveAnnotationInput) => {
       run(buildSaveAnnotationSql(input));
@@ -145,6 +148,12 @@ async function openReader() {
           high_water_block: 0,
           high_water_offset: 0,
           progress_updated_at: 0,
+          author: null,
+          language: null,
+          cover_asset_id: null,
+          progress_pct: null,
+          finished_at: null,
+          last_opened_at: null,
         },
         storageMode: 'memory',
         onBack: () => {},

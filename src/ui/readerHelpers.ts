@@ -1,4 +1,5 @@
 import type { CanonicalBlock, CanonicalDocument, SyncedAnnotationAnchor } from '../core/types';
+import type { Roster } from '../workers/syncClient';
 
 export const DEFAULT_GROUP_ID = 'local-circle';
 export const CURRENT_USER_ID = 'reader-you';
@@ -6,9 +7,26 @@ export const CURRENT_USER_ID = 'reader-you';
 export interface AuthorMeta {
   id: string;
   name: string;
+  /** Tailwind text class (presets and fallback palette). */
   accentClass: string;
+  /** CSS colour for underlines; rgba for presets, derived from the hex for roster authors. */
   underlineColor: string;
+  /** Tailwind badge classes (presets and fallback palette). */
   badgeBg: string;
+  /**
+   * Set only for roster authors: their exact hex colour, and inline badge styles
+   * for callers that can use inline styles instead of `badgeBg`.
+   */
+  color?: string;
+  badgeStyle?: { backgroundColor: string; color: string; borderColor: string };
+}
+
+/** Convert `#rrggbb` to `rgba(r, g, b, alpha)`; returns null for other formats. */
+function hexToRgba(hex: string, alpha: number): string | null {
+  const match = /^#([0-9a-f]{6})$/i.exec(hex);
+  if (!match) return null;
+  const n = parseInt(match[1], 16);
+  return `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, ${alpha})`;
 }
 
 const AUTHOR_PRESETS: Record<string, AuthorMeta> = {
@@ -48,7 +66,7 @@ const FALLBACK_COLORS = [
   },
 ];
 
-export function getAuthorMeta(authorId: string): AuthorMeta {
+export function getAuthorMeta(authorId: string, roster?: Roster): AuthorMeta {
   const preset = AUTHOR_PRESETS[authorId];
   if (preset) return preset;
 
@@ -57,6 +75,25 @@ export function getAuthorMeta(authorId: string): AuthorMeta {
     hash = (hash * 31 + authorId.charCodeAt(i)) | 0;
   }
   const palette = FALLBACK_COLORS[Math.abs(hash) % FALLBACK_COLORS.length];
+
+  const entry = roster?.[authorId];
+  const rosterName = entry?.display_name?.trim();
+  if (entry && rosterName) {
+    const color = entry.color;
+    return {
+      id: authorId,
+      name: rosterName,
+      ...palette,
+      underlineColor: hexToRgba(color, 0.65) ?? palette.underlineColor,
+      color,
+      badgeStyle: {
+        backgroundColor: hexToRgba(color, 0.12) ?? 'transparent',
+        color,
+        borderColor: hexToRgba(color, 0.35) ?? 'transparent',
+      },
+    };
+  }
+
   return {
     id: authorId,
     name: authorId.replace(/^friend-/, ''),

@@ -1,22 +1,29 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { type RefObject, useCallback, useEffect, useRef, useState } from 'react';
 import { resolveEditionAnchor } from '../core/editionMatcher';
 import type { Annotation, CanonicalDocument } from '../core/types';
 import {
-  downloadBlob,
+  fetchGroupMembers,
   getGroup,
   getOwnUserIds,
+  getProfile,
   type GroupMeta,
   GroupSyncSocket,
   type HostFocusPayload,
   listGroupAnnotations,
+  type PresencePayload,
   pushGroupAnnotation,
   pushProgress,
+  putMember,
+  rosterFromMembers,
+  type Roster,
+  setLastViewedNotesAt,
   type SocketStatus,
   type SyncedAnnotationWire,
   uploadBlob,
 } from '../workers/syncClient';
 import { mediaClient, storageClient } from '../workers/workerClient';
 import { DEFAULT_GROUP_ID } from './readerHelpers';
+import { cacheVoiceBlob } from './voiceCache';
 
 interface UseGroupSyncOptions {
   doc: CanonicalDocument | null;
@@ -25,7 +32,12 @@ interface UseGroupSyncOptions {
   highWaterBlock: number;
   onAnnotationsUpdated: () => void;
   onHostFocus: (payload: HostFocusPayload) => void;
+  /** The reader's current percent, read when progress is sent. */
+  progressPctRef?: RefObject<number | null>;
 }
+
+/** At most one unknown-reader roster refetch per group in this window; a trailing call catches up. */
+const ROSTER_REFETCH_MS = 10_000;
 
 function toWaveformUint8(peaks: number[] | Uint8Array | undefined): Uint8Array | undefined {
   if (!peaks) return undefined;
@@ -34,7 +46,7 @@ function toWaveformUint8(peaks: number[] | Uint8Array | undefined): Uint8Array |
   return undefined;
 }
 
-function toWireAnnotation(ann: Annotation): SyncedAnnotationWire {
+export function toWireAnnotation(ann: Annotation): SyncedAnnotationWire {
   return {
     ...ann,
     waveform_peaks: ann.waveform_peaks ? Array.from(ann.waveform_peaks) : undefined,
@@ -91,6 +103,27 @@ export async function applyInboundAnnotation(
   if (!ownIds.includes(wire.author_id)) await storage.restoreAnnotation(wire.id);
 }
 
+/**
+ * Fetch the circle's annotations for one book and store each one locally.
+ * Stops early when `isCancelled` says the caller has moved on. Throws when offline.
+ */
+export async function pullGroupAnnotations(
+  groupId: string,
+  doc: CanonicalDocument,
+  ownIds: string[],
+  storage: Pick<typeof storageClient, 'saveAnnotation' | 'deleteAnnotation' | 'restoreAnnotation'>,
+  isCancelled: () => boolean = () => false
+): Promise<number> {
+  const remote = await listGroupAnnotations(groupId);
+  let applied = 0;
+  for (const wire of remote) {
+    if (isCancelled()) break;
+    await applyInboundAnnotation(wire, doc, groupId, ownIds, storage);
+    applied++;
+  }
+  return applied;
+}
+
 export function useGroupSync({
   doc,
   groupId,
@@ -98,9 +131,20 @@ export function useGroupSync({
   highWaterBlock,
   onAnnotationsUpdated,
   onHostFocus,
+  progressPctRef,
 }: UseGroupSyncOptions) {
   const [groupMeta, setGroupMeta] = useState<GroupMeta | null>(null);
   const [connectionStatus, setConnectionStatus] = useState<SocketStatus>('offline');
+  const [roster, setRoster] = useState<Roster>({});
+  const [onlineUserIds, setOnlineUserIds] = useState<string[]>([]);
+  // Every user id in the circle's member list, named or not, so an unnamed member is not "unknown".
+  const membersSeenRef = useRef<Set<string>>(new Set());
+  const rosterThrottleRef = useRef<{ at: number; timer: number | null }>({ at: 0, timer: null });
+  // The group the latest roster request was made for; stale answers are dropped.
+  const rosterGroupRef = useRef(groupId);
+  rosterGroupRef.current = groupId;
+  // Last profile announced to the circle, so it is sent once per change rather than per connect.
+  const announcedProfileRef = useRef<string | null>(null);
 
   const socketRef = useRef<GroupSyncSocket | null>(null);
   const docRef = useRef<CanonicalDocument | null>(doc);
@@ -124,15 +168,7 @@ export function useGroupSync({
       let cachedAny = false;
       for (const item of items) {
         try {
-          const buf = await downloadBlob(item.audio_remote_url);
-          const { audio_opfs_path } = await mediaClient.writeAudioBlob(
-            item.annotation_id,
-            buf
-          );
-          await storageClient.markAudioCached({
-            annotation_id: item.annotation_id,
-            audio_opfs_path,
-          });
+          await cacheVoiceBlob(item.annotation_id, item.audio_remote_url);
           cachedAny = true;
         } catch {
           // Skip unavailable audio blob
@@ -161,6 +197,33 @@ export function useGroupSync({
     [groupId, userId]
   );
 
+  const refreshRoster = useCallback(async () => {
+    if (!isSyncedGroup) return;
+    const requestedGroup = groupId;
+    try {
+      const members = await fetchGroupMembers(requestedGroup);
+      if (rosterGroupRef.current !== requestedGroup) return;
+      membersSeenRef.current = new Set(members.map((member) => member.user_id));
+      setRoster(rosterFromMembers(members));
+    } catch {
+      // Keep the last known roster when offline
+    }
+  }, [groupId, isSyncedGroup]);
+
+  const announceProfile = useCallback(async () => {
+    const profile = getProfile();
+    if (!profile || !isSyncedGroup) return;
+    const key = `${groupId}|${userId}|${profile.display_name}|${profile.color}`;
+    if (announcedProfileRef.current === key) return;
+    try {
+      await putMember(groupId, userId, profile);
+      announcedProfileRef.current = key;
+      void refreshRoster();
+    } catch {
+      // Retried on the next connect
+    }
+  }, [groupId, userId, isSyncedGroup, refreshRoster]);
+
   const refreshGroupMeta = useCallback(async () => {
     if (!isSyncedGroup) {
       setGroupMeta(null);
@@ -175,6 +238,40 @@ export function useGroupSync({
     }
   }, [groupId, isSyncedGroup]);
 
+  // Asks for a roster refetch at most once per window; the last request in a burst is kept.
+  const requestRosterRefresh = useCallback(() => {
+    const throttle = rosterThrottleRef.current;
+    if (throttle.timer !== null) return;
+    const run = () => {
+      throttle.timer = null;
+      throttle.at = Date.now();
+      void refreshRoster();
+    };
+    const wait = throttle.at + ROSTER_REFETCH_MS - Date.now();
+    if (wait <= 0) run();
+    else throttle.timer = window.setTimeout(run, wait);
+  }, [refreshRoster]);
+
+  // A circle's roster and presence belong to that circle only.
+  useEffect(() => {
+    setRoster({});
+    setOnlineUserIds([]);
+    membersSeenRef.current = new Set();
+    rosterThrottleRef.current = { at: 0, timer: null };
+    void refreshRoster();
+    return () => {
+      const timer = rosterThrottleRef.current.timer;
+      if (timer !== null) window.clearTimeout(timer);
+      rosterThrottleRef.current = { at: 0, timer: null };
+    };
+  }, [refreshRoster]);
+
+  // Opening a circle's book counts as having seen its notes.
+  useEffect(() => {
+    if (!isSyncedGroup) return;
+    return () => setLastViewedNotesAt(groupId, Date.now());
+  }, [groupId, isSyncedGroup]);
+
   useEffect(() => {
     if (!doc || !isSyncedGroup) {
       setGroupMeta(null);
@@ -186,12 +283,15 @@ export function useGroupSync({
 
     void refreshGroupMeta();
 
-    void listGroupAnnotations(groupId)
-      .then(async (remoteAnnotations) => {
+    void pullGroupAnnotations(
+      groupId,
+      doc,
+      [userId, ...getOwnUserIds()],
+      storageClient,
+      () => cancelled
+    )
+      .then(async () => {
         if (cancelled) return;
-        for (const ann of remoteAnnotations) {
-          await commitInboundAnnotation(ann);
-        }
         onAnnotationsUpdatedRef.current();
         await runVoicePrefetch();
       })
@@ -217,9 +317,20 @@ export function useGroupSync({
           if (focus && typeof focus.chapterIndex === 'number') {
             onHostFocusRef.current(focus);
           }
+        } else if (msg.type === 'PRESENCE') {
+          const presence = msg.payload as PresencePayload | undefined;
+          setOnlineUserIds(Array.isArray(presence?.online) ? presence.online : []);
+          void refreshRoster();
+        } else if (msg.type === 'PROGRESS_UPDATE') {
+          if (msg.userId !== userId && !membersSeenRef.current.has(msg.userId)) {
+            requestRosterRefresh();
+          }
         }
       },
-      setConnectionStatus
+      (status) => {
+        setConnectionStatus(status);
+        if (status === 'connected') void announceProfile();
+      }
     );
     socketRef.current = socket;
 
@@ -230,12 +341,28 @@ export function useGroupSync({
         socketRef.current = null;
       }
     };
-  }, [doc, groupId, userId, isSyncedGroup, refreshGroupMeta, commitInboundAnnotation, runVoicePrefetch]);
+  }, [
+    doc,
+    groupId,
+    userId,
+    isSyncedGroup,
+    refreshGroupMeta,
+    refreshRoster,
+    requestRosterRefresh,
+    announceProfile,
+    commitInboundAnnotation,
+    runVoicePrefetch,
+  ]);
 
   useEffect(() => {
     if (!doc || !isSyncedGroup) return;
     const timer = window.setTimeout(() => {
-      void pushProgress(groupId, userId, highWaterBlock, doc.total_blocks).catch(() => {});
+      const profile = getProfile();
+      void pushProgress(groupId, userId, highWaterBlock, doc.total_blocks, {
+        progress_pct: progressPctRef?.current ?? undefined,
+        display_name: profile?.display_name,
+        color: profile?.color,
+      }).catch(() => {});
       socketRef.current?.send('PROGRESS_UPDATE', {
         high_water_block: highWaterBlock,
         total_blocks: doc.total_blocks,
@@ -243,7 +370,7 @@ export function useGroupSync({
       void runVoicePrefetch();
     }, 500);
     return () => window.clearTimeout(timer);
-  }, [doc, groupId, userId, highWaterBlock, isSyncedGroup, runVoicePrefetch]);
+  }, [doc, groupId, userId, highWaterBlock, isSyncedGroup, runVoicePrefetch, progressPctRef]);
 
   // One send at a time per annotation, so an undo cannot overtake a slow audio upload.
   const sendQueueRef = useRef(new Map<string, Promise<void>>());
@@ -298,9 +425,16 @@ export function useGroupSync({
     [isSyncedGroup]
   );
 
+  // Presence without this device's own ids: the list the reader shows as "others reading".
+  const ownReaderIds = new Set([userId, ...getOwnUserIds()]);
+  const othersOnlineUserIds = onlineUserIds.filter((id) => !ownReaderIds.has(id));
+
   return {
     groupMeta,
     connectionStatus,
+    roster,
+    onlineUserIds,
+    othersOnlineUserIds,
     isSyncedGroup,
     refreshGroupMeta,
     syncOutgoingAnnotation,

@@ -3,7 +3,96 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { WebSocket } from 'ws';
 import { createMargeServer } from './index';
+
+interface TestFrame {
+  type: string;
+  groupId: string;
+  userId: string;
+  payload: { online?: string[] };
+  timestamp: number;
+}
+
+interface TestSocket {
+  ws: WebSocket;
+  frames: TestFrame[];
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitUntil<T>(read: () => T | undefined, label: string, timeoutMs = 3000): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const value = read();
+    if (value !== undefined) return value;
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${label}`);
+    await sleep(10);
+  }
+}
+
+function connectSocket(wsBase: string, groupId: string, userId: string): Promise<TestSocket> {
+  const ws = new WebSocket(
+    `${wsBase}/ws?groupId=${encodeURIComponent(groupId)}&userId=${encodeURIComponent(userId)}`
+  );
+  const socket: TestSocket = { ws, frames: [] };
+  ws.on('message', (data) => {
+    socket.frames.push(JSON.parse(data.toString()) as TestFrame);
+  });
+  return new Promise((resolve, reject) => {
+    ws.once('open', () => resolve(socket));
+    ws.once('error', reject);
+  });
+}
+
+function closeSocket(socket: TestSocket): Promise<void> {
+  return new Promise((resolve) => {
+    if (socket.ws.readyState === WebSocket.CLOSED) {
+      resolve();
+      return;
+    }
+    socket.ws.once('close', () => resolve());
+    socket.ws.close();
+  });
+}
+
+function presenceFrames(socket: TestSocket): TestFrame[] {
+  return socket.frames.filter((f) => f.type === 'PRESENCE');
+}
+
+function waitForPresence(
+  socket: TestSocket,
+  userId: string,
+  online: string[]
+): Promise<TestFrame> {
+  return waitUntil(
+    () =>
+      presenceFrames(socket).find(
+        (f) =>
+          f.userId === userId &&
+          JSON.stringify(f.payload.online) === JSON.stringify(online)
+      ),
+    `PRESENCE from ${userId} with ${online.join(',')}`
+  );
+}
+
+async function createTestGroup(base: string, id: string): Promise<void> {
+  const res = await fetch(`${base}/api/groups`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      id,
+      mode: 'byo_epub',
+      title: `Group ${id}`,
+      cts_hash: `hash-${id}`,
+      shingle_signature: [1, 2, 3],
+      host_user_id: 'host-test',
+    }),
+  });
+  expect(res.status).toBe(201);
+}
 
 describe('Marge Sync, Blob, AI & Paystack Server', () => {
   let tmpDir: string;
@@ -321,5 +410,288 @@ describe('Marge Sync, Blob, AI & Paystack Server', () => {
     } finally {
       await webhookSrv.close();
     }
+  });
+
+  it('upserts members via PUT /members/me, validates input and keeps name when only color is sent', async () => {
+    const gid = 'members-put';
+    await createTestGroup(baseUrl, gid);
+    const jsonHeaders = { 'Content-Type': 'application/json' };
+    const putMe = (body: unknown) =>
+      fetch(`${baseUrl}/api/groups/${gid}/members/me`, {
+        method: 'PUT',
+        headers: jsonHeaders,
+        body: JSON.stringify(body),
+      });
+
+    const first = await putMe({ user_id: 'amina', display_name: 'Amina', color: '#AABBCC' });
+    expect(first.status).toBe(200);
+    const member = (await first.json()) as {
+      user_id: string;
+      display_name: string;
+      color: string;
+      joined_at: number;
+      last_seen_at: number;
+    };
+    expect(member).toMatchObject({ user_id: 'amina', display_name: 'Amina', color: '#AABBCC' });
+    expect(member.last_seen_at).toBeGreaterThanOrEqual(member.joined_at);
+
+    const colorOnly = await putMe({ user_id: 'amina', color: '#112233' });
+    expect(colorOnly.status).toBe(200);
+    expect(await colorOnly.json()).toMatchObject({ display_name: 'Amina', color: '#112233' });
+
+    expect((await putMe({ user_id: 'amina', display_name: 'x'.repeat(41) })).status).toBe(400);
+    expect((await putMe({ user_id: 'amina', color: 'red' })).status).toBe(400);
+    expect((await putMe({ display_name: 'No Id' })).status).toBe(400);
+
+    const missingGroup = await fetch(`${baseUrl}/api/groups/no-such-group/members/me`, {
+      method: 'PUT',
+      headers: jsonHeaders,
+      body: JSON.stringify({ user_id: 'amina', display_name: 'Amina' }),
+    });
+    expect(missingGroup.status).toBe(404);
+  });
+
+  it('returns named progress entries while keeping reader_label for existing clients', async () => {
+    const gid = 'named-progress';
+    await createTestGroup(baseUrl, gid);
+    const jsonHeaders = { 'Content-Type': 'application/json' };
+    const postProgress = (body: unknown) =>
+      fetch(`${baseUrl}/api/groups/${gid}/progress`, {
+        method: 'POST',
+        headers: jsonHeaders,
+        body: JSON.stringify(body),
+      });
+
+    const olaPost = await postProgress({
+      user_id: 'ola',
+      high_water_block: 9,
+      total_blocks: 20,
+      progress_pct: 50,
+      display_name: 'Ola',
+      color: '#FF0000',
+    });
+    expect(olaPost.status).toBe(200);
+
+    const legacy = await postProgress({ user_id: 'kemi', high_water_block: 4, total_blocks: 20 });
+    expect(legacy.status).toBe(200);
+
+    expect((await postProgress({ user_id: 'bad', high_water_block: 1, display_name: 'y'.repeat(41) })).status).toBe(400);
+
+    // Lower block and lower pct must not regress the snapshot; name kept when omitted.
+    await postProgress({ user_id: 'ola', high_water_block: 3, total_blocks: 20, progress_pct: 30 });
+
+    const res = await fetch(`${baseUrl}/api/groups/${gid}/progress`);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      snapshots: Array<{
+        reader_label: string;
+        user_id: string;
+        display_name: string | null;
+        color: string | null;
+        high_water_block: number;
+        total_blocks: number;
+        percent: number;
+        progress_pct: number;
+        updated_at: number;
+      }>;
+    };
+    const ola = body.snapshots.find((s) => s.user_id === 'ola');
+    expect(ola).toBeDefined();
+    expect(ola!.reader_label).toMatch(/^Reader \d+$/);
+    expect(ola).toMatchObject({
+      display_name: 'Ola',
+      color: '#FF0000',
+      high_water_block: 9,
+      total_blocks: 20,
+      progress_pct: 50,
+    });
+    expect(typeof ola!.updated_at).toBe('number');
+
+    const kemi = body.snapshots.find((s) => s.user_id === 'kemi');
+    expect(kemi).toBeDefined();
+    expect(kemi!.reader_label).toMatch(/^Reader \d+$/);
+    expect(kemi!.display_name).toBeNull();
+    // Without progress_pct the block-derived percent is used as a fallback.
+    expect(kemi!.progress_pct).toBe(kemi!.percent);
+    expect(kemi!.percent).toBe(25);
+  });
+
+  it('lists members with online flags, progress, and annotation-only authors', async () => {
+    const gid = 'members-list';
+    await createTestGroup(baseUrl, gid);
+    const jsonHeaders = { 'Content-Type': 'application/json' };
+
+    await fetch(`${baseUrl}/api/groups/${gid}/members/me`, {
+      method: 'PUT',
+      headers: jsonHeaders,
+      body: JSON.stringify({ user_id: 'ada', display_name: 'Ada', color: '#101010' }),
+    });
+    await fetch(`${baseUrl}/api/groups/${gid}/progress`, {
+      method: 'POST',
+      headers: jsonHeaders,
+      body: JSON.stringify({ user_id: 'ada', high_water_block: 4, total_blocks: 10, progress_pct: 40 }),
+    });
+    await fetch(`${baseUrl}/api/groups/${gid}/annotations`, {
+      method: 'POST',
+      headers: jsonHeaders,
+      body: JSON.stringify({
+        id: 'ann-members-1',
+        doc_hash: 'hash-members',
+        author_id: 'author-only',
+        created_at: 1700000000000,
+      }),
+    });
+
+    const socket = await connectSocket(baseUrl.replace(/^http/, 'ws'), gid, 'ada');
+    try {
+      const res = await fetch(`${baseUrl}/api/groups/${gid}/members`);
+      expect(res.status).toBe(200);
+      const members = (await res.json()) as Array<Record<string, unknown>>;
+      expect(members).toHaveLength(2);
+
+      const ada = members.find((m) => m.user_id === 'ada');
+      expect(ada).toMatchObject({
+        display_name: 'Ada',
+        color: '#101010',
+        progress_pct: 40,
+        high_water_block: 4,
+        total_blocks: 10,
+        online: true,
+      });
+      expect(typeof ada!.joined_at).toBe('number');
+      expect(typeof ada!.last_seen_at).toBe('number');
+
+      const author = members.find((m) => m.user_id === 'author-only');
+      expect(author).toMatchObject({ display_name: null, online: false, progress_pct: null });
+
+      const missing = await fetch(`${baseUrl}/api/groups/no-such-group/members`);
+      expect(missing.status).toBe(404);
+    } finally {
+      await closeSocket(socket);
+    }
+  });
+
+  it('summarizes groups with since-based new annotation counts, members and online users', async () => {
+    const gidA = 'summary-a';
+    const gidB = 'summary-b';
+    const since = 1700000000000;
+    await createTestGroup(baseUrl, gidA);
+    await createTestGroup(baseUrl, gidB);
+    const jsonHeaders = { 'Content-Type': 'application/json' };
+
+    await fetch(`${baseUrl}/api/groups/${gidA}/members/me`, {
+      method: 'PUT',
+      headers: jsonHeaders,
+      body: JSON.stringify({ user_id: 'sam', display_name: 'Sam', color: '#00FF00' }),
+    });
+
+    const annotate = (id: string, authorId: string, createdAt: number, extra: object = {}) =>
+      fetch(`${baseUrl}/api/groups/${gidA}/annotations`, {
+        method: 'POST',
+        headers: jsonHeaders,
+        body: JSON.stringify({ id, doc_hash: 'hash-sum', author_id: authorId, created_at: createdAt, ...extra }),
+      });
+    await annotate('sum-old', 'sam', since - 1000);
+    await annotate('sum-new', 'sam', since + 1000);
+    await annotate('sum-deleted', 'other', since + 2000, { deleted_at: since + 2000 });
+    await annotate('sum-new-2', 'other', since + 3000);
+
+    const socket = await connectSocket(baseUrl.replace(/^http/, 'ws'), gidA, 'sam');
+    try {
+      const res = await fetch(
+        `${baseUrl}/api/groups/summary?ids=${gidA},${gidB},does-not-exist&since=${gidA}:${since}`
+      );
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as Record<
+        string,
+        {
+          member_count: number;
+          members: Array<{ user_id: string; display_name: string | null; color: string | null; progress_pct: number | null }>;
+          online_user_ids: string[];
+          new_annotation_count: number;
+        }
+      >;
+      expect(body['does-not-exist']).toBeUndefined();
+
+      const a = body[gidA];
+      expect(a.member_count).toBe(2); // sam (registered) + other (annotation author only)
+      expect(a.new_annotation_count).toBe(2); // sum-new and sum-new-2; tombstone and pre-since excluded
+      expect(a.members).toHaveLength(2);
+      expect(a.members[0]).toMatchObject({ user_id: 'sam', display_name: 'Sam', color: '#00FF00' });
+      expect(a.online_user_ids).toEqual(['sam']);
+
+      const b = body[gidB];
+      expect(b).toMatchObject({ member_count: 0, members: [], online_user_ids: [], new_annotation_count: 0 });
+
+      // Without since, every non-deleted annotation counts as new.
+      const noSince = await fetch(`${baseUrl}/api/groups/summary?ids=${gidA}`);
+      const noSinceBody = (await noSince.json()) as Record<string, { new_annotation_count: number }>;
+      expect(noSinceBody[gidA].new_annotation_count).toBe(3);
+
+      const tooMany = Array.from({ length: 51 }, (_, i) => `g${i}`).join(',');
+      expect((await fetch(`${baseUrl}/api/groups/summary?ids=${tooMany}`)).status).toBe(400);
+    } finally {
+      await closeSocket(socket);
+    }
+  });
+
+  it('excludes the listed author ids from new_annotation_count', async () => {
+    const gid = 'summary-exclude';
+    const since = 1700000000000;
+    await createTestGroup(baseUrl, gid);
+    const jsonHeaders = { 'Content-Type': 'application/json' };
+    const annotate = (id: string, authorId: string) =>
+      fetch(`${baseUrl}/api/groups/${gid}/annotations`, {
+        method: 'POST',
+        headers: jsonHeaders,
+        body: JSON.stringify({ id, doc_hash: 'hash-ex', author_id: authorId, created_at: since + 1000 }),
+      });
+    await annotate('ex-mine', 'me-ex');
+    await annotate('ex-other-1', 'other-ex');
+    await annotate('ex-other-2', 'other-ex');
+
+    const counts = async (query: string) => {
+      const res = await fetch(`${baseUrl}/api/groups/summary?ids=${gid}&since=${gid}:${since}${query}`);
+      const body = (await res.json()) as Record<string, { new_annotation_count: number }>;
+      return body[gid].new_annotation_count;
+    };
+    expect(await counts('')).toBe(3);
+    expect(await counts('&exclude=me-ex')).toBe(2);
+    expect(await counts('&exclude=me-ex,other-ex')).toBe(0);
+
+    const tooMany = Array.from({ length: 21 }, (_, i) => `x${i}`).join(',');
+    expect((await fetch(`${baseUrl}/api/groups/summary?ids=${gid}&exclude=${tooMany}`)).status).toBe(400);
+  });
+
+  it('broadcasts de-duplicated PRESENCE frames on connect and disconnect', async () => {
+    const gid = 'presence-room';
+    await createTestGroup(baseUrl, gid);
+    const wsBase = baseUrl.replace(/^http/, 'ws');
+
+    const alice1 = await connectSocket(wsBase, gid, 'alice');
+    await waitForPresence(alice1, 'alice', ['alice']);
+
+    const bob = await connectSocket(wsBase, gid, 'bob');
+    await waitForPresence(alice1, 'bob', ['alice', 'bob']);
+    await waitForPresence(bob, 'bob', ['alice', 'bob']);
+
+    // Second tab for alice: she still counts once.
+    const alice2 = await connectSocket(wsBase, gid, 'alice');
+    await waitForPresence(alice1, 'alice', ['alice', 'bob']);
+    await waitForPresence(bob, 'alice', ['alice', 'bob']);
+
+    // Closing one of alice's two tabs must not change the online set, so nothing is broadcast.
+    const countBeforeClose = presenceFrames(alice1).length;
+    await closeSocket(alice2);
+    await sleep(150);
+    expect(presenceFrames(alice1)).toHaveLength(countBeforeClose);
+
+    // Bob leaving changes the set and is broadcast to the remaining socket.
+    await closeSocket(bob);
+    const frame = await waitForPresence(alice1, 'bob', ['alice']);
+    expect(frame).toMatchObject({ type: 'PRESENCE', groupId: gid, userId: 'bob' });
+    expect(frame.payload.online).toEqual(['alice']);
+
+    await closeSocket(alice1);
   });
 });

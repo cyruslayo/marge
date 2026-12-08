@@ -9,13 +9,23 @@ import {
 } from './rpcTypes';
 import {
   buildChapterHotspotsSql,
+  buildClearDocumentTombstoneSql,
+  buildDeleteDocumentSql,
+  buildListDocumentAudioPathsSql,
+  buildPurgeDocumentSqls,
+  buildRestoreDocumentSql,
+  SQL_LIST_DELETED_DOCUMENTS,
   buildDeleteAnnotationSql,
   buildMarkSampleSql,
   buildPurgeAnnotationSql,
   buildRestoreAnnotationSql,
   buildGetPositionSql,
   buildSavePositionSql,
+  buildTouchOpenedSql,
+  buildUpdateReadingStatsSql,
+  buildUpsertDocumentMetaSql,
   mapRowToReadingPosition,
+  SQL_LIST_DOCUMENTS_MISSING_META,
   buildInitProgressSql,
   buildMarkAudioCachedSql,
   buildSaveAnnotationSql,
@@ -23,7 +33,12 @@ import {
   buildUpdateProgressSql,
   buildUpsertDocumentSql,
   buildUpsertResolvedAnchorSql,
+  buildAllNotesSql,
+  buildBookNotebookSql,
+  buildHiddenCountSql,
   buildVisibleAnnotationsSql,
+  buildVisibleCountsByDocSql,
+  mapRowToNotebookAnnotation,
   mapRowToHotspot,
   mapRowToStoredDocument,
   mapRowToVisibleAnnotation,
@@ -494,6 +509,10 @@ describe('Bundled sample book', () => {
           if (meta.sample_id) run(buildMarkSampleSql(meta.sample_id, meta.cts_hash));
           return { ok: true };
         },
+        upsertDocumentMeta: async (meta) => {
+          run(buildUpsertDocumentMetaSql(meta));
+          return { ok: true };
+        },
       },
       media: {
         ingestEpub: async (bytes) => {
@@ -962,5 +981,481 @@ describe('Startup sweep of hidden annotations', () => {
     await session.release();
     await session.init();
     expect(sweep).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('Document metadata and reading stats', () => {
+  function shelfWithDoc(hash = 'meta_doc') {
+    const db = new DatabaseSync(':memory:');
+    db.exec(SCHEMA_MIGRATION_SQL);
+    execQuery(
+      db,
+      buildUpsertDocumentSql(
+        {
+          cts_hash: hash,
+          title: 'Meta Book',
+          opfs_cts_path: `/docs/${hash}.cts.json`,
+          total_blocks: 50,
+          shingle_signature: [1],
+        },
+        1000
+      )
+    );
+    execQuery(db, buildInitProgressSql(hash, 1000));
+    return db;
+  }
+
+  const listed = (db: InstanceType<typeof DatabaseSync>, hash: string) =>
+    mapRowToStoredDocument(
+      allQuery(db, { sql: SQL_LIST_DOCUMENTS, params: [] }).find((row) => row.cts_hash === hash)!
+    );
+
+  it('upserts EPUB facts without touching progress fields', () => {
+    const db = shelfWithDoc();
+    execQuery(db, buildUpdateReadingStatsSql({ cts_hash: 'meta_doc', progress_pct: 42, now: 2000 }));
+
+    execQuery(
+      db,
+      buildUpsertDocumentMetaSql({
+        cts_hash: 'meta_doc',
+        author: 'First Author',
+        language: 'en',
+        cover_asset_id: 'img_0',
+      })
+    );
+    expect(listed(db, 'meta_doc')).toMatchObject({
+      author: 'First Author',
+      language: 'en',
+      cover_asset_id: 'img_0',
+      progress_pct: 42,
+      last_opened_at: 2000,
+    });
+
+    // A later import with fewer facts clears those facts, but keeps the reader's stats.
+    execQuery(db, buildUpsertDocumentMetaSql({ cts_hash: 'meta_doc', author: 'Second' }));
+    expect(listed(db, 'meta_doc')).toMatchObject({
+      author: 'Second',
+      language: null,
+      cover_asset_id: null,
+      progress_pct: 42,
+      last_opened_at: 2000,
+    });
+  });
+
+  it('sets finished_at once, the first time progress reaches the finish mark', () => {
+    const db = shelfWithDoc();
+    const stats = (progress_pct: number, now: number) =>
+      execQuery(db, buildUpdateReadingStatsSql({ cts_hash: 'meta_doc', progress_pct, now }));
+
+    stats(50, 2000);
+    expect(listed(db, 'meta_doc')).toMatchObject({ progress_pct: 50, finished_at: null });
+
+    stats(99.6, 3000);
+    expect(listed(db, 'meta_doc')).toMatchObject({ progress_pct: 99.6, finished_at: 3000 });
+
+    stats(60, 4000);
+    expect(listed(db, 'meta_doc')).toMatchObject({
+      progress_pct: 60,
+      finished_at: 3000,
+      last_opened_at: 4000,
+    });
+  });
+
+  it('clamps the percent to 0..100 and treats NaN as 0', () => {
+    const db = shelfWithDoc();
+    const stats = (progress_pct: number) =>
+      execQuery(db, buildUpdateReadingStatsSql({ cts_hash: 'meta_doc', progress_pct, now: 1 }));
+
+    stats(140);
+    expect(listed(db, 'meta_doc')).toMatchObject({ progress_pct: 100, finished_at: 1 });
+    stats(-5);
+    expect(listed(db, 'meta_doc')).toMatchObject({ progress_pct: 0, finished_at: 1 });
+    stats(Number.NaN);
+    expect(listed(db, 'meta_doc')).toMatchObject({ progress_pct: 0 });
+  });
+
+  it('touchOpened records the open time and keeps progress', () => {
+    const db = shelfWithDoc();
+    execQuery(db, buildUpdateReadingStatsSql({ cts_hash: 'meta_doc', progress_pct: 10, now: 1 }));
+    execQuery(db, buildTouchOpenedSql('meta_doc', 9000));
+    expect(listed(db, 'meta_doc')).toMatchObject({ progress_pct: 10, last_opened_at: 9000 });
+  });
+
+  it('list join returns nulls for a book without metadata', () => {
+    const db = shelfWithDoc();
+    expect(listed(db, 'meta_doc')).toMatchObject({
+      author: null,
+      language: null,
+      cover_asset_id: null,
+      progress_pct: null,
+      finished_at: null,
+      last_opened_at: null,
+    });
+  });
+
+  it('lists books whose metadata is missing or empty for backfill', () => {
+    const db = shelfWithDoc('no_row');
+    for (const hash of ['has_meta', 'stats_only']) {
+      execQuery(
+        db,
+        buildUpsertDocumentSql(
+          { cts_hash: hash, title: hash, opfs_cts_path: `/docs/${hash}.cts.json`, total_blocks: 1, shingle_signature: [] },
+          2000
+        )
+      );
+    }
+    execQuery(db, buildUpsertDocumentMetaSql({ cts_hash: 'has_meta', author: 'Someone' }));
+    execQuery(db, buildTouchOpenedSql('stats_only', 3000));
+
+    const missing = allQuery(db, { sql: SQL_LIST_DOCUMENTS_MISSING_META, params: [] }).map(
+      (row) => row.cts_hash
+    );
+    expect(missing.sort()).toEqual(['no_row', 'stats_only']);
+  });
+});
+
+describe('Removing a book', () => {
+  const TABLES = [
+    'documents',
+    'reading_progress',
+    'reading_position',
+    'sample_books',
+    'document_meta',
+    'annotations',
+    'local_resolved_anchors',
+    'deleted_annotations',
+    'deleted_documents',
+  ];
+
+  function setupLibrary() {
+    const db = new DatabaseSync(':memory:');
+    db.exec(SCHEMA_MIGRATION_SQL);
+    const run = (q: SqlQuery) => execQuery(db, q);
+    const seed = (hash: string) => {
+      run(
+        buildUpsertDocumentSql(
+          {
+            cts_hash: hash,
+            title: `Book ${hash}`,
+            opfs_cts_path: `/docs/${hash}.cts.json`,
+            total_blocks: 10,
+            shingle_signature: [1],
+          },
+          1000
+        )
+      );
+      run(buildInitProgressSql(hash, 1000));
+      run(buildUpdateProgressSql({ cts_hash: hash, high_water_block: 2, high_water_offset: 3 }, 1000));
+      run(buildSavePositionSql({ cts_hash: hash, chapter_index: 0, block_index: 2, chapter_ratio: 0.1 }, 1000));
+      run(buildMarkSampleSql(`sample-${hash}`, hash));
+      run(buildUpsertDocumentMetaSql({ cts_hash: hash, author: 'Someone', language: 'en' }));
+      const annotation = {
+        id: `ann-${hash}`,
+        doc_hash: hash,
+        group_id: 'circle',
+        author_id: 'reader-a',
+        type: 'voice' as const,
+        anchor: {
+          source_cts_hash: hash,
+          block_index: 1,
+          start_offset: 0,
+          end_offset: 4,
+          relative_progress: 0.1,
+          exact: 'text',
+          prefix: '',
+          suffix: '',
+        },
+        audio_opfs_path: `/audio/ann-${hash}.opus`,
+        created_at: 1000,
+      };
+      run(buildSaveAnnotationSql(annotation));
+      run(buildUpsertResolvedAnchorSql(annotation));
+      run(buildDeleteAnnotationSql(`ann-${hash}`, 1000));
+    };
+    const listed = () =>
+      (db.prepare(SQL_LIST_DOCUMENTS).all() as Array<{ cts_hash: string }>).map((r) => r.cts_hash);
+    const purge = (hash: string) => {
+      for (const q of buildPurgeDocumentSqls(hash)) run(q);
+    };
+    const rowCounts = (hash: string) => {
+      const counts: Record<string, number> = {};
+      for (const table of TABLES) {
+        const column =
+          table === 'annotations'
+            ? 'doc_hash'
+            : table === 'local_resolved_anchors'
+              ? 'local_doc_hash'
+              : table === 'deleted_annotations'
+                ? null
+                : 'cts_hash';
+        const sql = column
+          ? `SELECT COUNT(*) AS n FROM ${table} WHERE ${column} = ?`
+          : `SELECT COUNT(*) AS n FROM ${table} WHERE annotation_id = ?`;
+        const param = column ? hash : `ann-${hash}`;
+        counts[table] = (db.prepare(sql).get(param) as { n: number }).n;
+      }
+      return counts;
+    };
+    return { db, run, seed, listed, purge, rowCounts };
+  }
+
+  const ALL_ZERO = Object.fromEntries(TABLES.map((t) => [t, 0]));
+  const ONE_EACH = {
+    documents: 1,
+    reading_progress: 1,
+    reading_position: 1,
+    sample_books: 1,
+    document_meta: 1,
+    annotations: 1,
+    local_resolved_anchors: 1,
+    deleted_annotations: 1,
+    deleted_documents: 0,
+  };
+
+  it('hides a removed book from the list until it is restored', () => {
+    const { run, seed, listed } = setupLibrary();
+    seed('a');
+    seed('b');
+    run(buildDeleteDocumentSql('a', 2000));
+    expect(listed()).toEqual(['b']);
+
+    run(buildRestoreDocumentSql('a'));
+    expect(listed().sort()).toEqual(['a', 'b']);
+  });
+
+  it('lists tombstones for the boot sweep, oldest first', () => {
+    const { db, run, seed } = setupLibrary();
+    seed('a');
+    seed('b');
+    run(buildDeleteDocumentSql('b', 3000));
+    run(buildDeleteDocumentSql('a', 2000));
+    const rows = db.prepare(SQL_LIST_DELETED_DOCUMENTS).all() as Array<{ cts_hash: string }>;
+    expect(rows.map((r) => r.cts_hash)).toEqual(['a', 'b']);
+  });
+
+  it('purges every row of one book and leaves another book intact', () => {
+    const { run, seed, purge, rowCounts } = setupLibrary();
+    seed('a');
+    seed('b');
+    run(buildDeleteDocumentSql('a', 2000));
+    purge('a');
+
+    expect(rowCounts('a')).toEqual({ ...ALL_ZERO, deleted_annotations: 1 });
+    expect(rowCounts('b')).toEqual(ONE_EACH);
+  });
+
+  it('keeps annotation tombstones so a re-imported book cannot resurrect deleted notes', () => {
+    const { db, run, seed, purge } = setupLibrary();
+    seed('a');
+    run(buildDeleteDocumentSql('a', 2000));
+    purge('a');
+    const left = db.prepare('SELECT COUNT(*) AS n FROM deleted_annotations').get() as { n: number };
+    expect(left.n).toBe(1);
+  });
+
+  it('does nothing to a book that has no tombstone', () => {
+    const { seed, purge, rowCounts } = setupLibrary();
+    seed('a');
+    purge('a');
+    expect(rowCounts('a')).toEqual(ONE_EACH);
+  });
+
+  it('a re-import clears the tombstone, so a purge that is still queued does nothing', () => {
+    const { db, run, seed, purge, rowCounts, listed } = setupLibrary();
+    seed('a');
+    run(buildDeleteDocumentSql('a', 2000));
+
+    run(buildClearDocumentTombstoneSql('a'));
+    run(
+      buildUpsertDocumentSql(
+        {
+          cts_hash: 'a',
+          title: 'Book a (again)',
+          opfs_cts_path: '/docs/a.cts.json',
+          total_blocks: 10,
+          shingle_signature: [1],
+        },
+        3000
+      )
+    );
+    purge('a');
+
+    expect(listed()).toEqual(['a']);
+    expect(rowCounts('a')).toEqual({ ...ONE_EACH, deleted_documents: 0 });
+    const title = db.prepare('SELECT title FROM documents WHERE cts_hash = ?').get('a') as {
+      title: string;
+    };
+    expect(title.title).toBe('Book a (again)');
+  });
+
+  it('returns the voice audio paths of the book, and skips memos without audio', () => {
+    const { db, run, seed } = setupLibrary();
+    seed('a');
+    seed('b');
+    run({
+      sql: 'UPDATE annotations SET audio_opfs_path = NULL WHERE id = ?',
+      params: ['ann-b'],
+    });
+    const q = buildListDocumentAudioPathsSql('a');
+    const rows = db.prepare(q.sql).all(...q.params) as Array<{ audio_opfs_path: string }>;
+    expect(rows.map((r) => r.audio_opfs_path)).toEqual(['/audio/ann-a.opus']);
+
+    const none = buildListDocumentAudioPathsSql('b');
+    expect(db.prepare(none.sql).all(...none.params)).toEqual([]);
+  });
+});
+
+describe('Notebook queries share the Spoiler Shield per book', () => {
+  function setupShelf() {
+    const db = new DatabaseSync(':memory:');
+    db.exec(SCHEMA_MIGRATION_SQL);
+
+    // Book A: reader is far ahead (block 50). Book B: reader is barely started (block 2).
+    const books: Array<[string, string, string | null, number]> = [
+      ['doc_a', 'Alpha Quest', 'Zed Writer', 50],
+      ['doc_b', 'Beta Tales', null, 2],
+    ];
+    for (const [hash, title, author, hw] of books) {
+      execQuery(
+        db,
+        buildUpsertDocumentSql(
+          {
+            cts_hash: hash,
+            title,
+            opfs_cts_path: `/docs/${hash}.cts.json`,
+            total_blocks: 100,
+            shingle_signature: [],
+          },
+          1000
+        )
+      );
+      if (author) execQuery(db, buildUpsertDocumentMetaSql({ cts_hash: hash, author }));
+      execQuery(db, buildInitProgressSql(hash, 1000));
+      execQuery(
+        db,
+        buildUpdateProgressSql({ cts_hash: hash, high_water_block: hw, high_water_offset: 0 })
+      );
+    }
+
+    const insertNote = (
+      id: string,
+      docHash: string,
+      authorId: string,
+      block: number,
+      createdAt: number,
+      type: 'comment' | 'highlight' = 'comment'
+    ) => {
+      const input = {
+        id,
+        doc_hash: docHash,
+        group_id: 'group-1',
+        author_id: authorId,
+        type,
+        anchor: {
+          source_cts_hash: docHash,
+          block_index: block,
+          start_offset: 0,
+          end_offset: 10,
+          relative_progress: block / 100,
+          exact: `quote ${id}`,
+          prefix: '',
+          suffix: '',
+        },
+        body_text: type === 'comment' ? `Body ${id}` : undefined,
+        created_at: createdAt,
+      };
+      execQuery(db, buildSaveAnnotationSql(input));
+      execQuery(db, buildUpsertResolvedAnchorSql(input));
+    };
+
+    insertNote('a-friend-early', 'doc_a', 'friend-1', 10, 3000); // A: read past -> visible
+    insertNote('a-friend-ahead', 'doc_a', 'friend-1', 80, 4000); // A: ahead -> hidden
+    insertNote('a-me-ahead', 'doc_a', 'me', 90, 5000); // own -> visible
+    insertNote('b-friend-early', 'doc_b', 'friend-1', 10, 6000); // B: block 10 > hw 2 -> hidden
+    insertNote('b-friend-start', 'doc_b', 'friend-1', 1, 7000); // B: read past -> visible
+    insertNote('b-me', 'doc_b', 'me', 0, 1000, 'highlight'); // own -> visible
+
+    return { db, insertNote };
+  }
+
+  it('shields all-notes per book: the same block is hidden in one book and shown in another', () => {
+    const { db } = setupShelf();
+    const rows = allQuery(db, buildAllNotesSql({ viewer_ids: ['me'] })).map(
+      mapRowToNotebookAnnotation
+    );
+    const ids = rows.map((r) => r.id);
+    expect(ids).toContain('a-friend-early');
+    expect(ids).toContain('b-friend-start');
+    expect(ids).not.toContain('a-friend-ahead');
+    expect(ids).not.toContain('b-friend-early');
+    expect(ids).toContain('a-me-ahead');
+    expect(ids).toContain('b-me');
+  });
+
+  it('orders all notes newest first and carries the book title and author', () => {
+    const { db } = setupShelf();
+    const rows = allQuery(db, buildAllNotesSql({ viewer_ids: ['me'] })).map(
+      mapRowToNotebookAnnotation
+    );
+    expect(rows.map((r) => r.id)).toEqual(['b-friend-start', 'a-me-ahead', 'a-friend-early', 'b-me']);
+    const alpha = rows.find((r) => r.id === 'a-friend-early');
+    expect(alpha?.doc_title).toBe('Alpha Quest');
+    expect(alpha?.doc_author).toBe('Zed Writer');
+    expect(rows.find((r) => r.id === 'b-me')?.doc_author).toBeNull();
+  });
+
+  it('shows every note in debrief mode and never hides the viewer own notes', () => {
+    const { db } = setupShelf();
+    const debrief = allQuery(db, buildAllNotesSql({ viewer_ids: ['me'], debrief: true }));
+    expect(debrief).toHaveLength(6);
+
+    // Own notes stay visible under the shield even with a different primary id on this device.
+    const otherDevice = allQuery(db, buildAllNotesSql({ viewer_ids: ['someone-else', 'me'] }));
+    expect(otherDevice.map((r) => r.id)).toContain('a-me-ahead');
+  });
+
+  it('excludes deleted notes and books removed from the shelf', () => {
+    const { db } = setupShelf();
+    execQuery(db, buildDeleteAnnotationSql('a-friend-early', 9000));
+    execQuery(db, buildDeleteDocumentSql('doc_b', 9000));
+
+    const ids = allQuery(db, buildAllNotesSql({ viewer_ids: ['me'], debrief: true })).map(
+      (r) => r.id
+    );
+    // Debrief shows the hidden friend note in doc_a; the deleted note and the removed book are gone.
+    expect(ids).toEqual(['a-me-ahead', 'a-friend-ahead']);
+  });
+
+  it('counts the notes the shield hides, per book, excluding the viewer own', () => {
+    const { db } = setupShelf();
+    const hidden = (doc: string) =>
+      (
+        allQuery(db, buildHiddenCountSql({ local_doc_hash: doc, viewer_ids: ['me'] }))[0] as {
+          hidden_count: number;
+        }
+      ).hidden_count;
+    expect(hidden('doc_a')).toBe(1); // a-friend-ahead
+    expect(hidden('doc_b')).toBe(1); // b-friend-early
+  });
+
+  it('counts visible notes per book for the library chips, omitting books with none', () => {
+    const { db, insertNote } = setupShelf();
+    insertNote('a-friend-second', 'doc_a', 'friend-1', 20, 8000);
+    const counts = Object.fromEntries(
+      allQuery(db, buildVisibleCountsByDocSql({ viewer_ids: ['me'] })).map((r) => [
+        r.local_doc_hash as string,
+        Number(r.note_count),
+      ])
+    );
+    expect(counts).toEqual({ doc_a: 3, doc_b: 2 });
+  });
+
+  it('returns the per-book notebook in reading order, shielded by that book progress', () => {
+    const { db } = setupShelf();
+    const ids = allQuery(
+      db,
+      buildBookNotebookSql({ local_doc_hash: 'doc_b', viewer_ids: ['me'] })
+    ).map((r) => r.id);
+    expect(ids).toEqual(['b-me', 'b-friend-start']);
   });
 });

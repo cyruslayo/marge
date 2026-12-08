@@ -1,14 +1,56 @@
-import { useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import type {
   StorageMode,
   StorageReason,
   StoredDocumentWithProgress,
 } from '../workers/rpcTypes';
+import {
+  getClientUserId,
+  getOwnUserIds,
+  getProfile,
+  getSavedGroupForDoc,
+  type ReaderProfile,
+} from '../workers/syncClient';
 import { mediaClient, storageClient } from '../workers/workerClient';
+import { BookCard } from './BookCard';
+import { BookCover } from './BookCover';
+import { BookListRow } from './BookListRow';
+import { BookMenu } from './BookMenu';
 import { BottomSheet } from './BottomSheet';
+import { ProfileEditor } from './GroupSheet';
+import {
+  formatProgressLabel,
+  isFinished,
+  progressOf,
+} from './libraryProgress';
+import {
+  DEFAULT_LIBRARY_PREFS,
+  filterDocs,
+  loadLibraryPrefs,
+  matchDoc,
+  queryLibrary,
+  saveLibraryPrefs,
+  type LibraryFilter,
+  type LibraryPrefs,
+  type QueryContext,
+} from './libraryQuery';
 import { scrollBehavior } from './motion';
+import { FILTER_OPTIONS, LibraryToolbar, SelectionBar } from './LibraryToolbar';
 import { loadSampleBook } from './sampleBook';
+import { CircleIndicator } from './CircleIndicator';
+import { useLibraryCircles } from './useLibraryCircles';
 import { StorageBanner } from './StorageBanner';
+import { UndoToast } from './UndoToast';
+import { useBookDelete, useFinishPendingBookDeletions } from './useBookDelete';
+import { useMetaBackfill } from './useMetaBackfill';
+
+/** The toast reads reader theme variables, which only the reader defines. */
+const TOAST_THEME = {
+  '--reader-surface': '#ffffff',
+  '--reader-border': '#e7e5e4',
+  '--reader-text': '#1c1917',
+  '--reader-accent': '#92400e',
+} as CSSProperties;
 
 interface LibraryShelfProps {
   documents: StoredDocumentWithProgress[];
@@ -20,24 +62,11 @@ interface LibraryShelfProps {
   loading: boolean;
   onOpenBook: (doc: StoredDocumentWithProgress) => void;
   onShareBook: (doc: StoredDocumentWithProgress) => void;
+  /** Opens one book's notebook (by hash), or all notes (null). */
+  onOpenNotes?: (ctsHash: string | null) => void;
   onDocumentsChanged: () => Promise<StoredDocumentWithProgress[]>;
   bannerMessage?: string | null;
   onDismissBanner?: () => void;
-}
-
-function getProgressPercent(doc: StoredDocumentWithProgress): number {
-  if (doc.total_blocks <= 0) return 0;
-  return Math.min(
-    100,
-    Math.round(((doc.high_water_block + 1) / doc.total_blocks) * 100)
-  );
-}
-
-function formatProgressLabel(doc: StoredDocumentWithProgress): string {
-  const pct = getProgressPercent(doc);
-  if (doc.high_water_block <= 0 && pct <= 10) return 'Just started';
-  if (pct >= 100) return 'Finished';
-  return `${pct}% read`;
 }
 
 export function LibraryShelf({
@@ -49,6 +78,7 @@ export function LibraryShelf({
   loading,
   onOpenBook,
   onShareBook,
+  onOpenNotes,
   onDocumentsChanged,
   bannerMessage,
   onDismissBanner,
@@ -57,18 +87,134 @@ export function LibraryShelf({
   const [dragActive, setDragActive] = useState(false);
   const [infoOpen, setInfoOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [readerId] = useState(() => getClientUserId());
+  const [profile, setProfileState] = useState<ReaderProfile | null>(() => getProfile());
+  const [editingProfile, setEditingProfile] = useState(false);
+  const [prefs, setPrefs] = useState<LibraryPrefs>(() => loadLibraryPrefs());
+  const circles = useLibraryCircles(documents);
+  // Visible note totals per book, for the chips. Offline or failing storage shows none.
+  const [noteCounts, setNoteCounts] = useState<Record<string, number>>({});
+  useEffect(() => {
+    let cancelled = false;
+    const viewerIds = [readerId, ...getOwnUserIds()];
+    void (async () => {
+      try {
+        const counts = await storageClient.countVisibleAnnotationsByDoc({ viewer_ids: viewerIds });
+        if (!cancelled) setNoteCounts(counts);
+      } catch {
+        if (!cancelled) setNoteCounts({});
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [documents, readerId]);
+  // The search text is deliberately not persisted.
+  const [search, setSearch] = useState('');
+  const [selecting, setSelecting] = useState(false);
+  const [selected, setSelected] = useState<ReadonlySet<string>>(() => new Set());
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const searchRef = useRef<HTMLInputElement | null>(null);
+  const { removeBooks, pendingHidden, toast, undo, dismiss } = useBookDelete({
+    onChanged: onDocumentsChanged,
+  });
+  const { sort, filter, view } = prefs;
 
-  const sortedDocs = useMemo(() => {
-    return [...documents].sort(
-      (a, b) =>
-        (b.progress_updated_at || b.created_at) -
-        (a.progress_updated_at || a.created_at)
-    );
-  }, [documents]);
+  useEffect(() => {
+    saveLibraryPrefs(prefs);
+  }, [prefs]);
 
-  const heroDoc = sortedDocs[0] ?? null;
-  const remainingDocs = sortedDocs.slice(1);
+  const queryCtx = useMemo<QueryContext<StoredDocumentWithProgress>>(
+    () => ({
+      // A finished book counts as 100% even when only its finished_at is set.
+      progressOf: (doc) => (isFinished(doc) ? 100 : progressOf(doc)),
+      inCircle: (ctsHash) => !!getSavedGroupForDoc(ctsHash),
+    }),
+    []
+  );
+
+  const shelfDocs = useMemo(
+    () => documents.filter((doc) => !pendingHidden.has(doc.cts_hash)),
+    [documents, pendingHidden]
+  );
+
+  // Circle membership lives in localStorage and changes without a reload of the documents, so
+  // it is read on every render. The key makes the memos below notice a book joining a circle.
+  const circleKey = shelfDocs.map((doc) => (getSavedGroupForDoc(doc.cts_hash) ? '1' : '0')).join('');
+
+  const visible = useMemo(
+    () => queryLibrary(shelfDocs, { search, sort, filter }, queryCtx),
+    [shelfDocs, search, sort, filter, queryCtx, circleKey]
+  );
+
+  // Chip counts follow the search, but not the active filter.
+  const counts = useMemo(() => {
+    const searched = shelfDocs.filter((doc) => matchDoc(doc, search));
+    return Object.fromEntries(
+      FILTER_OPTIONS.map((option) => [
+        option.value,
+        filterDocs(searched, option.value as LibraryFilter, queryCtx).length,
+      ])
+    ) as Record<LibraryFilter, number>;
+  }, [shelfDocs, search, queryCtx, circleKey]);
+
+  // The default screen: Continue Reading on top, the rest below it.
+  const defaultMode =
+    !search.trim() && filter === DEFAULT_LIBRARY_PREFS.filter && sort === DEFAULT_LIBRARY_PREFS.sort;
+  const showHero = defaultMode && !selecting;
+  const heroDoc = showHero ? (visible[0] ?? null) : null;
+  const listDocs = showHero ? visible.slice(1) : visible;
+  const selectedDocs = visible.filter((doc) => selected.has(doc.cts_hash));
+  const filterHeading =
+    filter === 'all'
+      ? 'All books'
+      : (FILTER_OPTIONS.find((o) => o.value === filter)?.label ?? 'Books');
+
+  const toggleSelected = useCallback((ctsHash: string) => {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(ctsHash)) next.delete(ctsHash);
+      else next.add(ctsHash);
+      return next;
+    });
+  }, []);
+
+  const exitSelecting = useCallback(() => {
+    setSelecting(false);
+    setSelected(new Set());
+  }, []);
+
+  function removeSelected() {
+    if (selectedDocs.length === 0) return;
+    const docs = selectedDocs;
+    exitSelecting();
+    void removeBooks(docs);
+  }
+
+  useMetaBackfill(storageMode === 'opfs' && !loading, onDocumentsChanged);
+  useFinishPendingBookDeletions(storageMode === 'opfs' && !loading, onDocumentsChanged);
+
+  // "/" focuses search, Escape leaves selection mode. Neither fires while typing or while
+  // the info sheet is open.
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return;
+      const target = event.target as HTMLElement | null;
+      const typing =
+        !!target &&
+        (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName));
+      if (typing || infoOpen) return;
+      if (event.key === '/' && searchRef.current) {
+        event.preventDefault();
+        searchRef.current.focus();
+        searchRef.current.select();
+      } else if (event.key === 'Escape' && selecting) {
+        exitSelecting();
+      }
+    };
+    document.addEventListener('keydown', handleKeyDown);
+    return () => document.removeEventListener('keydown', handleKeyDown);
+  }, [infoOpen, selecting, exitSelecting]);
   // A book imported into a temporary database would vanish on reload.
   const canImport = storageMode === 'opfs';
   const temporary = storageMode === 'memory';
@@ -108,6 +254,12 @@ export function LibraryShelf({
         total_blocks: ingested.total_blocks,
         shingle_signature: ingested.shingle_signature,
       });
+      await storageClient.upsertDocumentMeta({
+        cts_hash: ingested.cts_hash,
+        author: ingested.author ?? null,
+        language: ingested.language ?? null,
+        cover_asset_id: ingested.cover_asset_id ?? null,
+      });
 
       const updatedDocs = await onDocumentsChanged();
       const opened =
@@ -121,6 +273,12 @@ export function LibraryShelf({
           high_water_block: 0,
           high_water_offset: 0,
           progress_updated_at: Date.now(),
+          author: ingested.author ?? null,
+          language: ingested.language ?? null,
+          cover_asset_id: ingested.cover_asset_id ?? null,
+          progress_pct: null,
+          finished_at: null,
+          last_opened_at: null,
         };
       onOpenBook(opened);
     } catch (err) {
@@ -178,6 +336,15 @@ export function LibraryShelf({
           </div>
 
           <div className="flex items-center gap-1.5">
+            {onOpenNotes && (
+              <button
+                type="button"
+                onClick={() => onOpenNotes(null)}
+                className="flex min-h-[44px] items-center gap-1.5 rounded-xl px-3 text-sm font-medium text-stone-700 hover:bg-stone-200/50 cursor-pointer"
+              >
+                <span>All notes</span>
+              </button>
+            )}
             <button
               type="button"
               disabled={importDisabled}
@@ -202,7 +369,31 @@ export function LibraryShelf({
         </div>
       </header>
 
-      <main className="mx-auto max-w-3xl space-y-7 px-4 pt-6 pb-24 sm:px-6 sm:pb-12">
+      <main
+        className={`mx-auto max-w-3xl space-y-7 px-4 pt-6 sm:px-6 ${
+          // The selection bar sits above the tab bar and needs room to scroll past.
+          selecting ? 'pb-40 sm:pb-28' : 'pb-24 sm:pb-12'
+        }`}
+      >
+        {!loading && shelfDocs.length > 0 && (
+          <div className="space-y-3">
+            <LibraryToolbar
+              searchRef={searchRef}
+              search={search}
+              onSearchChange={setSearch}
+              sort={sort}
+              onSortChange={(next) => setPrefs((p) => ({ ...p, sort: next }))}
+              filter={filter}
+              onFilterChange={(next) => setPrefs((p) => ({ ...p, filter: next }))}
+              counts={counts}
+              view={view}
+              onViewChange={(next) => setPrefs((p) => ({ ...p, view: next }))}
+              selecting={selecting}
+              onToggleSelecting={() => (selecting ? exitSelecting() : setSelecting(true))}
+            />
+          </div>
+        )}
+
         {/* Desktop-only drag-and-drop zone */}
         <section
           onDragOver={(e) => {
@@ -272,7 +463,7 @@ export function LibraryShelf({
           <p className="py-12 text-center text-sm text-stone-500">
             Opening your local library...
           </p>
-        ) : !heroDoc ? (
+        ) : shelfDocs.length === 0 ? (
           <section className="rounded-3xl border border-stone-200 bg-white p-7 text-center shadow-xs space-y-5">
             <div className="space-y-2">
               <h2 className="marge-serif text-2xl font-semibold text-stone-900">
@@ -310,101 +501,146 @@ export function LibraryShelf({
           </section>
         ) : (
           <>
-            {/* Continue Reading Hero Card */}
-            <section className="space-y-2.5">
-              <h2 className="text-xs font-semibold uppercase tracking-wider text-stone-500">
-                Continue Reading
-              </h2>
-              <div className="group flex w-full flex-col justify-between rounded-2xl border border-stone-200 bg-white p-5 text-left shadow-xs transition-all duration-100 ease-out hover:border-stone-300 hover:shadow-md">
-                <div className="flex items-start justify-between gap-3">
-                  <button
-                    type="button"
-                    onClick={() => onOpenBook(heroDoc)}
-                    className="min-w-0 flex-1 space-y-1 text-left cursor-pointer"
-                  >
-                    <h3 className="marge-serif text-xl font-semibold leading-snug text-stone-900 group-hover:text-amber-900">
-                      {heroDoc.title}
-                    </h3>
-                    <p className="text-xs text-stone-500">
-                      {formatProgressLabel(heroDoc)}
-                    </p>
-                  </button>
-                  <div className="flex shrink-0 items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => onShareBook(heroDoc)}
-                      className="min-h-[36px] rounded-full border border-stone-200 bg-stone-50 px-3 py-1 text-xs font-medium text-stone-700 hover:bg-stone-100 active:scale-95 cursor-pointer"
-                    >
-                      Circle
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onOpenBook(heroDoc)}
-                      className="min-h-[36px] rounded-full bg-amber-100 px-3 py-1 text-xs font-semibold text-amber-900 active:scale-95 cursor-pointer"
-                    >
-                      Resume
-                    </button>
-                  </div>
-                </div>
-
-                <div className="mt-5 space-y-1.5">
-                  <div className="h-2 w-full overflow-hidden rounded-full bg-stone-100">
-                    <div
-                      style={{ width: `${getProgressPercent(heroDoc)}%` }}
-                      className="h-full rounded-full bg-amber-700 transition-all"
-                    />
-                  </div>
-                </div>
-              </div>
-            </section>
-
-            {remainingDocs.length > 0 && (
+            {heroDoc && (
               <section className="space-y-2.5">
                 <h2 className="text-xs font-semibold uppercase tracking-wider text-stone-500">
-                  Your Shelf ({remainingDocs.length})
+                  Continue Reading
                 </h2>
-                <div className="grid gap-3 sm:grid-cols-2">
-                  {remainingDocs.map((doc) => {
-                    const pct = getProgressPercent(doc);
-                    return (
-                      <div
-                        key={doc.cts_hash}
-                        className="group flex flex-col justify-between rounded-2xl border border-stone-200 bg-white p-5 text-left shadow-xs transition-all duration-100 ease-out hover:border-stone-300 hover:shadow-md"
+                <div className="group flex w-full flex-col justify-between rounded-2xl border border-stone-200 bg-white p-5 text-left shadow-xs transition-all duration-100 ease-out hover:border-stone-300 hover:shadow-md">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex min-w-0 flex-1 items-start gap-4">
+                      <BookCover
+                        ctsHash={heroDoc.cts_hash}
+                        title={heroDoc.title}
+                        author={heroDoc.author}
+                        coverAssetId={heroDoc.cover_asset_id}
+                        className="w-20 sm:w-24"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => onOpenBook(heroDoc)}
+                        className="min-w-0 flex-1 space-y-1 text-left cursor-pointer"
                       >
-                        <div className="flex items-start justify-between gap-2">
-                          <button
-                            type="button"
-                            onClick={() => onOpenBook(doc)}
-                            className="min-w-0 flex-1 space-y-1.5 text-left cursor-pointer"
-                          >
-                            <h3 className="marge-serif text-lg font-semibold leading-snug text-stone-900 group-hover:text-amber-900">
-                              {doc.title}
-                            </h3>
-                            <p className="text-xs text-stone-500">
-                              {formatProgressLabel(doc)}
-                            </p>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => onShareBook(doc)}
-                            className="min-h-[34px] shrink-0 rounded-full border border-stone-200 bg-stone-50 px-2.5 text-[11px] font-medium text-stone-700 hover:bg-stone-100 active:scale-95 cursor-pointer"
-                          >
-                            Circle
-                          </button>
-                        </div>
+                        <h3 className="marge-serif text-xl font-semibold leading-snug text-stone-900 group-hover:text-amber-900">
+                          {heroDoc.title}
+                        </h3>
+                        {heroDoc.author && (
+                          <p className="truncate text-sm text-stone-600">{heroDoc.author}</p>
+                        )}
+                        <p className="text-xs text-stone-500">
+                          {formatProgressLabel(heroDoc)}
+                        </p>
+                      </button>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <CircleIndicator circle={circles.get(heroDoc.cts_hash)} />
+                      <button
+                        type="button"
+                        onClick={() => onShareBook(heroDoc)}
+                        className="min-h-[36px] rounded-full border border-stone-200 bg-stone-50 px-3 py-1 text-xs font-medium text-stone-700 hover:bg-stone-100 active:scale-95 cursor-pointer"
+                      >
+                        Circle
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onOpenBook(heroDoc)}
+                        className="min-h-[36px] rounded-full bg-amber-100 px-3 py-1 text-xs font-semibold text-amber-900 active:scale-95 cursor-pointer"
+                      >
+                        Resume
+                      </button>
+                      <BookMenu
+                        title={heroDoc.title}
+                        onRemove={() => void removeBooks([heroDoc])}
+                        onNotes={() => onOpenNotes?.(heroDoc.cts_hash)}
+                      />
+                    </div>
+                  </div>
 
-                        <div className="mt-4 h-1.5 w-full overflow-hidden rounded-full bg-stone-100">
-                          <div
-                            style={{ width: `${pct}%` }}
-                            className="h-full rounded-full bg-amber-700 transition-all"
-                          />
-                        </div>
-                      </div>
-                    );
-                  })}
+                  <div className="mt-5 space-y-1.5">
+                    <div className="h-2 w-full overflow-hidden rounded-full bg-stone-100">
+                      <div
+                        style={{ width: `${progressOf(heroDoc)}%` }}
+                        className="h-full rounded-full bg-amber-700 transition-all"
+                      />
+                    </div>
+                  </div>
                 </div>
               </section>
             )}
+
+            <section className="space-y-2.5">
+              {showHero ? (
+                listDocs.length > 0 && (
+                  <h2 className="text-xs font-semibold uppercase tracking-wider text-stone-500">
+                    Your Shelf ({listDocs.length})
+                  </h2>
+                )
+              ) : (
+                <h2 className="text-xs font-semibold uppercase tracking-wider text-stone-500">
+                  {search.trim()
+                    ? `${visible.length} ${visible.length === 1 ? 'result' : 'results'}`
+                    : `${filterHeading} (${visible.length})`}
+                </h2>
+              )}
+
+              {listDocs.length === 0 && !showHero ? (
+                <div className="rounded-2xl border border-stone-200 bg-white p-6 text-center space-y-3">
+                  <p className="text-sm text-stone-700">
+                    {search.trim() ? (
+                      <>No books match “{search.trim()}”</>
+                    ) : (
+                      'No books match this filter'
+                    )}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSearch('');
+                      setPrefs((p) => ({ ...p, filter: DEFAULT_LIBRARY_PREFS.filter }));
+                    }}
+                    className="min-h-[40px] rounded-xl border border-stone-300 bg-white px-4 text-sm font-medium text-stone-800 hover:bg-stone-50 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-700"
+                  >
+                    Clear search &amp; filters
+                  </button>
+                </div>
+              ) : view === 'list' ? (
+                <div className="space-y-2.5">
+                  {listDocs.map((doc) => (
+                    <BookListRow
+                      key={doc.cts_hash}
+                      doc={doc}
+                      circle={circles.get(doc.cts_hash)}
+                      selecting={selecting}
+                      selected={selected.has(doc.cts_hash)}
+                      onToggleSelected={toggleSelected}
+                      onOpen={onOpenBook}
+                      onShare={onShareBook}
+                      noteCount={noteCounts[doc.cts_hash] ?? 0}
+                      onNotes={(d) => onOpenNotes?.(d.cts_hash)}
+                      onRemove={(d) => void removeBooks([d])}
+                    />
+                  ))}
+                </div>
+              ) : (
+                <div className="grid gap-3 sm:grid-cols-2">
+                  {listDocs.map((doc) => (
+                    <BookCard
+                      key={doc.cts_hash}
+                      doc={doc}
+                      circle={circles.get(doc.cts_hash)}
+                      selecting={selecting}
+                      selected={selected.has(doc.cts_hash)}
+                      onToggleSelected={toggleSelected}
+                      onOpen={onOpenBook}
+                      onShare={onShareBook}
+                      noteCount={noteCounts[doc.cts_hash] ?? 0}
+                      onNotes={(d) => onOpenNotes?.(d.cts_hash)}
+                      onRemove={(d) => void removeBooks([d])}
+                    />
+                  ))}
+                </div>
+              )}
+            </section>
           </>
         )}
       </main>
@@ -414,7 +650,7 @@ export function LibraryShelf({
         aria-label="Library navigation"
         className="sm:hidden fixed inset-x-0 bottom-0 z-20 safe-bottom border-t border-stone-200/80 bg-[#FAF8F4]/95 backdrop-blur-md"
       >
-        <div className="grid grid-cols-3 gap-1 px-2 py-1">
+        <div className="grid grid-cols-4 gap-1 px-2 py-1">
           <button
             type="button"
             onClick={() => window.scrollTo({ top: 0, behavior: scrollBehavior() })}
@@ -438,6 +674,18 @@ export function LibraryShelf({
             <span>{ingesting ? 'Importing...' : 'Import'}</span>
           </button>
 
+          {onOpenNotes && (
+            <button
+              type="button"
+              onClick={() => onOpenNotes(null)}
+              className="flex min-h-[52px] flex-col items-center justify-center gap-0.5 rounded-xl text-[11px] font-medium text-stone-700 active:scale-[0.97] active:bg-stone-200/60 cursor-pointer"
+            >
+              <svg viewBox="0 0 20 20" className="h-5 w-5 stroke-current" fill="none" strokeWidth="1.8">
+                <path d="M5 3.5h10v13H5zM7.5 7.5h5M7.5 10.5h5" strokeLinecap="round" />
+              </svg>
+              <span>All notes</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setInfoOpen(true)}
@@ -451,6 +699,18 @@ export function LibraryShelf({
           </button>
         </div>
       </nav>
+
+      {selecting && (
+        <SelectionBar
+          count={selectedDocs.length}
+          onRemove={removeSelected}
+          onCancel={exitSelecting}
+        />
+      )}
+
+      <div style={TOAST_THEME}>
+        <UndoToast toast={toast} raised onUndo={() => void undo()} onDismiss={dismiss} />
+      </div>
 
       {/* Library Info Bottom Sheet */}
       <BottomSheet
@@ -478,6 +738,48 @@ export function LibraryShelf({
                 ? 'Books, margin notes, and voice memos are saved privately in your browser’s local storage and work offline.'
                 : 'Persistent offline storage is unavailable in this browser context. Data will reset when you close the tab.'}
             </p>
+          </div>
+
+          <div className="rounded-2xl border border-stone-200 bg-white p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-sm font-medium text-stone-800">Your reader name</span>
+              {profile && !editingProfile && (
+                <button
+                  type="button"
+                  onClick={() => setEditingProfile(true)}
+                  className="min-h-[44px] px-2 text-xs font-medium text-amber-800 underline cursor-pointer"
+                >
+                  Edit
+                </button>
+              )}
+            </div>
+            {profile && !editingProfile ? (
+              <p className="flex items-center gap-2 text-xs text-stone-600">
+                <span
+                  aria-hidden="true"
+                  className="h-3 w-3 shrink-0 rounded-full"
+                  style={{ backgroundColor: profile.color }}
+                />
+                <span className="truncate">
+                  Shown to your reading circle as <strong>{profile.display_name}</strong>
+                </span>
+              </p>
+            ) : (
+              <>
+                <p className="text-xs leading-relaxed text-stone-600">
+                  Shown to your reading circle next to your margin notes.
+                </p>
+                <ProfileEditor
+                  userId={readerId}
+                  saveLabel="Save name"
+                  onSaved={(saved) => {
+                    setProfileState(saved);
+                    setEditingProfile(false);
+                  }}
+                  onCancel={profile ? () => setEditingProfile(false) : undefined}
+                />
+              </>
+            )}
           </div>
 
           <button

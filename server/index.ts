@@ -95,6 +95,32 @@ function sendJson(res: http.ServerResponse, status: number, body: unknown): void
   res.end(json);
 }
 
+const DISPLAY_NAME_MAX_LENGTH = 40;
+const COLOR_PATTERN = /^#[0-9a-fA-F]{6}$/;
+
+/** Returns an error message when optional member fields are present but invalid. */
+function validateMemberFields(input: { display_name?: unknown; color?: unknown }): string | null {
+  if (input.display_name != null) {
+    if (
+      typeof input.display_name !== 'string' ||
+      input.display_name.length > DISPLAY_NAME_MAX_LENGTH
+    ) {
+      return `display_name must be a string of at most ${DISPLAY_NAME_MAX_LENGTH} characters`;
+    }
+  }
+  if (input.color != null) {
+    if (typeof input.color !== 'string' || !COLOR_PATTERN.test(input.color)) {
+      return 'color must be a hex value like #A1B2C3';
+    }
+  }
+  return null;
+}
+
+function normalizeProgressPct(value: unknown): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+  return Math.min(100, Math.max(0, value));
+}
+
 interface ParsedAnnotationPayload {
   id: string;
   author_id: string;
@@ -308,6 +334,13 @@ export function createMargeServer(options: MargeServerOptions = {}) {
     }
   }
 
+  /** De-duplicated, sorted userIds with at least one open socket in the room. */
+  function onlineUserIds(groupId: string): string[] {
+    const clients = rooms.get(groupId);
+    if (!clients) return [];
+    return Array.from(new Set(Array.from(clients, (c) => c.userId))).sort();
+  }
+
   const server = http.createServer(async (req, res) => {
     const method = req.method ?? 'GET';
     if (method === 'OPTIONS') {
@@ -373,6 +406,117 @@ export function createMargeServer(options: MargeServerOptions = {}) {
         });
 
         sendJson(res, 201, group);
+        return;
+      }
+
+      // GET /api/groups/summary?ids=a,b&since=a:1700000000000,b:...
+      // Must stay above GET /api/groups/:id so "summary" is not treated as a group id.
+      if (method === 'GET' && pathname === '/api/groups/summary') {
+        const ids = [
+          ...new Set(
+            (url.searchParams.get('ids') ?? '')
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean)
+          ),
+        ];
+        if (ids.length > 50) {
+          sendJson(res, 400, { error: 'At most 50 group ids are allowed' });
+          return;
+        }
+
+        const sinceByGroup = new Map<string, number>();
+        for (const entry of (url.searchParams.get('since') ?? '').split(',').map((s) => s.trim())) {
+          if (!entry) continue;
+          const sep = entry.lastIndexOf(':');
+          const value = sep > 0 ? Number(entry.slice(sep + 1)) : Number.NaN;
+          if (!Number.isFinite(value) || value < 0) {
+            sendJson(res, 400, { error: 'since must be a list of groupId:epochMs pairs' });
+            return;
+          }
+          sinceByGroup.set(entry.slice(0, sep), value);
+        }
+
+        // exclude=id1,id2 drops the caller's own notes from new_annotation_count (max 20 ids).
+        const excludeAuthors = [
+          ...new Set(
+            (url.searchParams.get('exclude') ?? '')
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean)
+          ),
+        ];
+        if (excludeAuthors.length > 20) {
+          sendJson(res, 400, { error: 'At most 20 exclude ids are allowed' });
+          return;
+        }
+
+        const summary: Record<string, unknown> = {};
+        for (const groupId of ids) {
+          if (!repo.getGroup(groupId)) continue;
+          const stats = repo.summarizeGroup(
+            groupId,
+            sinceByGroup.get(groupId) ?? 0,
+            excludeAuthors
+          );
+          summary[groupId] = { ...stats, online_user_ids: onlineUserIds(groupId) };
+        }
+        sendJson(res, 200, summary);
+        return;
+      }
+
+      // PUT /api/groups/:id/members/me
+      const membersMeMatch = pathname.match(/^\/api\/groups\/([^/]+)\/members\/me$/);
+      if (method === 'PUT' && membersMeMatch) {
+        const groupId = decodeURIComponent(membersMeMatch[1]);
+        const raw = await readRawBody(req);
+        const body = JSON.parse(raw.toString('utf8') || '{}') as {
+          user_id?: unknown;
+          display_name?: string | null;
+          color?: string | null;
+        };
+        if (typeof body.user_id !== 'string' || !body.user_id) {
+          sendJson(res, 400, { error: 'Missing user_id' });
+          return;
+        }
+        const fieldError = validateMemberFields(body);
+        if (fieldError) {
+          sendJson(res, 400, { error: fieldError });
+          return;
+        }
+        if (!repo.getGroup(groupId)) {
+          sendJson(res, 404, { error: 'Group not found' });
+          return;
+        }
+        const member = repo.upsertMember(groupId, body.user_id, {
+          display_name: body.display_name ?? null,
+          color: body.color ?? null,
+        });
+        sendJson(res, 200, member);
+        return;
+      }
+
+      // GET /api/groups/:id/members
+      const membersMatch = pathname.match(/^\/api\/groups\/([^/]+)\/members$/);
+      if (method === 'GET' && membersMatch) {
+        const groupId = decodeURIComponent(membersMatch[1]);
+        if (!repo.getGroup(groupId)) {
+          sendJson(res, 404, { error: 'Group not found' });
+          return;
+        }
+        const online = new Set(onlineUserIds(groupId));
+        const members = repo.listMembers(groupId).map((m) => ({
+          user_id: m.user_id,
+          display_name: m.display_name,
+          color: m.color,
+          joined_at: m.joined_at,
+          last_seen_at: m.last_seen_at,
+          progress_pct: m.progress_pct,
+          high_water_block: m.high_water_block,
+          total_blocks: m.total_blocks,
+          online: online.has(m.user_id),
+        }));
+        sendJson(res, 200, members);
         return;
       }
 
@@ -444,32 +588,57 @@ export function createMargeServer(options: MargeServerOptions = {}) {
             user_id?: string;
             high_water_block?: number;
             total_blocks?: number;
+            progress_pct?: number;
+            display_name?: string | null;
+            color?: string | null;
           };
           if (!body.user_id || typeof body.high_water_block !== 'number') {
             sendJson(res, 400, { error: 'Missing user_id or high_water_block' });
             return;
           }
+          const fieldError = validateMemberFields(body);
+          if (fieldError) {
+            sendJson(res, 400, { error: fieldError });
+            return;
+          }
+          // Member upsert first so the returned snapshot carries the current name/color.
+          if (repo.getGroup(groupId)) {
+            repo.upsertMember(groupId, body.user_id, {
+              display_name: body.display_name ?? null,
+              color: body.color ?? null,
+            });
+          }
           const snap = repo.upsertProgress(
             groupId,
             body.user_id,
             body.high_water_block,
-            Math.max(1, body.total_blocks ?? 1)
+            Math.max(1, body.total_blocks ?? 1),
+            normalizeProgressPct(body.progress_pct)
           );
           sendJson(res, 200, snap);
           return;
         }
         if (method === 'GET') {
           const rows = repo.listProgress(groupId);
-          const snapshots = rows.map((r, idx) => ({
-            reader_label: `Reader ${idx + 1}`,
-            high_water_block: r.high_water_block,
-            total_blocks: r.total_blocks,
-            percent: Math.min(
+          const snapshots = rows.map((r, idx) => {
+            const percent = Math.min(
               100,
               Math.round(((r.high_water_block + 1) / Math.max(1, r.total_blocks)) * 100)
-            ),
-            updated_at: r.updated_at,
-          }));
+            );
+            return {
+              // Kept for existing clients (FacilitatorSheet, syncClient).
+              reader_label: `Reader ${idx + 1}`,
+              high_water_block: r.high_water_block,
+              total_blocks: r.total_blocks,
+              percent,
+              user_id: r.user_id,
+              display_name: r.display_name,
+              color: r.color,
+              // Falls back to the block-derived percent for clients that never sent progress_pct.
+              progress_pct: r.progress_pct ?? percent,
+              updated_at: r.updated_at,
+            };
+          });
           sendJson(res, 200, { snapshots });
           return;
         }
@@ -800,6 +969,17 @@ export function createMargeServer(options: MargeServerOptions = {}) {
       const client = { ws, userId };
       room.add(client);
 
+      if (repo.getGroup(groupId)) {
+        repo.upsertMember(groupId, userId);
+      }
+      broadcastToGroup(groupId, null, {
+        type: 'PRESENCE',
+        groupId,
+        userId,
+        payload: { online: onlineUserIds(groupId) },
+        timestamp: Date.now(),
+      });
+
       ws.on('message', (data) => {
         try {
           const msg = JSON.parse(data.toString()) as {
@@ -825,9 +1005,23 @@ export function createMargeServer(options: MargeServerOptions = {}) {
       });
 
       ws.on('close', () => {
+        const before = onlineUserIds(groupId);
         room?.delete(client);
         if (room && room.size === 0) {
           rooms.delete(groupId);
+          return;
+        }
+        const after = onlineUserIds(groupId);
+        const changed =
+          before.length !== after.length || before.some((id, i) => id !== after[i]);
+        if (changed) {
+          broadcastToGroup(groupId, null, {
+            type: 'PRESENCE',
+            groupId,
+            userId,
+            payload: { online: after },
+            timestamp: Date.now(),
+          });
         }
       });
     }

@@ -1,5 +1,5 @@
 import type React from 'react';
-import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { Fragment, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { flattenInlineText } from '../core/contentParser';
 import { partitionBlockIntervals } from '../core/intervalPartitioner';
 import type { CanonicalBlock, InlineNode, TextSpan } from '../core/types';
@@ -7,7 +7,7 @@ import type { VisibleAnnotation } from '../workers/rpcTypes';
 import { type BlockNode, groupBlocks } from './blockGroups';
 import { prefersReducedMotion } from './motion';
 import { sliceInlines } from './domOffsets';
-import { InlineThread } from './InlineThread';
+import { InlineThread, RosterContext } from './InlineThread';
 import {
   classifyFrontMatterChapter,
   classifyTapZone,
@@ -156,6 +156,7 @@ export function ReaderCanvas({
   pulsedBlockIndex = null,
 }: ReaderCanvasProps) {
   const isPaginated = prefs.readingMode === 'paginated';
+  const roster = useContext(RosterContext);
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const articleRef = useRef<HTMLElement | null>(null);
   const [pageWidth, setPageWidth] = useState(0);
@@ -603,7 +604,7 @@ export function ReaderCanvas({
         const threaded = span.annotation_ids
           .map((id) => annotationsById.get(id))
           .find((a) => a && a.type !== 'highlight');
-        const author = getAuthorMeta(threaded?.author_id ?? CURRENT_USER_ID);
+        const author = getAuthorMeta(threaded?.author_id ?? CURRENT_USER_ID, roster);
         const isMulti = span.annotation_ids.length > 1;
         const isSelected =
           activeThread?.blockIndex === blockIndex &&

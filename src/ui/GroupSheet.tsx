@@ -3,15 +3,106 @@ import { jaccardSimilarity } from '../core/textNormalize';
 import type { StoredDocumentWithProgress } from '../workers/rpcTypes';
 import {
   createGroup,
+  defaultProfileColor,
   downloadBlob,
   getGroup,
+  getProfile,
   type GroupMeta,
   type GroupMode,
+  PROFILE_COLORS,
+  type ReaderProfile,
+  setProfile,
   setSavedGroupForDoc,
   uploadBlob,
 } from '../workers/syncClient';
 import { mediaClient, storageClient } from '../workers/workerClient';
 import { BottomSheet } from './BottomSheet';
+
+const PROFILE_NAME_MAX = 40;
+
+interface ProfileEditorProps {
+  userId: string;
+  saveLabel?: string;
+  onSaved: (profile: ReaderProfile) => void;
+  onCancel?: () => void;
+}
+
+/** Name and colour for the reader's identity in circles. Shared with the library info sheet. */
+export function ProfileEditor({ userId, saveLabel = 'Save name', onSaved, onCancel }: ProfileEditorProps) {
+  const existing = getProfile();
+  const [name, setName] = useState(existing?.display_name ?? '');
+  const [color, setColor] = useState(existing?.color ?? defaultProfileColor(userId));
+  const [nameInvalid, setNameInvalid] = useState(false);
+
+  function save() {
+    const trimmed = name.trim();
+    if (trimmed.length < 1 || trimmed.length > PROFILE_NAME_MAX) {
+      setNameInvalid(true);
+      return;
+    }
+    const profile = { display_name: trimmed, color };
+    setProfile(profile);
+    onSaved(profile);
+  }
+
+  return (
+    <div className="space-y-3">
+      <label className="block space-y-1.5">
+        <span className="text-xs font-medium text-stone-800">Your name in this circle</span>
+        <input
+          type="text"
+          required
+          maxLength={PROFILE_NAME_MAX}
+          value={name}
+          placeholder="e.g. Ada"
+          aria-invalid={nameInvalid}
+          onChange={(e) => {
+            setName(e.target.value);
+            setNameInvalid(false);
+          }}
+          className="min-h-[44px] w-full rounded-xl border border-stone-200 bg-stone-50 px-3 text-sm text-stone-900"
+        />
+      </label>
+      {nameInvalid && (
+        <p className="text-[11px] text-rose-700">Enter a name between 1 and {PROFILE_NAME_MAX} characters.</p>
+      )}
+      <div role="radiogroup" aria-label="Your colour" className="flex flex-wrap gap-2">
+        {PROFILE_COLORS.map((c) => (
+          <button
+            key={c}
+            type="button"
+            role="radio"
+            aria-checked={c === color}
+            aria-label={`Colour ${c}`}
+            onClick={() => setColor(c)}
+            style={{ backgroundColor: c }}
+            className={`h-8 w-8 rounded-full border-2 cursor-pointer ${
+              c === color ? 'border-stone-900 ring-2 ring-stone-400 ring-offset-2' : 'border-white'
+            }`}
+          />
+        ))}
+      </div>
+      <div className="flex gap-2">
+        {onCancel && (
+          <button
+            type="button"
+            onClick={onCancel}
+            className="min-h-[44px] rounded-xl border border-stone-300 bg-white px-4 text-xs font-medium text-stone-800 cursor-pointer"
+          >
+            Cancel
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={save}
+          className="min-h-[44px] flex-1 rounded-xl bg-stone-900 px-4 text-sm font-medium text-white active:scale-[0.98] cursor-pointer"
+        >
+          {saveLabel}
+        </button>
+      </div>
+    </div>
+  );
+}
 
 interface GroupSheetProps {
   open: boolean;
@@ -47,6 +138,8 @@ export function GroupSheet({
   const [createdGroup, setCreatedGroup] = useState<GroupMeta | null>(null);
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [profile, setProfileState] = useState<ReaderProfile | null>(() => getProfile());
+  const [editingProfile, setEditingProfile] = useState(false);
 
   // Join-mode state
   const [joinMeta, setJoinMeta] = useState<GroupMeta | null>(null);
@@ -107,6 +200,12 @@ export function GroupSheet({
       total_blocks: ingested.total_blocks,
       shingle_signature: ingested.shingle_signature,
     });
+    await storageClient.upsertDocumentMeta({
+      cts_hash: ingested.cts_hash,
+      author: ingested.author ?? null,
+      language: ingested.language ?? null,
+      cover_asset_id: ingested.cover_asset_id ?? null,
+    });
     const updated = onDocumentsChanged ? await onDocumentsChanged() : await storageClient.listDocuments();
     const doc =
       updated.find((d) => d.cts_hash === ingested.cts_hash) ?? {
@@ -119,12 +218,22 @@ export function GroupSheet({
         high_water_block: 0,
         high_water_offset: 0,
         progress_updated_at: Date.now(),
+        author: ingested.author ?? null,
+        language: ingested.language ?? null,
+        cover_asset_id: ingested.cover_asset_id ?? null,
+        progress_pct: null,
+        finished_at: null,
+        last_opened_at: null,
       };
     return { doc, ingested };
   }
 
   async function handleCreateGroup() {
     if (!targetDoc) return;
+    if (!profile) {
+      setError('Add your name in this circle first.');
+      return;
+    }
     setError(null);
     setCreating(true);
     try {
@@ -162,6 +271,10 @@ export function GroupSheet({
 
   async function handleJoinWithFile(file: File) {
     if (!joinMeta) return;
+    if (!profile) {
+      setError('Add your name in this circle first.');
+      return;
+    }
     if (!file.name.toLowerCase().endsWith('.epub')) {
       setError('Please drop a valid .epub file.');
       return;
@@ -248,6 +361,42 @@ export function GroupSheet({
           </div>
         )}
 
+        {!createdGroup && (!isJoinMode || joinMeta) &&
+          (profile && !editingProfile ? (
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-stone-200 bg-white/70 px-3.5 py-2.5 text-xs text-stone-800">
+              <span className="flex min-w-0 items-center gap-2">
+                <span
+                  aria-hidden="true"
+                  className="h-3 w-3 shrink-0 rounded-full"
+                  style={{ backgroundColor: profile.color }}
+                />
+                <span className="truncate">
+                  Reading as <strong>{profile.display_name}</strong>
+                </span>
+              </span>
+              <button
+                type="button"
+                onClick={() => setEditingProfile(true)}
+                className="min-h-[44px] shrink-0 px-2 text-xs font-medium text-amber-800 underline cursor-pointer"
+              >
+                Edit
+              </button>
+            </div>
+          ) : (
+            <div className="rounded-2xl border border-stone-200 bg-white/80 p-3.5 text-stone-900">
+              <ProfileEditor
+                userId={userId}
+                saveLabel={profile ? 'Save name' : 'Save and continue'}
+                onSaved={(saved) => {
+                  setProfileState(saved);
+                  setEditingProfile(false);
+                  setError(null);
+                }}
+                onCancel={profile ? () => setEditingProfile(false) : undefined}
+              />
+            </div>
+          ))}
+
         {isJoinMode ? (
           joinLoading ? (
             <p className="py-6 text-center text-sm opacity-70">Loading reading circle...</p>
@@ -267,7 +416,7 @@ export function GroupSheet({
                 </p>
                 <button
                   type="button"
-                  disabled={joining}
+                  disabled={joining || !profile}
                   onClick={() => void handleJoinAuthorBeta()}
                   className="min-h-[44px] w-full rounded-xl bg-stone-900 px-4 text-sm font-medium text-white transition-transform duration-100 active:scale-[0.98] disabled:opacity-50 cursor-pointer"
                 >
@@ -293,7 +442,7 @@ export function GroupSheet({
                 {matchingShelfDoc && (
                   <button
                     type="button"
-                    disabled={joining}
+                    disabled={joining || !profile}
                     onClick={() => {
                       setSavedGroupForDoc(matchingShelfDoc.cts_hash, joinMeta.id);
                       onJoinedBook?.(matchingShelfDoc, joinMeta.id);
@@ -455,7 +604,7 @@ export function GroupSheet({
 
             <button
               type="button"
-              disabled={creating || !targetDoc}
+              disabled={creating || !targetDoc || !profile}
               onClick={() => void handleCreateGroup()}
               className="min-h-[44px] w-full rounded-xl bg-stone-900 px-4 text-sm font-medium text-white transition-transform duration-100 active:scale-[0.98] disabled:opacity-50 cursor-pointer"
             >
