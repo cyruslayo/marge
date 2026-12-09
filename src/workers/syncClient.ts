@@ -105,6 +105,7 @@ export interface WsMessage<T = unknown> {
     | 'WEBRTC_SIGNAL'
     | 'JOIN_BLOCKED'
     | 'MEMBER_REMOVED'
+    | 'LOUNGE_MESSAGE'
     | 'ERROR';
   groupId: string;
   userId: string;
@@ -859,6 +860,75 @@ export async function respondGroupCheckpoint(
   );
 }
 
+/** A message in a Circle's spoiler-gated Chapter Lounge. */
+export interface GroupMessage {
+  id: string;
+  group_id: string;
+  chapter_index: number;
+  author_id: string;
+  author_name: string | null;
+  author_color: string | null;
+  body: string;
+  created_at: number;
+}
+
+export interface GroupMessageListResponse {
+  messages: GroupMessage[];
+  /** Chapter index -> message count for chapters ahead of the requested ceiling. */
+  locked_chapter_counts: Record<number, number>;
+}
+
+/**
+ * Lounge messages for one chapter, or every message at or before `maxChapter`.
+ * Bodies from chapters past the ceiling are never returned.
+ */
+export async function listGroupMessages(
+  groupId: string,
+  options: { chapter?: number; maxChapter?: number } = {}
+): Promise<GroupMessageListResponse> {
+  const params = new URLSearchParams();
+  if (typeof options.chapter === 'number') params.set('chapter', String(options.chapter));
+  if (typeof options.maxChapter === 'number') {
+    params.set('max_chapter', String(options.maxChapter));
+  }
+  const query = params.toString();
+  const res = await fetchJson<GroupMessageListResponse>(
+    `/api/groups/${encodeURIComponent(groupId)}/messages${query ? `?${query}` : ''}`
+  );
+  return {
+    messages: Array.isArray(res.messages) ? res.messages : [],
+    locked_chapter_counts: res.locked_chapter_counts ?? {},
+  };
+}
+
+export async function postGroupMessage(
+  groupId: string,
+  input: {
+    chapter_index: number;
+    body: string;
+    author_id: string;
+    author_name?: string | null;
+    author_color?: string | null;
+  }
+): Promise<GroupMessage> {
+  return fetchJson<GroupMessage>(`/api/groups/${encodeURIComponent(groupId)}/messages`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+    body: JSON.stringify(input),
+  });
+}
+
+export async function deleteGroupMessage(
+  groupId: string,
+  messageId: string
+): Promise<{ ok: boolean; deleted: boolean }> {
+  return fetchJson<{ ok: boolean; deleted: boolean }>(
+    `/api/groups/${encodeURIComponent(groupId)}/messages/${encodeURIComponent(messageId)}`,
+    { method: 'DELETE', credentials: 'include' }
+  );
+}
+
 /** A host-set reading goal, mirrored from the server's `group_milestones` table. */
 export interface GroupMilestone {
   id: string;
@@ -1008,6 +1078,7 @@ export async function downloadEditionBlob(editionId: string): Promise<ArrayBuffe
 
 export interface ProgressExtras {
   progress_pct?: number;
+  chapter_index?: number;
   display_name?: string;
   color?: string;
 }

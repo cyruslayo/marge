@@ -311,6 +311,7 @@ export function ReaderView({
     roster,
     isSyncedGroup,
     hasE2eeKey,
+    lastLoungeMessage,
     syncOutgoingAnnotation,
     syncOutgoingDeletion,
     broadcastHostFocus,
@@ -919,6 +920,9 @@ export function ReaderView({
             entitlements={groupEntitlements}
             isGuest={isGuest}
             isHost={isHost}
+            viewerUserId={userId}
+            roster={roster}
+            lastLoungeMessage={lastLoungeMessage}
             onRequireAuth={onRequireAuth}
             onRequireUpgrade={onRequireUpgrade}
           />

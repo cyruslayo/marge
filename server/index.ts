@@ -5,10 +5,12 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import * as webpush from 'web-push';
 import { WebSocket, WebSocketServer } from 'ws';
+import { matchMentionedMembers } from '../src/core/mentions';
 import {
   createServerRepository,
   SESSION_TTL_MS,
   type GroupMode,
+  type MemberRecord,
   type NotificationPrefsRecord,
   type NotificationRecord,
   type PaymentRecord,
@@ -129,6 +131,7 @@ function entitlementsFor(user: UserRecord | null, now = Date.now()): Entitlement
 function notificationPrefAllows(prefs: NotificationPrefsRecord, kind: string): boolean {
   switch (kind) {
     case 'reply':
+    case 'mention':
       return prefs.replies;
     case 'annotation':
       return prefs.circle_activity;
@@ -539,6 +542,49 @@ export function createMargeServer(options: MargeServerOptions = {}) {
     });
   }
 
+  /** A member's circle-facing name, falling back to their account name. */
+  function memberDisplayName(member: MemberRecord): string {
+    const fromMember = member.display_name?.trim();
+    if (fromMember) return fromMember;
+    return repo.getUserById(member.user_id)?.display_name?.trim() ?? '';
+  }
+
+  /** Circle members explicitly @mentioned in `text`, author excluded. */
+  function mentionTargets(groupId: string, text: string, authorId: string): MemberRecord[] {
+    if (!text.includes('@')) return [];
+    const candidates = repo
+      .listMembers(groupId)
+      .map((member) => ({
+        ...member,
+        display_name: memberDisplayName(member) || null,
+      }))
+      .filter((member) => member.user_id !== authorId);
+    return matchMentionedMembers(text, candidates) as MemberRecord[];
+  }
+
+  /**
+   * Sends a targeted mention notification. The title never carries note/message
+   * text; a reader ahead of the mention gets a catch-up prompt instead of a
+   * chapter, block or excerpt.
+   */
+  function notifyMentioned(
+    group: NonNullable<ReturnType<typeof repo.getGroup>>,
+    member: MemberRecord,
+    authorName: string,
+    safe: boolean
+  ): void {
+    const bookUrl = `/#read/${encodeURIComponent(group.cts_hash)}`;
+    dispatchNotification(member.user_id, {
+      kind: 'mention',
+      title: safe
+        ? `${authorName} mentioned you in ${group.title}`
+        : `${authorName} mentioned you ahead in ${group.title} — catch up to unlock`,
+      body: safe ? 'Tap to open the thread.' : 'Tap to catch up without spoilers.',
+      url: safe ? bookUrl : '/',
+      groupId: group.id,
+    });
+  }
+
   /**
    * Fans a new annotation out to the other members of the Circle. The wording
    * depends on each reader's watermark: notes ahead of it stay generic so the
@@ -565,6 +611,17 @@ export function createMargeServer(options: MargeServerOptions = {}) {
     const bookUrl = `/#notes/${encodeURIComponent(group.cts_hash)}`;
     const alreadyNotified = new Set<string>([authorId]);
 
+    // Explicit mentions get a targeted notification instead of the generic one.
+    const noteText =
+      typeof payload.body_text === 'string' ? payload.body_text : '';
+    const mentioned = new Map(
+      mentionTargets(groupId, noteText, authorId).map((member) => [member.user_id, member])
+    );
+    for (const member of mentioned.values()) {
+      const safe = noteBlock <= (member.high_water_block ?? 0);
+      notifyMentioned(group, member, authorName, safe);
+    }
+
     const parentId = typeof payload.parent_id === 'string' ? payload.parent_id : null;
     if (parentId) {
       const parent = repo.getAnnotation(parentId);
@@ -582,6 +639,8 @@ export function createMargeServer(options: MargeServerOptions = {}) {
 
     for (const member of members) {
       if (!member.user_id || alreadyNotified.has(member.user_id)) continue;
+      // Mentioned readers already received the targeted mention above.
+      if (mentioned.has(member.user_id)) continue;
       const highWater = member.high_water_block ?? 0;
       const safe = noteBlock <= highWater;
       dispatchNotification(member.user_id, {
@@ -1832,6 +1891,7 @@ export function createMargeServer(options: MargeServerOptions = {}) {
             high_water_block?: number;
             total_blocks?: number;
             progress_pct?: number;
+            chapter_index?: number;
             display_name?: string | null;
             color?: string | null;
           };
@@ -1839,6 +1899,12 @@ export function createMargeServer(options: MargeServerOptions = {}) {
             sendJson(res, 400, { error: 'Missing user_id or high_water_block' });
             return;
           }
+          const chapterIndex =
+            typeof body.chapter_index === 'number' &&
+            Number.isInteger(body.chapter_index) &&
+            body.chapter_index >= 0
+              ? body.chapter_index
+              : null;
           const fieldError = validateMemberFields(body);
           if (fieldError) {
             sendJson(res, 400, { error: fieldError });
@@ -1868,7 +1934,8 @@ export function createMargeServer(options: MargeServerOptions = {}) {
             body.user_id,
             body.high_water_block,
             Math.max(1, body.total_blocks ?? 1),
-            normalizeProgressPct(body.progress_pct)
+            normalizeProgressPct(body.progress_pct),
+            chapterIndex
           );
           sendJson(res, 200, snap);
           return;
@@ -2116,6 +2183,228 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           sendJson(res, 404, { error: 'Reading goal not found' });
           return;
         }
+        sendJson(res, 200, { ok: true, deleted: true });
+        return;
+      }
+
+      // GET/POST /api/groups/:id/messages — spoiler-gated Chapter Lounge.
+      const loungeMatch = pathname.match(/^\/api\/groups\/([^/]+)\/messages$/);
+      if (loungeMatch) {
+        const groupId = decodeURIComponent(loungeMatch[1]);
+        const group = repo.getGroup(groupId);
+        if (!group) {
+          sendJson(res, 404, { error: 'Group not found' });
+          return;
+        }
+
+        if (method === 'GET') {
+          const parseChapter = (raw: string | null): number | null | undefined => {
+            if (raw == null || raw === '') return null;
+            const value = Number(raw);
+            return Number.isInteger(value) && value >= 0 ? value : undefined;
+          };
+          const chapter = parseChapter(url.searchParams.get('chapter'));
+          const maxChapter = parseChapter(url.searchParams.get('max_chapter'));
+          if (chapter === undefined || maxChapter === undefined) {
+            sendJson(res, 400, {
+              error: 'chapter and max_chapter must be non-negative integers',
+            });
+            return;
+          }
+
+          // Read the whole set server-side so locked chapters can be counted
+          // without ever sending their bodies.
+          const all = repo.listGroupMessages(groupId, null, 5000);
+          const counts = new Map<number, number>();
+          for (const message of all) {
+            counts.set(message.chapter_index, (counts.get(message.chapter_index) ?? 0) + 1);
+          }
+
+          let visible = all;
+          const ceiling = maxChapter ?? chapter;
+          if (chapter != null) {
+            visible = all.filter((message) => message.chapter_index === chapter);
+          } else if (maxChapter != null) {
+            visible = all.filter((message) => message.chapter_index <= maxChapter);
+          }
+          // A busy lounge shows its most recent hundred messages.
+          if (visible.length > 100) visible = visible.slice(-100);
+
+          const lockedChapterCounts: Record<number, number> = {};
+          if (ceiling != null) {
+            for (const [chapterIndex, count] of counts) {
+              if (chapterIndex > ceiling && count > 0) {
+                lockedChapterCounts[chapterIndex] = count;
+              }
+            }
+          }
+
+          sendJson(res, 200, {
+            messages: visible,
+            locked_chapter_counts: lockedChapterCounts,
+          });
+          return;
+        }
+
+        if (method === 'POST') {
+          const sessionUser = userFromRequest(req);
+          if (requireAuth && !sessionUser) {
+            sendJson(res, 401, {
+              error: 'Sign in to post in the Chapter Lounge',
+              code: 'AUTH_REQUIRED',
+            });
+            return;
+          }
+          if (group.archived_at != null) {
+            sendJson(res, 410, {
+              error: 'This Circle has been archived',
+              code: 'CIRCLE_ARCHIVED',
+            });
+            return;
+          }
+
+          const raw = await readRawBody(req);
+          const body = JSON.parse(raw.toString('utf8') || '{}') as {
+            chapter_index?: unknown;
+            body?: unknown;
+            author_id?: unknown;
+            author_name?: unknown;
+            author_color?: unknown;
+          };
+          const chapterIndex = body.chapter_index;
+          if (
+            typeof chapterIndex !== 'number' ||
+            !Number.isInteger(chapterIndex) ||
+            chapterIndex < 0
+          ) {
+            sendJson(res, 400, { error: 'chapter_index must be an integer of 0 or more' });
+            return;
+          }
+          const messageBody = typeof body.body === 'string' ? body.body.trim() : '';
+          if (!messageBody) {
+            sendJson(res, 400, { error: 'Write a message first' });
+            return;
+          }
+          if (messageBody.length > 2000) {
+            sendJson(res, 400, { error: 'Lounge messages are limited to 2,000 characters' });
+            return;
+          }
+          const authorId =
+            typeof body.author_id === 'string' && body.author_id.trim()
+              ? body.author_id.trim()
+              : sessionUser?.id ?? '';
+          if (!authorId) {
+            sendJson(res, 400, { error: 'Missing author_id' });
+            return;
+          }
+          if (sessionUser && authorId !== sessionUser.id) {
+            sendJson(res, 403, {
+              error: 'A signed-in reader can only post as themselves',
+              code: 'AUTHOR_MISMATCH',
+            });
+            return;
+          }
+          const fieldError = validateMemberFields({
+            display_name:
+              typeof body.author_name === 'string' ? body.author_name : undefined,
+            color: typeof body.author_color === 'string' ? body.author_color : undefined,
+          });
+          if (fieldError) {
+            sendJson(res, 400, { error: fieldError });
+            return;
+          }
+
+          const isHost = authorId === group.host_user_id;
+          const members = repo.listMembers(groupId);
+          const member = members.find((item) => item.user_id === authorId) ?? null;
+          if ((requireAuth || sessionUser) && !isHost && !member) {
+            sendJson(res, 403, {
+              error: 'Join this Circle before posting in the Lounge',
+              code: 'NOT_A_MEMBER',
+            });
+            return;
+          }
+
+          const sessionName = sessionUser?.display_name?.trim() || '';
+          const memberName = member?.display_name?.trim() || '';
+          const authorName =
+            (typeof body.author_name === 'string' && body.author_name.trim()) ||
+            sessionName ||
+            memberName ||
+            null;
+          const authorColor =
+            (typeof body.author_color === 'string' && body.author_color) ||
+            member?.color ||
+            sessionUser?.color ||
+            null;
+
+          const message = repo.createGroupMessage({
+            group_id: groupId,
+            chapter_index: chapterIndex,
+            author_id: authorId,
+            author_name: authorName,
+            author_color: authorColor,
+            body: messageBody,
+          });
+
+          broadcastToGroup(groupId, null, {
+            type: 'LOUNGE_MESSAGE',
+            groupId,
+            userId: authorId,
+            payload: message,
+            timestamp: Date.now(),
+          });
+
+          // Targeted, spoiler-safe mentions. A reader whose chapter frontier is
+          // behind this message is only told to catch up.
+          const authorLabel = authorName || 'A reader';
+          for (const target of mentionTargets(groupId, messageBody, authorId)) {
+            const safe = chapterIndex <= (target.high_water_chapter ?? 0);
+            notifyMentioned(group, target, authorLabel, safe);
+          }
+
+          sendJson(res, 201, message);
+          return;
+        }
+      }
+
+      // DELETE /api/groups/:id/messages/:mid — author or host only.
+      const loungeDeleteMatch = pathname.match(
+        /^\/api\/groups\/([^/]+)\/messages\/([^/]+)$/
+      );
+      if (method === 'DELETE' && loungeDeleteMatch) {
+        const groupId = decodeURIComponent(loungeDeleteMatch[1]);
+        const messageId = decodeURIComponent(loungeDeleteMatch[2]);
+        const group = repo.getGroup(groupId);
+        if (!group) {
+          sendJson(res, 404, { error: 'Group not found' });
+          return;
+        }
+        const sessionUser = userFromRequest(req);
+        if (!sessionUser) {
+          sendJson(res, 401, {
+            error: 'Sign in to delete a Lounge message',
+            code: 'AUTH_REQUIRED',
+          });
+          return;
+        }
+        const message = repo
+          .listGroupMessages(groupId, null, 5000)
+          .find((item) => item.id === messageId);
+        if (!message) {
+          sendJson(res, 404, { error: 'Message not found' });
+          return;
+        }
+        const canDelete =
+          message.author_id === sessionUser.id || sessionUser.id === group.host_user_id;
+        if (!canDelete) {
+          sendJson(res, 403, {
+            error: 'Only the author or the Circle host can delete this message',
+            code: 'MESSAGE_DELETE_FORBIDDEN',
+          });
+          return;
+        }
+        repo.deleteGroupMessage(groupId, messageId);
         sendJson(res, 200, { ok: true, deleted: true });
         return;
       }

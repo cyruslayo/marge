@@ -16,6 +16,7 @@ import {
   getGroup,
   getOwnUserIds,
   getProfile,
+  type GroupMessage,
   type GroupMeta,
   GroupSyncSocket,
   type HostFocusPayload,
@@ -206,6 +207,8 @@ export function useGroupSync({
   const [roster, setRoster] = useState<Roster>({});
   const [onlineUserIds, setOnlineUserIds] = useState<string[]>([]);
   const [hasE2eeKey, setHasE2eeKey] = useState(false);
+  /** The last Lounge message seen over the socket, for the always-open Chapter Lounge. */
+  const [lastLoungeMessage, setLastLoungeMessage] = useState<GroupMessage | null>(null);
   const cryptoKeyRef = useRef<CryptoKey | null>(null);
   // Every user id in the circle's member list, named or not, so an unnamed member is not "unknown".
   const membersSeenRef = useRef<Set<string>>(new Set());
@@ -429,6 +432,7 @@ export function useGroupSync({
     if (!doc || !isSyncedGroup) {
       setGroupMeta(null);
       setConnectionStatus('offline');
+      setLastLoungeMessage(null);
       return;
     }
 
@@ -538,6 +542,9 @@ export function useGroupSync({
               maxMembers: number;
             }
           );
+        } else if (msg.type === 'LOUNGE_MESSAGE') {
+          const message = msg.payload as GroupMessage | undefined;
+          if (message?.id) setLastLoungeMessage(message);
         }
       },
       (status) => {
@@ -575,8 +582,12 @@ export function useGroupSync({
     if (!doc || !isSyncedGroup) return;
     const timer = window.setTimeout(() => {
       const profile = getProfile();
+      const chapterIndex = doc.blocks.find(
+        (block) => block.block_index === highWaterBlock
+      )?.chapter_index;
       void pushProgress(groupId, userId, highWaterBlock, doc.total_blocks, {
         progress_pct: progressPctRef?.current ?? undefined,
+        chapter_index: chapterIndex,
         display_name: profile?.display_name,
         color: profile?.color,
       }).catch(() => {});
@@ -721,6 +732,7 @@ export function useGroupSync({
     othersOnlineUserIds,
     isSyncedGroup,
     hasE2eeKey,
+    lastLoungeMessage,
     refreshGroupMeta,
     syncOutgoingAnnotation,
     syncOutgoingDeletion,

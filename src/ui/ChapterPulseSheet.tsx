@@ -14,11 +14,13 @@ import {
   getGroupTelemetry,
   type GroupCheckpoint,
   type GroupEntitlements,
+  type GroupMessage,
   type GroupMilestone,
   type GroupMode,
   listGroupCheckpoints,
   listGroupMilestones,
   type ProgressSnapshot,
+  type Roster,
   type SocketStatus,
   type TelemetryAggBlock,
   uploadBlob,
@@ -31,6 +33,7 @@ import {
   buildPulseReport,
   reportFilename,
 } from './chapterPulse';
+import { ChapterLoungeSheet } from './ChapterLoungeSheet';
 import { downloadMarkdown } from './downloadFile';
 import { isTelemetryOptedOut, setTelemetryOptOut } from './useReadingTelemetry';
 
@@ -52,6 +55,12 @@ interface ChapterPulseSheetProps {
   isGuest?: boolean;
   /** True only for the Circle host, who can set goals and chapter polls. */
   isHost?: boolean;
+  /** The signed-in/ local reader, used to mark Lounge messages as deletable. */
+  viewerUserId?: string;
+  /** Display names and colours for the Circle, for Lounge avatars and mention pills. */
+  roster?: Roster;
+  /** The latest LOUNGE_MESSAGE frame from useGroupSync. */
+  lastLoungeMessage?: GroupMessage | null;
   onRequireAuth?: (reason?: string) => void;
   onRequireUpgrade?: (
     reason?: string,
@@ -60,7 +69,7 @@ interface ChapterPulseSheetProps {
   ) => void;
 }
 
-type TabId = 'club' | 'editorial';
+type TabId = 'club' | 'lounge' | 'editorial';
 
 const HOTSPOT_LIMIT = 6;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -122,6 +131,9 @@ export function ChapterPulseSheet({
   entitlements = null,
   isGuest = false,
   isHost = false,
+  viewerUserId,
+  roster = {},
+  lastLoungeMessage = null,
   onRequireAuth,
   onRequireUpgrade,
 }: ChapterPulseSheetProps) {
@@ -442,10 +454,10 @@ export function ChapterPulseSheet({
         ) : (
           <>
             <div
-              className="grid grid-cols-2 gap-1.5 rounded-xl p-1"
+              className="grid grid-cols-3 gap-1.5 rounded-xl p-1"
               style={{ backgroundColor: 'var(--reader-border)' }}
             >
-              {(['club', 'editorial'] as const).map((id) => (
+              {(['club', 'lounge', 'editorial'] as const).map((id) => (
                 <button
                   key={id}
                   type="button"
@@ -459,7 +471,7 @@ export function ChapterPulseSheet({
                     color: 'var(--reader-text)',
                   }}
                 >
-                  {id === 'club' ? 'Club' : 'Editorial'}
+                  {id === 'club' ? 'Club' : id === 'lounge' ? 'Lounge' : 'Editorial'}
                 </button>
               ))}
             </div>
@@ -696,6 +708,19 @@ export function ChapterPulseSheet({
                 </h3>
                 {passageList}
               </div>
+            ) : tab === 'lounge' ? (
+              <ChapterLoungeSheet
+                groupId={groupId}
+                chapterIndex={chapterIndex}
+                chapters={chapterOptions}
+                viewerUserId={viewerUserId}
+                isHost={isHost}
+                isGuest={isGuest}
+                roster={roster}
+                lastLoungeMessage={lastLoungeMessage}
+                connectionStatus={connectionStatus}
+                onRequireAuth={onRequireAuth}
+              />
             ) : editorialLocked ? (
               <div className="space-y-3 rounded-2xl border p-4" style={CARD_STYLE}>
                 <h3 className="marge-serif text-base font-semibold">

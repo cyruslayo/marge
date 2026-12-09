@@ -3208,3 +3208,384 @@ describe('Sprint 3B reading milestones & club chapter polls', () => {
     });
   });
 });
+
+describe('Sprint 3C spoiler-gated Chapter Lounge & @mentions', () => {
+  let loungeTmpDir: string;
+  let loungeBase: string;
+  let loungeServer: ReturnType<typeof createMargeServer>;
+
+  beforeAll(async () => {
+    loungeTmpDir = mkdtempSync(path.join(os.tmpdir(), 'marge-sprint3c-'));
+    loungeServer = createMargeServer({
+      dbPath: ':memory:',
+      blobsDir: path.join(loungeTmpDir, 'blobs'),
+      port: 0,
+      requireAuth: true,
+      rateLimitPerMinute: 0,
+    });
+    loungeBase = `http://127.0.0.1:${await loungeServer.start(0)}`;
+  });
+
+  afterAll(async () => {
+    await loungeServer.close();
+    rmSync(loungeTmpDir, { recursive: true, force: true });
+  });
+
+  function account(email: string): { id: string; token: string } {
+    const user = loungeServer.repo.upsertUserByEmail({ email });
+    const token = `s3c-token-${crypto.randomUUID()}`;
+    loungeServer.repo.createSession(user.id, sha256Hex(token));
+    return { id: user.id, token };
+  }
+
+  function bearer(token: string): Record<string, string> {
+    return { Authorization: `Bearer ${token}` };
+  }
+
+  function groupFor(hostUserId: string, title = 'The Lagoon') {
+    const id = `s3c-${crypto.randomUUID().slice(0, 8)}`;
+    return loungeServer.repo.createGroup({
+      id,
+      mode: 'byo_epub',
+      title,
+      cts_hash: `hash-${id}`,
+      shingle_signature: [1, 2, 3],
+      host_user_id: hostUserId,
+    });
+  }
+
+  interface LoungeMessageJson {
+    id: string;
+    group_id: string;
+    chapter_index: number;
+    author_id: string;
+    author_name: string | null;
+    author_color: string | null;
+    body: string;
+    created_at: number;
+  }
+
+  function postMessage(
+    groupId: string,
+    body: Record<string, unknown>,
+    token?: string
+  ): Promise<Response> {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (token) headers.Authorization = `Bearer ${token}`;
+    return fetch(`${loungeBase}/api/groups/${groupId}/messages`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+    });
+  }
+
+  async function getMessages(
+    groupId: string,
+    query: Record<string, string | number>
+  ): Promise<{
+    messages: LoungeMessageJson[];
+    locked_chapter_counts: Record<string, number>;
+  }> {
+    const params = new URLSearchParams();
+    for (const [key, value] of Object.entries(query)) params.set(key, String(value));
+    const res = await fetch(
+      `${loungeBase}/api/groups/${groupId}/messages?${params.toString()}`
+    );
+    expect(res.status).toBe(200);
+    return (await res.json()) as {
+      messages: LoungeMessageJson[];
+      locked_chapter_counts: Record<string, number>;
+    };
+  }
+
+  it('creates, lists and deletes Lounge messages with membership and author checks', async () => {
+    const host = account('s3c-host@example.com');
+    const member = account('s3c-member@example.com');
+    const outsider = account('s3c-outsider@example.com');
+    const group = groupFor(host.id);
+    loungeServer.repo.upsertMember(group.id, member.id, { display_name: 'Bola' });
+
+    const welcome = await postMessage(
+      group.id,
+      {
+        chapter_index: 0,
+        body: '  Welcome to Chapter 1.  ',
+        author_id: host.id,
+        author_name: 'Host Hana',
+      },
+      host.token
+    );
+    expect(welcome.status).toBe(201);
+    const welcomeMessage = (await welcome.json()) as LoungeMessageJson;
+    expect(welcomeMessage).toMatchObject({
+      group_id: group.id,
+      chapter_index: 0,
+      author_id: host.id,
+      author_name: 'Host Hana',
+      body: 'Welcome to Chapter 1.',
+    });
+
+    expect(
+      (await postMessage(group.id, { chapter_index: 0, body: 'Hi', author_id: host.id })).status
+    ).toBe(401);
+
+    const mismatch = await postMessage(
+      group.id,
+      { chapter_index: 0, body: 'Impersonation', author_id: host.id },
+      member.token
+    );
+    expect(mismatch.status).toBe(403);
+    expect(await mismatch.json()).toMatchObject({ code: 'AUTHOR_MISMATCH' });
+
+    const outsiderPost = await postMessage(
+      group.id,
+      { chapter_index: 0, body: 'I never joined', author_id: outsider.id },
+      outsider.token
+    );
+    expect(outsiderPost.status).toBe(403);
+    expect(await outsiderPost.json()).toMatchObject({ code: 'NOT_A_MEMBER' });
+
+    expect(
+      (
+        await postMessage(
+          group.id,
+          { chapter_index: 0, body: '   ', author_id: member.id },
+          member.token
+        )
+      ).status
+    ).toBe(400);
+    expect(
+      (
+        await postMessage(
+          group.id,
+          { chapter_index: 0, body: 'x'.repeat(2001), author_id: member.id },
+          member.token
+        )
+      ).status
+    ).toBe(400);
+    expect(
+      (
+        await postMessage(
+          group.id,
+          { chapter_index: -1, body: 'Bad chapter', author_id: member.id },
+          member.token
+        )
+      ).status
+    ).toBe(400);
+
+    const ahead = await postMessage(
+      group.id,
+      {
+        chapter_index: 3,
+        body: 'Chapter 4 spoilers',
+        author_id: member.id,
+        author_name: 'Bola',
+      },
+      member.token
+    );
+    expect(ahead.status).toBe(201);
+    const aheadMessage = (await ahead.json()) as LoungeMessageJson;
+
+    const chapterZero = await getMessages(group.id, { chapter: 0 });
+    expect(chapterZero.messages.map((message) => message.id)).toEqual([welcomeMessage.id]);
+    expect(chapterZero.locked_chapter_counts).toEqual({ 3: 1 });
+
+    const upToTwo = await getMessages(group.id, { max_chapter: 2 });
+    expect(upToTwo.messages.map((message) => message.id)).toEqual([welcomeMessage.id]);
+    expect(upToTwo.locked_chapter_counts).toEqual({ 3: 1 });
+
+    const upToThree = await getMessages(group.id, { max_chapter: 3 });
+    expect(upToThree.messages.map((message) => message.id)).toEqual([
+      welcomeMessage.id,
+      aheadMessage.id,
+    ]);
+    expect(upToThree.locked_chapter_counts).toEqual({});
+
+    const forbiddenDelete = await fetch(
+      `${loungeBase}/api/groups/${group.id}/messages/${aheadMessage.id}`,
+      { method: 'DELETE', headers: bearer(outsider.token) }
+    );
+    expect(forbiddenDelete.status).toBe(403);
+
+    const authorDelete = await fetch(
+      `${loungeBase}/api/groups/${group.id}/messages/${aheadMessage.id}`,
+      { method: 'DELETE', headers: bearer(member.token) }
+    );
+    expect(authorDelete.status).toBe(200);
+    expect(await authorDelete.json()).toMatchObject({ ok: true, deleted: true });
+
+    const replacement = await postMessage(
+      group.id,
+      { chapter_index: 3, body: 'A new chapter 4 thought', author_id: member.id },
+      member.token
+    );
+    const replacementMessage = (await replacement.json()) as LoungeMessageJson;
+    const hostDelete = await fetch(
+      `${loungeBase}/api/groups/${group.id}/messages/${replacementMessage.id}`,
+      { method: 'DELETE', headers: bearer(host.token) }
+    );
+    expect(hostDelete.status).toBe(200);
+
+    const afterDelete = await getMessages(group.id, { chapter: 3 });
+    expect(afterDelete.messages).toHaveLength(0);
+  });
+
+  it('broadcasts LOUNGE_MESSAGE and sends spoiler-safe @mention notifications', async () => {
+    const host = account('s3c-broadcast-host@example.com');
+    const safe = account('s3c-broadcast-safe@example.com');
+    const behind = account('s3c-broadcast-behind@example.com');
+    const group = groupFor(host.id, 'The Lagoon');
+    loungeServer.repo.upsertMember(group.id, safe.id, { display_name: 'Bola Safe' });
+    loungeServer.repo.upsertMember(group.id, behind.id, { display_name: 'Chidi Behind' });
+    loungeServer.repo.upsertProgress(group.id, safe.id, 90, 100, 90, 5);
+    loungeServer.repo.upsertProgress(group.id, behind.id, 10, 100, 10, 1);
+
+    const wsBase = loungeBase.replace(/^http/, 'ws');
+    const observer = await connectSocket(wsBase, group.id, 'lounge-observer');
+    try {
+      const secret = 'THE-END-IS-THE-BUTLER';
+      const posted = await postMessage(
+        group.id,
+        {
+          chapter_index: 5,
+          body: `@Bola and @Chidi, ${secret}`,
+          author_id: host.id,
+          author_name: 'Ada Author',
+        },
+        host.token
+      );
+      expect(posted.status).toBe(201);
+      const message = (await posted.json()) as LoungeMessageJson;
+
+      const frame = await waitUntil(
+        () => observer.frames.find((item) => item.type === 'LOUNGE_MESSAGE'),
+        'LOUNGE_MESSAGE WebSocket frame'
+      );
+      const broadcast = frame.payload as unknown as LoungeMessageJson;
+      expect(broadcast).toMatchObject({
+        id: message.id,
+        group_id: group.id,
+        chapter_index: 5,
+        author_id: host.id,
+        body: `@Bola and @Chidi, ${secret}`,
+      });
+
+      const safeNote = await waitUntil(
+        () =>
+          loungeServer.repo
+            .listNotifications(safe.id)
+            .notifications.find((item) => item.kind === 'mention'),
+        'safe mention notification'
+      );
+      expect(safeNote.title).toBe('Ada Author mentioned you in The Lagoon');
+      expect(safeNote.body).toBe('Tap to open the thread.');
+      expect(JSON.stringify(safeNote)).not.toContain(secret);
+
+      const behindNote = await waitUntil(
+        () =>
+          loungeServer.repo
+            .listNotifications(behind.id)
+            .notifications.find((item) => item.kind === 'mention'),
+        'ahead mention notification'
+      );
+      expect(behindNote.title).toBe(
+        'Ada Author mentioned you ahead in The Lagoon — catch up to unlock'
+      );
+      expect(behindNote.url).toBe('/');
+      expect(JSON.stringify(behindNote)).not.toContain(secret);
+      expect(behindNote.title).not.toContain('6');
+      expect(behindNote.body).not.toContain('chapter');
+
+      expect(
+        loungeServer.repo
+          .listNotifications(host.id)
+          .notifications.some((item) => item.kind === 'mention')
+      ).toBe(false);
+
+      // Turning off reply notifications also silences targeted mentions.
+      loungeServer.repo.updateNotificationPrefs(safe.id, { replies: false });
+      const before = loungeServer.repo
+        .listNotifications(safe.id)
+        .notifications.filter((item) => item.kind === 'mention').length;
+      const again = await postMessage(
+        group.id,
+        {
+          chapter_index: 5,
+          body: 'Quiet ping for @Bola',
+          author_id: host.id,
+          author_name: 'Ada Author',
+        },
+        host.token
+      );
+      expect(again.status).toBe(201);
+      await sleep(80);
+      const after = loungeServer.repo
+        .listNotifications(safe.id)
+        .notifications.filter((item) => item.kind === 'mention').length;
+      expect(after).toBe(before);
+    } finally {
+      await closeSocket(observer);
+    }
+  });
+
+  it('sends targeted @mention notifications from margin notes and replies', async () => {
+    const host = account('s3c-note-host@example.com');
+    const safe = account('s3c-note-safe@example.com');
+    const behind = account('s3c-note-behind@example.com');
+    const group = groupFor(host.id, 'The Quiet Tide');
+    loungeServer.repo.upsertMember(group.id, safe.id, { display_name: 'Safe Reader' });
+    loungeServer.repo.upsertMember(group.id, behind.id, { display_name: 'Behind Reader' });
+    loungeServer.repo.upsertProgress(group.id, safe.id, 90, 100, 90);
+    loungeServer.repo.upsertProgress(group.id, behind.id, 10, 100, 10);
+
+    const secret = 'THE-SPOILER-SECRET-IS-THE-BUTLER';
+    const posted = await fetch(`${loungeBase}/api/groups/${group.id}/annotations`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: `ann-${crypto.randomUUID().slice(0, 8)}`,
+        doc_hash: group.cts_hash,
+        author_id: host.id,
+        author_name: 'Ada',
+        type: 'comment',
+        anchor: {
+          source_cts_hash: group.cts_hash,
+          block_index: 80,
+          start_offset: 0,
+          end_offset: 8,
+          relative_progress: 0.8,
+          exact: 'The butler',
+          prefix: '',
+          suffix: '',
+        },
+        body_text: `@Safe Reader and @Behind Reader, ${secret}`,
+        created_at: Date.now(),
+      }),
+    });
+    expect(posted.status).toBe(200);
+
+    const safeNote = await waitUntil(
+      () =>
+        loungeServer.repo
+          .listNotifications(safe.id)
+          .notifications.find((item) => item.kind === 'mention'),
+      'safe annotation mention'
+    );
+    expect(safeNote.title).toBe('Ada mentioned you in The Quiet Tide');
+    expect(JSON.stringify(safeNote)).not.toContain(secret);
+
+    const behindNote = await waitUntil(
+      () =>
+        loungeServer.repo
+          .listNotifications(behind.id)
+          .notifications.find((item) => item.kind === 'mention'),
+      'ahead annotation mention'
+    );
+    expect(behindNote.title).toBe(
+      'Ada mentioned you ahead in The Quiet Tide — catch up to unlock'
+    );
+    expect(behindNote.url).toBe('/');
+    expect(JSON.stringify(behindNote)).not.toContain(secret);
+    expect(behindNote.title).not.toContain(secret);
+  });
+});
