@@ -520,6 +520,7 @@ export default function App() {
               setSavedGroupForDoc(activeBook.cts_hash, gid);
               setActiveGroupId(gid);
             }}
+            onGroupCleared={() => setActiveGroupId(null)}
             onBack={closeBook}
             pendingJump={pendingJump}
             onPendingJumpHandled={() => setPendingJump(null)}

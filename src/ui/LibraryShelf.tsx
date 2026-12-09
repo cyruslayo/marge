@@ -7,6 +7,7 @@ import type {
   StoredDocumentWithProgress,
 } from '../workers/rpcTypes';
 import {
+  clearSavedGroupForDoc,
   getClientUserId,
   getNotifications,
   getOwnUserIds,
@@ -282,6 +283,7 @@ export function LibraryShelf({
   const blockedJoinRequest = useMemo(() => {
     const seen = new Set<string>();
     for (const circle of circles.values()) {
+      if (circle.archivedAt != null) continue;
       for (const request of circle.blockedJoinRequests ?? []) {
         if (seen.has(request.id)) continue;
         seen.add(request.id);
@@ -290,6 +292,23 @@ export function LibraryShelf({
     }
     return null;
   }, [circles]);
+
+  // An archived Circle belongs to no shelf row any more. Clear the stale mapping so the
+  // book opens privately next time; its notes stay on this device.
+  const archivedCircleHashes = useMemo(
+    () =>
+      documents
+        .filter((doc) => circles.get(doc.cts_hash)?.archivedAt != null)
+        .map((doc) => doc.cts_hash),
+    [documents, circles]
+  );
+  const archivedCircleKey = archivedCircleHashes.join(',');
+  useEffect(() => {
+    if (!archivedCircleKey) return;
+    for (const ctsHash of archivedCircleKey.split(',')) {
+      clearSavedGroupForDoc(ctsHash);
+    }
+  }, [archivedCircleKey]);
 
   useEffect(() => {
     saveLibraryPrefs(prefs);

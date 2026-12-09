@@ -30,6 +30,10 @@ export interface GroupMeta {
   plan_tier: PlanTier;
   plan_expires_at: number | null;
   author_epub_key: string | null;
+  /** URL-safe invite token embedded in the share link; rotating it invalidates old links. */
+  invite_token?: string | null;
+  /** Epoch ms when the host archived the Circle. */
+  archived_at?: number | null;
   created_at: number;
   entitlements: GroupEntitlements | null;
   blocked_join_requests: BlockedJoinRequest[];
@@ -86,6 +90,40 @@ export interface WebRtcSignalPayload {
   data: unknown;
 }
 
+/** Host controls and hand raises sent over the Circle socket. */
+export type StageControlPayload =
+  | { action: 'SYNC_PAGE'; chapterIndex: number; blockIndex: number; hostName: string }
+  | { action: 'MUTE_ALL'; hostName: string }
+  | { action: 'RAISE_HAND'; raised: boolean; userName: string };
+
+/** One ICE server entry as returned by GET /api/webrtc/ice-servers. */
+export interface IceServerConfig {
+  urls: string | string[];
+  username?: string;
+  credential?: string;
+}
+
+/** The connectivity fallback when the relay configuration cannot be fetched. */
+export const DEFAULT_ICE_SERVERS: IceServerConfig[] = [
+  { urls: 'stun:stun.l.google.com:19302' },
+];
+
+/**
+ * ICE servers for Live Voice: Google STUN plus any TURN relay the server
+ * advertises. Never throws; an offline server keeps the STUN default.
+ */
+export async function getIceServers(): Promise<IceServerConfig[]> {
+  try {
+    const res = await fetchJson<{ iceServers?: IceServerConfig[] }>('/api/webrtc/ice-servers');
+    if (Array.isArray(res.iceServers) && res.iceServers.length > 0) {
+      return res.iceServers;
+    }
+  } catch {
+    // Offline or misconfigured relay: fall back to STUN below.
+  }
+  return DEFAULT_ICE_SERVERS;
+}
+
 /** Sent to the whole room on connect and disconnect. */
 export interface PresencePayload {
   online: string[];
@@ -99,7 +137,10 @@ export interface WsMessage<T = unknown> {
     | 'PRESENCE'
     | 'LASER_HIGHLIGHT'
     | 'WEBRTC_SIGNAL'
+    | 'STAGE_CONTROL'
     | 'JOIN_BLOCKED'
+    | 'MEMBER_REMOVED'
+    | 'LOUNGE_MESSAGE'
     | 'ERROR';
   groupId: string;
   userId: string;
@@ -822,7 +863,7 @@ export async function listGroupCheckpoints(groupId: string): Promise<GroupCheckp
   const res = await fetchJson<{ checkpoints: GroupCheckpoint[] }>(
     `/api/groups/${encodeURIComponent(groupId)}/checkpoints`
   );
-  return res.checkpoints;
+  return Array.isArray(res.checkpoints) ? res.checkpoints : [];
 }
 
 export async function createGroupCheckpoint(
@@ -851,6 +892,126 @@ export async function respondGroupCheckpoint(
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(input),
     }
+  );
+}
+
+/** A message in a Circle's spoiler-gated Chapter Lounge. */
+export interface GroupMessage {
+  id: string;
+  group_id: string;
+  chapter_index: number;
+  author_id: string;
+  author_name: string | null;
+  author_color: string | null;
+  body: string;
+  created_at: number;
+}
+
+export interface GroupMessageListResponse {
+  messages: GroupMessage[];
+  /** Chapter index -> message count for chapters ahead of the requested ceiling. */
+  locked_chapter_counts: Record<number, number>;
+}
+
+/**
+ * Lounge messages for one chapter, or every message at or before `maxChapter`.
+ * Bodies from chapters past the ceiling are never returned.
+ */
+export async function listGroupMessages(
+  groupId: string,
+  options: { chapter?: number; maxChapter?: number } = {}
+): Promise<GroupMessageListResponse> {
+  const params = new URLSearchParams();
+  if (typeof options.chapter === 'number') params.set('chapter', String(options.chapter));
+  if (typeof options.maxChapter === 'number') {
+    params.set('max_chapter', String(options.maxChapter));
+  }
+  const query = params.toString();
+  const res = await fetchJson<GroupMessageListResponse>(
+    `/api/groups/${encodeURIComponent(groupId)}/messages${query ? `?${query}` : ''}`
+  );
+  return {
+    messages: Array.isArray(res.messages) ? res.messages : [],
+    locked_chapter_counts: res.locked_chapter_counts ?? {},
+  };
+}
+
+export async function postGroupMessage(
+  groupId: string,
+  input: {
+    chapter_index: number;
+    body: string;
+    author_id: string;
+    author_name?: string | null;
+    author_color?: string | null;
+  }
+): Promise<GroupMessage> {
+  return fetchJson<GroupMessage>(`/api/groups/${encodeURIComponent(groupId)}/messages`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+    body: JSON.stringify(input),
+  });
+}
+
+export async function deleteGroupMessage(
+  groupId: string,
+  messageId: string
+): Promise<{ ok: boolean; deleted: boolean }> {
+  return fetchJson<{ ok: boolean; deleted: boolean }>(
+    `/api/groups/${encodeURIComponent(groupId)}/messages/${encodeURIComponent(messageId)}`,
+    { method: 'DELETE', credentials: 'include' }
+  );
+}
+
+/** A host-set reading goal, mirrored from the server's `group_milestones` table. */
+export interface GroupMilestone {
+  id: string;
+  group_id: string;
+  title: string;
+  /** Zero-based index of the chapter the Circle should finish. */
+  target_chapter_index: number;
+  target_block_index: number | null;
+  due_at: number;
+  created_at: number;
+}
+
+export interface CreateGroupMilestoneInput {
+  title: string;
+  target_chapter_index: number;
+  target_block_index?: number | null;
+  due_at: number;
+}
+
+export async function listGroupMilestones(groupId: string): Promise<GroupMilestone[]> {
+  const res = await fetchJson<{ milestones: GroupMilestone[] }>(
+    `/api/groups/${encodeURIComponent(groupId)}/milestones`
+  );
+  return Array.isArray(res.milestones) ? res.milestones : [];
+}
+
+export async function createGroupMilestone(
+  groupId: string,
+  input: CreateGroupMilestoneInput
+): Promise<GroupMilestone> {
+  return fetchJson<GroupMilestone>(
+    `/api/groups/${encodeURIComponent(groupId)}/milestones`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify(input),
+    }
+  );
+}
+
+export async function deleteGroupMilestone(
+  groupId: string,
+  milestoneId: string
+): Promise<{ ok: boolean; deleted: boolean }> {
+  return fetchJson<{ ok: boolean; deleted: boolean }>(
+    `/api/groups/${encodeURIComponent(groupId)}/milestones/${encodeURIComponent(milestoneId)}`,
+    { method: 'DELETE', credentials: 'include' }
   );
 }
 
@@ -952,6 +1113,7 @@ export async function downloadEditionBlob(editionId: string): Promise<ArrayBuffe
 
 export interface ProgressExtras {
   progress_pct?: number;
+  chapter_index?: number;
   display_name?: string;
   color?: string;
 }
@@ -989,6 +1151,7 @@ export interface GroupSummary {
   online_user_ids: string[];
   new_annotation_count: number;
   entitlements?: GroupEntitlements | null;
+  archived_at?: number | null;
   blocked_join_requests?: BlockedJoinRequest[];
 }
 
@@ -1047,17 +1210,57 @@ export async function fetchGroupMembers(groupId: string): Promise<GroupMember[]>
 export async function putMember(
   groupId: string,
   userId: string,
-  profile: ReaderProfile
+  profile: ReaderProfile,
+  inviteToken?: string | null
 ): Promise<void> {
   await fetchJson(`/api/groups/${encodeURIComponent(groupId)}/members/me`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
     body: JSON.stringify({
       user_id: userId,
       display_name: profile.display_name,
       color: profile.color,
+      ...(inviteToken ? { invite_token: inviteToken } : {}),
     }),
   });
+}
+
+/** Self-leave (own user id) or host kick of another member. */
+export async function removeGroupMember(
+  groupId: string,
+  userId: string,
+  options: { ban?: boolean } = {}
+): Promise<{ ok: boolean; removed: boolean; banned: boolean }> {
+  const query = options.ban ? '?ban=1' : '';
+  return fetchJson<{ ok: boolean; removed: boolean; banned: boolean }>(
+    `/api/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(userId)}${query}`,
+    { method: 'DELETE', credentials: 'include' }
+  );
+}
+
+export interface RotateInviteResponse {
+  ok: boolean;
+  invite_token: string | null;
+  invite_rotated_at: number | null;
+}
+
+/** Host-only: replaces the invite token, invalidating every previously shared link. */
+export async function rotateGroupInvite(groupId: string): Promise<RotateInviteResponse> {
+  return fetchJson<RotateInviteResponse>(
+    `/api/groups/${encodeURIComponent(groupId)}/invite/rotate`,
+    { method: 'POST', credentials: 'include' }
+  );
+}
+
+/** Host-only: soft-deletes the Circle, freeing a Free-plan hosting slot. */
+export async function archiveGroup(
+  groupId: string
+): Promise<{ ok: boolean; archived_at: number | null }> {
+  return fetchJson<{ ok: boolean; archived_at: number | null }>(
+    `/api/groups/${encodeURIComponent(groupId)}`,
+    { method: 'DELETE', credentials: 'include' }
+  );
 }
 
 const NOTES_SEEN_PREFIX = 'marge:notes-seen:';

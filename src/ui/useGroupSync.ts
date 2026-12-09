@@ -11,10 +11,12 @@ import { resolveEditionAnchor } from '../core/editionMatcher';
 import { generateSigningKeyPair, signPayload } from '../core/signing';
 import type { Annotation, CanonicalDocument } from '../core/types';
 import {
+  clearSavedGroupForDoc,
   fetchGroupMembers,
   getGroup,
   getOwnUserIds,
   getProfile,
+  type GroupMessage,
   type GroupMeta,
   GroupSyncSocket,
   type HostFocusPayload,
@@ -30,6 +32,7 @@ import {
   setLastViewedNotesAt,
   type SocketStatus,
   type SyncedAnnotationWire,
+  type StageControlPayload,
   uploadBlob,
   type WebRtcSignalPayload,
 } from '../workers/syncClient';
@@ -47,6 +50,8 @@ interface UseGroupSyncOptions {
   onHostFocus: (payload: HostFocusPayload) => void;
   onLaserHighlight?: (payload: LaserHighlightPayload) => void;
   onWebRtcSignal?: (fromUserId: string, payload: WebRtcSignalPayload) => void;
+  /** A host control or hand raise relayed by another reader. */
+  onStageControl?: (fromUserId: string, payload: StageControlPayload) => void;
   /** Server refused a live-stage frame because this Circle's host is on the Free plan. */
   onUpgradeRequired?: (code: string) => void;
   /** Another reader was turned away because the Circle is full. */
@@ -63,6 +68,8 @@ interface UseGroupSyncOptions {
   }) => void;
   /** The reader's current percent, read when progress is sent. */
   progressPctRef?: RefObject<number | null>;
+  /** This reader was removed from the Circle (kicked or banned) or it was archived. */
+  onMemberRemoved?: (groupId: string) => void;
 }
 
 /** At most one unknown-reader roster refetch per group in this window; a trailing call catches up. */
@@ -192,16 +199,20 @@ export function useGroupSync({
   onHostFocus,
   onLaserHighlight,
   onWebRtcSignal,
+  onStageControl,
   onUpgradeRequired,
   onJoinBlocked,
   onCircleFull,
   progressPctRef,
+  onMemberRemoved,
 }: UseGroupSyncOptions) {
   const [groupMeta, setGroupMeta] = useState<GroupMeta | null>(null);
   const [connectionStatus, setConnectionStatus] = useState<SocketStatus>('offline');
   const [roster, setRoster] = useState<Roster>({});
   const [onlineUserIds, setOnlineUserIds] = useState<string[]>([]);
   const [hasE2eeKey, setHasE2eeKey] = useState(false);
+  /** The last Lounge message seen over the socket, for the always-open Chapter Lounge. */
+  const [lastLoungeMessage, setLastLoungeMessage] = useState<GroupMessage | null>(null);
   const cryptoKeyRef = useRef<CryptoKey | null>(null);
   // Every user id in the circle's member list, named or not, so an unnamed member is not "unknown".
   const membersSeenRef = useRef<Set<string>>(new Set());
@@ -223,12 +234,16 @@ export function useGroupSync({
   onLaserRef.current = onLaserHighlight;
   const onWebRtcRef = useRef(onWebRtcSignal);
   onWebRtcRef.current = onWebRtcSignal;
+  const onStageControlRef = useRef(onStageControl);
+  onStageControlRef.current = onStageControl;
   const onUpgradeRequiredRef = useRef(onUpgradeRequired);
   onUpgradeRequiredRef.current = onUpgradeRequired;
   const onJoinBlockedRef = useRef(onJoinBlocked);
   onJoinBlockedRef.current = onJoinBlocked;
   const onCircleFullRef = useRef(onCircleFull);
   onCircleFullRef.current = onCircleFull;
+  const onMemberRemovedRef = useRef(onMemberRemoved);
+  onMemberRemovedRef.current = onMemberRemoved;
 
   const isSyncedGroup = Boolean(groupId && groupId !== DEFAULT_GROUP_ID);
 
@@ -423,6 +438,7 @@ export function useGroupSync({
     if (!doc || !isSyncedGroup) {
       setGroupMeta(null);
       setConnectionStatus('offline');
+      setLastLoungeMessage(null);
       return;
     }
 
@@ -505,8 +521,30 @@ export function useGroupSync({
           onLaserRef.current?.(msg.payload as LaserHighlightPayload);
         } else if (msg.type === 'WEBRTC_SIGNAL') {
           onWebRtcRef.current?.(msg.userId, msg.payload as WebRtcSignalPayload);
+        } else if (msg.type === 'STAGE_CONTROL') {
+          const control = msg.payload as StageControlPayload | undefined;
+          if (control && typeof control.action === 'string') {
+            onStageControlRef.current?.(msg.userId, control);
+          }
         } else if (msg.type === 'ERROR') {
-          if (msg.code) onUpgradeRequiredRef.current?.(msg.code);
+          if (msg.code === 'CIRCLE_ARCHIVED' || msg.code === 'BANNED_FROM_CIRCLE') {
+            if (docRef.current) clearSavedGroupForDoc(docRef.current.cts_hash);
+            onMemberRemovedRef.current?.(groupId);
+            socketRef.current?.close();
+          } else if (msg.code) {
+            onUpgradeRequiredRef.current?.(msg.code);
+          }
+        } else if (msg.type === 'MEMBER_REMOVED') {
+          const removedId = (msg.payload as { userId?: unknown } | undefined)?.userId;
+          if (
+            typeof removedId === 'string' &&
+            (removedId === userId || getOwnUserIds().includes(removedId))
+          ) {
+            if (docRef.current) clearSavedGroupForDoc(docRef.current.cts_hash);
+            onMemberRemovedRef.current?.(groupId);
+            socketRef.current?.close();
+          }
+          void refreshRoster();
         } else if (msg.type === 'JOIN_BLOCKED') {
           onJoinBlockedRef.current?.(
             msg.payload as {
@@ -515,6 +553,9 @@ export function useGroupSync({
               maxMembers: number;
             }
           );
+        } else if (msg.type === 'LOUNGE_MESSAGE') {
+          const message = msg.payload as GroupMessage | undefined;
+          if (message?.id) setLastLoungeMessage(message);
         }
       },
       (status) => {
@@ -552,8 +593,12 @@ export function useGroupSync({
     if (!doc || !isSyncedGroup) return;
     const timer = window.setTimeout(() => {
       const profile = getProfile();
+      const chapterIndex = doc.blocks.find(
+        (block) => block.block_index === highWaterBlock
+      )?.chapter_index;
       void pushProgress(groupId, userId, highWaterBlock, doc.total_blocks, {
         progress_pct: progressPctRef?.current ?? undefined,
+        chapter_index: chapterIndex,
         display_name: profile?.display_name,
         color: profile?.color,
       }).catch(() => {});
@@ -679,7 +724,10 @@ export function useGroupSync({
   );
 
   const sendWs = useCallback(
-    (type: 'LASER_HIGHLIGHT' | 'WEBRTC_SIGNAL', payload: unknown) => {
+    (
+      type: 'LASER_HIGHLIGHT' | 'WEBRTC_SIGNAL' | 'STAGE_CONTROL',
+      payload: unknown
+    ) => {
       if (!isSyncedGroup) return false;
       return socketRef.current?.send(type, payload) ?? false;
     },
@@ -698,6 +746,7 @@ export function useGroupSync({
     othersOnlineUserIds,
     isSyncedGroup,
     hasE2eeKey,
+    lastLoungeMessage,
     refreshGroupMeta,
     syncOutgoingAnnotation,
     syncOutgoingDeletion,

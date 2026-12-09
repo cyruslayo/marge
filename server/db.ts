@@ -71,6 +71,12 @@ export interface GroupRecord {
   plan_expires_at: number | null;
   paystack_reference: string | null;
   host_public_jwk: string | null;
+  /** URL-safe token embedded in the invite link. Rotating it invalidates old links. */
+  invite_token: string | null;
+  /** Epoch ms when the invite token was last rotated. Null means the first token was never shared. */
+  invite_rotated_at: number | null;
+  /** Epoch ms when the host archived the Circle. Archived Circles reject new joins. */
+  archived_at: number | null;
   created_at: number;
 }
 
@@ -133,6 +139,8 @@ export interface ProgressSnapshotRecord {
   high_water_block: number;
   total_blocks: number;
   progress_pct: number | null;
+  /** Highest chapter index the reader has reached, used for spoiler-safe lounge mentions. */
+  high_water_chapter: number | null;
   updated_at: number;
   display_name: string | null;
   color: string | null;
@@ -148,6 +156,8 @@ export interface MemberRecord {
   progress_pct: number | null;
   high_water_block: number | null;
   total_blocks: number | null;
+  /** Highest chapter index the reader has reached, when the client has reported one. */
+  high_water_chapter: number | null;
 }
 
 export interface MemberUpsertInput {
@@ -189,6 +199,50 @@ export interface CheckpointRecord {
   created_at: number;
   tallies: Record<string, number>;
   total_responses: number;
+}
+
+/** A host-set reading goal for a Circle, such as "Week 1: Chapters 1–4". */
+export interface GroupMilestoneRecord {
+  id: string;
+  group_id: string;
+  title: string;
+  target_chapter_index: number;
+  target_block_index: number | null;
+  due_at: number;
+  created_at: number;
+}
+
+export interface CreateMilestoneInput {
+  id?: string;
+  group_id: string;
+  title: string;
+  target_chapter_index: number;
+  target_block_index?: number | null;
+  due_at: number;
+  created_at?: number;
+}
+
+/** One message in a Circle's spoiler-gated Chapter Lounge. */
+export interface GroupMessageRecord {
+  id: string;
+  group_id: string;
+  chapter_index: number;
+  author_id: string;
+  author_name: string | null;
+  author_color: string | null;
+  body: string;
+  created_at: number;
+}
+
+export interface CreateGroupMessageInput {
+  id?: string;
+  group_id: string;
+  chapter_index: number;
+  author_id: string;
+  author_name?: string | null;
+  author_color?: string | null;
+  body: string;
+  created_at?: number;
 }
 
 export interface VaultOpRecord {
@@ -286,6 +340,7 @@ export type NotificationKind =
   | 'annotation'
   | 'live_stage'
   | 'revision'
+  | 'milestone'
   | (string & {});
 
 export interface NotificationRecord {
@@ -333,6 +388,10 @@ export interface ServerRepository {
   getGroupByPaystackReference(reference: string): GroupRecord | null;
   countGroupsHostedBy(hostUserId: string, now?: number): number;
   listGroupsHostedBy(hostUserId: string, now?: number): GroupRecord[];
+  rotateGroupInviteToken(groupId: string): GroupRecord | null;
+  archiveGroup(groupId: string): GroupRecord | null;
+  removeMember(groupId: string, userId: string, ban?: boolean): boolean;
+  isBannedFromGroup(groupId: string, userId: string): boolean;
   updateGroupPlan(
     id: string,
     planTier: PlanTier,
@@ -371,12 +430,20 @@ export interface ServerRepository {
     userId: string,
     highWaterBlock: number,
     totalBlocks: number,
-    progressPct?: number | null
+    progressPct?: number | null,
+    chapterIndex?: number | null
   ): ProgressSnapshotRecord;
   listProgress(groupId: string): ProgressSnapshotRecord[];
   upsertMember(groupId: string, userId: string, input?: MemberUpsertInput): MemberRecord;
   listMembers(groupId: string): MemberRecord[];
   summarizeGroup(groupId: string, since: number, excludeAuthors?: string[]): GroupSummaryRecord;
+  listGroupMessages(
+    groupId: string,
+    chapterIndex?: number | null,
+    limit?: number
+  ): GroupMessageRecord[];
+  createGroupMessage(input: CreateGroupMessageInput): GroupMessageRecord;
+  deleteGroupMessage(groupId: string, messageId: string): boolean;
   createRevision(input: {
     group_id: string;
     cts_hash: string;
@@ -399,6 +466,9 @@ export interface ServerRepository {
   }): CheckpointRecord;
   listCheckpoints(groupId: string): CheckpointRecord[];
   respondCheckpoint(checkpointId: string, userId: string, choice: string, noteText?: string | null): void;
+  listMilestones(groupId: string): GroupMilestoneRecord[];
+  createMilestone(input: CreateMilestoneInput): GroupMilestoneRecord;
+  deleteMilestone(groupId: string, milestoneId: string): boolean;
   pushVaultOp(vaultId: string, opId: string, hlc: string, ciphertextJson: string): VaultOpRecord;
   listVaultOpsSince(vaultId: string, sinceSeq: number): { rows: VaultOpRecord[]; latest_seq: number };
   publishEdition(
@@ -485,6 +555,9 @@ CREATE TABLE IF NOT EXISTS groups (
   plan_expires_at INTEGER,
   paystack_reference TEXT,
   host_public_jwk TEXT,
+  invite_token TEXT,
+  invite_rotated_at INTEGER,
+  archived_at INTEGER,
   created_at INTEGER NOT NULL
 );
 
@@ -509,6 +582,7 @@ CREATE TABLE IF NOT EXISTS reading_progress_snapshots (
   high_water_block INTEGER NOT NULL,
   total_blocks INTEGER NOT NULL,
   progress_pct REAL,
+  high_water_chapter INTEGER,
   updated_at INTEGER NOT NULL,
   PRIMARY KEY (group_id, user_id)
 );
@@ -522,6 +596,15 @@ CREATE TABLE IF NOT EXISTS group_members (
   last_seen_at INTEGER NOT NULL,
   PRIMARY KEY (group_id, user_id)
 );
+
+CREATE TABLE IF NOT EXISTS group_bans (
+  group_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  banned_at INTEGER NOT NULL,
+  PRIMARY KEY (group_id, user_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_group_bans_group ON group_bans(group_id);
 
 CREATE TABLE IF NOT EXISTS group_revisions (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -560,6 +643,33 @@ CREATE TABLE IF NOT EXISTS checkpoint_responses (
   created_at INTEGER NOT NULL,
   PRIMARY KEY (checkpoint_id, user_id)
 );
+
+CREATE TABLE IF NOT EXISTS group_milestones (
+  id TEXT PRIMARY KEY,
+  group_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  target_chapter_index INTEGER NOT NULL,
+  target_block_index INTEGER,
+  due_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_group_milestones_group
+  ON group_milestones(group_id, due_at);
+
+CREATE TABLE IF NOT EXISTS group_messages (
+  id TEXT PRIMARY KEY,
+  group_id TEXT NOT NULL,
+  chapter_index INTEGER NOT NULL,
+  author_id TEXT NOT NULL,
+  author_name TEXT,
+  author_color TEXT,
+  body TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_group_messages_chapter
+  ON group_messages(group_id, chapter_index, created_at);
 
 CREATE TABLE IF NOT EXISTS vault_ops (
   vault_id TEXT NOT NULL,
@@ -730,6 +840,9 @@ function mapGroupRow(row: Record<string, unknown>): GroupRecord {
     plan_expires_at: numOrNull(row.plan_expires_at),
     paystack_reference: row.paystack_reference != null ? String(row.paystack_reference) : null,
     host_public_jwk: row.host_public_jwk != null ? String(row.host_public_jwk) : null,
+    invite_token: strOrNull(row.invite_token),
+    invite_rotated_at: numOrNull(row.invite_rotated_at),
+    archived_at: numOrNull(row.archived_at),
     created_at: Number(row.created_at),
   };
 }
@@ -860,6 +973,16 @@ function isTombstone(payloadJson: string): boolean {
   }
 }
 
+/** 10-character URL-safe invite token. Rotation replaces it, invalidating old links. */
+export function generateInviteToken(): string {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+  let token = '';
+  for (const byte of crypto.randomBytes(10)) {
+    token += alphabet[byte % alphabet.length];
+  }
+  return token;
+}
+
 export function createServerRepository(
   dbPath: string = path.resolve(process.cwd(), 'server/marge-server.db')
 ): ServerRepository {
@@ -879,6 +1002,26 @@ export function createServerRepository(
   if (!groupCols.some((c) => c.name === 'plan_expires_at')) {
     db.exec('ALTER TABLE groups ADD COLUMN plan_expires_at INTEGER');
   }
+  if (!groupCols.some((c) => c.name === 'invite_token')) {
+    db.exec('ALTER TABLE groups ADD COLUMN invite_token TEXT');
+  }
+  if (!groupCols.some((c) => c.name === 'invite_rotated_at')) {
+    db.exec('ALTER TABLE groups ADD COLUMN invite_rotated_at INTEGER');
+  }
+  if (!groupCols.some((c) => c.name === 'archived_at')) {
+    db.exec('ALTER TABLE groups ADD COLUMN archived_at INTEGER');
+  }
+  // Older Circles predate invite tokens. Backfill one per row so every Circle has a sharable
+  // link, while leaving invite_rotated_at null so legacy invitees can still join without it.
+  const untokenedGroups = db
+    .prepare('SELECT id FROM groups WHERE invite_token IS NULL')
+    .all() as Array<{ id: string }>;
+  if (untokenedGroups.length > 0) {
+    const stmtSetToken = db.prepare('UPDATE groups SET invite_token = ? WHERE id = ?');
+    for (const row of untokenedGroups) {
+      stmtSetToken.run(generateInviteToken(), String(row.id));
+    }
+  }
 
   // Migration: progress_pct was added after the first release. CREATE TABLE above
   // already includes it for new DBs; this covers existing DBs.
@@ -887,6 +1030,9 @@ export function createServerRepository(
   }>;
   if (!progressCols.some((c) => c.name === 'progress_pct')) {
     db.exec('ALTER TABLE reading_progress_snapshots ADD COLUMN progress_pct REAL');
+  }
+  if (!progressCols.some((c) => c.name === 'high_water_chapter')) {
+    db.exec('ALTER TABLE reading_progress_snapshots ADD COLUMN high_water_chapter INTEGER');
   }
 
   const annCols = db.prepare('PRAGMA table_info(synced_annotations)').all() as Array<{
@@ -917,19 +1063,21 @@ export function createServerRepository(
     INSERT INTO groups (
       id, mode, title, cts_hash, shingle_signature, host_user_id,
       author_epub_key, plan_tier, plan_expires_at, paystack_reference,
-      host_public_jwk, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      host_public_jwk, invite_token, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const stmtGetGroup = db.prepare('SELECT * FROM groups WHERE id = ?');
   const stmtGetGroupByRef = db.prepare('SELECT * FROM groups WHERE paystack_reference = ?');
   const stmtCountHostedGroups = db.prepare(
     `SELECT COUNT(*) AS total FROM groups
      WHERE host_user_id = ?
+       AND archived_at IS NULL
        AND (plan_expires_at IS NULL OR plan_expires_at > ?)`
   );
   const stmtListHostedGroups = db.prepare(
     `SELECT * FROM groups
      WHERE host_user_id = ?
+       AND archived_at IS NULL
        AND (plan_expires_at IS NULL OR plan_expires_at > ?)
      ORDER BY created_at DESC`
   );
@@ -1000,8 +1148,8 @@ export function createServerRepository(
   `);
   const stmtUpsertProgress = db.prepare(`
     INSERT INTO reading_progress_snapshots (
-      group_id, user_id, high_water_block, total_blocks, progress_pct, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?)
+      group_id, user_id, high_water_block, total_blocks, progress_pct, high_water_chapter, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(group_id, user_id) DO UPDATE SET
       high_water_block = MAX(reading_progress_snapshots.high_water_block, excluded.high_water_block),
       total_blocks = excluded.total_blocks,
@@ -1010,11 +1158,16 @@ export function createServerRepository(
         WHEN reading_progress_snapshots.progress_pct IS NULL THEN excluded.progress_pct
         ELSE MAX(reading_progress_snapshots.progress_pct, excluded.progress_pct)
       END,
+      high_water_chapter = CASE
+        WHEN excluded.high_water_chapter IS NULL THEN reading_progress_snapshots.high_water_chapter
+        WHEN reading_progress_snapshots.high_water_chapter IS NULL THEN excluded.high_water_chapter
+        ELSE MAX(reading_progress_snapshots.high_water_chapter, excluded.high_water_chapter)
+      END,
       updated_at = excluded.updated_at
   `);
   const progressSelectSql = `
     SELECT p.group_id, p.user_id, p.high_water_block, p.total_blocks, p.progress_pct,
-           p.updated_at, m.display_name, m.color
+           p.high_water_chapter, p.updated_at, m.display_name, m.color
     FROM reading_progress_snapshots p
     LEFT JOIN group_members m ON m.group_id = p.group_id AND m.user_id = p.user_id
   `;
@@ -1039,8 +1192,49 @@ export function createServerRepository(
   const stmtListMembers = db.prepare(
     'SELECT * FROM group_members WHERE group_id = ?'
   );
+  const stmtDeleteMember = db.prepare(
+    'DELETE FROM group_members WHERE group_id = ? AND user_id = ?'
+  );
+  const stmtBanMember = db.prepare(`
+    INSERT INTO group_bans (group_id, user_id, banned_at)
+    VALUES (?, ?, ?)
+    ON CONFLICT(group_id, user_id) DO UPDATE SET banned_at = excluded.banned_at
+  `);
+  const stmtGetBan = db.prepare(
+    'SELECT 1 AS banned FROM group_bans WHERE group_id = ? AND user_id = ?'
+  );
+  const stmtRotateInvite = db.prepare(
+    'UPDATE groups SET invite_token = ?, invite_rotated_at = ? WHERE id = ?'
+  );
+  const stmtArchiveGroup = db.prepare('UPDATE groups SET archived_at = ? WHERE id = ?');
   const stmtGetProgressFor = db.prepare(
-    'SELECT user_id, high_water_block, total_blocks, progress_pct FROM reading_progress_snapshots WHERE group_id = ?'
+    'SELECT user_id, high_water_block, total_blocks, progress_pct, high_water_chapter FROM reading_progress_snapshots WHERE group_id = ?'
+  );
+  const stmtListGroupMessages = db.prepare(`
+    SELECT * FROM (
+      SELECT * FROM group_messages
+      WHERE group_id = ?
+      ORDER BY created_at DESC, id DESC
+      LIMIT ?
+    )
+    ORDER BY created_at ASC, id ASC
+  `);
+  const stmtListGroupMessagesChapter = db.prepare(`
+    SELECT * FROM (
+      SELECT * FROM group_messages
+      WHERE group_id = ? AND chapter_index = ?
+      ORDER BY created_at DESC, id DESC
+      LIMIT ?
+    )
+    ORDER BY created_at ASC, id ASC
+  `);
+  const stmtInsertGroupMessage = db.prepare(`
+    INSERT OR REPLACE INTO group_messages (
+      id, group_id, chapter_index, author_id, author_name, author_color, body, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  const stmtDeleteGroupMessage = db.prepare(
+    'DELETE FROM group_messages WHERE group_id = ? AND id = ?'
   );
   const stmtSavePushSubscription = db.prepare(`
     INSERT INTO push_subscriptions (endpoint, user_id, p256dh, auth, created_at)
@@ -1103,6 +1297,19 @@ export function createServerRepository(
     };
   }
 
+  function mapGroupMessageRow(row: Record<string, unknown>): GroupMessageRecord {
+    return {
+      id: String(row.id),
+      group_id: String(row.group_id),
+      chapter_index: Number(row.chapter_index),
+      author_id: String(row.author_id),
+      author_name: strOrNull(row.author_name),
+      author_color: strOrNull(row.author_color),
+      body: String(row.body),
+      created_at: Number(row.created_at),
+    };
+  }
+
   function mapMemberRow(row: Record<string, unknown>): MemberRecord {
     return {
       group_id: String(row.group_id),
@@ -1114,6 +1321,7 @@ export function createServerRepository(
       progress_pct: null,
       high_water_block: null,
       total_blocks: null,
+      high_water_chapter: null,
     };
   }
 
@@ -1136,6 +1344,7 @@ export function createServerRepository(
         input.plan_expires_at ?? null,
         null,
         input.host_public_jwk ?? null,
+        generateInviteToken(),
         createdAt
       );
       return this.getGroup(input.id)!;
@@ -1162,6 +1371,28 @@ export function createServerRepository(
       return (stmtListHostedGroups.all(hostUserId, now) as Record<string, unknown>[]).map(
         mapGroupRow
       );
+    },
+
+    rotateGroupInviteToken(groupId) {
+      stmtRotateInvite.run(generateInviteToken(), Date.now(), groupId);
+      return this.getGroup(groupId);
+    },
+
+    archiveGroup(groupId) {
+      stmtArchiveGroup.run(Date.now(), groupId);
+      return this.getGroup(groupId);
+    },
+
+    removeMember(groupId, userId, ban = false) {
+      const info = stmtDeleteMember.run(groupId, userId);
+      if (ban) {
+        stmtBanMember.run(groupId, userId, Date.now());
+      }
+      return Number(info.changes ?? 0) > 0;
+    },
+
+    isBannedFromGroup(groupId, userId) {
+      return Boolean(stmtGetBan.get(groupId, userId));
     },
 
     updateGroupPlan(id, planTier, paystackReference = null, planExpiresAt = null) {
@@ -1368,9 +1599,17 @@ export function createServerRepository(
       };
     },
 
-    upsertProgress(groupId, userId, highWaterBlock, totalBlocks, progressPct = null) {
+    upsertProgress(groupId, userId, highWaterBlock, totalBlocks, progressPct = null, chapterIndex = null) {
       const updatedAt = Date.now();
-      stmtUpsertProgress.run(groupId, userId, highWaterBlock, totalBlocks, progressPct, updatedAt);
+      stmtUpsertProgress.run(
+        groupId,
+        userId,
+        highWaterBlock,
+        totalBlocks,
+        progressPct,
+        chapterIndex,
+        updatedAt
+      );
       const row = stmtGetProgress.get(groupId, userId) as Record<string, unknown> | undefined;
       return {
         group_id: groupId,
@@ -1378,6 +1617,7 @@ export function createServerRepository(
         high_water_block: row ? Number(row.high_water_block) : highWaterBlock,
         total_blocks: row ? Number(row.total_blocks) : totalBlocks,
         progress_pct: row ? numOrNull(row.progress_pct) : progressPct,
+        high_water_chapter: row ? numOrNull(row.high_water_chapter) : chapterIndex,
         updated_at: updatedAt,
         display_name: row ? strOrNull(row.display_name) : null,
         color: row ? strOrNull(row.color) : null,
@@ -1392,6 +1632,7 @@ export function createServerRepository(
         high_water_block: Number(row.high_water_block),
         total_blocks: Number(row.total_blocks),
         progress_pct: numOrNull(row.progress_pct),
+        high_water_chapter: numOrNull(row.high_water_chapter),
         updated_at: Number(row.updated_at),
         display_name: strOrNull(row.display_name),
         color: strOrNull(row.color),
@@ -1433,6 +1674,7 @@ export function createServerRepository(
           progress_pct: null,
           high_water_block: null,
           total_blocks: null,
+          high_water_chapter: null,
         });
       }
 
@@ -1442,6 +1684,7 @@ export function createServerRepository(
         m.high_water_block = Number(row.high_water_block);
         m.total_blocks = Number(row.total_blocks);
         m.progress_pct = numOrNull(row.progress_pct);
+        m.high_water_chapter = numOrNull(row.high_water_chapter);
       }
 
       return [...members.values()].sort(
@@ -1607,6 +1850,102 @@ export function createServerRepository(
            note_text = excluded.note_text,
            created_at = excluded.created_at`
       ).run(checkpointId, userId, choice, noteText, Date.now());
+    },
+
+    listMilestones(groupId) {
+      const rows = db
+        .prepare(
+          `SELECT * FROM group_milestones
+           WHERE group_id = ?
+           ORDER BY due_at ASC, created_at ASC, id ASC`
+        )
+        .all(groupId) as Record<string, unknown>[];
+      return rows.map((row) => ({
+        id: String(row.id),
+        group_id: String(row.group_id),
+        title: String(row.title),
+        target_chapter_index: Number(row.target_chapter_index),
+        target_block_index: numOrNull(row.target_block_index),
+        due_at: Number(row.due_at),
+        created_at: Number(row.created_at),
+      }));
+    },
+
+    createMilestone(input) {
+      const id = input.id?.trim() || crypto.randomUUID().slice(0, 8);
+      const createdAt = input.created_at ?? Date.now();
+      db.prepare(
+        `INSERT INTO group_milestones (
+          id, group_id, title, target_chapter_index, target_block_index, due_at, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        id,
+        input.group_id,
+        input.title,
+        input.target_chapter_index,
+        input.target_block_index ?? null,
+        input.due_at,
+        createdAt
+      );
+      return {
+        id,
+        group_id: input.group_id,
+        title: input.title,
+        target_chapter_index: input.target_chapter_index,
+        target_block_index: input.target_block_index ?? null,
+        due_at: input.due_at,
+        created_at: createdAt,
+      };
+    },
+
+    deleteMilestone(groupId, milestoneId) {
+      const info = db
+        .prepare('DELETE FROM group_milestones WHERE group_id = ? AND id = ?')
+        .run(groupId, milestoneId);
+      return Number(info.changes ?? 0) > 0;
+    },
+
+    listGroupMessages(groupId, chapterIndex = null, limit = 100) {
+      const safeLimit = Number.isFinite(limit) ? Math.max(1, Math.trunc(limit)) : 100;
+      const rows =
+        chapterIndex == null
+          ? (stmtListGroupMessages.all(groupId, safeLimit) as Record<string, unknown>[])
+          : (stmtListGroupMessagesChapter.all(
+              groupId,
+              Math.trunc(chapterIndex),
+              safeLimit
+            ) as Record<string, unknown>[]);
+      return rows.map(mapGroupMessageRow);
+    },
+
+    createGroupMessage(input) {
+      const id = input.id?.trim() || crypto.randomUUID();
+      const createdAt = input.created_at ?? Date.now();
+      stmtInsertGroupMessage.run(
+        id,
+        input.group_id,
+        Math.trunc(input.chapter_index),
+        input.author_id,
+        input.author_name ?? null,
+        input.author_color ?? null,
+        input.body,
+        createdAt
+      );
+      return {
+        id,
+        group_id: input.group_id,
+        chapter_index: Math.trunc(input.chapter_index),
+        author_id: input.author_id,
+        author_name: input.author_name ?? null,
+        author_color: input.author_color ?? null,
+        body: input.body,
+        created_at: createdAt,
+      };
+    },
+
+    deleteGroupMessage(groupId, messageId) {
+      const info = stmtDeleteGroupMessage.run(groupId, messageId);
+      return Number(info.changes ?? 0) > 0;
     },
 
     pushVaultOp(vaultId, opId, hlc, ciphertextJson) {

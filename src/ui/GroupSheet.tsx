@@ -5,15 +5,21 @@ import { jaccardSimilarity } from '../core/textNormalize';
 import type { StoredDocumentWithProgress } from '../workers/rpcTypes';
 import {
   ApiError,
+  archiveGroup,
+  clearSavedGroupForDoc,
   createGroup,
   downloadBlob,
+  fetchGroupMembers,
   getGroup,
   getProfile,
+  type GroupMember,
   type GroupMeta,
   type GroupMode,
   type MeResponse,
   putMember,
   type ReaderProfile,
+  removeGroupMember,
+  rotateGroupInvite,
   setSavedGroupForDoc,
   uploadBlob,
 } from '../workers/syncClient';
@@ -30,6 +36,8 @@ interface GroupSheetProps {
   activeGroupId?: string | null;
   joinGroupId?: string | null;
   onGroupCreated?: (group: GroupMeta) => void;
+  /** The reader left or was removed from the Circle, or the host archived it. */
+  onGroupCleared?: () => void;
   onJoinedBook?: (doc: StoredDocumentWithProgress, groupId: string) => void;
   onDocumentsChanged?: () => Promise<StoredDocumentWithProgress[]>;
   me?: MeResponse | null;
@@ -74,6 +82,7 @@ export function GroupSheet({
   activeGroupId,
   joinGroupId,
   onGroupCreated,
+  onGroupCleared,
   onJoinedBook,
   onDocumentsChanged,
   me,
@@ -91,6 +100,11 @@ export function GroupSheet({
   const [error, setError] = useState<string | null>(null);
   const [profile, setProfileState] = useState<ReaderProfile | null>(() => getProfile());
   const [editingProfile, setEditingProfile] = useState(false);
+  const [members, setMembers] = useState<GroupMember[]>([]);
+  const [membersLoading, setMembersLoading] = useState(false);
+  const [kickTarget, setKickTarget] = useState<string | null>(null);
+  const [confirmArchive, setConfirmArchive] = useState(false);
+  const [circleBusy, setCircleBusy] = useState<string | null>(null);
 
   // Join-mode state
   const [joinMeta, setJoinMeta] = useState<GroupMeta | null>(null);
@@ -113,6 +127,8 @@ export function GroupSheet({
       setError(null);
       setCopied(false);
       setJoinFull(null);
+      setKickTarget(null);
+      setConfirmArchive(false);
       return;
     }
     setJoinFull(null);
@@ -133,6 +149,12 @@ export function GroupSheet({
       setCreatedGroup(null);
     }
   }, [open, joinGroupId, activeGroupId]);
+
+  /** Invite token from `&t=...`, required once the host has rotated the link. */
+  const urlInviteToken = useMemo(() => {
+    if (typeof window === 'undefined') return null;
+    return new URLSearchParams(window.location.search).get('t');
+  }, [joinGroupId, open]);
 
   const matchingShelfDoc = useMemo(() => {
     if (!joinMeta) return null;
@@ -274,7 +296,7 @@ export function GroupSheet({
   async function reserveSeat(): Promise<boolean> {
     if (!joinMeta || !profile) return false;
     try {
-      await putMember(joinMeta.id, userId, profile);
+      await putMember(joinMeta.id, userId, profile, urlInviteToken);
       return true;
     } catch (err) {
       if (err instanceof ApiError && err.code === 'CIRCLE_FULL') {
@@ -381,13 +403,69 @@ export function GroupSheet({
 
   const inviteUrl =
     createdGroup && typeof window !== 'undefined'
-      ? `${window.location.origin}/?join=${encodeURIComponent(createdGroup.id)}${createdKeyB64 ? `#k=${createdKeyB64}` : ''}`
+      ? `${window.location.origin}/?join=${encodeURIComponent(createdGroup.id)}${
+          createdGroup.invite_token
+            ? `&t=${encodeURIComponent(createdGroup.invite_token)}`
+            : ''
+        }${createdKeyB64 ? `#k=${createdKeyB64}` : ''}`
       : '';
 
   const circleMeta = createdGroup ?? joinMeta;
   const blockedJoinRequest = circleMeta?.blocked_join_requests?.[0] ?? null;
   const isGuest = !me?.user;
   const guestHostingLocked = !isJoinMode && !createdGroup && isGuest;
+
+  const sharedCircleId = !isJoinMode ? createdGroup?.id ?? null : null;
+  const circleArchived = Boolean(createdGroup?.archived_at);
+
+  // The roster belongs to the active Circle; refresh it whenever the sheet opens.
+  useEffect(() => {
+    if (!open || !sharedCircleId) {
+      setMembers([]);
+      return;
+    }
+    let active = true;
+    setMembersLoading(true);
+    fetchGroupMembers(sharedCircleId)
+      .then((list) => {
+        if (active) setMembers(list);
+      })
+      .catch(() => {
+        // Offline: keep the last known roster.
+      })
+      .finally(() => {
+        if (active) setMembersLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [open, sharedCircleId, createdGroup?.archived_at]);
+
+  const accountUserId = me?.user?.id ?? null;
+  const isCircleHost = Boolean(
+    circleMeta &&
+      (circleMeta.host_user_id === userId ||
+        (accountUserId != null && circleMeta.host_user_id === accountUserId))
+  );
+  const currentMemberId = accountUserId ?? userId;
+
+  // The host is a member even before their first socket registers a row.
+  const rosterRows = useMemo(() => {
+    if (!circleMeta) return members;
+    if (members.some((member) => member.user_id === circleMeta.host_user_id)) return members;
+    const hostRow: GroupMember = {
+      user_id: circleMeta.host_user_id,
+      display_name: null,
+      color: null,
+      joined_at: 0,
+      last_seen_at: null,
+      progress_pct: null,
+      high_water_block: null,
+      total_blocks: null,
+      online: false,
+    };
+    return [hostRow, ...members];
+  }, [members, circleMeta]);
 
   async function handleCopyInvite() {
     if (!inviteUrl) return;
@@ -397,6 +475,108 @@ export function GroupSheet({
       window.setTimeout(() => setCopied(false), 2000);
     } catch {
       setError('Could not copy automatically — please copy the link below.');
+    }
+  }
+
+  async function handleShareInvite() {
+    if (!inviteUrl) return;
+    const shareData = {
+      title: `Join ${createdGroup?.title ?? 'my reading circle'} on Marge`,
+      text: 'Read together with spoiler-safe margin notes.',
+      url: inviteUrl,
+    };
+    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+      try {
+        await navigator.share(shareData);
+        return;
+      } catch {
+        // The reader cancelled the native sheet; fall back to copying is unnecessary.
+        return;
+      }
+    }
+    await handleCopyInvite();
+  }
+
+  function handleShareWhatsApp() {
+    if (!inviteUrl) return;
+    const text = encodeURIComponent(
+      `Join ${createdGroup?.title ?? 'my reading circle'} on Marge: ${inviteUrl}`
+    );
+    window.open(`https://wa.me/?text=${text}`, '_blank', 'noopener,noreferrer');
+  }
+
+  async function handleRotateInviteLink() {
+    if (!createdGroup) return;
+    setCircleBusy('rotate');
+    setError(null);
+    try {
+      const rotated = await rotateGroupInvite(createdGroup.id);
+      setCreatedGroup((prev) =>
+        prev
+          ? {
+              ...prev,
+              invite_token: rotated.invite_token,
+            }
+          : prev
+      );
+      setCopied(false);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Could not rotate the invite link'
+      );
+    } finally {
+      setCircleBusy(null);
+    }
+  }
+
+  async function handleRemoveMember(targetUserId: string, ban: boolean) {
+    if (!createdGroup) return;
+    setCircleBusy(targetUserId);
+    setError(null);
+    try {
+      await removeGroupMember(createdGroup.id, targetUserId, { ban });
+      setMembers((prev) => prev.filter((member) => member.user_id !== targetUserId));
+      setKickTarget(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not remove that reader');
+    } finally {
+      setCircleBusy(null);
+    }
+  }
+
+  async function handleLeaveCircle() {
+    if (!createdGroup) return;
+    setCircleBusy('leave');
+    setError(null);
+    try {
+      await removeGroupMember(createdGroup.id, currentMemberId);
+      if (targetDoc) clearSavedGroupForDoc(targetDoc.cts_hash);
+      onGroupCleared?.();
+      onClose();
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Could not leave this Circle'
+      );
+    } finally {
+      setCircleBusy(null);
+    }
+  }
+
+  async function handleArchiveCircle() {
+    if (!createdGroup) return;
+    setCircleBusy('archive');
+    setError(null);
+    try {
+      await archiveGroup(createdGroup.id);
+      if (targetDoc) clearSavedGroupForDoc(targetDoc.cts_hash);
+      onGroupCleared?.();
+      onClose();
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Could not archive this Circle'
+      );
+    } finally {
+      setCircleBusy(null);
     }
   }
 
@@ -635,31 +815,235 @@ export function GroupSheet({
             )
           ) : null
         ) : createdGroup ? (
-          <div className="space-y-3 rounded-2xl border border-stone-200 bg-white/80 p-4 text-stone-900">
-            <div className="flex items-center justify-between gap-2">
-              <span className="rounded-full bg-emerald-100 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-900">
-                {createdGroup.mode === 'author_beta' ? 'Author Beta Circle' : 'BYO-EPUB Circle'}
-              </span>
-            </div>
-            <p className="text-xs text-stone-600">
-              Share this invite link with your reading circle:
-            </p>
-            <div className="flex items-center gap-2">
-              <input
-                type="text"
-                readOnly
-                value={inviteUrl}
-                onFocus={(e) => e.currentTarget.select()}
-                className="min-h-[44px] flex-1 rounded-xl border border-stone-200 bg-stone-50 px-3 font-mono text-xs text-stone-800"
-              />
+          <div className="space-y-3">
+            {circleArchived ? (
+              <div className="rounded-2xl border border-stone-200 bg-stone-100 p-4 text-stone-900">
+                <p className="marge-serif text-lg font-semibold">This Circle is archived</p>
+                <p className="mt-1 text-xs leading-relaxed text-stone-600">
+                  Invite links no longer work and new readers cannot join. Your notes and
+                  progress stay on this device.
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-3 rounded-2xl border border-stone-200 bg-white/80 p-4 text-stone-900">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="rounded-full bg-emerald-100 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-900">
+                    {createdGroup.mode === 'author_beta'
+                      ? 'Author Beta Circle'
+                      : 'BYO-EPUB Circle'}
+                  </span>
+                </div>
+                <p className="text-xs text-stone-600">
+                  Share this invite link with your reading circle:
+                </p>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    readOnly
+                    value={inviteUrl}
+                    onFocus={(e) => e.currentTarget.select()}
+                    className="min-h-[44px] flex-1 rounded-xl border border-stone-200 bg-stone-50 px-3 font-mono text-xs text-stone-800"
+                  />
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyInvite()}
+                    className="min-h-[40px] flex-1 rounded-xl bg-stone-900 px-3 text-xs font-medium text-white active:scale-95 cursor-pointer"
+                  >
+                    {copied ? 'Copied' : 'Copy'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleShareInvite()}
+                    className="min-h-[40px] flex-1 rounded-xl border border-stone-300 bg-white px-3 text-xs font-medium text-stone-800 hover:bg-stone-50 active:scale-95 cursor-pointer"
+                  >
+                    Share
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleShareWhatsApp}
+                    className="min-h-[40px] flex-1 rounded-xl border border-emerald-300 bg-emerald-50 px-3 text-xs font-medium text-emerald-900 hover:bg-emerald-100 active:scale-95 cursor-pointer"
+                  >
+                    Share to WhatsApp
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <section className="space-y-2.5 rounded-2xl border border-stone-200 bg-white/80 p-3.5 text-stone-900">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-[11px] font-semibold uppercase tracking-wider text-stone-500">
+                  Members
+                </h3>
+                <span className="text-[11px] text-stone-500">
+                  {rosterRows.length} {rosterRows.length === 1 ? 'reader' : 'readers'}
+                </span>
+              </div>
+              {membersLoading && rosterRows.length === 0 ? (
+                <p className="text-xs text-stone-500">Loading the roster...</p>
+              ) : rosterRows.length === 0 ? (
+                <p className="text-xs text-stone-500">
+                  No one has joined yet. Share the invite link to bring readers in.
+                </p>
+              ) : (
+                <ul className="divide-y divide-stone-100">
+                  {rosterRows.map((member) => {
+                    const rowIsHost = member.user_id === circleMeta?.host_user_id;
+                    const label =
+                      member.display_name?.trim() ||
+                      (rowIsHost ? 'Host' : 'Reader');
+                    const dotColor = member.color ?? '#78716c';
+                    const busy = circleBusy === member.user_id;
+                    return (
+                      <li key={member.user_id} className="flex items-center gap-2.5 py-2">
+                        <span
+                          aria-hidden="true"
+                          className="h-2.5 w-2.5 shrink-0 rounded-full"
+                          style={{ backgroundColor: dotColor }}
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5">
+                            <span className="truncate text-sm font-medium text-stone-900">
+                              {label}
+                            </span>
+                            {rowIsHost && (
+                              <span className="rounded-full bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-900">
+                                Host
+                              </span>
+                            )}
+                            <span
+                              aria-label={member.online ? 'Online' : 'Offline'}
+                              className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                                member.online ? 'bg-emerald-500' : 'bg-stone-300'
+                              }`}
+                            />
+                          </div>
+                          <p className="text-[11px] text-stone-500">
+                            {member.online ? 'Online' : 'Offline'} ·{' '}
+                            {member.progress_pct == null
+                              ? 'No progress yet'
+                              : `${Math.round(member.progress_pct)}% read`}
+                          </p>
+                        </div>
+                        {!circleArchived &&
+                          isCircleHost &&
+                          !rowIsHost &&
+                          kickTarget !== member.user_id && (
+                            <button
+                              type="button"
+                              onClick={() => setKickTarget(member.user_id)}
+                              className="min-h-[36px] shrink-0 rounded-lg border border-rose-200 px-2.5 text-[11px] font-medium text-rose-700 hover:bg-rose-50 cursor-pointer"
+                            >
+                              Remove
+                            </button>
+                          )}
+                        {busy && (
+                          <span className="text-[11px] text-stone-500">...</span>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+              {kickTarget && (
+                <div className="space-y-2 rounded-xl border border-rose-200 bg-rose-50 p-2.5 text-xs text-rose-900">
+                  <p>Remove this reader from the Circle?</p>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      disabled={circleBusy !== null}
+                      onClick={() => void handleRemoveMember(kickTarget, false)}
+                      className="min-h-[36px] rounded-lg bg-rose-700 px-3 font-medium text-white disabled:opacity-50 cursor-pointer"
+                    >
+                      Remove
+                    </button>
+                    <button
+                      type="button"
+                      disabled={circleBusy !== null}
+                      onClick={() => void handleRemoveMember(kickTarget, true)}
+                      className="min-h-[36px] rounded-lg border border-rose-400 px-3 font-medium text-rose-900 disabled:opacity-50 cursor-pointer"
+                    >
+                      Remove &amp; ban
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setKickTarget(null)}
+                      className="min-h-[36px] rounded-lg px-3 font-medium text-stone-600 cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                  <p className="text-[11px] leading-relaxed text-rose-800">
+                    Banning also stops this reader from rejoining with the same account or
+                    device.
+                  </p>
+                </div>
+              )}
+            </section>
+
+            {!circleArchived && isCircleHost && (
+              <section className="space-y-2.5 rounded-2xl border border-stone-200 bg-white/80 p-3.5 text-stone-900">
+                <h3 className="text-[11px] font-semibold uppercase tracking-wider text-stone-500">
+                  Host controls
+                </h3>
+                <button
+                  type="button"
+                  disabled={circleBusy !== null}
+                  onClick={() => void handleRotateInviteLink()}
+                  className="min-h-[40px] w-full rounded-xl border border-stone-300 bg-white px-3 text-xs font-medium text-stone-800 hover:bg-stone-50 disabled:opacity-50 cursor-pointer"
+                >
+                  {circleBusy === 'rotate' ? 'Rotating invite link...' : 'Rotate invite link'}
+                </button>
+                <p className="text-[11px] leading-relaxed text-stone-500">
+                  Rotating invalidates every invite link you have shared so far.
+                </p>
+                {confirmArchive ? (
+                  <div className="space-y-2 rounded-xl border border-rose-200 bg-rose-50 p-2.5 text-xs text-rose-900">
+                    <p>
+                      Archive this Circle? It stops accepting new readers and frees your
+                      Free-plan hosting slot. Readers keep their local notes.
+                    </p>
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        disabled={circleBusy !== null}
+                        onClick={() => void handleArchiveCircle()}
+                        className="min-h-[36px] rounded-lg bg-rose-700 px-3 font-medium text-white disabled:opacity-50 cursor-pointer"
+                      >
+                        {circleBusy === 'archive' ? 'Archiving...' : 'Archive Circle'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmArchive(false)}
+                        className="min-h-[36px] rounded-lg px-3 font-medium text-stone-600 cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmArchive(true)}
+                    className="min-h-[40px] w-full rounded-xl border border-rose-200 bg-rose-50 px-3 text-xs font-medium text-rose-800 hover:bg-rose-100 cursor-pointer"
+                  >
+                    Archive Circle
+                  </button>
+                )}
+              </section>
+            )}
+
+            {!circleArchived && !isCircleHost && (
               <button
                 type="button"
-                onClick={() => void handleCopyInvite()}
-                className="min-h-[44px] shrink-0 rounded-xl bg-stone-900 px-4 text-xs font-medium text-white active:scale-95 cursor-pointer"
+                disabled={circleBusy !== null}
+                onClick={() => void handleLeaveCircle()}
+                className="min-h-[40px] w-full rounded-xl border border-stone-300 bg-white px-3 text-xs font-medium text-stone-700 hover:bg-stone-50 disabled:opacity-50 cursor-pointer"
               >
-                {copied ? 'Copied' : 'Copy'}
+                {circleBusy === 'leave' ? 'Leaving Circle...' : 'Leave Circle'}
               </button>
-            </div>
+            )}
           </div>
         ) : guestHostingLocked ? (
           <div className="space-y-3 rounded-2xl border border-amber-200 bg-amber-50 p-4 text-sm leading-relaxed text-amber-950">

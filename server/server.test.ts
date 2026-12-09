@@ -34,9 +34,15 @@ async function waitUntil<T>(read: () => T | undefined, label: string, timeoutMs 
   }
 }
 
-function connectSocket(wsBase: string, groupId: string, userId: string): Promise<TestSocket> {
+function connectSocket(
+  wsBase: string,
+  groupId: string,
+  userId: string,
+  headers?: Record<string, string>
+): Promise<TestSocket> {
   const ws = new WebSocket(
-    `${wsBase}/ws?groupId=${encodeURIComponent(groupId)}&userId=${encodeURIComponent(userId)}`
+    `${wsBase}/ws?groupId=${encodeURIComponent(groupId)}&userId=${encodeURIComponent(userId)}`,
+    headers ? { headers } : undefined
   );
   const socket: TestSocket = { ws, frames: [] };
   ws.on('message', (data) => {
@@ -2694,5 +2700,1248 @@ describe('Sprint 1D spoiler-safe web push & notifications', () => {
     const after = await notificationList(host.token);
     expect(after.unread_count).toBe(0);
     expect(after.notifications.every((item) => item.read_at != null)).toBe(true);
+  });
+});
+
+describe('Sprint 3A complete Circle management', () => {
+  let opsTmpDir: string;
+  let opsBase: string;
+  let opsServer: ReturnType<typeof createMargeServer>;
+
+  beforeAll(async () => {
+    opsTmpDir = mkdtempSync(path.join(os.tmpdir(), 'marge-sprint3a-'));
+    opsServer = createMargeServer({
+      dbPath: ':memory:',
+      blobsDir: path.join(opsTmpDir, 'blobs'),
+      port: 0,
+      requireAuth: true,
+      rateLimitPerMinute: 0,
+    });
+    opsBase = `http://127.0.0.1:${await opsServer.start(0)}`;
+  });
+
+  afterAll(async () => {
+    await opsServer.close();
+    rmSync(opsTmpDir, { recursive: true, force: true });
+  });
+
+  function account(email: string): { id: string; token: string } {
+    const user = opsServer.repo.upsertUserByEmail({ email });
+    const token = `s3a-token-${crypto.randomUUID()}`;
+    opsServer.repo.createSession(user.id, sha256Hex(token));
+    return { id: user.id, token };
+  }
+
+  function bearer(token: string): Record<string, string> {
+    return { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` };
+  }
+
+  function createCircle(
+    token: string,
+    id: string
+  ): Promise<Response> {
+    return fetch(`${opsBase}/api/groups`, {
+      method: 'POST',
+      headers: bearer(token),
+      body: JSON.stringify({
+        id,
+        mode: 'byo_epub',
+        title: `Circle ${id}`,
+        cts_hash: `hash-${id}`,
+        shingle_signature: [1, 2, 3],
+        host_user_id: 'ignored-when-signed-in',
+      }),
+    });
+  }
+
+  function joinCircle(
+    groupId: string,
+    userId: string,
+    token?: string,
+    extra: Record<string, unknown> = {}
+  ): Promise<Response> {
+    return fetch(`${opsBase}/api/groups/${groupId}/members/me`, {
+      method: 'PUT',
+      headers: token ? bearer(token) : { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        user_id: userId,
+        display_name: `Reader ${userId.slice(0, 8)}`,
+        ...extra,
+      }),
+    });
+  }
+
+  async function listMemberIds(groupId: string): Promise<string[]> {
+    const res = await fetch(`${opsBase}/api/groups/${groupId}/members`);
+    const members = (await res.json()) as Array<{ user_id: string }>;
+    return members.map((member) => member.user_id);
+  }
+
+  it('generates a 10-character URL-safe invite token for every new Circle', async () => {
+    const host = account('s3a-token-host@example.com');
+    const res = await createCircle(host.token, 's3a-token-circle');
+    expect(res.status).toBe(201);
+    const created = (await res.json()) as {
+      invite_token: string | null;
+      archived_at: number | null;
+    };
+    expect(created.invite_token).toMatch(/^[A-Za-z0-9_-]{10}$/);
+    expect(created.archived_at).toBeNull();
+
+    const detail = (await (
+      await fetch(`${opsBase}/api/groups/s3a-token-circle`)
+    ).json()) as { invite_token: string; archived_at: number | null };
+    expect(detail.invite_token).toBe(created.invite_token);
+    expect(detail.archived_at).toBeNull();
+  });
+
+  it('lets the host kick and ban a member who then cannot rejoin', async () => {
+    const host = account('s3a-kick-host@example.com');
+    const member = account('s3a-kick-member@example.com');
+    expect((await createCircle(host.token, 's3a-kick')).status).toBe(201);
+    expect((await joinCircle('s3a-kick', member.id, member.token)).status).toBe(200);
+    expect(await listMemberIds('s3a-kick')).toContain(member.id);
+
+    const kick = await fetch(
+      `${opsBase}/api/groups/s3a-kick/members/${encodeURIComponent(member.id)}?ban=1`,
+      { method: 'DELETE', headers: bearer(host.token) }
+    );
+    expect(kick.status).toBe(200);
+    expect(await kick.json()).toMatchObject({ ok: true, banned: true });
+    expect(await listMemberIds('s3a-kick')).not.toContain(member.id);
+    expect(opsServer.repo.isBannedFromGroup('s3a-kick', member.id)).toBe(true);
+
+    const rejoin = await joinCircle('s3a-kick', member.id, member.token);
+    expect(rejoin.status).toBe(403);
+    expect(await rejoin.json()).toMatchObject({ code: 'BANNED_FROM_CIRCLE' });
+
+    const bannedSocket = await connectSocket(
+      opsBase.replace(/^http/, 'ws'),
+      's3a-kick',
+      member.id
+    );
+    try {
+      const frame = await waitUntil(
+        () =>
+          bannedSocket.frames.find(
+            (f) => f.type === 'ERROR' && (f as { code?: string }).code === 'BANNED_FROM_CIRCLE'
+          ),
+        'BANNED_FROM_CIRCLE WebSocket frame'
+      );
+      expect(frame.type).toBe('ERROR');
+    } finally {
+      await closeSocket(bannedSocket);
+    }
+  });
+
+  it('lets a member leave without a ban while the host cannot leave', async () => {
+    const host = account('s3a-leave-host@example.com');
+    const member = account('s3a-leave-member@example.com');
+    expect((await createCircle(host.token, 's3a-leave')).status).toBe(201);
+    expect((await joinCircle('s3a-leave', member.id, member.token)).status).toBe(200);
+
+    const leave = await fetch(
+      `${opsBase}/api/groups/s3a-leave/members/${encodeURIComponent(member.id)}`,
+      { method: 'DELETE', headers: bearer(member.token) }
+    );
+    expect(leave.status).toBe(200);
+    expect(await leave.json()).toMatchObject({ ok: true, banned: false });
+    expect(await listMemberIds('s3a-leave')).not.toContain(member.id);
+    expect(opsServer.repo.isBannedFromGroup('s3a-leave', member.id)).toBe(false);
+
+    const hostLeave = await fetch(
+      `${opsBase}/api/groups/s3a-leave/members/${encodeURIComponent(host.id)}`,
+      { method: 'DELETE', headers: bearer(host.token) }
+    );
+    expect(hostLeave.status).toBe(403);
+    expect(await hostLeave.json()).toMatchObject({ code: 'HOST_CANNOT_LEAVE' });
+  });
+
+  it('rotates the invite link so the old token fails and the new one succeeds', async () => {
+    const host = account('s3a-rotate-host@example.com');
+    const first = await createCircle(host.token, 's3a-rotate');
+    const created = (await first.json()) as { invite_token: string };
+    const oldToken = created.invite_token;
+
+    const rotate = await fetch(`${opsBase}/api/groups/s3a-rotate/invite/rotate`, {
+      method: 'POST',
+      headers: bearer(host.token),
+    });
+    expect(rotate.status).toBe(200);
+    const rotated = (await rotate.json()) as { invite_token: string };
+    expect(rotated.invite_token).toMatch(/^[A-Za-z0-9_-]{10}$/);
+    expect(rotated.invite_token).not.toBe(oldToken);
+
+    const withOld = await joinCircle('s3a-rotate', 'rotate-old-reader', undefined, {
+      invite_token: oldToken,
+    });
+    expect(withOld.status).toBe(403);
+    expect(await withOld.json()).toMatchObject({ code: 'INVALID_INVITE_TOKEN' });
+
+    const withoutToken = await joinCircle('s3a-rotate', 'rotate-no-token-reader');
+    expect(withoutToken.status).toBe(403);
+    expect(await withoutToken.json()).toMatchObject({ code: 'INVITE_TOKEN_REQUIRED' });
+
+    const withNew = await joinCircle('s3a-rotate', 'rotate-new-reader', undefined, {
+      invite_token: rotated.invite_token,
+    });
+    expect(withNew.status).toBe(200);
+  });
+
+  it('archives a Circle, frees the Free-plan slot and rejects new joins with 410', async () => {
+    const host = account('s3a-archive-host@example.com');
+    expect((await createCircle(host.token, 's3a-archive-first')).status).toBe(201);
+
+    const blocked = await createCircle(host.token, 's3a-archive-second');
+    expect(blocked.status).toBe(403);
+    expect(await blocked.json()).toMatchObject({ code: 'FREE_CIRCLE_LIMIT' });
+
+    const archive = await fetch(`${opsBase}/api/groups/s3a-archive-first`, {
+      method: 'DELETE',
+      headers: bearer(host.token),
+    });
+    expect(archive.status).toBe(200);
+    const archived = (await archive.json()) as { ok: boolean; archived_at: number };
+    expect(archived.ok).toBe(true);
+    expect(typeof archived.archived_at).toBe('number');
+
+    // The archived Circle no longer counts against the Free one-Circle limit.
+    expect((await createCircle(host.token, 's3a-archive-second')).status).toBe(201);
+
+    const late = await joinCircle('s3a-archive-first', 'archive-late-reader');
+    expect(late.status).toBe(410);
+    expect(await late.json()).toMatchObject({ code: 'CIRCLE_ARCHIVED' });
+
+    const detail = (await (
+      await fetch(`${opsBase}/api/groups/s3a-archive-first`)
+    ).json()) as { archived_at: number };
+    expect(detail.archived_at).toBe(archived.archived_at);
+
+    // A socket that tries to join an archived Circle receives one CIRCLE_ARCHIVED frame.
+    const lateSocket = await connectSocket(
+      opsBase.replace(/^http/, 'ws'),
+      's3a-archive-first',
+      'late-reader'
+    );
+    try {
+      const frame = await waitUntil(
+        () =>
+          lateSocket.frames.find(
+            (f) => f.type === 'ERROR' && (f as { code?: string }).code === 'CIRCLE_ARCHIVED'
+          ),
+        'CIRCLE_ARCHIVED WebSocket frame'
+      );
+      expect(frame.type).toBe('ERROR');
+    } finally {
+      await closeSocket(lateSocket);
+    }
+  });
+
+  it('refuses kick, rotate and archive for anyone who is not the host', async () => {
+    const host = account('s3a-guard-host@example.com');
+    const member = account('s3a-guard-member@example.com');
+    const target = account('s3a-guard-target@example.com');
+    expect((await createCircle(host.token, 's3a-guard')).status).toBe(201);
+    expect((await joinCircle('s3a-guard', member.id, member.token)).status).toBe(200);
+    expect((await joinCircle('s3a-guard', target.id, target.token)).status).toBe(200);
+
+    const kick = await fetch(
+      `${opsBase}/api/groups/s3a-guard/members/${encodeURIComponent(target.id)}`,
+      { method: 'DELETE', headers: bearer(member.token) }
+    );
+    expect(kick.status).toBe(403);
+    expect(await kick.json()).toMatchObject({ code: 'HOST_ONLY' });
+
+    const rotate = await fetch(`${opsBase}/api/groups/s3a-guard/invite/rotate`, {
+      method: 'POST',
+      headers: bearer(member.token),
+    });
+    expect(rotate.status).toBe(403);
+
+    const archive = await fetch(`${opsBase}/api/groups/s3a-guard`, {
+      method: 'DELETE',
+      headers: bearer(member.token),
+    });
+    expect(archive.status).toBe(403);
+
+    const anonymousRotate = await fetch(`${opsBase}/api/groups/s3a-guard/invite/rotate`, {
+      method: 'POST',
+    });
+    expect(anonymousRotate.status).toBe(403);
+
+    // The host's own tools still work.
+    expect(
+      (
+        await fetch(`${opsBase}/api/groups/s3a-guard/invite/rotate`, {
+          method: 'POST',
+          headers: bearer(host.token),
+        })
+      ).status
+    ).toBe(200);
+  });
+});
+
+describe('Sprint 3B reading milestones & club chapter polls', () => {
+  let msTmpDir: string;
+  let msBase: string;
+  let msServer: ReturnType<typeof createMargeServer>;
+
+  beforeAll(async () => {
+    msTmpDir = mkdtempSync(path.join(os.tmpdir(), 'marge-sprint3b-'));
+    msServer = createMargeServer({
+      dbPath: ':memory:',
+      blobsDir: path.join(msTmpDir, 'blobs'),
+      port: 0,
+      requireAuth: true,
+      rateLimitPerMinute: 0,
+    });
+    msBase = `http://127.0.0.1:${await msServer.start(0)}`;
+  });
+
+  afterAll(async () => {
+    await msServer.close();
+    rmSync(msTmpDir, { recursive: true, force: true });
+  });
+
+  function account(email: string): { id: string; token: string } {
+    const user = msServer.repo.upsertUserByEmail({ email });
+    const token = `s3b-token-${crypto.randomUUID()}`;
+    msServer.repo.createSession(user.id, sha256Hex(token));
+    return { id: user.id, token };
+  }
+
+  function bearer(token: string): Record<string, string> {
+    return { Authorization: `Bearer ${token}` };
+  }
+
+  function groupFor(hostUserId: string, title = 'Yejide & Akin') {
+    const id = `s3b-${crypto.randomUUID().slice(0, 8)}`;
+    return msServer.repo.createGroup({
+      id,
+      mode: 'byo_epub',
+      title,
+      cts_hash: `hash-${id}`,
+      shingle_signature: [1, 2, 3],
+      host_user_id: hostUserId,
+    });
+  }
+
+  function postMilestone(groupId: string, body: unknown, token?: string): Promise<Response> {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (token) headers.Authorization = `Bearer ${token}`;
+    return fetch(`${msBase}/api/groups/${groupId}/milestones`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+    });
+  }
+
+  interface MilestoneJson {
+    id: string;
+    group_id: string;
+    title: string;
+    target_chapter_index: number;
+    target_block_index: number | null;
+    due_at: number;
+    created_at: number;
+  }
+
+  it('creates, lists and deletes host reading goals with host-only enforcement', async () => {
+    const host = account('s3b-host@example.com');
+    const member = account('s3b-member@example.com');
+    const group = groupFor(host.id);
+    const dueAt = Date.now() + 3 * 24 * 60 * 60 * 1000;
+
+    expect(
+      (await postMilestone(group.id, { title: 'Week 1', target_chapter_index: 3, due_at: dueAt }))
+        .status
+    ).toBe(401);
+
+    const nonHost = await postMilestone(
+      group.id,
+      { title: 'Week 1', target_chapter_index: 3, due_at: dueAt },
+      member.token
+    );
+    expect(nonHost.status).toBe(403);
+    expect(await nonHost.json()).toMatchObject({ code: 'HOST_ONLY' });
+
+    expect(
+      (await postMilestone(group.id, { title: '', target_chapter_index: 3, due_at: dueAt }, host.token))
+        .status
+    ).toBe(400);
+    expect(
+      (
+        await postMilestone(
+          group.id,
+          { title: 'Week 1', target_chapter_index: -1, due_at: dueAt },
+          host.token
+        )
+      ).status
+    ).toBe(400);
+    expect(
+      (
+        await postMilestone(
+          group.id,
+          { title: 'Week 1', target_chapter_index: 3, due_at: 0 },
+          host.token
+        )
+      ).status
+    ).toBe(400);
+
+    const created = await postMilestone(
+      group.id,
+      { title: 'Week 1: Chapters 1–4', target_chapter_index: 3, due_at: dueAt },
+      host.token
+    );
+    expect(created.status).toBe(201);
+    const milestone = (await created.json()) as MilestoneJson;
+    expect(milestone).toMatchObject({
+      group_id: group.id,
+      title: 'Week 1: Chapters 1–4',
+      target_chapter_index: 3,
+      target_block_index: null,
+    });
+
+    const listed = (await (
+      await fetch(`${msBase}/api/groups/${group.id}/milestones`)
+    ).json()) as { milestones: MilestoneJson[] };
+    expect(listed.milestones).toHaveLength(1);
+    expect(listed.milestones[0].id).toBe(milestone.id);
+
+    const blockedDelete = await fetch(
+      `${msBase}/api/groups/${group.id}/milestones/${milestone.id}`,
+      { method: 'DELETE', headers: bearer(member.token) }
+    );
+    expect(blockedDelete.status).toBe(403);
+
+    const deleted = await fetch(
+      `${msBase}/api/groups/${group.id}/milestones/${milestone.id}`,
+      { method: 'DELETE', headers: bearer(host.token) }
+    );
+    expect(deleted.status).toBe(200);
+    expect(await deleted.json()).toMatchObject({ ok: true, deleted: true });
+
+    const after = (await (
+      await fetch(`${msBase}/api/groups/${group.id}/milestones`)
+    ).json()) as { milestones: MilestoneJson[] };
+    expect(after.milestones).toHaveLength(0);
+  });
+
+  it('notifies circle members when the host adds a reading goal', async () => {
+    const host = account('s3b-notify-host@example.com');
+    const reader = account('s3b-notify-reader@example.com');
+    const group = groupFor(host.id, 'The Book of Phoenix');
+    msServer.repo.upsertMember(group.id, reader.id, { display_name: 'Reader' });
+
+    const res = await postMilestone(
+      group.id,
+      {
+        title: 'Week 1: Chapters 1–4',
+        target_chapter_index: 3,
+        due_at: Date.now() + 5 * 24 * 60 * 60 * 1000,
+      },
+      host.token
+    );
+    expect(res.status).toBe(201);
+
+    const note = await waitUntil(
+      () =>
+        msServer.repo
+          .listNotifications(reader.id)
+          .notifications.find((item) => item.kind === 'milestone'),
+      'milestone notification'
+    );
+    expect(note).toMatchObject({
+      user_id: reader.id,
+      kind: 'milestone',
+      title: `New reading goal in ${group.title}: Week 1: Chapters 1–4`,
+      group_id: group.id,
+    });
+    expect(note.url).toContain(`/#read/${encodeURIComponent(group.cts_hash)}`);
+    expect(
+      msServer.repo
+        .listNotifications(host.id)
+        .notifications.some((item) => item.kind === 'milestone')
+    ).toBe(false);
+  });
+
+  it('lets a byo_epub book club create chapter polls and tally responses', async () => {
+    const host = account('s3b-poll-host@example.com');
+    const reader = account('s3b-poll-reader@example.com');
+    const group = groupFor(host.id, 'Yejide & Akin');
+
+    const created = await fetch(`${msBase}/api/groups/${group.id}/checkpoints`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...bearer(host.token) },
+      body: JSON.stringify({
+        chapter_index: 2,
+        prompt_text: 'Did you side with Yejide or Akin?',
+        options: ['Loved it', 'Shocked', 'Need to discuss'],
+      }),
+    });
+    expect(created.status).toBe(201);
+    const poll = (await created.json()) as { id: string; options: string[] };
+    expect(poll.options).toEqual(['Loved it', 'Shocked', 'Need to discuss']);
+
+    const responded = await fetch(
+      `${msBase}/api/groups/${group.id}/checkpoints/${poll.id}/respond`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ user_id: reader.id, choice: 'Shocked', note_text: 'That twist!' }),
+      }
+    );
+    expect(responded.status).toBe(200);
+
+    const listed = (await (
+      await fetch(`${msBase}/api/groups/${group.id}/checkpoints`)
+    ).json()) as {
+      checkpoints: Array<{
+        id: string;
+        chapter_index: number;
+        prompt_text: string;
+        total_responses: number;
+        tallies: Record<string, number>;
+      }>;
+    };
+    expect(listed.checkpoints).toHaveLength(1);
+    expect(listed.checkpoints[0]).toMatchObject({
+      id: poll.id,
+      chapter_index: 2,
+      prompt_text: 'Did you side with Yejide or Akin?',
+      total_responses: 1,
+      tallies: { Shocked: 1 },
+    });
+  });
+});
+
+describe('Sprint 3C spoiler-gated Chapter Lounge & @mentions', () => {
+  let loungeTmpDir: string;
+  let loungeBase: string;
+  let loungeServer: ReturnType<typeof createMargeServer>;
+
+  beforeAll(async () => {
+    loungeTmpDir = mkdtempSync(path.join(os.tmpdir(), 'marge-sprint3c-'));
+    loungeServer = createMargeServer({
+      dbPath: ':memory:',
+      blobsDir: path.join(loungeTmpDir, 'blobs'),
+      port: 0,
+      requireAuth: true,
+      rateLimitPerMinute: 0,
+    });
+    loungeBase = `http://127.0.0.1:${await loungeServer.start(0)}`;
+  });
+
+  afterAll(async () => {
+    await loungeServer.close();
+    rmSync(loungeTmpDir, { recursive: true, force: true });
+  });
+
+  function account(email: string): { id: string; token: string } {
+    const user = loungeServer.repo.upsertUserByEmail({ email });
+    const token = `s3c-token-${crypto.randomUUID()}`;
+    loungeServer.repo.createSession(user.id, sha256Hex(token));
+    return { id: user.id, token };
+  }
+
+  function bearer(token: string): Record<string, string> {
+    return { Authorization: `Bearer ${token}` };
+  }
+
+  function groupFor(hostUserId: string, title = 'The Lagoon') {
+    const id = `s3c-${crypto.randomUUID().slice(0, 8)}`;
+    return loungeServer.repo.createGroup({
+      id,
+      mode: 'byo_epub',
+      title,
+      cts_hash: `hash-${id}`,
+      shingle_signature: [1, 2, 3],
+      host_user_id: hostUserId,
+    });
+  }
+
+  interface LoungeMessageJson {
+    id: string;
+    group_id: string;
+    chapter_index: number;
+    author_id: string;
+    author_name: string | null;
+    author_color: string | null;
+    body: string;
+    created_at: number;
+  }
+
+  function postMessage(
+    groupId: string,
+    body: Record<string, unknown>,
+    token?: string
+  ): Promise<Response> {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (token) headers.Authorization = `Bearer ${token}`;
+    return fetch(`${loungeBase}/api/groups/${groupId}/messages`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+    });
+  }
+
+  async function getMessages(
+    groupId: string,
+    query: Record<string, string | number>
+  ): Promise<{
+    messages: LoungeMessageJson[];
+    locked_chapter_counts: Record<string, number>;
+  }> {
+    const params = new URLSearchParams();
+    for (const [key, value] of Object.entries(query)) params.set(key, String(value));
+    const res = await fetch(
+      `${loungeBase}/api/groups/${groupId}/messages?${params.toString()}`
+    );
+    expect(res.status).toBe(200);
+    return (await res.json()) as {
+      messages: LoungeMessageJson[];
+      locked_chapter_counts: Record<string, number>;
+    };
+  }
+
+  it('creates, lists and deletes Lounge messages with membership and author checks', async () => {
+    const host = account('s3c-host@example.com');
+    const member = account('s3c-member@example.com');
+    const outsider = account('s3c-outsider@example.com');
+    const group = groupFor(host.id);
+    loungeServer.repo.upsertMember(group.id, member.id, { display_name: 'Bola' });
+
+    const welcome = await postMessage(
+      group.id,
+      {
+        chapter_index: 0,
+        body: '  Welcome to Chapter 1.  ',
+        author_id: host.id,
+        author_name: 'Host Hana',
+      },
+      host.token
+    );
+    expect(welcome.status).toBe(201);
+    const welcomeMessage = (await welcome.json()) as LoungeMessageJson;
+    expect(welcomeMessage).toMatchObject({
+      group_id: group.id,
+      chapter_index: 0,
+      author_id: host.id,
+      author_name: 'Host Hana',
+      body: 'Welcome to Chapter 1.',
+    });
+
+    expect(
+      (await postMessage(group.id, { chapter_index: 0, body: 'Hi', author_id: host.id })).status
+    ).toBe(401);
+
+    const mismatch = await postMessage(
+      group.id,
+      { chapter_index: 0, body: 'Impersonation', author_id: host.id },
+      member.token
+    );
+    expect(mismatch.status).toBe(403);
+    expect(await mismatch.json()).toMatchObject({ code: 'AUTHOR_MISMATCH' });
+
+    const outsiderPost = await postMessage(
+      group.id,
+      { chapter_index: 0, body: 'I never joined', author_id: outsider.id },
+      outsider.token
+    );
+    expect(outsiderPost.status).toBe(403);
+    expect(await outsiderPost.json()).toMatchObject({ code: 'NOT_A_MEMBER' });
+
+    expect(
+      (
+        await postMessage(
+          group.id,
+          { chapter_index: 0, body: '   ', author_id: member.id },
+          member.token
+        )
+      ).status
+    ).toBe(400);
+    expect(
+      (
+        await postMessage(
+          group.id,
+          { chapter_index: 0, body: 'x'.repeat(2001), author_id: member.id },
+          member.token
+        )
+      ).status
+    ).toBe(400);
+    expect(
+      (
+        await postMessage(
+          group.id,
+          { chapter_index: -1, body: 'Bad chapter', author_id: member.id },
+          member.token
+        )
+      ).status
+    ).toBe(400);
+
+    const ahead = await postMessage(
+      group.id,
+      {
+        chapter_index: 3,
+        body: 'Chapter 4 spoilers',
+        author_id: member.id,
+        author_name: 'Bola',
+      },
+      member.token
+    );
+    expect(ahead.status).toBe(201);
+    const aheadMessage = (await ahead.json()) as LoungeMessageJson;
+
+    const chapterZero = await getMessages(group.id, { chapter: 0 });
+    expect(chapterZero.messages.map((message) => message.id)).toEqual([welcomeMessage.id]);
+    expect(chapterZero.locked_chapter_counts).toEqual({ 3: 1 });
+
+    const upToTwo = await getMessages(group.id, { max_chapter: 2 });
+    expect(upToTwo.messages.map((message) => message.id)).toEqual([welcomeMessage.id]);
+    expect(upToTwo.locked_chapter_counts).toEqual({ 3: 1 });
+
+    const upToThree = await getMessages(group.id, { max_chapter: 3 });
+    expect(upToThree.messages.map((message) => message.id)).toEqual([
+      welcomeMessage.id,
+      aheadMessage.id,
+    ]);
+    expect(upToThree.locked_chapter_counts).toEqual({});
+
+    const forbiddenDelete = await fetch(
+      `${loungeBase}/api/groups/${group.id}/messages/${aheadMessage.id}`,
+      { method: 'DELETE', headers: bearer(outsider.token) }
+    );
+    expect(forbiddenDelete.status).toBe(403);
+
+    const authorDelete = await fetch(
+      `${loungeBase}/api/groups/${group.id}/messages/${aheadMessage.id}`,
+      { method: 'DELETE', headers: bearer(member.token) }
+    );
+    expect(authorDelete.status).toBe(200);
+    expect(await authorDelete.json()).toMatchObject({ ok: true, deleted: true });
+
+    const replacement = await postMessage(
+      group.id,
+      { chapter_index: 3, body: 'A new chapter 4 thought', author_id: member.id },
+      member.token
+    );
+    const replacementMessage = (await replacement.json()) as LoungeMessageJson;
+    const hostDelete = await fetch(
+      `${loungeBase}/api/groups/${group.id}/messages/${replacementMessage.id}`,
+      { method: 'DELETE', headers: bearer(host.token) }
+    );
+    expect(hostDelete.status).toBe(200);
+
+    const afterDelete = await getMessages(group.id, { chapter: 3 });
+    expect(afterDelete.messages).toHaveLength(0);
+  });
+
+  it('broadcasts LOUNGE_MESSAGE and sends spoiler-safe @mention notifications', async () => {
+    const host = account('s3c-broadcast-host@example.com');
+    const safe = account('s3c-broadcast-safe@example.com');
+    const behind = account('s3c-broadcast-behind@example.com');
+    const group = groupFor(host.id, 'The Lagoon');
+    loungeServer.repo.upsertMember(group.id, safe.id, { display_name: 'Bola Safe' });
+    loungeServer.repo.upsertMember(group.id, behind.id, { display_name: 'Chidi Behind' });
+    loungeServer.repo.upsertProgress(group.id, safe.id, 90, 100, 90, 5);
+    loungeServer.repo.upsertProgress(group.id, behind.id, 10, 100, 10, 1);
+
+    const wsBase = loungeBase.replace(/^http/, 'ws');
+    const observer = await connectSocket(wsBase, group.id, 'lounge-observer');
+    try {
+      const secret = 'THE-END-IS-THE-BUTLER';
+      const posted = await postMessage(
+        group.id,
+        {
+          chapter_index: 5,
+          body: `@Bola and @Chidi, ${secret}`,
+          author_id: host.id,
+          author_name: 'Ada Author',
+        },
+        host.token
+      );
+      expect(posted.status).toBe(201);
+      const message = (await posted.json()) as LoungeMessageJson;
+
+      const frame = await waitUntil(
+        () => observer.frames.find((item) => item.type === 'LOUNGE_MESSAGE'),
+        'LOUNGE_MESSAGE WebSocket frame'
+      );
+      const broadcast = frame.payload as unknown as LoungeMessageJson;
+      expect(broadcast).toMatchObject({
+        id: message.id,
+        group_id: group.id,
+        chapter_index: 5,
+        author_id: host.id,
+        body: `@Bola and @Chidi, ${secret}`,
+      });
+
+      const safeNote = await waitUntil(
+        () =>
+          loungeServer.repo
+            .listNotifications(safe.id)
+            .notifications.find((item) => item.kind === 'mention'),
+        'safe mention notification'
+      );
+      expect(safeNote.title).toBe('Ada Author mentioned you in The Lagoon');
+      expect(safeNote.body).toBe('Tap to open the thread.');
+      expect(JSON.stringify(safeNote)).not.toContain(secret);
+
+      const behindNote = await waitUntil(
+        () =>
+          loungeServer.repo
+            .listNotifications(behind.id)
+            .notifications.find((item) => item.kind === 'mention'),
+        'ahead mention notification'
+      );
+      expect(behindNote.title).toBe(
+        'Ada Author mentioned you ahead in The Lagoon — catch up to unlock'
+      );
+      expect(behindNote.url).toBe('/');
+      expect(JSON.stringify(behindNote)).not.toContain(secret);
+      expect(behindNote.title).not.toContain('6');
+      expect(behindNote.body).not.toContain('chapter');
+
+      expect(
+        loungeServer.repo
+          .listNotifications(host.id)
+          .notifications.some((item) => item.kind === 'mention')
+      ).toBe(false);
+
+      // Turning off reply notifications also silences targeted mentions.
+      loungeServer.repo.updateNotificationPrefs(safe.id, { replies: false });
+      const before = loungeServer.repo
+        .listNotifications(safe.id)
+        .notifications.filter((item) => item.kind === 'mention').length;
+      const again = await postMessage(
+        group.id,
+        {
+          chapter_index: 5,
+          body: 'Quiet ping for @Bola',
+          author_id: host.id,
+          author_name: 'Ada Author',
+        },
+        host.token
+      );
+      expect(again.status).toBe(201);
+      await sleep(80);
+      const after = loungeServer.repo
+        .listNotifications(safe.id)
+        .notifications.filter((item) => item.kind === 'mention').length;
+      expect(after).toBe(before);
+    } finally {
+      await closeSocket(observer);
+    }
+  });
+
+  it('sends targeted @mention notifications from margin notes and replies', async () => {
+    const host = account('s3c-note-host@example.com');
+    const safe = account('s3c-note-safe@example.com');
+    const behind = account('s3c-note-behind@example.com');
+    const group = groupFor(host.id, 'The Quiet Tide');
+    loungeServer.repo.upsertMember(group.id, safe.id, { display_name: 'Safe Reader' });
+    loungeServer.repo.upsertMember(group.id, behind.id, { display_name: 'Behind Reader' });
+    loungeServer.repo.upsertProgress(group.id, safe.id, 90, 100, 90);
+    loungeServer.repo.upsertProgress(group.id, behind.id, 10, 100, 10);
+
+    const secret = 'THE-SPOILER-SECRET-IS-THE-BUTLER';
+    const posted = await fetch(`${loungeBase}/api/groups/${group.id}/annotations`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: `ann-${crypto.randomUUID().slice(0, 8)}`,
+        doc_hash: group.cts_hash,
+        author_id: host.id,
+        author_name: 'Ada',
+        type: 'comment',
+        anchor: {
+          source_cts_hash: group.cts_hash,
+          block_index: 80,
+          start_offset: 0,
+          end_offset: 8,
+          relative_progress: 0.8,
+          exact: 'The butler',
+          prefix: '',
+          suffix: '',
+        },
+        body_text: `@Safe Reader and @Behind Reader, ${secret}`,
+        created_at: Date.now(),
+      }),
+    });
+    expect(posted.status).toBe(200);
+
+    const safeNote = await waitUntil(
+      () =>
+        loungeServer.repo
+          .listNotifications(safe.id)
+          .notifications.find((item) => item.kind === 'mention'),
+      'safe annotation mention'
+    );
+    expect(safeNote.title).toBe('Ada mentioned you in The Quiet Tide');
+    expect(JSON.stringify(safeNote)).not.toContain(secret);
+
+    const behindNote = await waitUntil(
+      () =>
+        loungeServer.repo
+          .listNotifications(behind.id)
+          .notifications.find((item) => item.kind === 'mention'),
+      'ahead annotation mention'
+    );
+    expect(behindNote.title).toBe(
+      'Ada mentioned you ahead in The Quiet Tide — catch up to unlock'
+    );
+    expect(behindNote.url).toBe('/');
+    expect(JSON.stringify(behindNote)).not.toContain(secret);
+    expect(behindNote.title).not.toContain(secret);
+  });
+
+  it('never returns a chapter above max_chapter even when chapter names it', async () => {
+    const host = account('s3c-ceiling-host@example.com');
+    const group = groupFor(host.id, 'The Ceiling');
+
+    const above = await postMessage(
+      group.id,
+      { chapter_index: 5, body: 'Chapter six secret', author_id: host.id },
+      host.token
+    );
+    expect(above.status).toBe(201);
+    const atCeiling = await postMessage(
+      group.id,
+      { chapter_index: 2, body: 'Chapter three, allowed', author_id: host.id },
+      host.token
+    );
+    expect(atCeiling.status).toBe(201);
+
+    // Naming the locked chapter as well must not bypass the ceiling.
+    const blocked = await getMessages(group.id, { chapter: 5, max_chapter: 2 });
+    expect(blocked.messages).toEqual([]);
+    expect(blocked.locked_chapter_counts).toEqual({ 5: 1 });
+
+    // A chapter at the ceiling is still readable.
+    const visible = await getMessages(group.id, { chapter: 2, max_chapter: 2 });
+    expect(visible.messages.map((message) => message.body)).toEqual([
+      'Chapter three, allowed',
+    ]);
+    expect(visible.locked_chapter_counts).toEqual({ 5: 1 });
+  });
+});
+
+describe('Sprint 3D TURN ICE config & Live Stage host controls', () => {
+  let stageTmpDir: string;
+  let stageServer: ReturnType<typeof createMargeServer>;
+  let stageBase: string;
+  let stunOnlyServer: ReturnType<typeof createMargeServer>;
+  let stunOnlyBase: string;
+  let authStageServer: ReturnType<typeof createMargeServer>;
+  let authStageBase: string;
+
+  beforeAll(async () => {
+    stageTmpDir = mkdtempSync(path.join(os.tmpdir(), 'marge-sprint3d-'));
+    stageServer = createMargeServer({
+      dbPath: ':memory:',
+      blobsDir: path.join(stageTmpDir, 'blobs'),
+      port: 0,
+      rateLimitPerMinute: 0,
+      // Comma-separated, the shape Cloudflare Calls / Metered dashboards hand out.
+      turnServers: 'turn:relay.marge.test:3478, turns:relay.marge.test:5349',
+      turnUsername: 'turn-reader',
+      turnCredential: 'turn-secret',
+    });
+    stageBase = `http://127.0.0.1:${await stageServer.start(0)}`;
+
+    stunOnlyServer = createMargeServer({
+      dbPath: ':memory:',
+      blobsDir: path.join(stageTmpDir, 'stun-blobs'),
+      port: 0,
+      rateLimitPerMinute: 0,
+    });
+    stunOnlyBase = `http://127.0.0.1:${await stunOnlyServer.start(0)}`;
+
+    authStageServer = createMargeServer({
+      dbPath: ':memory:',
+      blobsDir: path.join(stageTmpDir, 'auth-blobs'),
+      port: 0,
+      rateLimitPerMinute: 0,
+      requireAuth: true,
+    });
+    authStageBase = `http://127.0.0.1:${await authStageServer.start(0)}`;
+  });
+
+  afterAll(async () => {
+    await stageServer.close();
+    await stunOnlyServer.close();
+    await authStageServer.close();
+    rmSync(stageTmpDir, { recursive: true, force: true });
+  });
+
+  function stageGroup(hostUserId = 'stage-host', pro = false) {
+    const id = `s3d-${crypto.randomUUID().slice(0, 8)}`;
+    const group = stageServer.repo.createGroup({
+      id,
+      mode: 'byo_epub',
+      title: `Stage ${id}`,
+      cts_hash: `hash-${id}`,
+      shingle_signature: [1, 2, 3],
+      host_user_id: hostUserId,
+    });
+    if (pro) {
+      stageServer.repo.updateGroupPlan(
+        id,
+        'book_club_pro',
+        null,
+        Date.now() + 30 * 24 * 60 * 60 * 1000
+      );
+    }
+    return group;
+  }
+
+  it('serves Google STUN by default and includes configured TURN credentials', async () => {
+    const stunOnly = (await (
+      await fetch(`${stunOnlyBase}/api/webrtc/ice-servers`)
+    ).json()) as { iceServers: unknown[] };
+    expect(stunOnly.iceServers).toEqual([{ urls: 'stun:stun.l.google.com:19302' }]);
+
+    const configured = (await (
+      await fetch(`${stageBase}/api/webrtc/ice-servers`)
+    ).json()) as { iceServers: Array<{ urls: unknown; username?: string; credential?: string }> };
+    expect(configured.iceServers).toHaveLength(2);
+    expect(configured.iceServers[0]).toEqual({ urls: 'stun:stun.l.google.com:19302' });
+    expect(configured.iceServers[1]).toEqual({
+      urls: ['turn:relay.marge.test:3478', 'turns:relay.marge.test:5349'],
+      username: 'turn-reader',
+      credential: 'turn-secret',
+    });
+  });
+
+  it('blocks STAGE_CONTROL with UPGRADE_REQUIRED on a Free Circle', async () => {
+    const group = stageGroup();
+    const wsBase = stageBase.replace(/^http/, 'ws');
+    const alice = await connectSocket(wsBase, group.id, 'alice');
+    const bob = await connectSocket(wsBase, group.id, 'bob');
+    try {
+      await waitForPresence(bob, 'bob', ['alice', 'bob']);
+      alice.ws.send(
+        JSON.stringify({
+          type: 'STAGE_CONTROL',
+          payload: { action: 'RAISE_HAND', raised: true, userName: 'Alice' },
+        })
+      );
+
+      const error = await waitUntil(
+        () => alice.frames.find((frame) => frame.type === 'ERROR'),
+        'ERROR UPGRADE_REQUIRED frame'
+      );
+      expect(error).toMatchObject({ type: 'ERROR', code: 'UPGRADE_REQUIRED' });
+
+      await sleep(120);
+      expect(bob.frames.some((frame) => frame.type === 'STAGE_CONTROL')).toBe(false);
+    } finally {
+      await closeSocket(alice);
+      await closeSocket(bob);
+    }
+  });
+
+  it('relays SYNC_PAGE and MUTE_ALL only when the Circle host sends them', async () => {
+    const group = stageGroup('stage-host', true);
+    const wsBase = stageBase.replace(/^http/, 'ws');
+    const host = await connectSocket(wsBase, group.id, 'stage-host');
+    const member = await connectSocket(wsBase, group.id, 'stage-member');
+    try {
+      await waitForPresence(member, 'stage-member', ['stage-host', 'stage-member']);
+
+      // A member cannot move the room or mute it.
+      member.ws.send(
+        JSON.stringify({
+          type: 'STAGE_CONTROL',
+          payload: {
+            action: 'SYNC_PAGE',
+            chapterIndex: 7,
+            blockIndex: 99,
+            hostName: 'Impostor',
+          },
+        })
+      );
+      member.ws.send(
+        JSON.stringify({ type: 'STAGE_CONTROL', payload: { action: 'MUTE_ALL', hostName: 'Impostor' } })
+      );
+      await sleep(150);
+      expect(host.frames.some((frame) => frame.type === 'STAGE_CONTROL')).toBe(false);
+
+      host.ws.send(
+        JSON.stringify({
+          type: 'STAGE_CONTROL',
+          payload: { action: 'SYNC_PAGE', chapterIndex: 4, blockIndex: 42, hostName: 'Ada' },
+        })
+      );
+      const sync = await waitUntil(
+        () =>
+          member.frames.find(
+            (frame) =>
+              frame.type === 'STAGE_CONTROL' &&
+              (frame.payload as { action?: string }).action === 'SYNC_PAGE'
+          ),
+        'SYNC_PAGE WebSocket frame'
+      );
+      expect(sync.userId).toBe('stage-host');
+      expect(sync.payload).toMatchObject({
+        action: 'SYNC_PAGE',
+        chapterIndex: 4,
+        blockIndex: 42,
+        hostName: 'Ada',
+      });
+
+      host.ws.send(
+        JSON.stringify({ type: 'STAGE_CONTROL', payload: { action: 'MUTE_ALL', hostName: 'Ada' } })
+      );
+      const muteAll = await waitUntil(
+        () =>
+          member.frames.find(
+            (frame) =>
+              frame.type === 'STAGE_CONTROL' &&
+              (frame.payload as { action?: string }).action === 'MUTE_ALL'
+          ),
+        'MUTE_ALL WebSocket frame'
+      );
+      expect(muteAll.userId).toBe('stage-host');
+      expect(muteAll.payload).toMatchObject({ action: 'MUTE_ALL', hostName: 'Ada' });
+    } finally {
+      await closeSocket(host);
+      await closeSocket(member);
+    }
+  });
+
+  it('relays RAISE_HAND from any member on a Pro Circle', async () => {
+    const group = stageGroup('raise-host', true);
+    const wsBase = stageBase.replace(/^http/, 'ws');
+    const host = await connectSocket(wsBase, group.id, 'raise-host');
+    const member = await connectSocket(wsBase, group.id, 'raise-member');
+    try {
+      await waitForPresence(member, 'raise-member', ['raise-host', 'raise-member']);
+
+      member.ws.send(
+        JSON.stringify({
+          type: 'STAGE_CONTROL',
+          payload: { action: 'RAISE_HAND', raised: true, userName: 'Bola' },
+        })
+      );
+      const raised = await waitUntil(
+        () => host.frames.find((frame) => frame.type === 'STAGE_CONTROL'),
+        'RAISE_HAND WebSocket frame'
+      );
+      expect(raised.userId).toBe('raise-member');
+      expect(raised.payload).toMatchObject({
+        action: 'RAISE_HAND',
+        raised: true,
+        userName: 'Bola',
+      });
+
+      member.ws.send(
+        JSON.stringify({
+          type: 'STAGE_CONTROL',
+          payload: { action: 'RAISE_HAND', raised: false, userName: 'Bola' },
+        })
+      );
+      const lowered = await waitUntil(
+        () =>
+          host.frames
+            .filter((frame) => frame.type === 'STAGE_CONTROL')
+            .find((frame) => (frame.payload as { raised?: boolean }).raised === false),
+        'lowered RAISE_HAND frame'
+      );
+      expect(lowered.payload).toMatchObject({ action: 'RAISE_HAND', raised: false });
+    } finally {
+      await closeSocket(host);
+      await closeSocket(member);
+    }
+  });
+
+  it('resolves a signed-in reader from their session and ignores a spoofed userId', async () => {
+    const hostUser = authStageServer.repo.upsertUserByEmail({
+      email: 's3d-stage-host@example.com',
+    });
+    const attacker = authStageServer.repo.upsertUserByEmail({
+      email: 's3d-stage-attacker@example.com',
+    });
+    const groupId = `s3d-${crypto.randomUUID().slice(0, 8)}`;
+    authStageServer.repo.createGroup({
+      id: groupId,
+      mode: 'byo_epub',
+      title: `Auth Stage ${groupId}`,
+      cts_hash: `hash-${groupId}`,
+      shingle_signature: [1, 2, 3],
+      host_user_id: hostUser.id,
+    });
+    authStageServer.repo.updateGroupPlan(
+      groupId,
+      'book_club_pro',
+      null,
+      Date.now() + 30 * 24 * 60 * 60 * 1000
+    );
+
+    const attackerToken = `s3d-attacker-${crypto.randomUUID()}`;
+    authStageServer.repo.createSession(attacker.id, sha256Hex(attackerToken));
+    const hostToken = `s3d-host-${crypto.randomUUID()}`;
+    authStageServer.repo.createSession(hostUser.id, sha256Hex(hostToken));
+    const wsBase = authStageBase.replace(/^http/, 'ws');
+
+    const observer = await connectSocket(wsBase, groupId, 'auth-observer');
+    // The attacker puts the host's id in the query string but carries their own session.
+    const attackerWs = await connectSocket(wsBase, groupId, hostUser.id, {
+      Authorization: `Bearer ${attackerToken}`,
+    });
+    let hostWs: TestSocket | null = null;
+    try {
+      const presence = await waitUntil(
+        () =>
+          presenceFrames(observer).find((frame) =>
+            frame.payload.online?.includes(attacker.id)
+          ),
+        'presence carrying the session identity'
+      );
+      expect(presence.payload.online).not.toContain(hostUser.id);
+
+      attackerWs.ws.send(
+        JSON.stringify({
+          type: 'STAGE_CONTROL',
+          payload: { action: 'MUTE_ALL', hostName: 'Spoofed Host' },
+        })
+      );
+      attackerWs.ws.send(
+        JSON.stringify({
+          type: 'STAGE_CONTROL',
+          payload: {
+            action: 'SYNC_PAGE',
+            chapterIndex: 9,
+            blockIndex: 90,
+            hostName: 'Spoofed Host',
+          },
+        })
+      );
+      await sleep(150);
+      expect(observer.frames.some((frame) => frame.type === 'STAGE_CONTROL')).toBe(false);
+      expect(attackerWs.frames.some((frame) => frame.type === 'STAGE_CONTROL')).toBe(false);
+
+      // The real host, authenticated as themselves, can still mute the room.
+      hostWs = await connectSocket(wsBase, groupId, hostUser.id, {
+        Authorization: `Bearer ${hostToken}`,
+      });
+      hostWs.ws.send(
+        JSON.stringify({ type: 'STAGE_CONTROL', payload: { action: 'MUTE_ALL', hostName: 'Ada' } })
+      );
+      const relayed = await waitUntil(
+        () =>
+          observer.frames.find(
+            (frame) =>
+              frame.type === 'STAGE_CONTROL' &&
+              (frame.payload as { action?: string }).action === 'MUTE_ALL'
+          ),
+        'authenticated host MUTE_ALL frame'
+      );
+      expect(relayed.userId).toBe(hostUser.id);
+    } finally {
+      await closeSocket(attackerWs);
+      if (hostWs) await closeSocket(hostWs);
+      await closeSocket(observer);
+    }
   });
 });
