@@ -587,6 +587,7 @@ export default function App() {
         onOpenBookAtBlock={openNoteInBook}
         onOpenNotes={openNotes}
         onShareBook={requestShare}
+        onJoinClub={(groupId) => setJoinGroupId(groupId)}
         onDocumentsChanged={refreshDocuments}
         bannerMessage={bannerMessage}
         onDismissBanner={() => setBannerMessage(null)}

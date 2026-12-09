@@ -58,6 +58,9 @@ const CommonplaceSheet = lazy(() =>
 const EditionsSheet = lazy(() =>
   import('./EditionsSheet').then((m) => ({ default: m.EditionsSheet }))
 );
+const DiscoverSheet = lazy(() =>
+  import('./DiscoverSheet').then((m) => ({ default: m.DiscoverSheet }))
+);
 const SearchSheet = lazy(() => import('./SearchSheet').then((m) => ({ default: m.SearchSheet })));
 const NotificationsSheet = lazy(() =>
   import('./NotificationsSheet').then((m) => ({ default: m.NotificationsSheet }))
@@ -93,6 +96,8 @@ interface LibraryShelfProps {
   onOpenBook: (doc: StoredDocumentWithProgress) => void;
   onOpenBookAtBlock?: (doc: StoredDocumentWithProgress, blockIndex: number) => void;
   onShareBook: (doc: StoredDocumentWithProgress) => void;
+  /** Starts the normal join flow for a Discover club. */
+  onJoinClub?: (groupId: string) => void;
   /** Opens one book's notebook (by hash), or all notes (null). */
   onOpenNotes?: (ctsHash: string | null) => void;
   onDocumentsChanged: () => Promise<StoredDocumentWithProgress[]>;
@@ -135,6 +140,7 @@ export function LibraryShelf({
   onOpenBook,
   onOpenBookAtBlock,
   onShareBook,
+  onJoinClub,
   onOpenNotes,
   onDocumentsChanged,
   bannerMessage,
@@ -153,6 +159,12 @@ export function LibraryShelf({
   const [ftsSearchOpen, setFtsSearchOpen] = useState(false);
   const [vaultOpen, setVaultOpen] = useState(false);
   const [editionsOpen, setEditionsOpen] = useState(false);
+  // A bookmarked commentary track opens Discover straight on the Tracks tab.
+  const [initialEditionId] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    return new URLSearchParams(window.location.search).get('edition');
+  });
+  const [discoverOpen, setDiscoverOpen] = useState(() => Boolean(initialEditionId));
   const [commonplaceOpen, setCommonplaceOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [readerId] = useState(() => getClientUserId());
@@ -812,23 +824,21 @@ export function LibraryShelf({
                 All notes
               </button>
             )}
+            <button
+              type="button"
+              onClick={() => setDiscoverOpen(true)}
+              className="flex min-h-[36px] items-center rounded-xl px-3 text-xs font-medium text-stone-700 hover:bg-stone-100 cursor-pointer"
+            >
+              Discover
+            </button>
             {documents.length > 0 && (
-              <>
-                <button
-                  type="button"
-                  onClick={() => setCommonplaceOpen(true)}
-                  className="flex min-h-[36px] items-center rounded-xl px-3 text-xs font-medium text-stone-700 hover:bg-stone-100 cursor-pointer"
-                >
-                  Graph
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setEditionsOpen(true)}
-                  className="flex min-h-[36px] items-center rounded-xl px-3 text-xs font-medium text-stone-700 hover:bg-stone-100 cursor-pointer"
-                >
-                  Tracks
-                </button>
-              </>
+              <button
+                type="button"
+                onClick={() => setCommonplaceOpen(true)}
+                className="flex min-h-[36px] items-center rounded-xl px-3 text-xs font-medium text-stone-700 hover:bg-stone-100 cursor-pointer"
+              >
+                Graph
+              </button>
             )}
           </nav>
         )}
@@ -1501,6 +1511,25 @@ export function LibraryShelf({
             onSynced={() => void onDocumentsChanged()}
             me={me}
             onRequireAuth={onOpenAccount}
+          />
+        </Suspense>
+      )}
+
+      {discoverOpen && (
+        <Suspense fallback={null}>
+          <DiscoverSheet
+            open
+            onClose={() => setDiscoverOpen(false)}
+            documents={documents}
+            me={me}
+            onNeedSignIn={onOpenAccount}
+            onJoinClub={onJoinClub}
+            onAttached={(target) => {
+              setDiscoverOpen(false);
+              onOpenBook(target);
+            }}
+            onPurchased={onRefreshMe}
+            initialEditionId={initialEditionId}
           />
         </Suspense>
       )}

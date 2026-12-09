@@ -6,6 +6,7 @@ import { pathToFileURL } from 'node:url';
 import * as webpush from 'web-push';
 import { WebSocket, WebSocketServer } from 'ws';
 import { matchMentionedMembers } from '../src/core/mentions';
+import { isDiscoverCategory } from '../src/core/discover';
 import {
   createServerRepository,
   SESSION_TTL_MS,
@@ -433,6 +434,35 @@ function corsHeaders(req: http.IncomingMessage): Record<string, string> {
 
 const DISPLAY_NAME_MAX_LENGTH = 40;
 const COLOR_PATTERN = /^#[0-9a-fA-F]{6}$/;
+const DISCOVER_DESCRIPTION_MAX_LENGTH = 240;
+
+/** Returns an error message when an optional Discover category is not on the allowlist. */
+function validateDiscoverCategory(value: unknown): string | null {
+  if (value == null || value === '') return null;
+  if (!isDiscoverCategory(value)) {
+    return 'category must be one of the Discover categories';
+  }
+  return null;
+}
+
+/** Returns an error message when an optional Discover description is too long. */
+function validateDiscoverDescription(value: unknown): string | null {
+  if (value == null) return null;
+  if (typeof value !== 'string') {
+    return 'description must be a string';
+  }
+  if (value.trim().length > DISCOVER_DESCRIPTION_MAX_LENGTH) {
+    return `description must be at most ${DISCOVER_DESCRIPTION_MAX_LENGTH} characters`;
+  }
+  return null;
+}
+
+/** Trimmed description, or null when absent. Assumes validateDiscoverDescription passed. */
+function normalizeDiscoverDescription(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : null;
+}
 
 /** Returns an error message when optional member fields are present but invalid. */
 function validateMemberFields(input: { display_name?: unknown; color?: unknown }): string | null {
@@ -1455,6 +1485,9 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           host_user_id?: string;
           author_epub_key?: string | null;
           host_public_jwk?: string | null;
+          is_public?: boolean;
+          category?: string | null;
+          description?: string | null;
         };
 
         if (
@@ -1472,6 +1505,20 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           sendJson(res, 400, { error: 'author_beta group requires author_epub_key' });
           return;
         }
+
+        const categoryError = validateDiscoverCategory(body.category);
+        if (categoryError) {
+          sendJson(res, 400, { error: categoryError });
+          return;
+        }
+        const descriptionError = validateDiscoverDescription(body.description);
+        if (descriptionError) {
+          sendJson(res, 400, { error: descriptionError });
+          return;
+        }
+        const isPublic = body.is_public === true;
+        const category = isDiscoverCategory(body.category) ? body.category : null;
+        const description = normalizeDiscoverDescription(body.description);
 
         const sessionUser = userFromRequest(req);
         if (requireAuth && !sessionUser) {
@@ -1508,6 +1555,9 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           // Paid tiers are only granted by Paystack settlement or promo redemption.
           plan_tier: 'free',
           host_public_jwk: typeof body.host_public_jwk === 'string' ? body.host_public_jwk : null,
+          is_public: isPublic,
+          category: isPublic ? category : null,
+          description: isPublic ? description : null,
         });
 
         sendJson(res, 201, { ...group, ...groupAccessFields(group.id) });
@@ -1846,6 +1896,9 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           plan_expires_at: group.plan_expires_at,
           author_epub_key: group.author_epub_key,
           invite_token: group.invite_token,
+          is_public: group.is_public,
+          category: group.category,
+          description: group.description,
           created_at: group.created_at,
           ...groupAccessFields(group.id),
         });
@@ -2577,6 +2630,58 @@ export function createMargeServer(options: MargeServerOptions = {}) {
         }
       }
 
+      // GET /api/discover?q=&category=&kind=all|clubs|editions
+      // Public marketplace: only non-archived Open Book Clubs and published tracks.
+      if (method === 'GET' && pathname === '/api/discover') {
+        const query = (url.searchParams.get('q') ?? '').trim().slice(0, 120);
+        const rawCategory = (url.searchParams.get('category') ?? '').trim();
+        const category =
+          rawCategory && rawCategory.toLowerCase() !== 'all' ? rawCategory : undefined;
+        if (category && !isDiscoverCategory(category)) {
+          sendJson(res, 400, { error: 'category must be one of the Discover categories' });
+          return;
+        }
+        const rawKind = (url.searchParams.get('kind') ?? 'all').trim();
+        if (rawKind !== 'all' && rawKind !== 'clubs' && rawKind !== 'editions') {
+          sendJson(res, 400, { error: 'kind must be all, clubs, or editions' });
+          return;
+        }
+        const kind = rawKind as 'all' | 'clubs' | 'editions';
+        const user = userFromRequest(req);
+
+        const clubs =
+          kind === 'editions'
+            ? []
+            : repo
+                .listPublicGroups({ query, category, limit: 50 })
+                .map((club) => ({
+                  id: club.id,
+                  title: club.title,
+                  description: club.description,
+                  category: club.category,
+                  mode: club.mode,
+                  cts_hash: club.cts_hash,
+                  host_name: hostDisplayName(club.id),
+                  member_count: repo.listMembers(club.id).length,
+                  max_members: repo.resolveGroupEntitlements(club.id)?.maxMembers ?? 3,
+                  invite_token: club.invite_token,
+                  created_at: club.created_at,
+                }));
+
+        const editions =
+          kind === 'clubs'
+            ? []
+            : repo.listEditions({ query, category }).map((edition) => ({
+                ...edition,
+                owned:
+                  edition.price_kobo <= 0 ||
+                  (user ? Boolean(repo.getEditionEntitlement(user.id, edition.id)) : false),
+              }));
+
+        sendJson(res, 200, { clubs, editions });
+        return;
+      }
+
       // GET/POST /api/editions
       if (pathname === '/api/editions') {
         if (method === 'GET') {
@@ -2628,6 +2733,7 @@ export function createMargeServer(options: MargeServerOptions = {}) {
             annotation_count?: number;
             price_kobo?: number;
             creator_subaccount?: string | null;
+            category?: string | null;
           };
           if (
             !body.cts_hash ||
@@ -2655,6 +2761,11 @@ export function createMargeServer(options: MargeServerOptions = {}) {
             });
             return;
           }
+          const editionCategoryError = validateDiscoverCategory(body.category);
+          if (editionCategoryError) {
+            sendJson(res, 400, { error: editionCategoryError });
+            return;
+          }
           const created = repo.publishEdition({
             id: body.id?.trim() || crypto.randomUUID().slice(0, 10),
             cts_hash: body.cts_hash,
@@ -2671,6 +2782,7 @@ export function createMargeServer(options: MargeServerOptions = {}) {
               typeof body.creator_subaccount === 'string' && body.creator_subaccount.trim()
                 ? body.creator_subaccount.trim()
                 : null,
+            category: isDiscoverCategory(body.category) ? body.category : null,
           });
           sendJson(res, 201, created);
           return;

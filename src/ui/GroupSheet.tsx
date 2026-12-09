@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { DISCOVER_CATEGORIES } from '../core/discover';
 import { extractKeyFromHash, generateGroupKey, stripKeyFromHash } from '../core/e2ee';
 import { generateSigningKeyPair } from '../core/signing';
 import { jaccardSimilarity } from '../core/textNormalize';
@@ -96,6 +97,9 @@ export function GroupSheet({
   const [createdGroup, setCreatedGroup] = useState<GroupMeta | null>(null);
   const [useE2ee, setUseE2ee] = useState(false);
   const [createdKeyB64, setCreatedKeyB64] = useState<string | null>(null);
+  const [listInDiscover, setListInDiscover] = useState(false);
+  const [discoverCategory, setDiscoverCategory] = useState<string>(DISCOVER_CATEGORIES[0]);
+  const [discoverDescription, setDiscoverDescription] = useState('');
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [profile, setProfileState] = useState<ReaderProfile | null>(() => getProfile());
@@ -129,6 +133,8 @@ export function GroupSheet({
       setJoinFull(null);
       setKickTarget(null);
       setConfirmArchive(false);
+      setListInDiscover(false);
+      setDiscoverDescription('');
       return;
     }
     setJoinFull(null);
@@ -268,6 +274,9 @@ export function GroupSheet({
         host_user_id: userId,
         author_epub_key: authorEpubKey,
         host_public_jwk: hostPublicJwk,
+        is_public: listInDiscover,
+        category: listInDiscover ? discoverCategory : null,
+        description: listInDiscover ? discoverDescription.trim() || null : null,
       });
       if (useE2ee) {
         const { keyB64 } = await generateGroupKey();
@@ -1146,6 +1155,53 @@ export function GroupSheet({
                 End-to-end encrypted circle (zero-knowledge key stays in the invite link)
               </span>
             </label>
+
+            <label className="flex items-start gap-2.5 text-xs text-stone-700 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={listInDiscover}
+                onChange={(e) => setListInDiscover(e.target.checked)}
+                className="mt-0.5 h-4 w-4 accent-amber-700"
+              />
+              <span>List in Discover (Open Book Club)</span>
+            </label>
+
+            {listInDiscover && (
+              <div className="space-y-2.5 rounded-2xl border border-stone-200 bg-white/80 p-3.5 text-stone-900">
+                <label className="block space-y-1">
+                  <span className="block text-[11px] font-semibold uppercase tracking-wide text-stone-500">
+                    Category
+                  </span>
+                  <select
+                    value={discoverCategory}
+                    onChange={(e) => setDiscoverCategory(e.target.value)}
+                    className="min-h-[40px] w-full rounded-xl border border-stone-300 bg-white px-3 text-sm text-stone-900 focus:border-amber-700 focus:outline-none focus:ring-2 focus:ring-amber-700/25"
+                  >
+                    {DISCOVER_CATEGORIES.map((option) => (
+                      <option key={option} value={option}>
+                        {option}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="block space-y-1">
+                  <span className="block text-[11px] font-semibold uppercase tracking-wide text-stone-500">
+                    One-line description
+                  </span>
+                  <input
+                    type="text"
+                    value={discoverDescription}
+                    onChange={(e) => setDiscoverDescription(e.target.value)}
+                    maxLength={240}
+                    placeholder="What is this club reading, and who should join?"
+                    className="min-h-[40px] w-full rounded-xl border border-stone-300 bg-white px-3 text-sm text-stone-900 focus:border-amber-700 focus:outline-none focus:ring-2 focus:ring-amber-700/25"
+                  />
+                  <span className="block text-right text-[10px] text-stone-400">
+                    {discoverDescription.length}/240
+                  </span>
+                </label>
+              </div>
+            )}
 
             <button
               type="button"
