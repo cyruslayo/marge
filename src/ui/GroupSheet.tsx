@@ -4,12 +4,15 @@ import { generateSigningKeyPair } from '../core/signing';
 import { jaccardSimilarity } from '../core/textNormalize';
 import type { StoredDocumentWithProgress } from '../workers/rpcTypes';
 import {
+  ApiError,
   createGroup,
   downloadBlob,
   getGroup,
   getProfile,
   type GroupMeta,
   type GroupMode,
+  type MeResponse,
+  putMember,
   type ReaderProfile,
   setSavedGroupForDoc,
   uploadBlob,
@@ -29,6 +32,13 @@ interface GroupSheetProps {
   onGroupCreated?: (group: GroupMeta) => void;
   onJoinedBook?: (doc: StoredDocumentWithProgress, groupId: string) => void;
   onDocumentsChanged?: () => Promise<StoredDocumentWithProgress[]>;
+  me?: MeResponse | null;
+  onRequireAuth?: (reason?: string) => void;
+  onRequireUpgrade?: (
+    reason?: string,
+    groupId?: string | null,
+    tier?: 'book_club_pro' | 'author_pass'
+  ) => void;
 }
 
 const MATCH_THRESHOLD = 0.85;
@@ -44,6 +54,9 @@ export function GroupSheet({
   onGroupCreated,
   onJoinedBook,
   onDocumentsChanged,
+  me,
+  onRequireAuth,
+  onRequireUpgrade,
 }: GroupSheetProps) {
   const [mode, setMode] = useState<GroupMode>('byo_epub');
   const [rightsConfirmed, setRightsConfirmed] = useState(false);
@@ -62,6 +75,11 @@ export function GroupSheet({
   const [joinLoading, setJoinLoading] = useState(false);
   const [joining, setJoining] = useState(false);
   const [dragActive, setDragActive] = useState(false);
+  const [joinFull, setJoinFull] = useState<{
+    memberCount: number;
+    maxMembers: number;
+    hostName: string;
+  } | null>(null);
 
   const authorFileRef = useRef<HTMLInputElement | null>(null);
   const joinFileRef = useRef<HTMLInputElement | null>(null);
@@ -72,8 +90,10 @@ export function GroupSheet({
     if (!open) {
       setError(null);
       setCopied(false);
+      setJoinFull(null);
       return;
     }
+    setJoinFull(null);
     if (joinGroupId) {
       setJoinLoading(true);
       setError(null);
@@ -211,10 +231,38 @@ export function GroupSheet({
       setSavedGroupForDoc(targetDoc.cts_hash, group.id);
       setCreatedGroup(group);
       onGroupCreated?.(group);
+      // Pick up the new Circle's entitlements and any demand-pull requests.
+      void getGroup(group.id)
+        .then((fresh) => setCreatedGroup(fresh))
+        .catch(() => {});
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to create reading circle');
     } finally {
       setCreating(false);
+    }
+  }
+
+  /** Asks the server for a seat before importing, so a full Circle gets the warm explanation. */
+  async function reserveSeat(): Promise<boolean> {
+    if (!joinMeta || !profile) return false;
+    try {
+      await putMember(joinMeta.id, userId, profile);
+      return true;
+    } catch (err) {
+      if (err instanceof ApiError && err.code === 'CIRCLE_FULL') {
+        const body = (err.body ?? {}) as {
+          member_count?: number;
+          max_members?: number;
+          host_name?: string;
+        };
+        setJoinFull({
+          memberCount: body.member_count ?? 3,
+          maxMembers: body.max_members ?? 3,
+          hostName: body.host_name ?? 'the host',
+        });
+        return false;
+      }
+      throw err;
     }
   }
 
@@ -231,6 +279,7 @@ export function GroupSheet({
     setJoining(true);
     setError(null);
     try {
+      if (!(await reserveSeat())) return;
       const buf = await file.arrayBuffer();
       const bytes = new Uint8Array(buf);
       const { doc, ingested } = await ingestBytesAndSave(bytes);
@@ -275,6 +324,7 @@ export function GroupSheet({
     setJoining(true);
     setError(null);
     try {
+      if (!(await reserveSeat())) return;
       const buf = await downloadBlob(joinMeta.author_epub_key);
       const bytes = new Uint8Array(buf);
       const { doc } = await ingestBytesAndSave(bytes);
@@ -305,6 +355,11 @@ export function GroupSheet({
       ? `${window.location.origin}/?join=${encodeURIComponent(createdGroup.id)}${createdKeyB64 ? `#k=${createdKeyB64}` : ''}`
       : '';
 
+  const circleMeta = createdGroup ?? joinMeta;
+  const blockedJoinRequest = circleMeta?.blocked_join_requests?.[0] ?? null;
+  const isGuest = !me?.user;
+  const guestHostingLocked = !isJoinMode && !createdGroup && isGuest;
+
   async function handleCopyInvite() {
     if (!inviteUrl) return;
     try {
@@ -314,6 +369,49 @@ export function GroupSheet({
     } catch {
       setError('Could not copy automatically — please copy the link below.');
     }
+  }
+
+  if (joinFull) {
+    return (
+      <BottomSheet
+        open={open}
+        onClose={onClose}
+        title="This Circle is full"
+        subtitle={joinMeta?.title ?? 'Reading Circle'}
+      >
+        <div className="space-y-4 pb-3">
+          <div className="space-y-2 rounded-2xl border border-amber-200 bg-amber-50 p-4 text-sm leading-relaxed text-amber-950">
+            <p className="marge-serif text-lg font-semibold">
+              A good problem for {joinFull.hostName}.
+            </p>
+            <p>
+              This Circle is full ({joinFull.memberCount}/{joinFull.maxMembers} on Free). Ask the
+              host to upgrade to Book Club Pro (₦2,000/mo) to unlock up to 50 seats.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() =>
+              onRequireUpgrade?.(
+                'This Circle is full on the Free plan. Book Club Pro unlocks up to 50 seats.',
+                joinMeta?.id ?? null,
+                'book_club_pro'
+              )
+            }
+            className="min-h-[44px] w-full rounded-xl bg-amber-700 px-4 text-sm font-medium text-white hover:bg-amber-800 cursor-pointer"
+          >
+            See Book Club Pro
+          </button>
+          <button
+            type="button"
+            onClick={onClose}
+            className="min-h-[44px] w-full rounded-xl px-4 text-sm font-medium text-stone-600 hover:bg-stone-100 cursor-pointer"
+          >
+            Maybe later
+          </button>
+        </div>
+      </BottomSheet>
+    );
   }
 
   return (
@@ -328,6 +426,28 @@ export function GroupSheet({
       }
     >
       <div className="space-y-4 pb-3">
+        {blockedJoinRequest && (
+          <section className="flex flex-col gap-2.5 rounded-2xl border border-amber-200 bg-amber-50 px-3.5 py-3 text-xs leading-relaxed text-amber-950">
+            <p>
+              <strong>{blockedJoinRequest.display_name?.trim() || 'A reader'}</strong> tried to
+              join your Circle — unlock up to 50 seats for ₦2,000/mo
+            </p>
+            <button
+              type="button"
+              onClick={() =>
+                onRequireUpgrade?.(
+                  'A reader tried to join your Circle. Unlock up to 50 seats with Book Club Pro.',
+                  circleMeta?.id ?? null,
+                  'book_club_pro'
+                )
+              }
+              className="min-h-[38px] self-start rounded-xl bg-amber-700 px-3.5 text-xs font-semibold text-white hover:bg-amber-800 cursor-pointer"
+            >
+              Upgrade
+            </button>
+          </section>
+        )}
+
         {error && (
           <div className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-800">
             {error}
@@ -417,9 +537,20 @@ export function GroupSheet({
                     type="button"
                     disabled={joining || !profile}
                     onClick={() => {
-                      setSavedGroupForDoc(matchingShelfDoc.cts_hash, joinMeta.id);
-                      onJoinedBook?.(matchingShelfDoc, joinMeta.id);
-                      onClose();
+                      setJoining(true);
+                      void reserveSeat()
+                        .then((seated) => {
+                          if (!seated) return;
+                          setSavedGroupForDoc(matchingShelfDoc.cts_hash, joinMeta.id);
+                          onJoinedBook?.(matchingShelfDoc, joinMeta.id);
+                          onClose();
+                        })
+                        .catch((err) =>
+                          setError(
+                            err instanceof Error ? err.message : 'Failed to join this Circle'
+                          )
+                        )
+                        .finally(() => setJoining(false));
                     }}
                     className="min-h-[44px] w-full rounded-xl bg-amber-700 px-4 text-sm font-medium text-white transition-transform duration-100 active:scale-[0.98] cursor-pointer"
                   >
@@ -498,6 +629,21 @@ export function GroupSheet({
                 {copied ? 'Copied' : 'Copy'}
               </button>
             </div>
+          </div>
+        ) : guestHostingLocked ? (
+          <div className="space-y-3 rounded-2xl border border-amber-200 bg-amber-50 p-4 text-sm leading-relaxed text-amber-950">
+            <p className="marge-serif text-lg font-semibold">Hosting is a Free-account feature</p>
+            <p>
+              Sign in free to host your first Circle with up to 3 readers. Book Club Pro unlocks
+              unlimited Circles and 50 seats.
+            </p>
+            <button
+              type="button"
+              onClick={() => onRequireAuth?.('Sign in free to host a Reading Circle.')}
+              className="min-h-[44px] w-full rounded-xl bg-stone-900 px-4 text-sm font-medium text-white cursor-pointer"
+            >
+              Sign in free to host
+            </button>
           </div>
         ) : (
           <div className="space-y-4">

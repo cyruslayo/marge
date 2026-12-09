@@ -26,5 +26,10 @@ export default defineConfig({
   test: {
     include: ['src/**/*.test.ts', 'src/**/*.test.tsx', 'server/**/*.test.ts'],
     environment: 'node',
+    // Heavy DOM + SQLite suites run in parallel; 5s starved a few of them.
+    testTimeout: 20_000,
+    hookTimeout: 20_000,
+    // Cap parallel files so the heaviest UI suites do not starve each other.
+    maxWorkers: 2,
   },
 });

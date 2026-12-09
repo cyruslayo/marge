@@ -3,12 +3,18 @@ import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import * as webpush from 'web-push';
 import { WebSocket, WebSocketServer } from 'ws';
 import {
   createServerRepository,
   SESSION_TTL_MS,
   type GroupMode,
+  type NotificationPrefsRecord,
+  type NotificationRecord,
+  type PaymentRecord,
   type PlanTier,
+  type PublishedEditionRecord,
+  type PushSubscriptionRecord,
   type ServerRepository,
   type UserRecord,
 } from './db';
@@ -38,6 +44,46 @@ export interface MargeServerOptions {
   resendApiKey?: string;
   /** Verified sender for OTP emails. Falls back to RESEND_FROM. */
   resendFrom?: string;
+  /** Hosting a new Circle requires a signed-in session. Defaults to false for API compatibility. */
+  requireAuth?: boolean;
+  /** VAPID public key for Web Push. Falls back to VAPID_PUBLIC_KEY. */
+  vapidPublicKey?: string;
+  /** VAPID private key for Web Push. Falls back to VAPID_PRIVATE_KEY. */
+  vapidPrivateKey?: string;
+  /** VAPID subject (a mailto: or https: URL). Falls back to VAPID_SUBJECT. */
+  vapidSubject?: string;
+  /** Injectable push transport for tests, so no network request leaves the process. */
+  pushDispatcher?: PushDispatcher;
+}
+
+/** The payload the service worker turns into a visible notification. */
+export interface PushPayload {
+  title: string;
+  body: string;
+  url: string;
+  kind: string;
+  groupId?: string | null;
+}
+
+export interface PushDispatchResult {
+  ok: boolean;
+  statusCode?: number;
+  /** Set when the push service says the subscription no longer exists. */
+  shouldPrune?: boolean;
+}
+
+export type PushDispatcher = (
+  subscription: PushSubscriptionRecord,
+  payload: PushPayload
+) => Promise<PushDispatchResult> | PushDispatchResult;
+
+/** What a notification event carries before it is stored. */
+export interface NotificationEvent {
+  kind: string;
+  title: string;
+  body: string;
+  url: string;
+  groupId?: string | null;
 }
 
 export type EntitlementTier = 'guest' | 'free' | 'book_club_pro';
@@ -53,15 +99,15 @@ export interface Entitlements {
 export const GUEST_ENTITLEMENTS: Entitlements = {
   tier: 'guest',
   pro_expires_at: null,
-  max_hosted_circles: 1,
-  max_circle_members: 5,
-  max_voice_memos_per_circle: 3,
+  max_hosted_circles: 0,
+  max_circle_members: 0,
+  max_voice_memos_per_circle: 0,
 };
 
 const FREE_ENTITLEMENTS: Omit<Entitlements, 'pro_expires_at'> = {
   tier: 'free',
-  max_hosted_circles: 2,
-  max_circle_members: 8,
+  max_hosted_circles: 1,
+  max_circle_members: 3,
   max_voice_memos_per_circle: 5,
 };
 
@@ -77,6 +123,23 @@ function entitlementsFor(user: UserRecord | null, now = Date.now()): Entitlement
   const pro = user.pro_expires_at != null && user.pro_expires_at > now;
   if (pro) return { ...PRO_ENTITLEMENTS, pro_expires_at: user.pro_expires_at };
   return { ...FREE_ENTITLEMENTS, pro_expires_at: user.pro_expires_at ?? null };
+}
+
+/** Maps a notification kind onto the category toggle the reader controls. */
+function notificationPrefAllows(prefs: NotificationPrefsRecord, kind: string): boolean {
+  switch (kind) {
+    case 'reply':
+      return prefs.replies;
+    case 'annotation':
+      return prefs.circle_activity;
+    case 'live_stage':
+      return prefs.live_stage;
+    case 'join_blocked':
+    case 'revision':
+      return prefs.host_alerts;
+    default:
+      return true;
+  }
 }
 
 const SESSION_COOKIE = 'marge_session';
@@ -144,9 +207,68 @@ function otpEmailHtml(code: string): string {
 }
 
 const PAYSTACK_PRICING_KOBO: Record<Exclude<PlanTier, 'free'>, number> = {
-  book_club_pro: 250000, // ₦2,500/mo
+  book_club_pro: 200000, // ₦2,000/mo
   author_pass: 1500000, // ₦15,000/manuscript
 };
+
+const BOOK_CLUB_PRO_PERIOD_MS = 30 * 24 * 60 * 60 * 1000;
+const AUTHOR_PASS_PERIOD_MS = 90 * 24 * 60 * 60 * 1000;
+
+/** Every paid SKU the server can fulfil. Prices are in kobo. */
+export type BillingSku =
+  | 'book_club_pro_monthly'
+  | 'book_club_pro_yearly'
+  | 'author_pass'
+  | 'edition_purchase';
+
+export const BILLING_SKU_PRICING_KOBO: Record<
+  Exclude<BillingSku, 'edition_purchase'>,
+  number
+> = {
+  book_club_pro_monthly: 200000, // ₦2,000 / 30 days
+  book_club_pro_yearly: 2000000, // ₦20,000 / 365 days (2 months free)
+  author_pass: 1500000, // ₦15,000 / manuscript
+};
+
+export const BILLING_SKU_DURATION_DAYS: Record<
+  Exclude<BillingSku, 'edition_purchase'>,
+  number
+> = {
+  book_club_pro_monthly: 30,
+  book_club_pro_yearly: 365,
+  author_pass: 90,
+};
+
+export const EDITION_PRICE_MIN_KOBO = 100000; // ₦1,000
+export const EDITION_PRICE_MAX_KOBO = 1000000; // ₦10,000
+
+/** Bank Transfer, OPay/PalmPay (mobile money), USSD and Cards all at once. */
+export const PAYSTACK_CHANNELS = ['bank_transfer', 'card', 'ussd', 'mobile_money'];
+
+function isBillingSku(value: unknown): value is BillingSku {
+  return (
+    value === 'book_club_pro_monthly' ||
+    value === 'book_club_pro_yearly' ||
+    value === 'author_pass' ||
+    value === 'edition_purchase'
+  );
+}
+
+function legacyTierSku(tier: unknown): Exclude<BillingSku, 'edition_purchase'> | null {
+  if (tier === 'author_pass') return 'author_pass';
+  if (tier === 'book_club_pro') return 'book_club_pro_monthly';
+  return null;
+}
+
+function skuPlanTier(sku: BillingSku): PlanTier {
+  if (sku === 'author_pass') return 'author_pass';
+  if (sku === 'edition_purchase') return 'free';
+  return 'book_club_pro';
+}
+
+function addDays(baseMs: number, days: number): number {
+  return baseMs + days * 24 * 60 * 60 * 1000;
+}
 
 function sanitizeBlobKey(rawKey: string): string {
   const base = path.basename(decodeURIComponent(rawKey));
@@ -251,11 +373,43 @@ function sendJson(res: http.ServerResponse, status: number, body: unknown): void
   const json = JSON.stringify(body);
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
-    'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Methods': 'GET, POST, PUT, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, x-paystack-signature, x-marge-sig',
   });
   res.end(json);
+}
+
+/**
+ * CORS for cookie-backed sessions. A wildcard origin cannot carry credentials,
+ * so reflect a concrete Origin, allow credentials and vary on Origin. The
+ * wildcard is only safe when the caller sent no Origin at all.
+ */
+function corsHeaders(req: http.IncomingMessage): Record<string, string> {
+  const origin = req.headers.origin;
+  const methods = 'GET, POST, PUT, DELETE, OPTIONS';
+  const headers = 'Content-Type, Authorization, x-paystack-signature, x-marge-sig';
+  if (!origin) {
+    return {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Methods': methods,
+      'Access-Control-Allow-Headers': headers,
+    };
+  }
+
+  const configured = process.env.CORS_ORIGIN?.trim();
+  if (configured && configured !== origin) {
+    return {
+      Vary: 'Origin',
+      'Access-Control-Allow-Methods': methods,
+      'Access-Control-Allow-Headers': headers,
+    };
+  }
+
+  return {
+    'Access-Control-Allow-Origin': origin,
+    'Access-Control-Allow-Credentials': 'true',
+    'Access-Control-Allow-Methods': methods,
+    'Access-Control-Allow-Headers': headers,
+    Vary: 'Origin',
+  };
 }
 
 const DISPLAY_NAME_MAX_LENGTH = 40;
@@ -288,6 +442,355 @@ export function createMargeServer(options: MargeServerOptions = {}) {
   const repo: ServerRepository = createServerRepository(options.dbPath);
   const blobsDir = options.blobsDir ?? path.resolve(process.cwd(), 'server/blobs');
   mkdirSync(blobsDir, { recursive: true });
+  const requireAuth = options.requireAuth ?? false;
+
+  // Web Push configuration. Keys are optional: without them notifications still
+  // land in the in-app inbox, only the browser delivery is skipped.
+  const vapidPublicKey = options.vapidPublicKey ?? process.env.VAPID_PUBLIC_KEY ?? null;
+  const vapidPrivateKey = options.vapidPrivateKey ?? process.env.VAPID_PRIVATE_KEY ?? null;
+  const vapidSubject =
+    options.vapidSubject ?? process.env.VAPID_SUBJECT ?? 'mailto:support@marge.app';
+
+  let webPushReady = false;
+  if (vapidPublicKey && vapidPrivateKey) {
+    try {
+      webpush.setVapidDetails(vapidSubject, vapidPublicKey, vapidPrivateKey);
+      webPushReady = true;
+    } catch (err) {
+      console.error('[marge-push] Invalid VAPID configuration', err);
+    }
+  }
+
+  const defaultPushDispatcher: PushDispatcher = async (subscription, payload) => {
+    if (!webPushReady) return { ok: false };
+    try {
+      const result = await webpush.sendNotification(
+        {
+          endpoint: subscription.endpoint,
+          keys: { p256dh: subscription.p256dh, auth: subscription.auth },
+        },
+        JSON.stringify(payload)
+      );
+      return { ok: true, statusCode: result.statusCode };
+    } catch (err) {
+      const statusCode = (err as { statusCode?: number }).statusCode ?? 0;
+      return {
+        ok: false,
+        statusCode,
+        shouldPrune: statusCode === 404 || statusCode === 410,
+      };
+    }
+  };
+
+  const dispatchPush = options.pushDispatcher ?? defaultPushDispatcher;
+
+  /**
+   * Spoiler-safe dispatch: the caller decides the wording. This helper always
+   * stores the inbox row and then pushes to every live subscription, pruning
+   * endpoints the push service reports as gone (404/410).
+   */
+  async function notifyUser(
+    userId: string,
+    event: NotificationEvent
+  ): Promise<NotificationRecord | null> {
+    if (!userId) return null;
+    const prefs = repo.getNotificationPrefs(userId);
+    if (!notificationPrefAllows(prefs, event.kind)) return null;
+
+    const record = repo.createNotification({
+      user_id: userId,
+      kind: event.kind,
+      title: event.title,
+      body: event.body,
+      url: event.url,
+      group_id: event.groupId ?? null,
+    });
+
+    const subscriptions = repo.listPushSubscriptions(userId);
+    await Promise.all(
+      subscriptions.map(async (subscription) => {
+        try {
+          const result = await dispatchPush(subscription, {
+            title: event.title,
+            body: event.body,
+            url: event.url,
+            kind: event.kind,
+            groupId: event.groupId ?? null,
+          });
+          if (
+            result.shouldPrune ||
+            result.statusCode === 404 ||
+            result.statusCode === 410
+          ) {
+            repo.deletePushSubscription(subscription.endpoint);
+          }
+        } catch {
+          // A failing push transport must never break the triggering request.
+        }
+      })
+    );
+    return record;
+  }
+
+  /** Fire-and-forget wrapper so request handlers never wait on the push network. */
+  function dispatchNotification(userId: string, event: NotificationEvent): void {
+    void notifyUser(userId, event).catch((err) => {
+      console.error('[marge-notifications] dispatch failed', err);
+    });
+  }
+
+  /**
+   * Fans a new annotation out to the other members of the Circle. The wording
+   * depends on each reader's watermark: notes ahead of it stay generic so the
+   * push payload never leaks a chapter, block or note body.
+   */
+  function notifyAnnotationCreated(
+    groupId: string,
+    payload: Record<string, unknown>,
+    authorId: string
+  ): void {
+    const group = repo.getGroup(groupId);
+    if (!group) return;
+    const members = repo.listMembers(groupId);
+    const authorName =
+      (typeof payload.author_name === 'string' && payload.author_name.trim()) ||
+      members.find((member) => member.user_id === authorId)?.display_name?.trim() ||
+      'A reader';
+    const anchor = payload.anchor as { block_index?: unknown } | undefined;
+    const noteBlock =
+      typeof anchor?.block_index === 'number' && Number.isFinite(anchor.block_index)
+        ? anchor.block_index
+        : 0;
+    const noteLabel = payload.type === 'voice' ? 'a voice memo' : 'a note';
+    const bookUrl = `/#notes/${encodeURIComponent(group.cts_hash)}`;
+    const alreadyNotified = new Set<string>([authorId]);
+
+    const parentId = typeof payload.parent_id === 'string' ? payload.parent_id : null;
+    if (parentId) {
+      const parent = repo.getAnnotation(parentId);
+      if (parent && parent.author_id && parent.author_id !== authorId) {
+        alreadyNotified.add(parent.author_id);
+        dispatchNotification(parent.author_id, {
+          kind: 'reply',
+          title: `${authorName} replied to your note in ${group.title}`,
+          body: 'Open the thread to reply back.',
+          url: bookUrl,
+          groupId: group.id,
+        });
+      }
+    }
+
+    for (const member of members) {
+      if (!member.user_id || alreadyNotified.has(member.user_id)) continue;
+      const highWater = member.high_water_block ?? 0;
+      const safe = noteBlock <= highWater;
+      dispatchNotification(member.user_id, {
+        kind: 'annotation',
+        title: safe
+          ? `${authorName} left ${noteLabel} in ${group.title}`
+          : `New notes waiting ahead in ${group.title}`,
+        body: safe ? 'Tap to open the thread.' : 'Tap to catch up without spoilers.',
+        url: safe ? bookUrl : '/',
+        groupId: group.id,
+      });
+    }
+  }
+
+  const LIVE_STAGE_NOTIFY_WINDOW_MS = 15 * 60 * 1000;
+  const liveStageNotifiedAt = new Map<string, number>();
+
+  /** The first Live Stage frame in fifteen minutes wakes the Circle once. */
+  function notifyLiveStageStarted(groupId: string, senderUserId: string): void {
+    const now = Date.now();
+    if (now - (liveStageNotifiedAt.get(groupId) ?? 0) < LIVE_STAGE_NOTIFY_WINDOW_MS) return;
+    liveStageNotifiedAt.set(groupId, now);
+    const group = repo.getGroup(groupId);
+    if (!group) return;
+    for (const member of repo.listMembers(groupId)) {
+      if (!member.user_id || member.user_id === senderUserId) continue;
+      dispatchNotification(member.user_id, {
+        kind: 'live_stage',
+        title: `${group.title} circle is Live on Stage`,
+        body: 'Tap to join the session.',
+        url: `/#read/${encodeURIComponent(group.cts_hash)}`,
+        groupId,
+      });
+    }
+  }
+
+  /** The public access facts every group response carries. */
+  function groupAccessFields(groupId: string) {
+    return {
+      entitlements: repo.resolveGroupEntitlements(groupId),
+      blocked_join_requests: repo.listJoinAttempts(groupId).map((attempt) => ({
+        id: attempt.id,
+        user_id: attempt.requester_user_id,
+        display_name: attempt.display_name,
+        attempted_at: attempt.attempted_at,
+      })),
+    };
+  }
+
+  function hostDisplayName(groupId: string): string {
+    const group = repo.getGroup(groupId);
+    if (!group) return 'the host';
+    const hostUser = repo.getUserById(group.host_user_id);
+    if (hostUser?.display_name) return hostUser.display_name;
+    const hostMember = repo.listMembers(groupId).find((m) => m.user_id === group.host_user_id);
+    return hostMember?.display_name?.trim() || 'the host';
+  }
+
+  function applyPaidPlan(groupId: string, tier: Exclude<PlanTier, 'free'>, reference?: string | null) {
+    const now = Date.now();
+    const group = repo.getGroup(groupId);
+    if (!group) return null;
+    const planExpiresAt =
+      tier === 'author_pass'
+        ? now + AUTHOR_PASS_PERIOD_MS
+        : now + BOOK_CLUB_PRO_PERIOD_MS;
+    const updated = repo.updateGroupPlan(groupId, tier, reference ?? null, planExpiresAt);
+    if (tier === 'book_club_pro') {
+      repo.setUserProExpiresAt(group.host_user_id, now + BOOK_CLUB_PRO_PERIOD_MS);
+    }
+    return updated;
+  }
+
+  /** Adds days to a user's Pro window, stacking on any remaining time. */
+  function extendUserPro(userId: string, days: number, now = Date.now()): UserRecord | null {
+    const user = repo.getUserById(userId);
+    if (!user) return null;
+    const base = Math.max(now, user.pro_expires_at ?? 0);
+    return repo.setUserProExpiresAt(userId, addDays(base, days));
+  }
+
+  /** Activates or extends an Author Pass on a Circle, stacking on remaining time. */
+  function extendAuthorPass(
+    groupId: string,
+    days: number,
+    now = Date.now()
+  ): ReturnType<ServerRepository['updateGroupPlan']> {
+    const group = repo.getGroup(groupId);
+    if (!group) return null;
+    const base =
+      group.plan_tier === 'author_pass'
+        ? Math.max(now, group.plan_expires_at ?? 0)
+        : now;
+    return repo.updateGroupPlan(groupId, 'author_pass', null, addDays(base, days));
+  }
+
+  /**
+   * Applies the entitlement for a paid SKU. Callers must only invoke this after
+   * `markPaymentPaid` reports a fresh transition, which is what makes verify and
+   * webhook deliveries idempotent.
+   */
+  function fulfillPayment(payment: PaymentRecord): Record<string, unknown> {
+    const now = Date.now();
+    const sku = payment.sku;
+    const group = payment.group_id ? repo.getGroup(payment.group_id) : null;
+
+    if (sku === 'book_club_pro_monthly' || sku === 'book_club_pro_yearly') {
+      const days = BILLING_SKU_DURATION_DAYS[sku];
+      const targetUserId = group?.host_user_id ?? payment.user_id;
+      if (!targetUserId) {
+        return { applied: false, reason: 'no_target_user' };
+      }
+      const user = extendUserPro(targetUserId, days, now);
+      return {
+        applied: Boolean(user),
+        sku,
+        days,
+        user_id: targetUserId,
+        pro_expires_at: user?.pro_expires_at ?? null,
+      };
+    }
+
+    if (sku === 'author_pass') {
+      if (!payment.group_id) {
+        return { applied: false, reason: 'no_group' };
+      }
+      const updated = extendAuthorPass(
+        payment.group_id,
+        BILLING_SKU_DURATION_DAYS.author_pass,
+        now
+      );
+      return {
+        applied: Boolean(updated),
+        sku,
+        plan_tier: updated?.plan_tier ?? null,
+        plan_expires_at: updated?.plan_expires_at ?? null,
+      };
+    }
+
+    if (sku === 'edition_purchase') {
+      if (!payment.user_id || !payment.edition_id) {
+        return { applied: false, reason: 'no_edition_or_user' };
+      }
+      const entitlement = repo.grantEditionEntitlement(
+        payment.user_id,
+        payment.edition_id,
+        payment.reference,
+        now
+      );
+      return { applied: true, sku, ...entitlement };
+    }
+
+    return { applied: false, reason: 'unknown_sku' };
+  }
+
+  /** Serves a stored .marge/audio blob from R2 when configured, otherwise from disk. */
+  async function serveBlob(key: string, res: http.ServerResponse): Promise<void> {
+    const r2Url = options.r2BucketUrl ?? process.env.R2_BUCKET_URL;
+    if (r2Url) {
+      const targetUrl = `${r2Url.replace(/\/$/, '')}/${encodeURIComponent(key)}`;
+      const r2Res = await fetch(targetUrl);
+      if (!r2Res.ok) {
+        sendJson(res, 404, { error: 'Blob not found' });
+        return;
+      }
+      const arr = Buffer.from(await r2Res.arrayBuffer());
+      res.writeHead(200, {
+        'Content-Type': r2Res.headers.get('content-type') ?? 'application/octet-stream',
+        'Content-Length': String(arr.byteLength),
+      });
+      res.end(arr);
+      return;
+    }
+
+    const blobPath = path.join(blobsDir, key);
+    if (!existsSync(blobPath)) {
+      sendJson(res, 404, { error: 'Blob not found' });
+      return;
+    }
+    const buf = readFileSync(blobPath);
+    const contentType = key.endsWith('.opus')
+      ? 'audio/ogg'
+      : key.endsWith('.epub')
+        ? 'application/epub+zip'
+        : 'application/octet-stream';
+    res.writeHead(200, {
+      'Content-Type': contentType,
+      'Content-Length': String(buf.byteLength),
+    });
+    res.end(buf);
+  }
+
+  /** Marks a reference paid once and fulfils it, returning whether it was fresh. */
+  function settlePayment(
+    reference: string,
+    patch: Parameters<ServerRepository['markPaymentPaid']>[1],
+    legacyTier?: Exclude<PlanTier, 'free'> | null
+  ): { payment: PaymentRecord; alreadyPaid: boolean; fulfillment: Record<string, unknown> | null } | null {
+    const marked = repo.markPaymentPaid(reference, patch);
+    if (!marked || marked.alreadyPaid) return marked ? { ...marked, fulfillment: null } : null;
+    // Legacy tier metadata keeps the old Circle-level plan switch for older clients.
+    // It already updates the host's Pro window, so do not also run the SKU fulfiller.
+    if (legacyTier && marked.payment.group_id) {
+      applyPaidPlan(marked.payment.group_id, legacyTier, reference);
+      return { ...marked, fulfillment: { applied: true, legacy: true } };
+    }
+    const fulfillment = fulfillPayment(marked.payment);
+    return { ...marked, fulfillment };
+  }
 
   const rooms = new Map<string, Set<{ ws: WebSocket; userId: string }>>();
 
@@ -417,13 +920,13 @@ export function createMargeServer(options: MargeServerOptions = {}) {
   const server = http.createServer(async (req, res) => {
     const method = req.method ?? 'GET';
     if (method === 'OPTIONS') {
-      res.writeHead(204, {
-        'Access-Control-Allow-Origin': '*',
-        'Access-Control-Allow-Methods': 'GET, POST, PUT, OPTIONS',
-        'Access-Control-Allow-Headers': 'Content-Type, x-paystack-signature, x-marge-sig',
-      });
+      res.writeHead(204, corsHeaders(req));
       res.end();
       return;
+    }
+
+    for (const [name, value] of Object.entries(corsHeaders(req))) {
+      res.setHeader(name, value);
     }
 
     const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
@@ -617,6 +1120,152 @@ export function createMargeServer(options: MargeServerOptions = {}) {
         return;
       }
 
+      // GET /api/push/vapid-key
+      if (method === 'GET' && pathname === '/api/push/vapid-key') {
+        sendJson(res, 200, { publicKey: vapidPublicKey });
+        return;
+      }
+
+      // POST /api/push/subscribe
+      if (method === 'POST' && pathname === '/api/push/subscribe') {
+        const user = userFromRequest(req);
+        if (!user) {
+          sendJson(res, 401, {
+            error: 'Sign in to enable push notifications',
+            code: 'AUTH_REQUIRED',
+          });
+          return;
+        }
+        const raw = await readRawBody(req);
+        const body = JSON.parse(raw.toString('utf8') || '{}') as {
+          endpoint?: unknown;
+          keys?: { p256dh?: unknown; auth?: unknown };
+          p256dh?: unknown;
+          auth?: unknown;
+        };
+        const endpoint = typeof body.endpoint === 'string' ? body.endpoint.trim() : '';
+        const p256dh =
+          typeof body.keys?.p256dh === 'string'
+            ? body.keys.p256dh
+            : typeof body.p256dh === 'string'
+              ? body.p256dh
+              : '';
+        const auth =
+          typeof body.keys?.auth === 'string'
+            ? body.keys.auth
+            : typeof body.auth === 'string'
+              ? body.auth
+              : '';
+        if (!endpoint || !p256dh || !auth) {
+          sendJson(res, 400, {
+            error: 'A push subscription needs an endpoint and p256dh/auth keys',
+          });
+          return;
+        }
+        const saved = repo.savePushSubscription(user.id, { endpoint, p256dh, auth });
+        sendJson(res, 201, saved);
+        return;
+      }
+
+      // DELETE /api/push/subscribe
+      if (method === 'DELETE' && pathname === '/api/push/subscribe') {
+        const user = userFromRequest(req);
+        if (!user) {
+          sendJson(res, 401, {
+            error: 'Sign in to manage push notifications',
+            code: 'AUTH_REQUIRED',
+          });
+          return;
+        }
+        const raw = await readRawBody(req);
+        const body = JSON.parse(raw.toString('utf8') || '{}') as { endpoint?: unknown };
+        const endpoint = typeof body.endpoint === 'string' ? body.endpoint.trim() : '';
+        if (!endpoint) {
+          sendJson(res, 400, { error: 'Missing endpoint' });
+          return;
+        }
+        const removed = repo.deletePushSubscription(endpoint, user.id);
+        sendJson(res, 200, { ok: true, removed });
+        return;
+      }
+
+      // GET /api/notifications
+      if (method === 'GET' && pathname === '/api/notifications') {
+        const user = userFromRequest(req);
+        if (!user) {
+          sendJson(res, 401, {
+            error: 'Sign in to view notifications',
+            code: 'AUTH_REQUIRED',
+          });
+          return;
+        }
+        sendJson(res, 200, repo.listNotifications(user.id, 50));
+        return;
+      }
+
+      // POST /api/notifications/read
+      if (method === 'POST' && pathname === '/api/notifications/read') {
+        const user = userFromRequest(req);
+        if (!user) {
+          sendJson(res, 401, {
+            error: 'Sign in to update notifications',
+            code: 'AUTH_REQUIRED',
+          });
+          return;
+        }
+        const raw = await readRawBody(req);
+        const body = JSON.parse(raw.toString('utf8') || '{}') as {
+          id?: unknown;
+          ids?: unknown;
+          all?: unknown;
+        };
+        let ids: string[] | null = null;
+        if (typeof body.id === 'string' && body.id.trim()) {
+          ids = [body.id.trim()];
+        } else if (Array.isArray(body.ids)) {
+          ids = body.ids.filter(
+            (value): value is string => typeof value === 'string' && value.length > 0
+          );
+        } else if (body.all !== true && body.id === undefined && body.ids === undefined) {
+          ids = null;
+        }
+        const marked = repo.markNotificationsRead(user.id, ids);
+        const { unread_count } = repo.listNotifications(user.id, 1);
+        sendJson(res, 200, { ok: true, marked, unread_count });
+        return;
+      }
+
+      // GET/PUT /api/notifications/prefs
+      if (pathname === '/api/notifications/prefs') {
+        const user = userFromRequest(req);
+        if (!user) {
+          sendJson(res, 401, {
+            error: 'Sign in to manage notification settings',
+            code: 'AUTH_REQUIRED',
+          });
+          return;
+        }
+        if (method === 'GET') {
+          sendJson(res, 200, repo.getNotificationPrefs(user.id));
+          return;
+        }
+        if (method === 'PUT') {
+          const raw = await readRawBody(req);
+          const body = JSON.parse(raw.toString('utf8') || '{}') as Record<string, unknown>;
+          const patch: Partial<Omit<NotificationPrefsRecord, 'user_id'>> = {};
+          for (const key of [
+            'replies',
+            'circle_activity',
+            'live_stage',
+            'host_alerts',
+          ] as const) {
+            if (typeof body[key] === 'boolean') patch[key] = body[key] as boolean;
+          }
+          sendJson(res, 200, repo.updateNotificationPrefs(user.id, patch));
+          return;
+        }
+      }
+
       // POST /api/groups
       if (method === 'POST' && pathname === '/api/groups') {
         const raw = await readRawBody(req);
@@ -628,7 +1277,6 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           shingle_signature?: number[];
           host_user_id?: string;
           author_epub_key?: string | null;
-          plan_tier?: PlanTier;
           host_public_jwk?: string | null;
         };
 
@@ -648,6 +1296,29 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           return;
         }
 
+        const sessionUser = userFromRequest(req);
+        if (requireAuth && !sessionUser) {
+          sendJson(res, 401, {
+            error: 'Sign in free to host a Reading Circle',
+            code: 'AUTH_REQUIRED',
+          });
+          return;
+        }
+
+        const hostUserId = sessionUser?.id ?? body.host_user_id;
+        if (sessionUser) {
+          const isPro =
+            sessionUser.pro_expires_at != null && sessionUser.pro_expires_at > Date.now();
+          // Free accounts get one active hosted Circle. Pro and Author Pass hosts are unlimited.
+          if (!isPro && repo.countGroupsHostedBy(sessionUser.id) >= 1) {
+            sendJson(res, 403, {
+              error: 'Free accounts can host one active Circle. Upgrade for unlimited Circles.',
+              code: 'FREE_CIRCLE_LIMIT',
+            });
+            return;
+          }
+        }
+
         const id = body.id?.trim() || crypto.randomUUID().slice(0, 8);
         const group = repo.createGroup({
           id,
@@ -655,13 +1326,14 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           title: body.title,
           cts_hash: body.cts_hash,
           shingle_signature: body.shingle_signature,
-          host_user_id: body.host_user_id,
+          host_user_id: hostUserId,
           author_epub_key: body.mode === 'byo_epub' ? null : body.author_epub_key,
-          plan_tier: body.plan_tier ?? 'free',
+          // Paid tiers are only granted by Paystack settlement or promo redemption.
+          plan_tier: 'free',
           host_public_jwk: typeof body.host_public_jwk === 'string' ? body.host_public_jwk : null,
         });
 
-        sendJson(res, 201, group);
+        sendJson(res, 201, { ...group, ...groupAccessFields(group.id) });
         return;
       }
 
@@ -715,7 +1387,11 @@ export function createMargeServer(options: MargeServerOptions = {}) {
             sinceByGroup.get(groupId) ?? 0,
             excludeAuthors
           );
-          summary[groupId] = { ...stats, online_user_ids: onlineUserIds(groupId) };
+          summary[groupId] = {
+            ...stats,
+            online_user_ids: onlineUserIds(groupId),
+            ...groupAccessFields(groupId),
+          };
         }
         sendJson(res, 200, summary);
         return;
@@ -742,6 +1418,47 @@ export function createMargeServer(options: MargeServerOptions = {}) {
         }
         if (!repo.getGroup(groupId)) {
           sendJson(res, 404, { error: 'Group not found' });
+          return;
+        }
+        const entitlements = repo.resolveGroupEntitlements(groupId);
+        const members = repo.listMembers(groupId);
+        const alreadyMember = members.some((m) => m.user_id === body.user_id);
+        if (
+          entitlements &&
+          !alreadyMember &&
+          members.length >= entitlements.maxMembers
+        ) {
+          const attempt = repo.recordJoinAttempt(
+            groupId,
+            body.user_id,
+            body.display_name ?? null
+          );
+          const displayName = attempt.display_name?.trim() || 'A reader';
+          const group = repo.getGroup(groupId);
+          dispatchNotification(group?.host_user_id ?? 'the-host', {
+            kind: 'join_blocked',
+            title: `${displayName} tried to join ${group?.title ?? 'your Circle'}`,
+            body: 'Unlock up to 50 seats for ₦2,000/mo.',
+            url: `/?upgrade=circle&group=${encodeURIComponent(groupId)}`,
+            groupId,
+          });
+          broadcastToGroup(groupId, null, {
+            type: 'JOIN_BLOCKED',
+            groupId,
+            payload: {
+              displayName,
+              memberCount: members.length,
+              maxMembers: entitlements.maxMembers,
+            },
+            timestamp: Date.now(),
+          });
+          sendJson(res, 403, {
+            error: 'This Circle is full',
+            code: 'CIRCLE_FULL',
+            member_count: members.length,
+            max_members: entitlements.maxMembers,
+            host_name: hostDisplayName(groupId),
+          });
           return;
         }
         const member = repo.upsertMember(groupId, body.user_id, {
@@ -776,6 +1493,33 @@ export function createMargeServer(options: MargeServerOptions = {}) {
         return;
       }
 
+      // POST /api/groups/:id/join-attempts/dismiss
+      const joinDismissMatch = pathname.match(/^\/api\/groups\/([^/]+)\/join-attempts\/dismiss$/);
+      if (method === 'POST' && joinDismissMatch) {
+        const groupId = decodeURIComponent(joinDismissMatch[1]);
+        const group = repo.getGroup(groupId);
+        if (!group) {
+          sendJson(res, 404, { error: 'Group not found' });
+          return;
+        }
+        const raw = await readRawBody(req);
+        const body = JSON.parse(raw.toString('utf8') || '{}') as {
+          attempt_ids?: unknown;
+        };
+        const sessionUser = userFromRequest(req);
+        const requesterId = sessionUser?.id ?? null;
+        if (!requesterId || requesterId !== group.host_user_id) {
+          sendJson(res, 403, { error: 'Only the Circle host can dismiss join requests' });
+          return;
+        }
+        const attemptIds = Array.isArray(body.attempt_ids)
+          ? body.attempt_ids.filter((id): id is string => typeof id === 'string')
+          : [];
+        const dismissed = repo.dismissJoinAttempts(groupId, attemptIds);
+        sendJson(res, 200, { ok: true, dismissed });
+        return;
+      }
+
       // GET /api/groups/:id
       const groupMatch = pathname.match(/^\/api\/groups\/([^/]+)$/);
       if (method === 'GET' && groupMatch) {
@@ -793,8 +1537,10 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           shingle_signature: group.shingle_signature,
           host_user_id: group.host_user_id,
           plan_tier: group.plan_tier,
+          plan_expires_at: group.plan_expires_at,
           author_epub_key: group.author_epub_key,
           created_at: group.created_at,
+          ...groupAccessFields(group.id),
         });
         return;
       }
@@ -839,6 +1585,23 @@ export function createMargeServer(options: MargeServerOptions = {}) {
             sendJson(res, 400, { error: 'Annotation payload missing id, doc_hash, or author_id' });
             return;
           }
+          const annotationType = (payload as { type?: unknown }).type;
+          const isNewAnnotation = !repo.hasAnnotation(payload.id);
+          if (annotationType === 'voice' && isNewAnnotation) {
+            const entitlements = repo.resolveGroupEntitlements(groupId);
+            if (
+              entitlements &&
+              entitlements.maxVoiceMemos !== null &&
+              repo.countVoiceMemos(groupId) >= entitlements.maxVoiceMemos
+            ) {
+              sendJson(res, 403, {
+                error: 'This Free Circle has used all of its voice memos',
+                code: 'VOICE_MEMO_LIMIT',
+                limit: entitlements.maxVoiceMemos,
+              });
+              return;
+            }
+          }
           const saved = repo.upsertAnnotation(
             groupId,
             payload.doc_hash,
@@ -849,6 +1612,16 @@ export function createMargeServer(options: MargeServerOptions = {}) {
             typeof payload.hlc === 'string' ? payload.hlc : null,
             typeof payload.updated_at === 'number' ? payload.updated_at : null
           );
+          if (
+            isNewAnnotation &&
+            !(payload as { deleted_at?: unknown }).deleted_at
+          ) {
+            notifyAnnotationCreated(
+              groupId,
+              payload as unknown as Record<string, unknown>,
+              payload.author_id
+            );
+          }
           sendJson(res, 200, { ok: true, id: saved.id, seq: saved.seq });
           return;
         }
@@ -878,11 +1651,17 @@ export function createMargeServer(options: MargeServerOptions = {}) {
             return;
           }
           // Member upsert first so the returned snapshot carries the current name/color.
+          // A progress ping must not become a back door past the Circle's seat cap.
           if (repo.getGroup(groupId)) {
-            repo.upsertMember(groupId, body.user_id, {
-              display_name: body.display_name ?? null,
-              color: body.color ?? null,
-            });
+            const entitlements = repo.resolveGroupEntitlements(groupId);
+            const members = repo.listMembers(groupId);
+            const alreadyMember = members.some((m) => m.user_id === body.user_id);
+            if (!entitlements || alreadyMember || members.length < entitlements.maxMembers) {
+              repo.upsertMember(groupId, body.user_id, {
+                display_name: body.display_name ?? null,
+                color: body.color ?? null,
+              });
+            }
           }
           const snap = repo.upsertProgress(
             groupId,
@@ -963,6 +1742,20 @@ export function createMargeServer(options: MargeServerOptions = {}) {
             author_epub_key: body.author_epub_key,
             label: body.label ?? null,
           });
+          const actor = userFromRequest(req);
+          for (const member of repo.listMembers(groupId)) {
+            if (!member.user_id || member.user_id === group.host_user_id) continue;
+            if (actor && member.user_id === actor.id) continue;
+            dispatchNotification(member.user_id, {
+              kind: 'revision',
+              title: `New draft uploaded for ${group.title}`,
+              body: body.label?.trim()
+                ? body.label.trim()
+                : 'A new revision is ready to read.',
+              url: `/#read/${encodeURIComponent(group.cts_hash)}`,
+              groupId,
+            });
+          }
           sendJson(res, 201, created);
           return;
         }
@@ -1075,10 +1868,40 @@ export function createMargeServer(options: MargeServerOptions = {}) {
       // GET/POST /api/editions
       if (pathname === '/api/editions') {
         if (method === 'GET') {
-          sendJson(res, 200, { editions: repo.listEditions() });
+          const user = userFromRequest(req);
+          const editions = repo.listEditions().map((edition) => ({
+            ...edition,
+            owned:
+              edition.price_kobo <= 0 ||
+              (user ? Boolean(repo.getEditionEntitlement(user.id, edition.id)) : false),
+          }));
+          sendJson(res, 200, { editions });
           return;
         }
         if (method === 'POST') {
+          if (requireAuth) {
+            const publisher = userFromRequest(req);
+            const now = Date.now();
+            const proActive =
+              publisher?.pro_expires_at != null && publisher.pro_expires_at > now;
+            const hostsAuthorPass = publisher
+              ? repo
+                  .listGroupsHostedBy(publisher.id, now)
+                  .some(
+                    (group) =>
+                      repo.resolveGroupEntitlements(group.id, now)?.effectiveTier ===
+                      'author_pass'
+                  )
+              : false;
+            if (!proActive && !hostsAuthorPass) {
+              sendJson(res, 403, {
+                error:
+                  'Book Club Pro or an active Author Pass is required to publish a Living Edition',
+                code: 'UPGRADE_REQUIRED',
+              });
+              return;
+            }
+          }
           const raw = await readRawBody(req);
           const body = JSON.parse(raw.toString('utf8') || '{}') as {
             id?: string;
@@ -1091,6 +1914,8 @@ export function createMargeServer(options: MargeServerOptions = {}) {
             track_kind?: 'commentary' | 'study_guide' | 'club_archive';
             blob_key?: string;
             annotation_count?: number;
+            price_kobo?: number;
+            creator_subaccount?: string | null;
           };
           if (
             !body.cts_hash ||
@@ -1101,6 +1926,21 @@ export function createMargeServer(options: MargeServerOptions = {}) {
             !body.blob_key
           ) {
             sendJson(res, 400, { error: 'Missing required edition fields' });
+            return;
+          }
+          const priceKobo = body.price_kobo == null ? 0 : Math.trunc(Number(body.price_kobo));
+          if (!Number.isFinite(priceKobo) || priceKobo < 0) {
+            sendJson(res, 400, { error: 'price_kobo must be a non-negative integer' });
+            return;
+          }
+          if (
+            priceKobo !== 0 &&
+            (priceKobo < EDITION_PRICE_MIN_KOBO || priceKobo > EDITION_PRICE_MAX_KOBO)
+          ) {
+            sendJson(res, 400, {
+              error: `Paid editions must cost between ₦${EDITION_PRICE_MIN_KOBO / 100} and ₦${EDITION_PRICE_MAX_KOBO / 100}`,
+              code: 'EDITION_PRICE_OUT_OF_RANGE',
+            });
             return;
           }
           const created = repo.publishEdition({
@@ -1114,10 +1954,47 @@ export function createMargeServer(options: MargeServerOptions = {}) {
             track_kind: body.track_kind ?? 'commentary',
             blob_key: body.blob_key,
             annotation_count: Number(body.annotation_count ?? 0),
+            price_kobo: priceKobo,
+            creator_subaccount:
+              typeof body.creator_subaccount === 'string' && body.creator_subaccount.trim()
+                ? body.creator_subaccount.trim()
+                : null,
           });
           sendJson(res, 201, created);
           return;
         }
+      }
+
+      // GET /api/editions/:id/download — paid tracks require an entitlement.
+      const editionDownloadMatch = pathname.match(/^\/api\/editions\/([^/]+)\/download$/);
+      if (method === 'GET' && editionDownloadMatch) {
+        const editionId = decodeURIComponent(editionDownloadMatch[1]);
+        const edition = repo.getEdition(editionId);
+        if (!edition) {
+          sendJson(res, 404, { error: 'Edition not found' });
+          return;
+        }
+        if (edition.price_kobo > 0) {
+          const user = userFromRequest(req);
+          if (!user) {
+            sendJson(res, 401, {
+              error: 'Sign in to download this commentary track',
+              code: 'AUTH_REQUIRED',
+            });
+            return;
+          }
+          if (!repo.getEditionEntitlement(user.id, edition.id)) {
+            sendJson(res, 403, {
+              error: 'Unlock this commentary track before downloading it',
+              code: 'EDITION_LOCKED',
+              price_kobo: edition.price_kobo,
+            });
+            return;
+          }
+        }
+        const key = sanitizeBlobKey(edition.blob_key);
+        await serveBlob(key, res);
+        return;
       }
 
       // GET/POST /api/vaults/:vaultId/ops
@@ -1190,9 +2067,9 @@ export function createMargeServer(options: MargeServerOptions = {}) {
         const key = sanitizeBlobKey(blobMatch[1]);
         const r2Url = options.r2BucketUrl ?? process.env.R2_BUCKET_URL;
 
-        if (r2Url) {
-          const targetUrl = `${r2Url.replace(/\/$/, '')}/${encodeURIComponent(key)}`;
-          if (method === 'PUT') {
+        if (method === 'PUT') {
+          if (r2Url) {
+            const targetUrl = `${r2Url.replace(/\/$/, '')}/${encodeURIComponent(key)}`;
             const buf = await readRawBody(req, LARGE_BODY_MAX_BYTES);
             const r2Res = await fetch(targetUrl, {
               method: 'PUT',
@@ -1206,47 +2083,37 @@ export function createMargeServer(options: MargeServerOptions = {}) {
             sendJson(res, 200, { ok: true, key, url: `/api/blobs/${key}` });
             return;
           }
-          if (method === 'GET') {
-            const r2Res = await fetch(targetUrl);
-            if (!r2Res.ok) {
-              sendJson(res, 404, { error: 'Blob not found' });
-              return;
-            }
-            const arr = Buffer.from(await r2Res.arrayBuffer());
-            res.writeHead(200, {
-              'Content-Type': r2Res.headers.get('content-type') ?? 'application/octet-stream',
-              'Content-Length': String(arr.byteLength),
-              'Access-Control-Allow-Origin': '*',
-            });
-            res.end(arr);
-            return;
-          }
-        }
-
-        const blobPath = path.join(blobsDir, key);
-        if (method === 'PUT') {
+          const blobPath = path.join(blobsDir, key);
           const buf = await readRawBody(req, LARGE_BODY_MAX_BYTES);
           writeFileSync(blobPath, buf);
           sendJson(res, 200, { ok: true, key, bytes: buf.byteLength, url: `/api/blobs/${key}` });
           return;
         }
         if (method === 'GET') {
-          if (!existsSync(blobPath)) {
-            sendJson(res, 404, { error: 'Blob not found' });
-            return;
+          // A paid edition blob is only readable through the entitlement gate,
+          // even if someone knows the raw blob key from the listing.
+          const paidEdition = repo
+            .listEditions()
+            .find((edition) => edition.price_kobo > 0 && edition.blob_key === key);
+          if (paidEdition) {
+            const user = userFromRequest(req);
+            if (!user) {
+              sendJson(res, 401, {
+                error: 'Sign in to download this commentary track',
+                code: 'AUTH_REQUIRED',
+              });
+              return;
+            }
+            if (!repo.getEditionEntitlement(user.id, paidEdition.id)) {
+              sendJson(res, 403, {
+                error: 'Unlock this commentary track before downloading it',
+                code: 'EDITION_LOCKED',
+                price_kobo: paidEdition.price_kobo,
+              });
+              return;
+            }
           }
-          const buf = readFileSync(blobPath);
-          const contentType = key.endsWith('.opus')
-            ? 'audio/ogg'
-            : key.endsWith('.epub')
-              ? 'application/epub+zip'
-              : 'application/octet-stream';
-          res.writeHead(200, {
-            'Content-Type': contentType,
-            'Content-Length': String(buf.byteLength),
-            'Access-Control-Allow-Origin': '*',
-          });
-          res.end(buf);
+          await serveBlob(key, res);
           return;
         }
       }
@@ -1255,53 +2122,250 @@ export function createMargeServer(options: MargeServerOptions = {}) {
       if (method === 'POST' && pathname === '/api/paystack/initialize') {
         const raw = await readRawBody(req);
         const body = JSON.parse(raw.toString('utf8') || '{}') as {
+          sku?: string;
           tier?: Exclude<PlanTier, 'free'>;
           groupId?: string;
+          sponsorGroupId?: string;
+          editionId?: string;
           email?: string;
           callbackUrl?: string;
         };
 
-        if (
-          (body.tier !== 'book_club_pro' && body.tier !== 'author_pass') ||
-          !body.groupId ||
-          !body.email
-        ) {
-          sendJson(res, 400, { error: 'Missing tier, groupId, or email' });
-          return;
-        }
-
-        const group = repo.getGroup(body.groupId);
-        if (!group) {
-          sendJson(res, 404, { error: 'Group not found' });
-          return;
-        }
-
-        const amountKobo = PAYSTACK_PRICING_KOBO[body.tier];
         const secretKey = options.paystackSecretKey ?? process.env.PAYSTACK_SECRET_KEY;
 
-        if (!secretKey) {
-          const devRef = `dev_ref_${crypto.randomUUID()}`;
-          repo.updateGroupPlan(body.groupId, body.tier, devRef);
-          sendJson(res, 200, {
-            authorization_url: null,
-            reference: devRef,
-            devUpgraded: true,
-            plan_tier: body.tier,
+        // Production must never silently grant paid plans without a real Paystack key.
+        if (!secretKey && isProduction()) {
+          sendJson(res, 503, {
+            error: 'Billing is not configured',
+            code: 'BILLING_UNAVAILABLE',
           });
           return;
         }
 
+        // Legacy tier-shaped requests keep upgrading the Circle directly.
+        if (!body.sku && (body.tier === 'book_club_pro' || body.tier === 'author_pass')) {
+          if (!body.groupId || !body.email) {
+            sendJson(res, 400, { error: 'Missing tier, groupId, or email' });
+            return;
+          }
+
+          const group = repo.getGroup(body.groupId);
+          if (!group) {
+            sendJson(res, 404, { error: 'Group not found' });
+            return;
+          }
+
+          const amountKobo = PAYSTACK_PRICING_KOBO[body.tier];
+
+          if (!secretKey) {
+            if (isProduction()) {
+              sendJson(res, 503, {
+                error: 'Billing is not configured',
+                code: 'BILLING_UNAVAILABLE',
+              });
+              return;
+            }
+            const devRef = `dev_ref_${crypto.randomUUID()}`;
+            applyPaidPlan(body.groupId, body.tier, devRef);
+            sendJson(res, 200, {
+              authorization_url: null,
+              reference: devRef,
+              devUpgraded: true,
+              plan_tier: body.tier,
+              sku: body.tier === 'author_pass' ? 'author_pass' : 'book_club_pro_monthly',
+              amount_kobo: amountKobo,
+            });
+            return;
+          }
+
+          const payload: Record<string, unknown> = {
+            email: body.email,
+            amount: amountKobo,
+            currency: 'NGN',
+            channels: PAYSTACK_CHANNELS,
+            metadata: { groupId: body.groupId, tier: body.tier },
+          };
+          if (body.callbackUrl) {
+            payload.callback_url = body.callbackUrl;
+          }
+          if (body.tier === 'book_club_pro' && process.env.PAYSTACK_BOOK_CLUB_PLAN_CODE) {
+            payload.plan = process.env.PAYSTACK_BOOK_CLUB_PLAN_CODE;
+          }
+
+          const psRes = await fetch('https://api.paystack.co/transaction/initialize', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${secretKey}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify(payload),
+          });
+          const psJson = (await psRes.json()) as {
+            status?: boolean;
+            message?: string;
+            data?: { authorization_url?: string; reference?: string };
+          };
+          if (!psRes.ok || !psJson.status || !psJson.data?.reference) {
+            sendJson(res, 502, { error: psJson.message ?? 'Paystack initialization failed' });
+            return;
+          }
+
+          repo.updateGroupPlan(body.groupId, group.plan_tier, psJson.data.reference);
+          sendJson(res, 200, {
+            authorization_url: psJson.data.authorization_url ?? null,
+            reference: psJson.data.reference,
+            devUpgraded: false,
+            plan_tier: group.plan_tier,
+            sku: body.tier === 'author_pass' ? 'author_pass' : 'book_club_pro_monthly',
+            amount_kobo: amountKobo,
+          });
+          return;
+        }
+
+        // SKU-shaped requests (new billing surface).
+        if (!isBillingSku(body.sku)) {
+          sendJson(res, 400, {
+            error: 'Missing or unknown sku',
+            code: 'INVALID_SKU',
+            allowed_skus: [
+              'book_club_pro_monthly',
+              'book_club_pro_yearly',
+              'author_pass',
+              'edition_purchase',
+            ],
+          });
+          return;
+        }
+        const sku = body.sku;
+        const email = normalizeEmail(body.email);
+        if (!email) {
+          sendJson(res, 400, { error: 'Enter a valid email address' });
+          return;
+        }
+
+        const targetGroupId = (body.groupId ?? body.sponsorGroupId ?? '').trim() || null;
+        const group = targetGroupId ? repo.getGroup(targetGroupId) : null;
+        if (targetGroupId && !group) {
+          sendJson(res, 404, { error: 'Group not found' });
+          return;
+        }
+        if (sku === 'author_pass' && !group) {
+          sendJson(res, 400, { error: 'Author Pass requires a Circle' });
+          return;
+        }
+
+        let edition: PublishedEditionRecord | null = null;
+        let amountKobo: number;
+        if (sku === 'edition_purchase') {
+          if (!body.editionId) {
+            sendJson(res, 400, { error: 'Missing editionId' });
+            return;
+          }
+          edition = repo.getEdition(body.editionId);
+          if (!edition) {
+            sendJson(res, 404, { error: 'Edition not found' });
+            return;
+          }
+          amountKobo = edition.price_kobo;
+          if (amountKobo < EDITION_PRICE_MIN_KOBO || amountKobo > EDITION_PRICE_MAX_KOBO) {
+            sendJson(res, 400, {
+              error: 'This edition does not have a purchasable price',
+              code: 'EDITION_NOT_PURCHASABLE',
+            });
+            return;
+          }
+        } else {
+          amountKobo = BILLING_SKU_PRICING_KOBO[sku];
+        }
+
+        const sessionUser = userFromRequest(req);
+        const buyer = sessionUser ?? repo.getUserByEmail(email);
+
+        if (sku === 'edition_purchase' && !buyer) {
+          sendJson(res, 401, {
+            error: 'Sign in to unlock this commentary track',
+            code: 'AUTH_REQUIRED',
+          });
+          return;
+        }
+        if (sku !== 'author_pass' && sku !== 'edition_purchase' && !group && !buyer) {
+          sendJson(res, 400, {
+            error: 'Include a Circle or sign in to renew Book Club Pro',
+            code: 'NO_BILLING_TARGET',
+          });
+          return;
+        }
+
+        const metadata = {
+          sku,
+          groupId: group?.id ?? null,
+          sponsorGroupId: body.sponsorGroupId ?? null,
+          editionId: edition?.id ?? null,
+          userId: buyer?.id ?? null,
+          email,
+        };
+
+        // Dev mode fulfils immediately, but never in production.
+        if (!secretKey) {
+          if (isProduction()) {
+            sendJson(res, 503, {
+              error: 'Billing is not configured',
+              code: 'BILLING_UNAVAILABLE',
+            });
+            return;
+          }
+          const devRef = `dev_ref_${crypto.randomUUID()}`;
+          repo.createPayment({
+            reference: devRef,
+            user_id: buyer?.id ?? null,
+            group_id: group?.id ?? null,
+            edition_id: edition?.id ?? null,
+            sku,
+            amount_kobo: amountKobo,
+            status: 'pending',
+          });
+          settlePayment(devRef, {});
+          sendJson(res, 200, {
+            authorization_url: null,
+            reference: devRef,
+            devUpgraded: true,
+            plan_tier: skuPlanTier(sku),
+            sku,
+            amount_kobo: amountKobo,
+          });
+          return;
+        }
+
+        const reference = `marge_${crypto.randomUUID().replace(/-/g, '').slice(0, 24)}`;
         const payload: Record<string, unknown> = {
-          email: body.email,
+          email,
           amount: amountKobo,
           currency: 'NGN',
-          metadata: { groupId: body.groupId, tier: body.tier },
+          channels: PAYSTACK_CHANNELS,
+          reference,
+          metadata,
         };
         if (body.callbackUrl) {
-          payload.callback_url = body.callbackUrl;
+          try {
+            const callback = new URL(
+              body.callbackUrl,
+              `http://${req.headers.host ?? 'localhost'}`
+            );
+            callback.searchParams.set('paystack_ref', reference);
+            payload.callback_url = callback.toString();
+          } catch {
+            // A malformed callback URL is simply omitted.
+          }
         }
-        if (body.tier === 'book_club_pro' && process.env.PAYSTACK_BOOK_CLUB_PLAN_CODE) {
+        if (sku === 'book_club_pro_monthly' && process.env.PAYSTACK_BOOK_CLUB_PLAN_CODE) {
           payload.plan = process.env.PAYSTACK_BOOK_CLUB_PLAN_CODE;
+        }
+        if (sku === 'book_club_pro_yearly' && process.env.PAYSTACK_BOOK_CLUB_YEARLY_PLAN_CODE) {
+          payload.plan = process.env.PAYSTACK_BOOK_CLUB_YEARLY_PLAN_CODE;
+        }
+        if (sku === 'edition_purchase' && edition?.creator_subaccount) {
+          // The subaccount carries percentage_charge 85 (creator), leaving 15% to Marge.
+          payload.subaccount = edition.creator_subaccount;
         }
 
         const psRes = await fetch('https://api.paystack.co/transaction/initialize', {
@@ -1322,12 +2386,22 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           return;
         }
 
-        repo.updateGroupPlan(body.groupId, group.plan_tier, psJson.data.reference);
+        repo.createPayment({
+          reference: psJson.data.reference,
+          user_id: buyer?.id ?? null,
+          group_id: group?.id ?? null,
+          edition_id: edition?.id ?? null,
+          sku,
+          amount_kobo: amountKobo,
+          status: 'pending',
+        });
         sendJson(res, 200, {
           authorization_url: psJson.data.authorization_url ?? null,
           reference: psJson.data.reference,
           devUpgraded: false,
-          plan_tier: group.plan_tier,
+          plan_tier: skuPlanTier(sku),
+          sku,
+          amount_kobo: amountKobo,
         });
         return;
       }
@@ -1339,6 +2413,20 @@ export function createMargeServer(options: MargeServerOptions = {}) {
         const secretKey = options.paystackSecretKey ?? process.env.PAYSTACK_SECRET_KEY;
 
         if (!secretKey) {
+          const payment = repo.getPayment(reference);
+          if (payment) {
+            const group = payment.group_id ? repo.getGroup(payment.group_id) : null;
+            sendJson(res, 200, {
+              verified: payment.status === 'success',
+              status: payment.status,
+              groupId: payment.group_id,
+              plan_tier: group?.plan_tier ?? skuPlanTier(payment.sku as BillingSku),
+              sku: payment.sku,
+              edition_id: payment.edition_id,
+              already_processed: payment.status === 'success',
+            });
+            return;
+          }
           const group = repo.getGroupByPaystackReference(reference);
           if (!group) {
             sendJson(res, 404, { error: 'Reference not found' });
@@ -1363,7 +2451,16 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           status?: boolean;
           data?: {
             status?: string;
-            metadata?: { groupId?: string; tier?: PlanTier };
+            amount?: number;
+            reference?: string;
+            metadata?: {
+              sku?: string;
+              groupId?: string;
+              sponsorGroupId?: string;
+              editionId?: string;
+              userId?: string;
+              tier?: PlanTier;
+            };
           };
         };
         if (!psRes.ok || !psJson.status || !psJson.data) {
@@ -1371,22 +2468,36 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           return;
         }
 
-        const groupId = psJson.data.metadata?.groupId;
-        const tier = psJson.data.metadata?.tier;
-        if (
-          psJson.data.status === 'success' &&
-          groupId &&
-          (tier === 'book_club_pro' || tier === 'author_pass')
-        ) {
-          repo.updateGroupPlan(groupId, tier, reference);
+        const data = psJson.data;
+        const existing = repo.getPayment(data.reference ?? reference);
+        const metadata = data.metadata ?? {};
+        const sku: BillingSku | null =
+          existing && isBillingSku(existing.sku)
+            ? existing.sku
+            : isBillingSku(metadata.sku)
+              ? metadata.sku
+              : legacyTierSku(metadata.tier);
+        let settled: ReturnType<typeof settlePayment> = null;
+        if (data.status === 'success' && sku) {
+          settled = settlePayment(data.reference ?? reference, {
+            user_id: existing?.user_id ?? metadata.userId ?? null,
+            group_id: existing?.group_id ?? metadata.groupId ?? metadata.sponsorGroupId ?? null,
+            edition_id: existing?.edition_id ?? metadata.editionId ?? null,
+            sku,
+            amount_kobo: data.amount ?? existing?.amount_kobo ?? 0,
+          }, legacyTierSku(metadata.tier) && !isBillingSku(metadata.sku) ? (metadata.tier as Exclude<PlanTier, 'free'>) : null);
         }
 
+        const groupId = settled?.payment.group_id ?? existing?.group_id ?? metadata.groupId ?? null;
         const updatedGroup = groupId ? repo.getGroup(groupId) : null;
         sendJson(res, 200, {
-          verified: psJson.data.status === 'success',
-          status: psJson.data.status ?? 'unknown',
-          groupId: groupId ?? null,
-          plan_tier: updatedGroup?.plan_tier ?? 'free',
+          verified: data.status === 'success',
+          status: data.status ?? 'unknown',
+          groupId,
+          plan_tier: updatedGroup?.plan_tier ?? (sku ? skuPlanTier(sku) : 'free'),
+          sku: sku ?? null,
+          edition_id: settled?.payment.edition_id ?? existing?.edition_id ?? metadata.editionId ?? null,
+          already_processed: Boolean(settled?.alreadyPaid || (settled === null && existing?.status === 'success')),
         });
         return;
       }
@@ -1419,20 +2530,131 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           event?: string;
           data?: {
             reference?: string;
-            metadata?: { groupId?: string; tier?: PlanTier };
+            amount?: number;
+            metadata?: {
+              sku?: string;
+              groupId?: string;
+              sponsorGroupId?: string;
+              editionId?: string;
+              userId?: string;
+              tier?: PlanTier;
+            };
           };
         };
 
         if (event.event === 'charge.success' || event.event === 'subscription.create') {
-          const groupId = event.data?.metadata?.groupId;
-          const tier = event.data?.metadata?.tier;
-          const ref = event.data?.reference ?? null;
-          if (groupId && (tier === 'book_club_pro' || tier === 'author_pass')) {
-            repo.updateGroupPlan(groupId, tier, ref);
+          const data = event.data ?? {};
+          const reference = data.reference;
+          const metadata = data.metadata ?? {};
+          const existing = reference ? repo.getPayment(reference) : null;
+          const sku = existing?.sku
+            ?? (isBillingSku(metadata.sku) ? metadata.sku : legacyTierSku(metadata.tier));
+          const legacyTier =
+            legacyTierSku(metadata.tier) && !isBillingSku(metadata.sku)
+              ? (metadata.tier as Exclude<PlanTier, 'free'>)
+              : null;
+          if (reference && sku) {
+            settlePayment(
+              reference,
+              {
+                user_id: existing?.user_id ?? metadata.userId ?? null,
+                group_id: existing?.group_id ?? metadata.groupId ?? metadata.sponsorGroupId ?? null,
+                edition_id: existing?.edition_id ?? metadata.editionId ?? null,
+                sku,
+                amount_kobo: data.amount ?? existing?.amount_kobo ?? 0,
+              },
+              legacyTier
+            );
+          } else if (reference && metadata.groupId && legacyTier) {
+            // Last-resort legacy path for older webhook payloads without a SKU.
+            settlePayment(
+              reference,
+              {
+                group_id: metadata.groupId,
+                sku: legacyTier === 'author_pass' ? 'author_pass' : 'book_club_pro_monthly',
+                amount_kobo: data.amount ?? 0,
+              },
+              legacyTier
+            );
           }
         }
 
         sendJson(res, 200, { received: true });
+        return;
+      }
+
+      // POST /api/billing/promo/redeem
+      if (method === 'POST' && pathname === '/api/billing/promo/redeem') {
+        const raw = await readRawBody(req);
+        const body = JSON.parse(raw.toString('utf8') || '{}') as {
+          code?: unknown;
+          groupId?: unknown;
+        };
+        if (typeof body.code !== 'string' || !body.code.trim()) {
+          sendJson(res, 400, { error: 'Enter a promo code' });
+          return;
+        }
+        const user = userFromRequest(req);
+        if (!user) {
+          sendJson(res, 401, { error: 'Sign in to redeem a promo code', code: 'AUTH_REQUIRED' });
+          return;
+        }
+
+        const redeemed = repo.redeemPromoCode(body.code.trim());
+        if (!redeemed.ok) {
+          if (redeemed.reason === 'not_found') {
+            sendJson(res, 404, { error: 'That promo code was not found', code: 'PROMO_NOT_FOUND' });
+          } else if (redeemed.reason === 'expired') {
+            sendJson(res, 410, { error: 'That promo code has expired', code: 'PROMO_EXPIRED' });
+          } else {
+            sendJson(res, 409, {
+              error: 'That promo code has been fully redeemed',
+              code: 'PROMO_EXHAUSTED',
+            });
+          }
+          return;
+        }
+
+        const days = redeemed.promo.duration_days;
+        const updated = extendUserPro(user.id, days);
+        if (redeemed.promo.sku === 'author_pass' && typeof body.groupId === 'string') {
+          extendAuthorPass(body.groupId, days);
+        }
+        sendJson(res, 200, {
+          ok: true,
+          code: redeemed.promo.code,
+          sku: redeemed.promo.sku,
+          duration_days: days,
+          uses: redeemed.promo.uses,
+          max_uses: redeemed.promo.max_uses,
+          pro_expires_at: updated?.pro_expires_at ?? null,
+        });
+        return;
+      }
+
+      // GET /api/billing/summary
+      if (method === 'GET' && pathname === '/api/billing/summary') {
+        const user = userFromRequest(req);
+        if (!user) {
+          sendJson(res, 401, { error: 'Sign in to view billing', code: 'AUTH_REQUIRED' });
+          return;
+        }
+        const now = Date.now();
+        const proActive = user.pro_expires_at != null && user.pro_expires_at > now;
+        const hostedCircles = repo.countGroupsHostedBy(user.id, now);
+        const receipts = repo.listPaymentsForUser(user.id, 50);
+        const entitlements = entitlementsFor(user, now);
+        sendJson(res, 200, {
+          tier: entitlements.tier,
+          plan: entitlements.tier,
+          pro_expires_at: user.pro_expires_at,
+          pro_active: proActive,
+          hosted_circle_count: hostedCircles,
+          hosted_circles: hostedCircles,
+          entitlements,
+          receipts,
+          payments: receipts,
+        });
         return;
       }
 
@@ -1474,7 +2696,13 @@ export function createMargeServer(options: MargeServerOptions = {}) {
       room.add(client);
 
       if (repo.getGroup(groupId)) {
-        repo.upsertMember(groupId, userId);
+        // A socket may announce presence, but it must not take a seat past the Circle's cap.
+        const entitlements = repo.resolveGroupEntitlements(groupId);
+        const members = repo.listMembers(groupId);
+        const alreadyMember = members.some((m) => m.user_id === userId);
+        if (!entitlements || alreadyMember || members.length < entitlements.maxMembers) {
+          repo.upsertMember(groupId, userId);
+        }
       }
       broadcastToGroup(groupId, null, {
         type: 'PRESENCE',
@@ -1490,12 +2718,22 @@ export function createMargeServer(options: MargeServerOptions = {}) {
             type?: string;
             payload?: unknown;
           };
+          const isLiveStageFrame =
+            msg.type === 'LASER_HIGHLIGHT' || msg.type === 'WEBRTC_SIGNAL';
+          if (isLiveStageFrame) {
+            const entitlements = repo.resolveGroupEntitlements(groupId);
+            if (entitlements && !entitlements.liveStageAllowed) {
+              if (ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ type: 'ERROR', code: 'UPGRADE_REQUIRED' }));
+              }
+              return;
+            }
+          }
           if (
             msg.type === 'ANNOTATION_UPSERT' ||
             msg.type === 'PROGRESS_UPDATE' ||
             msg.type === 'HOST_FOCUS' ||
-            msg.type === 'LASER_HIGHLIGHT' ||
-            msg.type === 'WEBRTC_SIGNAL'
+            isLiveStageFrame
           ) {
             broadcastToGroup(groupId, ws, {
               type: msg.type,
@@ -1504,6 +2742,9 @@ export function createMargeServer(options: MargeServerOptions = {}) {
               payload: msg.payload,
               timestamp: Date.now(),
             });
+          }
+          if (isLiveStageFrame) {
+            notifyLiveStageStarted(groupId, userId);
           }
         } catch {
           // Ignore malformed WS frames
@@ -1561,7 +2802,7 @@ const isEntrypoint =
   import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 
 if (isEntrypoint) {
-  const instance = createMargeServer();
+  const instance = createMargeServer({ requireAuth: true });
   instance.start().then((port) => {
     console.log(`[marge-server] listening on http://localhost:${port}`);
   });

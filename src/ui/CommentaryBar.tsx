@@ -19,6 +19,8 @@ interface CommentaryBarProps {
   voiceActive?: boolean;
   voicePeerCount?: number;
   voiceError?: string | null;
+  liveStageAllowed?: boolean;
+  onRequireLiveStage?: () => void;
   onToggleLiveVoice?: () => void;
 }
 
@@ -38,6 +40,8 @@ export function CommentaryBar({
   voiceActive = false,
   voicePeerCount = 0,
   voiceError = null,
+  liveStageAllowed = false,
+  onRequireLiveStage,
   onToggleLiveVoice,
 }: CommentaryBarProps) {
   if (!enabled) return null;
@@ -114,7 +118,16 @@ export function CommentaryBar({
         {onToggleLiveVoice && (
           <button
             type="button"
-            onClick={onToggleLiveVoice}
+            onClick={
+              liveStageAllowed || voiceActive
+                ? onToggleLiveVoice
+                : (onRequireLiveStage ?? onToggleLiveVoice)
+            }
+            aria-label={
+              liveStageAllowed || voiceActive
+                ? 'Toggle Live Voice'
+                : 'Live Voice is a Book Club Pro feature'
+            }
             style={
               voiceActive
                 ? { backgroundColor: '#be123c', color: '#FFFFFF' }
@@ -122,7 +135,11 @@ export function CommentaryBar({
             }
             className="min-h-[36px] rounded-xl border px-2.5 text-xs font-medium cursor-pointer"
           >
-            {voiceActive ? `Leave Voice${voicePeerCount > 0 ? ` (${voicePeerCount})` : ''}` : 'Live Voice'}
+            {voiceActive
+              ? `Leave Voice${voicePeerCount > 0 ? ` (${voicePeerCount})` : ''}`
+              : liveStageAllowed
+                ? 'Live Voice'
+                : 'Live Voice · Pro'}
           </button>
         )}
         <button

@@ -5,7 +5,7 @@ import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
 import { generateSigningKeyPair, signPayload } from '../src/core/signing';
-import { createMargeServer, type GoogleIdentity } from './index';
+import { createMargeServer, type GoogleIdentity, type PushPayload } from './index';
 
 interface TestFrame {
   type: string;
@@ -872,9 +872,20 @@ describe('Marge Sync, Blob & Paystack Server', () => {
     expect(listRes.editions.some((e) => e.edition_title === 'Classics Seminar Track')).toBe(true);
   });
 
-  it('relays LASER_HIGHLIGHT and WEBRTC_SIGNAL WebSocket frames to room peers', async () => {
+  it('relays LASER_HIGHLIGHT and WEBRTC_SIGNAL WebSocket frames on a Pro Circle', async () => {
     const gid = 'live-stage-room';
     await createTestGroup(baseUrl, gid);
+    // Client-supplied plan_tier is ignored, so upgrade through the billing path.
+    const upgrade = await fetch(`${baseUrl}/api/paystack/initialize`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        tier: 'book_club_pro',
+        groupId: gid,
+        email: 'live-stage@marge.app',
+      }),
+    });
+    expect(upgrade.status).toBe(200);
     const wsBase = baseUrl.replace(/^http/, 'ws');
 
     const alice = await connectSocket(wsBase, gid, 'alice');
@@ -897,6 +908,21 @@ describe('Marge Sync, Blob & Paystack Server', () => {
 
     await closeSocket(alice);
     await closeSocket(bob);
+  });
+
+  it('reflects a concrete Origin with credentials for cross-origin cookie sessions', async () => {
+    const crossOrigin = await fetch(`${baseUrl}/api/health`, {
+      headers: { Origin: 'https://app.example.com' },
+    });
+    expect(crossOrigin.headers.get('access-control-allow-origin')).toBe(
+      'https://app.example.com'
+    );
+    expect(crossOrigin.headers.get('access-control-allow-credentials')).toBe('true');
+    expect(crossOrigin.headers.get('vary')).toContain('Origin');
+    expect(crossOrigin.headers.get('access-control-allow-headers')).toContain('Authorization');
+
+    const sameOrigin = await fetch(`${baseUrl}/api/health`);
+    expect(sameOrigin.headers.get('access-control-allow-origin')).toBe('*');
   });
 
   it('rejects oversized JSON payloads with 413 Payload Too Large', async () => {
@@ -1143,9 +1169,9 @@ describe('Marge passwordless accounts', () => {
     expect(body.entitlements).toMatchObject({
       tier: 'guest',
       pro_expires_at: null,
-      max_hosted_circles: 1,
-      max_circle_members: 5,
-      max_voice_memos_per_circle: 3,
+      max_hosted_circles: 0,
+      max_circle_members: 0,
+      max_voice_memos_per_circle: 0,
     });
   });
 
@@ -1309,5 +1335,1364 @@ describe('Marge passwordless accounts', () => {
     const body = (await res.json()) as AuthMeJson;
     expect(body.user).toBeNull();
     expect(body.entitlements.tier).toBe('guest');
+  });
+});
+
+interface GroupEntitlementsJson {
+  effectiveTier: 'free' | 'book_club_pro' | 'author_pass';
+  maxMembers: number;
+  maxVoiceMemos: number | null;
+  liveStageAllowed: boolean;
+  editorialAllowed: boolean;
+  isExpired: boolean;
+}
+
+interface GroupDetailJson {
+  id: string;
+  host_user_id: string;
+  plan_tier: string;
+  plan_expires_at: number | null;
+  entitlements: GroupEntitlementsJson;
+  blocked_join_requests: Array<{
+    id: string;
+    user_id: string;
+    display_name: string | null;
+    attempted_at: number;
+  }>;
+}
+
+describe('Sprint 1B three-tier entitlements', () => {
+  let tierTmpDir: string;
+  let tierBase: string;
+  let tierServer: ReturnType<typeof createMargeServer>;
+
+  beforeAll(async () => {
+    tierTmpDir = mkdtempSync(path.join(os.tmpdir(), 'marge-tier-test-'));
+    tierServer = createMargeServer({
+      dbPath: ':memory:',
+      blobsDir: path.join(tierTmpDir, 'blobs'),
+      port: 0,
+      requireAuth: true,
+    });
+    const port = await tierServer.start(0);
+    tierBase = `http://127.0.0.1:${port}`;
+  });
+
+  afterAll(async () => {
+    await tierServer.close();
+    rmSync(tierTmpDir, { recursive: true, force: true });
+  });
+
+  function createAccount(
+    email: string,
+    proExpiresAt: number | null = null
+  ): { id: string; token: string } {
+    const user = tierServer.repo.upsertUserByEmail({ email, pro_expires_at: proExpiresAt });
+    const token = `tier-token-${crypto.randomUUID()}`;
+    tierServer.repo.createSession(user.id, sha256Hex(token));
+    return { id: user.id, token };
+  }
+
+  function createGroup(overrides: Partial<Parameters<typeof tierServer.repo.createGroup>[0]> = {}) {
+    const id = overrides.id ?? `tier-${crypto.randomUUID().slice(0, 8)}`;
+    return tierServer.repo.createGroup({
+      id,
+      mode: 'byo_epub',
+      title: `Tier Group ${id}`,
+      cts_hash: `hash-${id}`,
+      shingle_signature: [1, 2, 3],
+      host_user_id: 'tier-host',
+      ...overrides,
+    });
+  }
+
+  function authHeaders(token: string): Record<string, string> {
+    return { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` };
+  }
+
+  async function createCircle(token: string, id: string): Promise<Response> {
+    return fetch(`${tierBase}/api/groups`, {
+      method: 'POST',
+      headers: authHeaders(token),
+      body: JSON.stringify({
+        id,
+        mode: 'byo_epub',
+        title: `Owned ${id}`,
+        cts_hash: `hash-${id}`,
+        shingle_signature: [4, 5, 6],
+        host_user_id: 'ignored-when-signed-in',
+      }),
+    });
+  }
+
+  function putMember(
+    groupId: string,
+    userId: string,
+    displayName: string | null = null
+  ): Promise<Response> {
+    return fetch(`${tierBase}/api/groups/${groupId}/members/me`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ user_id: userId, display_name: displayName }),
+    });
+  }
+
+  function postVoice(groupId: string, id: string, authorId = 'voice-reader'): Promise<Response> {
+    return fetch(`${tierBase}/api/groups/${groupId}/annotations`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id,
+        doc_hash: `hash-${groupId}`,
+        author_id: authorId,
+        type: 'voice',
+        body_text: JSON.stringify({ mimeType: 'audio/ogg', durationMs: 1000 }),
+        created_at: Date.now(),
+      }),
+    });
+  }
+
+  it('blocks a second Free Circle and records the host as the signed-in account', async () => {
+    const host = createAccount('free-circle-host@example.com');
+    const first = await createCircle(host.token, 'free-host-first');
+    expect(first.status).toBe(201);
+    const firstJson = (await first.json()) as { host_user_id: string };
+    expect(firstJson.host_user_id).toBe(host.id);
+
+    const second = await createCircle(host.token, 'free-host-second');
+    expect(second.status).toBe(403);
+    expect(await second.json()).toMatchObject({ code: 'FREE_CIRCLE_LIMIT' });
+
+    const pro = createAccount(
+      'pro-circle-host@example.com',
+      Date.now() + 24 * 60 * 60 * 1000
+    );
+    expect((await createCircle(pro.token, 'pro-host-first')).status).toBe(201);
+    expect((await createCircle(pro.token, 'pro-host-second')).status).toBe(201);
+  });
+
+  it('ignores a client-supplied plan_tier when creating a Circle', async () => {
+    const host = createAccount('forged-plan-host@example.com');
+    const res = await fetch(`${tierBase}/api/groups`, {
+      method: 'POST',
+      headers: authHeaders(host.token),
+      body: JSON.stringify({
+        id: 'forged-author-pass',
+        mode: 'byo_epub',
+        title: 'Forged Author Pass',
+        cts_hash: 'hash-forged-author-pass',
+        shingle_signature: [1, 2, 3],
+        host_user_id: host.id,
+        plan_tier: 'author_pass',
+      }),
+    });
+    expect(res.status).toBe(201);
+    const created = (await res.json()) as {
+      plan_tier: string;
+      entitlements: GroupEntitlementsJson;
+    };
+    expect(created.plan_tier).toBe('free');
+    expect(created.entitlements.effectiveTier).toBe('free');
+  });
+
+  it('requires Pro or an active Author Pass host to publish editions when auth is required', async () => {
+    const editionBody = (id: string) => ({
+      id,
+      cts_hash: `hash-${id}`,
+      title: `Edition ${id}`,
+      shingle_signature: [1, 2, 3],
+      creator_name: 'Creator',
+      edition_title: `Track ${id}`,
+      track_kind: 'commentary',
+      blob_key: `${id}.marge`,
+      annotation_count: 1,
+    });
+
+    const anonymous = await fetch(`${tierBase}/api/editions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(editionBody('edition-anon')),
+    });
+    expect(anonymous.status).toBe(403);
+
+    const free = createAccount('edition-free@example.com');
+    const freeRes = await fetch(`${tierBase}/api/editions`, {
+      method: 'POST',
+      headers: authHeaders(free.token),
+      body: JSON.stringify(editionBody('edition-free')),
+    });
+    expect(freeRes.status).toBe(403);
+    expect(await freeRes.json()).toMatchObject({ code: 'UPGRADE_REQUIRED' });
+
+    const pro = createAccount('edition-pro@example.com', Date.now() + 24 * 60 * 60 * 1000);
+    expect(
+      (
+        await fetch(`${tierBase}/api/editions`, {
+          method: 'POST',
+          headers: authHeaders(pro.token),
+          body: JSON.stringify(editionBody('edition-pro')),
+        })
+      ).status
+    ).toBe(201);
+
+    const author = createAccount('edition-author@example.com');
+    createGroup({
+      id: 'edition-author-circle',
+      mode: 'author_beta',
+      host_user_id: author.id,
+      author_epub_key: 'edition-author.epub',
+      plan_tier: 'author_pass',
+      plan_expires_at: Date.now() + 60_000,
+    });
+    expect(
+      (
+        await fetch(`${tierBase}/api/editions`, {
+          method: 'POST',
+          headers: authHeaders(author.token),
+          body: JSON.stringify(editionBody('edition-author')),
+        })
+      ).status
+    ).toBe(201);
+  });
+
+  it('turns away Reader #4, logs the attempt, and broadcasts JOIN_BLOCKED to the host', async () => {
+    const host = createAccount('seat-host@example.com');
+    const group = createGroup({ id: 'seat-cap', host_user_id: host.id });
+
+    expect((await putMember(group.id, host.id, 'Host Hana')).status).toBe(200);
+    expect((await putMember(group.id, 'friend-one', 'Ada')).status).toBe(200);
+    expect((await putMember(group.id, 'friend-two', 'Bola')).status).toBe(200);
+
+    const wsBase = tierBase.replace(/^http/, 'ws');
+    const hostSocket = await connectSocket(wsBase, group.id, host.id);
+    try {
+      const fourth = await putMember(group.id, 'friend-four', 'Reader Four');
+      expect(fourth.status).toBe(403);
+      expect(await fourth.json()).toMatchObject({
+        code: 'CIRCLE_FULL',
+        member_count: 3,
+        max_members: 3,
+        host_name: 'Host Hana',
+      });
+
+      const frame = await waitUntil(
+        () => hostSocket.frames.find((f) => f.type === 'JOIN_BLOCKED'),
+        'JOIN_BLOCKED frame'
+      );
+      expect(frame.payload).toMatchObject({
+        displayName: 'Reader Four',
+        memberCount: 3,
+        maxMembers: 3,
+      });
+
+      const detailRes = await fetch(`${tierBase}/api/groups/${group.id}`);
+      const detail = (await detailRes.json()) as GroupDetailJson;
+      expect(detail.entitlements).toMatchObject({
+        effectiveTier: 'free',
+        maxMembers: 3,
+        maxVoiceMemos: 5,
+        liveStageAllowed: false,
+      });
+      expect(detail.blocked_join_requests).toHaveLength(1);
+      expect(detail.blocked_join_requests[0]).toMatchObject({
+        user_id: 'friend-four',
+        display_name: 'Reader Four',
+      });
+
+      const members = (await (
+        await fetch(`${tierBase}/api/groups/${group.id}/members`)
+      ).json()) as Array<{ user_id: string }>;
+      expect(members.map((m) => m.user_id)).not.toContain('friend-four');
+
+      const summary = (await (
+        await fetch(`${tierBase}/api/groups/summary?ids=${group.id}`)
+      ).json()) as Record<string, GroupDetailJson>;
+      expect(summary[group.id].entitlements.maxMembers).toBe(3);
+      expect(summary[group.id].blocked_join_requests).toHaveLength(1);
+
+      const dismiss = await fetch(
+        `${tierBase}/api/groups/${group.id}/join-attempts/dismiss`,
+        {
+          method: 'POST',
+          headers: authHeaders(host.token),
+          body: JSON.stringify({ user_id: host.id }),
+        }
+      );
+      expect(dismiss.status).toBe(200);
+      expect(await dismiss.json()).toMatchObject({ ok: true, dismissed: 1 });
+
+      const dismissedDetail = (await (
+        await fetch(`${tierBase}/api/groups/${group.id}`)
+      ).json()) as GroupDetailJson;
+      expect(dismissedDetail.blocked_join_requests).toHaveLength(0);
+    } finally {
+      await closeSocket(hostSocket);
+    }
+  });
+
+  it('does not let a progress ping add a fourth member past the seat cap', async () => {
+    const host = createAccount('progress-seat-host@example.com');
+    const group = createGroup({ id: 'progress-seat-cap', host_user_id: host.id });
+
+    expect((await putMember(group.id, host.id, 'Host Hana')).status).toBe(200);
+    expect((await putMember(group.id, 'progress-one', 'Ada')).status).toBe(200);
+    expect((await putMember(group.id, 'progress-two', 'Bola')).status).toBe(200);
+
+    const progress = await fetch(`${tierBase}/api/groups/${group.id}/progress`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        user_id: 'progress-four',
+        high_water_block: 2,
+        total_blocks: 10,
+        display_name: 'Reader Four',
+      }),
+    });
+    expect(progress.status).toBe(200);
+
+    const members = (await (
+      await fetch(`${tierBase}/api/groups/${group.id}/members`)
+    ).json()) as Array<{ user_id: string }>;
+    expect(members).toHaveLength(3);
+    expect(members.map((m) => m.user_id)).not.toContain('progress-four');
+  });
+
+  it('refuses to dismiss join attempts without the host session', async () => {
+    const host = createAccount('dismiss-anon-host@example.com');
+    const group = createGroup({ id: 'dismiss-anonymous', host_user_id: host.id });
+
+    const res = await fetch(`${tierBase}/api/groups/${group.id}/join-attempts/dismiss`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      // Even claiming the host's id in the body must not substitute for a session.
+      body: JSON.stringify({ user_id: host.id }),
+    });
+    expect(res.status).toBe(403);
+  });
+
+  it('lets a Pro host fill 50 seats and passes unlimited voice memos to Free members', async () => {
+    const host = createAccount(
+      'pro-seats@example.com',
+      Date.now() + 24 * 60 * 60 * 1000
+    );
+    const group = createGroup({ id: 'pro-seats', host_user_id: host.id });
+
+    const detail = (await (
+      await fetch(`${tierBase}/api/groups/${group.id}`)
+    ).json()) as GroupDetailJson;
+    expect(detail.entitlements).toMatchObject({
+      effectiveTier: 'book_club_pro',
+      maxMembers: 50,
+      maxVoiceMemos: null,
+      liveStageAllowed: true,
+      editorialAllowed: false,
+    });
+
+    for (let i = 0; i < 50; i++) {
+      const res = await putMember(group.id, `pro-reader-${i}`, `Reader ${i + 1}`);
+      expect(res.status).toBe(200);
+    }
+    const members = (await (
+      await fetch(`${tierBase}/api/groups/${group.id}/members`)
+    ).json()) as Array<{ user_id: string }>;
+    expect(members).toHaveLength(50);
+
+    expect((await putMember(group.id, 'pro-reader-extra', 'Reader 51')).status).toBe(403);
+
+    for (let i = 1; i <= 6; i++) {
+      expect((await postVoice(group.id, `pro-voice-${i}`, 'pro-reader-0')).status).toBe(200);
+    }
+  });
+
+  it('blocks a sixth voice memo on a Free Circle but allows editing an existing memo', async () => {
+    const group = createGroup({ id: 'free-voice' });
+    for (let i = 1; i <= 5; i++) {
+      expect((await postVoice(group.id, `voice-${i}`)).status).toBe(200);
+    }
+
+    const sixth = await postVoice(group.id, 'voice-6');
+    expect(sixth.status).toBe(403);
+    expect(await sixth.json()).toMatchObject({ code: 'VOICE_MEMO_LIMIT', limit: 5 });
+
+    // Re-saving an existing memo is an edit, not a new memo.
+    expect((await postVoice(group.id, 'voice-5')).status).toBe(200);
+  });
+
+  it('ignores Live Stage frames on a Free Circle and tells the sender to upgrade', async () => {
+    const group = createGroup({ id: 'free-live-stage' });
+    const wsBase = tierBase.replace(/^http/, 'ws');
+    const alice = await connectSocket(wsBase, group.id, 'alice');
+    const bob = await connectSocket(wsBase, group.id, 'bob');
+    try {
+      await waitForPresence(bob, 'bob', ['alice', 'bob']);
+      alice.ws.send(
+        JSON.stringify({
+          type: 'LASER_HIGHLIGHT',
+          payload: { anchor: { block_index: 1, exact: 'Blocked' } },
+        })
+      );
+
+      const error = await waitUntil(
+        () => alice.frames.find((f) => f.type === 'ERROR'),
+        'ERROR UPGRADE_REQUIRED frame'
+      );
+      expect(error).toMatchObject({ type: 'ERROR', code: 'UPGRADE_REQUIRED' });
+
+      alice.ws.send(
+        JSON.stringify({
+          type: 'WEBRTC_SIGNAL',
+          payload: { signalType: 'offer', data: { sdp: 'blocked' } },
+        })
+      );
+      await waitUntil(
+        () => alice.frames.filter((f) => f.type === 'ERROR').length >= 2,
+        'second ERROR UPGRADE_REQUIRED frame'
+      );
+
+      await sleep(120);
+      expect(bob.frames.some((f) => f.type === 'LASER_HIGHLIGHT')).toBe(false);
+      expect(bob.frames.some((f) => f.type === 'WEBRTC_SIGNAL')).toBe(false);
+    } finally {
+      await closeSocket(alice);
+      await closeSocket(bob);
+    }
+  });
+
+  it('keeps an expired Author Pass readable for existing members while dropping paid features', async () => {
+    const past = Date.now() - 60_000;
+    const expired = createGroup({
+      id: 'expired-author-pass',
+      mode: 'author_beta',
+      host_user_id: 'author-expired',
+      author_epub_key: 'expired.epub',
+      plan_tier: 'author_pass',
+      plan_expires_at: past,
+    });
+    const detail = (await (
+      await fetch(`${tierBase}/api/groups/${expired.id}`)
+    ).json()) as GroupDetailJson;
+    expect(detail.entitlements).toMatchObject({
+      effectiveTier: 'free',
+      maxMembers: 3,
+      maxVoiceMemos: 5,
+      liveStageAllowed: false,
+      editorialAllowed: false,
+      isExpired: true,
+    });
+
+    expect((await putMember(expired.id, 'author-expired', 'Author')).status).toBe(200);
+    expect((await putMember(expired.id, 'beta-one', 'Beta One')).status).toBe(200);
+    expect((await putMember(expired.id, 'beta-two', 'Beta Two')).status).toBe(200);
+
+    // Existing members can still update their profile and read notes.
+    expect((await putMember(expired.id, 'beta-one', 'Beta One Updated')).status).toBe(200);
+    const annotation = await fetch(`${tierBase}/api/groups/${expired.id}/annotations`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: 'expired-note',
+        doc_hash: 'expired-hash',
+        author_id: 'beta-one',
+        type: 'comment',
+        body_text: 'Still readable',
+        created_at: Date.now(),
+      }),
+    });
+    expect(annotation.status).toBe(200);
+    const notes = (await (
+      await fetch(`${tierBase}/api/groups/${expired.id}/annotations`)
+    ).json()) as { annotations: Array<{ id: string }> };
+    expect(notes.annotations.map((n) => n.id)).toContain('expired-note');
+
+    // A new fourth member is still turned away.
+    expect((await putMember(expired.id, 'beta-three', 'Beta Three')).status).toBe(403);
+
+    const future = createGroup({
+      id: 'active-author-pass',
+      mode: 'author_beta',
+      host_user_id: 'author-active',
+      author_epub_key: 'active.epub',
+      plan_tier: 'author_pass',
+      plan_expires_at: Date.now() + 60_000,
+    });
+    const futureDetail = (await (
+      await fetch(`${tierBase}/api/groups/${future.id}`)
+    ).json()) as GroupDetailJson;
+    expect(futureDetail.entitlements).toMatchObject({
+      effectiveTier: 'author_pass',
+      maxMembers: 50,
+      maxVoiceMemos: null,
+      liveStageAllowed: true,
+      editorialAllowed: true,
+      isExpired: false,
+    });
+  });
+});
+
+describe('Sprint 1C Paystack monetization', () => {
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  const sprintSecret = 'sk_test_sprint1c_hmac_secret_98765';
+  let sprintTmpDir: string;
+  let devServer: ReturnType<typeof createMargeServer>;
+  let devBase: string;
+  let secretServer: ReturnType<typeof createMargeServer>;
+  let secretBase: string;
+
+  beforeAll(async () => {
+    sprintTmpDir = mkdtempSync(path.join(os.tmpdir(), 'marge-sprint1c-'));
+    devServer = createMargeServer({
+      dbPath: ':memory:',
+      blobsDir: path.join(sprintTmpDir, 'dev-blobs'),
+      port: 0,
+    });
+    devBase = `http://127.0.0.1:${await devServer.start(0)}`;
+
+    secretServer = createMargeServer({
+      dbPath: ':memory:',
+      blobsDir: path.join(sprintTmpDir, 'secret-blobs'),
+      port: 0,
+      paystackSecretKey: sprintSecret,
+    });
+    secretBase = `http://127.0.0.1:${await secretServer.start(0)}`;
+  });
+
+  afterAll(async () => {
+    await devServer.close();
+    await secretServer.close();
+    rmSync(sprintTmpDir, { recursive: true, force: true });
+  });
+
+  function account(
+    server: ReturnType<typeof createMargeServer>,
+    email: string,
+    proExpiresAt: number | null = null
+  ): { id: string; token: string } {
+    const user = server.repo.upsertUserByEmail({ email, pro_expires_at: proExpiresAt });
+    const token = `s1c-token-${crypto.randomUUID()}`;
+    server.repo.createSession(user.id, sha256Hex(token));
+    return { id: user.id, token };
+  }
+
+  function groupFor(server: ReturnType<typeof createMargeServer>, hostUserId: string, id?: string) {
+    const groupId = id ?? `s1c-${crypto.randomUUID().slice(0, 8)}`;
+    return server.repo.createGroup({
+      id: groupId,
+      mode: 'byo_epub',
+      title: `Sprint 1C ${groupId}`,
+      cts_hash: `hash-${groupId}`,
+      shingle_signature: [1, 2, 3],
+      host_user_id: hostUserId,
+    });
+  }
+
+  function bearer(token: string): Record<string, string> {
+    return { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` };
+  }
+
+  function postJson(base: string, pathname: string, body: unknown, token?: string) {
+    return fetch(`${base}${pathname}`, {
+      method: 'POST',
+      headers: token ? bearer(token) : { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  }
+
+  function sendWebhook(base: string, secret: string, payload: unknown): Promise<Response> {
+    const body = JSON.stringify(payload);
+    const signature = crypto.createHmac('sha512', secret).update(body).digest('hex');
+    return fetch(`${base}/api/paystack/webhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-paystack-signature': signature },
+      body,
+    });
+  }
+
+  it('sells all kobo-priced SKUs and extends the correct entitlement', async () => {
+    // Monthly: ₦2,000 → +30 days on the host.
+    const monthlyHost = account(devServer, 's1c-monthly@example.com');
+    const monthlyGroup = groupFor(devServer, monthlyHost.id);
+    const monthlyRes = await postJson(devBase, '/api/paystack/initialize', {
+      sku: 'book_club_pro_monthly',
+      groupId: monthlyGroup.id,
+      email: 's1c-monthly@example.com',
+    });
+    expect(monthlyRes.status).toBe(200);
+    expect(await monthlyRes.json()).toMatchObject({
+      devUpgraded: true,
+      plan_tier: 'book_club_pro',
+      amount_kobo: 200000,
+      sku: 'book_club_pro_monthly',
+    });
+    const afterMonthly = devServer.repo.getUserById(monthlyHost.id)!;
+    const monthlyDelta = (afterMonthly.pro_expires_at ?? 0) - Date.now();
+    expect(monthlyDelta).toBeGreaterThan(29.9 * DAY_MS);
+    expect(monthlyDelta).toBeLessThan(30.1 * DAY_MS);
+
+    // Yearly: ₦20,000 → +365 days.
+    const yearlyHost = account(devServer, 's1c-yearly@example.com');
+    const yearlyGroup = groupFor(devServer, yearlyHost.id);
+    const yearlyRes = await postJson(devBase, '/api/paystack/initialize', {
+      sku: 'book_club_pro_yearly',
+      groupId: yearlyGroup.id,
+      email: 's1c-yearly@example.com',
+    });
+    expect(yearlyRes.status).toBe(200);
+    expect(await yearlyRes.json()).toMatchObject({ amount_kobo: 2000000, devUpgraded: true });
+    const afterYearly = devServer.repo.getUserById(yearlyHost.id)!;
+    const yearlyDelta = (afterYearly.pro_expires_at ?? 0) - Date.now();
+    expect(yearlyDelta).toBeGreaterThan(364.9 * DAY_MS);
+    expect(yearlyDelta).toBeLessThan(365.1 * DAY_MS);
+
+    // Author Pass: ₦15,000 → author_pass for +90 days.
+    const author = account(devServer, 's1c-author@example.com');
+    const authorGroup = groupFor(devServer, author.id);
+    const authorRes = await postJson(devBase, '/api/paystack/initialize', {
+      sku: 'author_pass',
+      groupId: authorGroup.id,
+      email: 's1c-author@example.com',
+    });
+    expect(authorRes.status).toBe(200);
+    expect(await authorRes.json()).toMatchObject({
+      amount_kobo: 1500000,
+      plan_tier: 'author_pass',
+      devUpgraded: true,
+    });
+    const afterAuthor = devServer.repo.getGroup(authorGroup.id)!;
+    expect(afterAuthor.plan_tier).toBe('author_pass');
+    const authorDelta = (afterAuthor.plan_expires_at ?? 0) - Date.now();
+    expect(authorDelta).toBeGreaterThan(89.9 * DAY_MS);
+    expect(authorDelta).toBeLessThan(90.1 * DAY_MS);
+  });
+
+  it('extends another Circle host when a member sponsors the club', async () => {
+    const host = account(devServer, 's1c-sponsor-host@example.com');
+    const group = groupFor(devServer, host.id);
+    const sponsor = account(devServer, 's1c-sponsor-member@example.com');
+
+    const res = await postJson(
+      devBase,
+      '/api/paystack/initialize',
+      {
+        sku: 'book_club_pro_monthly',
+        sponsorGroupId: group.id,
+        email: 's1c-sponsor-member@example.com',
+      },
+      sponsor.token
+    );
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ devUpgraded: true, sku: 'book_club_pro_monthly' });
+
+    const hostAfter = devServer.repo.getUserById(host.id)!;
+    const delta = (hostAfter.pro_expires_at ?? 0) - Date.now();
+    expect(delta).toBeGreaterThan(29.9 * DAY_MS);
+    expect(delta).toBeLessThan(30.1 * DAY_MS);
+
+    const summaryRes = await fetch(`${devBase}/api/billing/summary`, {
+      headers: bearer(host.token),
+    });
+    expect(summaryRes.status).toBe(200);
+    const summary = (await summaryRes.json()) as {
+      tier: string;
+      pro_expires_at: number | null;
+      hosted_circle_count: number;
+      receipts: Array<{ sku: string; amount_kobo: number }>;
+    };
+    expect(summary.tier).toBe('book_club_pro');
+    expect(summary.pro_expires_at).toBe(hostAfter.pro_expires_at);
+    expect(summary.hosted_circle_count).toBe(1);
+    expect(summary.receipts.some((r) => r.sku === 'book_club_pro_monthly')).toBe(true);
+  });
+
+  it('never double-extends when verify and webhook fire for the same reference', async () => {
+    const host = account(secretServer, 's1c-idempotent@example.com');
+    const group = groupFor(secretServer, host.id);
+    const reference = 'ps_s1c_idempotent_1';
+    const event = {
+      event: 'charge.success',
+      data: {
+        reference,
+        amount: 200000,
+        metadata: { sku: 'book_club_pro_monthly', groupId: group.id },
+      },
+    };
+
+    expect((await sendWebhook(secretBase, sprintSecret, event)).status).toBe(200);
+    const afterFirst = secretServer.repo.getUserById(host.id)!;
+    const firstExpiry = afterFirst.pro_expires_at!;
+    expect(firstExpiry - Date.now()).toBeGreaterThan(29.9 * DAY_MS);
+
+    // The same delivery again must be a no-op.
+    expect((await sendWebhook(secretBase, sprintSecret, event)).status).toBe(200);
+    expect(secretServer.repo.getUserById(host.id)!.pro_expires_at).toBe(firstExpiry);
+
+    // Verify afterwards must also be a no-op, even though Paystack reports success.
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes('api.paystack.co/transaction/verify/')) {
+        return new Response(
+          JSON.stringify({
+            status: true,
+            data: {
+              status: 'success',
+              reference,
+              amount: 200000,
+              metadata: { sku: 'book_club_pro_monthly', groupId: group.id },
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return originalFetch(input, init);
+    }) as typeof fetch;
+    try {
+      const verifyRes = await fetch(
+        `${secretBase}/api/paystack/verify/${encodeURIComponent(reference)}`
+      );
+      expect(verifyRes.status).toBe(200);
+      expect(await verifyRes.json()).toMatchObject({
+        verified: true,
+        already_processed: true,
+        groupId: group.id,
+      });
+      expect(secretServer.repo.getUserById(host.id)!.pro_expires_at).toBe(firstExpiry);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('redeems promo codes and rejects them after max_uses is reached', async () => {
+    const user = account(devServer, 's1c-promo@example.com');
+    devServer.repo.createPromoCode({
+      code: 'LAUNCHSEED',
+      sku: 'book_club_pro_monthly',
+      duration_days: 30,
+      max_uses: 1,
+    });
+
+    const first = await postJson(
+      devBase,
+      '/api/billing/promo/redeem',
+      { code: 'launchseed' },
+      user.token
+    );
+    expect(first.status).toBe(200);
+    const firstJson = (await first.json()) as {
+      ok: boolean;
+      duration_days: number;
+      uses: number;
+      pro_expires_at: number;
+    };
+    expect(firstJson).toMatchObject({ ok: true, duration_days: 30, uses: 1 });
+    expect(firstJson.pro_expires_at - Date.now()).toBeGreaterThan(29.9 * DAY_MS);
+
+    const second = await postJson(
+      devBase,
+      '/api/billing/promo/redeem',
+      { code: 'LAUNCHSEED' },
+      user.token
+    );
+    expect(second.status).toBe(409);
+    expect(await second.json()).toMatchObject({ code: 'PROMO_EXHAUSTED' });
+    // The rejected redemption did not extend the plan again.
+    expect(devServer.repo.getUserById(user.id)!.pro_expires_at).toBe(firstJson.pro_expires_at);
+
+    const unknown = await postJson(
+      devBase,
+      '/api/billing/promo/redeem',
+      { code: 'NOPE' },
+      user.token
+    );
+    expect(unknown.status).toBe(404);
+  });
+
+  it('rejects an unauthenticated promo redemption even when an email is supplied', async () => {
+    const res = await postJson(devBase, '/api/billing/promo/redeem', {
+      code: 'LAUNCHSEED',
+      email: 's1c-promo@example.com',
+    });
+    expect(res.status).toBe(401);
+    expect(await res.json()).toMatchObject({ code: 'AUTH_REQUIRED' });
+  });
+
+  it('refuses the dev auto-upgrade fallback in production without a Paystack key', async () => {
+    const prodDir = mkdtempSync(path.join(os.tmpdir(), 'marge-prod-guard-'));
+    const prodServer = createMargeServer({
+      dbPath: ':memory:',
+      blobsDir: prodDir,
+      port: 0,
+    });
+    const prodBase = `http://127.0.0.1:${await prodServer.start(0)}`;
+    const previous = process.env.NODE_ENV;
+    process.env.NODE_ENV = 'production';
+    try {
+      const res = await postJson(prodBase, '/api/paystack/initialize', {
+        sku: 'book_club_pro_monthly',
+        email: 'prod@example.com',
+      });
+      expect(res.status).toBe(503);
+      expect(await res.json()).toMatchObject({ code: 'BILLING_UNAVAILABLE' });
+    } finally {
+      process.env.NODE_ENV = previous;
+      await prodServer.close();
+      rmSync(prodDir, { recursive: true, force: true });
+    }
+  });
+
+  it('unlocks a paid edition before the .marge blob can be downloaded', async () => {
+    const buyer = account(devServer, 's1c-edition-buyer@example.com');
+    const other = account(devServer, 's1c-edition-other@example.com');
+    const blob = new Uint8Array([0x4d, 0x41, 0x52, 0x47, 0x45, 1, 2, 3, 4]);
+
+    const blobRes = await fetch(`${devBase}/api/blobs/paid_edition.marge`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: blob,
+    });
+    expect(blobRes.status).toBe(200);
+
+    const publishRes = await postJson(devBase, '/api/editions', {
+      id: 'paid-edition-1',
+      cts_hash: 'paid-edition-hash',
+      title: 'The Paid Odyssey',
+      shingle_signature: [10, 20, 30],
+      creator_name: 'Creator Ada',
+      edition_title: 'Premium Seminar Track',
+      track_kind: 'study_guide',
+      blob_key: 'paid_edition.marge',
+      annotation_count: 12,
+      price_kobo: 250000,
+    });
+    expect(publishRes.status).toBe(201);
+
+    const listBefore = (await (
+      await fetch(`${devBase}/api/editions`, { headers: bearer(buyer.token) })
+    ).json()) as { editions: Array<{ id: string; price_kobo: number; owned: boolean }> };
+    const before = listBefore.editions.find((e) => e.id === 'paid-edition-1')!;
+    expect(before.price_kobo).toBe(250000);
+    expect(before.owned).toBe(false);
+
+    // Anonymous and non-owners cannot download.
+    expect((await fetch(`${devBase}/api/editions/paid-edition-1/download`)).status).toBe(401);
+    const locked = await fetch(`${devBase}/api/editions/paid-edition-1/download`, {
+      headers: bearer(other.token),
+    });
+    expect(locked.status).toBe(403);
+    expect(await locked.json()).toMatchObject({ code: 'EDITION_LOCKED' });
+
+    // The raw blob key is gated too, so the listing cannot be used as a bypass.
+    expect((await fetch(`${devBase}/api/blobs/paid_edition.marge`)).status).toBe(401);
+    expect(
+      (
+        await fetch(`${devBase}/api/blobs/paid_edition.marge`, {
+          headers: bearer(other.token),
+        })
+      ).status
+    ).toBe(403);
+
+    // Buying the edition in dev mode grants a personal entitlement.
+    const purchase = await postJson(
+      devBase,
+      '/api/paystack/initialize',
+      {
+        sku: 'edition_purchase',
+        editionId: 'paid-edition-1',
+        email: 's1c-edition-buyer@example.com',
+      },
+      buyer.token
+    );
+    expect(purchase.status).toBe(200);
+    expect(await purchase.json()).toMatchObject({
+      devUpgraded: true,
+      sku: 'edition_purchase',
+      amount_kobo: 250000,
+    });
+    expect(devServer.repo.getEditionEntitlement(buyer.id, 'paid-edition-1')).not.toBeNull();
+
+    const listAfter = (await (
+      await fetch(`${devBase}/api/editions`, { headers: bearer(buyer.token) })
+    ).json()) as { editions: Array<{ id: string; owned: boolean }> };
+    expect(listAfter.editions.find((e) => e.id === 'paid-edition-1')?.owned).toBe(true);
+
+    const download = await fetch(`${devBase}/api/editions/paid-edition-1/download`, {
+      headers: bearer(buyer.token),
+    });
+    expect(download.status).toBe(200);
+    expect(Array.from(new Uint8Array(await download.arrayBuffer()))).toEqual(Array.from(blob));
+
+    const rawBlob = await fetch(`${devBase}/api/blobs/paid_edition.marge`, {
+      headers: bearer(buyer.token),
+    });
+    expect(rawBlob.status).toBe(200);
+
+    // Another signed-in reader still needs their own purchase.
+    const otherDownload = await fetch(`${devBase}/api/editions/paid-edition-1/download`, {
+      headers: bearer(other.token),
+    });
+    expect(otherDownload.status).toBe(403);
+  });
+});
+
+describe('Sprint 1D spoiler-safe web push & notifications', () => {
+  let pushTmpDir: string;
+  let pushBase: string;
+  let pushServer: ReturnType<typeof createMargeServer>;
+  const delivered: Array<{ endpoint: string; payload: PushPayload }> = [];
+  const endpointStatus = new Map<string, number>();
+  const vapidPublic = 'BTestVapidPublicKeySprint1D';
+
+  beforeAll(async () => {
+    pushTmpDir = mkdtempSync(path.join(os.tmpdir(), 'marge-push-test-'));
+    pushServer = createMargeServer({
+      dbPath: ':memory:',
+      blobsDir: path.join(pushTmpDir, 'blobs'),
+      port: 0,
+      requireAuth: true,
+      vapidPublicKey: vapidPublic,
+      pushDispatcher: (subscription, payload) => {
+        delivered.push({ endpoint: subscription.endpoint, payload });
+        const status = endpointStatus.get(subscription.endpoint) ?? 201;
+        if (status === 404 || status === 410) {
+          return { ok: false, statusCode: status, shouldPrune: true };
+        }
+        return { ok: true, statusCode: status };
+      },
+    });
+    pushBase = `http://127.0.0.1:${await pushServer.start(0)}`;
+  });
+
+  afterAll(async () => {
+    await pushServer.close();
+    rmSync(pushTmpDir, { recursive: true, force: true });
+  });
+
+  function account(email: string): { id: string; token: string } {
+    const user = pushServer.repo.upsertUserByEmail({ email });
+    const token = `push-token-${crypto.randomUUID()}`;
+    pushServer.repo.createSession(user.id, sha256Hex(token));
+    return { id: user.id, token };
+  }
+
+  function bearer(token: string): Record<string, string> {
+    return { Authorization: `Bearer ${token}` };
+  }
+
+  function postJson(
+    pathname: string,
+    body: unknown,
+    token?: string
+  ): Promise<Response> {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (token) headers.Authorization = `Bearer ${token}`;
+    return fetch(`${pushBase}${pathname}`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+    });
+  }
+
+  function putJson(
+    pathname: string,
+    body: unknown,
+    token?: string
+  ): Promise<Response> {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (token) headers.Authorization = `Bearer ${token}`;
+    return fetch(`${pushBase}${pathname}`, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify(body),
+    });
+  }
+
+  function createGroup(hostUserId: string, title: string) {
+    const id = `s1d-${crypto.randomUUID().slice(0, 8)}`;
+    return pushServer.repo.createGroup({
+      id,
+      mode: 'byo_epub',
+      title,
+      cts_hash: `hash-${id}`,
+      shingle_signature: [1, 2, 3],
+      host_user_id: hostUserId,
+    });
+  }
+
+  function joinCircle(
+    groupId: string,
+    userId: string,
+    displayName: string
+  ): Promise<Response> {
+    return putJson(`/api/groups/${groupId}/members/me`, {
+      user_id: userId,
+      display_name: displayName,
+    });
+  }
+
+  function setProgress(
+    groupId: string,
+    userId: string,
+    highWaterBlock: number,
+    totalBlocks = 100
+  ): Promise<Response> {
+    return postJson(`/api/groups/${groupId}/progress`, {
+      user_id: userId,
+      high_water_block: highWaterBlock,
+      total_blocks: totalBlocks,
+    });
+  }
+
+  function subscribe(
+    token: string,
+    endpoint: string,
+    p256dh = 'test-p256dh',
+    auth = 'test-auth'
+  ): Promise<Response> {
+    return postJson(
+      '/api/push/subscribe',
+      { endpoint, keys: { p256dh, auth } },
+      token
+    );
+  }
+
+  type NotificationJson = {
+    id: string;
+    kind: string;
+    title: string;
+    body: string;
+    url: string;
+    group_id: string | null;
+    read_at: number | null;
+    created_at: number;
+  };
+
+  async function notificationList(
+    token: string
+  ): Promise<{ notifications: NotificationJson[]; unread_count: number }> {
+    const res = await fetch(`${pushBase}/api/notifications`, {
+      headers: bearer(token),
+    });
+    expect(res.status).toBe(200);
+    return (await res.json()) as {
+      notifications: NotificationJson[];
+      unread_count: number;
+    };
+  }
+
+  it('exposes the VAPID key and saves, lists and removes push subscriptions', async () => {
+    const keyRes = await fetch(`${pushBase}/api/push/vapid-key`);
+    expect(keyRes.status).toBe(200);
+    expect(await keyRes.json()).toEqual({ publicKey: vapidPublic });
+
+    expect(
+      (
+        await postJson('/api/push/subscribe', {
+          endpoint: 'https://push.example.com/anonymous',
+          keys: { p256dh: 'p', auth: 'a' },
+        })
+      ).status
+    ).toBe(401);
+
+    const reader = account('s1d-subscriber@example.com');
+    const other = account('s1d-subscriber-other@example.com');
+    const endpoint = 'https://push.example.com/device-alpha';
+
+    const saved = await subscribe(reader.token, endpoint, 'p256dh-alpha', 'auth-alpha');
+    expect(saved.status).toBe(201);
+    const subscriptions = pushServer.repo.listPushSubscriptions(reader.id);
+    expect(subscriptions).toHaveLength(1);
+    expect(subscriptions[0]).toMatchObject({
+      endpoint,
+      user_id: reader.id,
+      p256dh: 'p256dh-alpha',
+      auth: 'auth-alpha',
+    });
+
+    const defaults = await fetch(`${pushBase}/api/notifications/prefs`, {
+      headers: bearer(reader.token),
+    });
+    expect(await defaults.json()).toMatchObject({
+      replies: true,
+      circle_activity: true,
+      live_stage: true,
+      host_alerts: true,
+    });
+    const updated = await putJson(
+      '/api/notifications/prefs',
+      { circle_activity: false },
+      reader.token
+    );
+    expect(await updated.json()).toMatchObject({
+      replies: true,
+      circle_activity: false,
+      live_stage: true,
+      host_alerts: true,
+    });
+
+    // Another account cannot delete this reader's subscription.
+    const foreign = await fetch(`${pushBase}/api/push/subscribe`, {
+      method: 'DELETE',
+      headers: { ...bearer(other.token), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ endpoint }),
+    });
+    expect(await foreign.json()).toMatchObject({ ok: true, removed: false });
+    expect(pushServer.repo.listPushSubscriptions(reader.id)).toHaveLength(1);
+
+    const removed = await fetch(`${pushBase}/api/push/subscribe`, {
+      method: 'DELETE',
+      headers: { ...bearer(reader.token), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ endpoint }),
+    });
+    expect(await removed.json()).toMatchObject({ ok: true, removed: true });
+    expect(pushServer.repo.listPushSubscriptions(reader.id)).toHaveLength(0);
+  });
+
+  it('creates a host notification and dispatches push when Reader #4 is blocked', async () => {
+    const host = account('s1d-seat-host@example.com');
+    const group = createGroup(host.id, 'The Sealed Circle');
+    expect((await joinCircle(group.id, host.id, 'Host Hana')).status).toBe(200);
+    expect((await joinCircle(group.id, 'seat-one', 'Ada')).status).toBe(200);
+    expect((await joinCircle(group.id, 'seat-two', 'Bola')).status).toBe(200);
+    expect((await subscribe(host.token, 'https://push.example.com/host-seat')).status).toBe(
+      201
+    );
+    delivered.length = 0;
+
+    const fourth = await joinCircle(group.id, 'seat-four', 'Reader Four');
+    expect(fourth.status).toBe(403);
+    expect(await fourth.json()).toMatchObject({ code: 'CIRCLE_FULL', max_members: 3 });
+
+    const inbox = await notificationList(host.token);
+    expect(inbox.unread_count).toBe(1);
+    expect(inbox.notifications).toHaveLength(1);
+    expect(inbox.notifications[0]).toMatchObject({
+      kind: 'join_blocked',
+      group_id: group.id,
+      title: 'Reader Four tried to join The Sealed Circle',
+      body: 'Unlock up to 50 seats for ₦2,000/mo.',
+      read_at: null,
+    });
+    expect(inbox.notifications[0].url).toContain('upgrade=circle');
+    expect(inbox.notifications[0].url).toContain(`group=${group.id}`);
+
+    const push = await waitUntil(
+      () =>
+        delivered.find((item) => item.endpoint === 'https://push.example.com/host-seat'),
+      'host JOIN_BLOCKED push'
+    );
+    expect(push.payload).toMatchObject({
+      kind: 'join_blocked',
+      title: 'Reader Four tried to join The Sealed Circle',
+    });
+  });
+
+  it('never leaks a note ahead of a member watermark into their inbox or push', async () => {
+    const host = account('s1d-spoiler-host@example.com');
+    const group = createGroup(host.id, 'The Quiet Tide');
+    const author = account('s1d-spoiler-author@example.com');
+    const safe = account('s1d-spoiler-safe@example.com');
+    const behind = account('s1d-spoiler-behind@example.com');
+
+    expect((await joinCircle(group.id, author.id, 'Ada Author')).status).toBe(200);
+    expect((await joinCircle(group.id, safe.id, 'Safe Reader')).status).toBe(200);
+    expect((await joinCircle(group.id, behind.id, 'Behind Reader')).status).toBe(200);
+    expect(
+      (await subscribe(safe.token, 'https://push.example.com/safe-reader')).status
+    ).toBe(201);
+    expect(
+      (await subscribe(behind.token, 'https://push.example.com/behind-reader')).status
+    ).toBe(201);
+    delivered.length = 0;
+
+    expect((await setProgress(group.id, safe.id, 90)).status).toBe(200);
+    expect((await setProgress(group.id, behind.id, 20)).status).toBe(200);
+
+    const secret = 'THE-SPOILER-SECRET-IS-THE-BUTLER';
+    const posted = await postJson(`/api/groups/${group.id}/annotations`, {
+      id: `ann-${crypto.randomUUID().slice(0, 8)}`,
+      doc_hash: group.cts_hash,
+      author_id: author.id,
+      author_name: 'Ada',
+      type: 'comment',
+      anchor: {
+        source_cts_hash: group.cts_hash,
+        block_index: 80,
+        start_offset: 0,
+        end_offset: 8,
+        relative_progress: 0.8,
+        exact: 'The butler',
+        prefix: '',
+        suffix: '',
+      },
+      body_text: secret,
+      created_at: Date.now(),
+    });
+    expect(posted.status).toBe(200);
+
+    const safeInbox = await notificationList(safe.token);
+    const behindInbox = await notificationList(behind.token);
+    expect(safeInbox.notifications).toHaveLength(1);
+    expect(behindInbox.notifications).toHaveLength(1);
+
+    const safeNote = safeInbox.notifications[0];
+    expect(safeNote.kind).toBe('annotation');
+    expect(safeNote.title).toBe('Ada left a note in The Quiet Tide');
+    expect(safeNote.url).toContain('#notes/');
+    expect(safeNote.title).not.toContain(secret);
+    expect(safeNote.body).not.toContain(secret);
+
+    const behindNote = behindInbox.notifications[0];
+    expect(behindNote.kind).toBe('annotation');
+    expect(behindNote.title).toBe('New notes waiting ahead in The Quiet Tide');
+    expect(behindNote.body).toBe('Tap to catch up without spoilers.');
+    expect(behindNote.url).toBe('/');
+    expect(behindNote.title).not.toContain('80');
+    expect(behindNote.body).not.toContain('80');
+    expect(JSON.stringify(behindNote)).not.toContain(secret);
+
+    const behindPush = await waitUntil(
+      () =>
+        delivered.find(
+          (item) => item.endpoint === 'https://push.example.com/behind-reader'
+        ),
+      'spoiler-safe push'
+    );
+    expect(behindPush.payload.title).toBe('New notes waiting ahead in The Quiet Tide');
+    expect(JSON.stringify(behindPush.payload)).not.toContain(secret);
+
+    const safePush = await waitUntil(
+      () =>
+        delivered.find((item) => item.endpoint === 'https://push.example.com/safe-reader'),
+      'safe push'
+    );
+    expect(safePush.payload.title).toBe('Ada left a note in The Quiet Tide');
+    expect(JSON.stringify(safePush.payload)).not.toContain(secret);
+  });
+
+  it('notifies a parent note author about replies without leaking the reply text', async () => {
+    const host = account('s1d-reply-host@example.com');
+    const group = createGroup(host.id, 'Thread Book');
+    const parentAuthor = account('s1d-reply-parent@example.com');
+    const replier = account('s1d-reply-writer@example.com');
+    expect((await joinCircle(group.id, parentAuthor.id, 'Parent Pat')).status).toBe(200);
+    expect((await joinCircle(group.id, replier.id, 'Reply Rae')).status).toBe(200);
+
+    const parentId = `parent-${crypto.randomUUID().slice(0, 8)}`;
+    expect(
+      (
+        await postJson(`/api/groups/${group.id}/annotations`, {
+          id: parentId,
+          doc_hash: group.cts_hash,
+          author_id: parentAuthor.id,
+          type: 'comment',
+          anchor: {
+            source_cts_hash: group.cts_hash,
+            block_index: 5,
+            start_offset: 0,
+            end_offset: 4,
+            relative_progress: 0.05,
+            exact: 'note',
+            prefix: '',
+            suffix: '',
+          },
+          body_text: 'What did you think of this line?',
+          created_at: Date.now(),
+        })
+      ).status
+    ).toBe(200);
+
+    const replySecret = 'REPLY-ONLY-SECRET-TEXT';
+    expect(
+      (
+        await postJson(`/api/groups/${group.id}/annotations`, {
+          id: `reply-${crypto.randomUUID().slice(0, 8)}`,
+          doc_hash: group.cts_hash,
+          author_id: replier.id,
+          author_name: 'Rae',
+          parent_id: parentId,
+          type: 'comment',
+          anchor: {
+            source_cts_hash: group.cts_hash,
+            block_index: 5,
+            start_offset: 0,
+            end_offset: 4,
+            relative_progress: 0.05,
+            exact: 'note',
+            prefix: '',
+            suffix: '',
+          },
+          body_text: replySecret,
+          created_at: Date.now(),
+        })
+      ).status
+    ).toBe(200);
+
+    const parentInbox = await notificationList(parentAuthor.token);
+    expect(parentInbox.notifications).toHaveLength(1);
+    expect(parentInbox.notifications[0]).toMatchObject({
+      kind: 'reply',
+      title: 'Rae replied to your note in Thread Book',
+    });
+    expect(JSON.stringify(parentInbox.notifications[0])).not.toContain(replySecret);
+  });
+
+  it('prunes a subscription when the push service answers 410 Gone', async () => {
+    const host = account('s1d-stale-host@example.com');
+    const group = createGroup(host.id, 'Gone Circle');
+    expect((await joinCircle(group.id, host.id, 'Host')).status).toBe(200);
+    expect((await joinCircle(group.id, 'gone-one', 'One')).status).toBe(200);
+    expect((await joinCircle(group.id, 'gone-two', 'Two')).status).toBe(200);
+
+    const endpoint = 'https://push.example.com/stale-device';
+    expect((await subscribe(host.token, endpoint)).status).toBe(201);
+    endpointStatus.set(endpoint, 410);
+    delivered.length = 0;
+
+    try {
+      expect((await joinCircle(group.id, 'gone-four', 'Four')).status).toBe(403);
+      await waitUntil(
+        () => pushServer.repo.listPushSubscriptions(host.id).length === 0,
+        'stale subscription pruning'
+      );
+      expect(delivered.some((item) => item.endpoint === endpoint)).toBe(true);
+      // The inbox row survives even when the browser endpoint is gone.
+      const inbox = await notificationList(host.token);
+      expect(inbox.notifications.some((item) => item.kind === 'join_blocked')).toBe(true);
+    } finally {
+      endpointStatus.delete(endpoint);
+    }
+  });
+
+  it('marks a single notification or the whole inbox read', async () => {
+    const host = account('s1d-read-host@example.com');
+    const group = createGroup(host.id, 'Read Circle');
+    expect((await joinCircle(group.id, host.id, 'Host')).status).toBe(200);
+    expect((await joinCircle(group.id, 'read-one', 'One')).status).toBe(200);
+    expect((await joinCircle(group.id, 'read-two', 'Two')).status).toBe(200);
+    expect((await joinCircle(group.id, 'read-four', 'Four')).status).toBe(403);
+    expect((await joinCircle(group.id, 'read-five', 'Five')).status).toBe(403);
+
+    const before = await notificationList(host.token);
+    expect(before.notifications.length).toBeGreaterThanOrEqual(2);
+    expect(before.unread_count).toBe(before.notifications.length);
+
+    const specific = await postJson(
+      '/api/notifications/read',
+      { id: before.notifications[0].id },
+      host.token
+    );
+    expect(specific.status).toBe(200);
+    expect(await specific.json()).toMatchObject({
+      ok: true,
+      marked: 1,
+      unread_count: before.notifications.length - 1,
+    });
+
+    const all = await postJson('/api/notifications/read', { all: true }, host.token);
+    expect(all.status).toBe(200);
+    expect(await all.json()).toMatchObject({ ok: true, unread_count: 0 });
+
+    const after = await notificationList(host.token);
+    expect(after.unread_count).toBe(0);
+    expect(after.notifications.every((item) => item.read_at != null)).toBe(true);
   });
 });

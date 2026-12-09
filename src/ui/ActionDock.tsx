@@ -25,6 +25,10 @@ interface ActionDockProps {
   /** Offered instead of Highlight and Copy when the selection is an existing highlight. */
   onRemoveHighlight?: () => void;
   onLaser?: () => void;
+  /** True when the reader is signed out. Voice memos and Circle comments are locked. */
+  isGuest?: boolean;
+  isSyncedGroup?: boolean;
+  onRequireAuth?: (reason?: string) => void;
 }
 
 export function ActionDock({
@@ -37,6 +41,9 @@ export function ActionDock({
   onCancel,
   onRemoveHighlight,
   onLaser,
+  isGuest = false,
+  isSyncedGroup = false,
+  onRequireAuth,
 }: ActionDockProps) {
   const [mode, setMode] = useState<DockMode>('menu');
   const [commentText, setCommentText] = useState('');
@@ -309,6 +316,22 @@ export function ActionDock({
     onCancel();
   }
 
+  function openCommentComposer() {
+    if (isGuest && isSyncedGroup) {
+      onRequireAuth?.('Sign in free to comment in a Reading Circle.');
+      return;
+    }
+    setMode('comment');
+  }
+
+  function openVoiceRecorder() {
+    if (isGuest) {
+      onRequireAuth?.('Sign in free to record voice memos.');
+      return;
+    }
+    setMode('voice');
+  }
+
   const vw = typeof window !== 'undefined' ? window.innerWidth : 800;
   const vh = typeof window !== 'undefined' ? window.innerHeight : 700;
   const dockWidth = Math.min(vw - 24, 340);
@@ -340,10 +363,10 @@ export function ActionDock({
               Highlight
             </button>
           )}
-          <button type="button" onClick={() => setMode('comment')} className={menuButton}>
+          <button type="button" onClick={openCommentComposer} className={menuButton}>
             Comment
           </button>
-          <button type="button" onClick={() => setMode('voice')} className={menuButton}>
+          <button type="button" onClick={openVoiceRecorder} className={menuButton}>
             Voice
           </button>
           {!onRemoveHighlight && (

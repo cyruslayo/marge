@@ -47,6 +47,20 @@ interface UseGroupSyncOptions {
   onHostFocus: (payload: HostFocusPayload) => void;
   onLaserHighlight?: (payload: LaserHighlightPayload) => void;
   onWebRtcSignal?: (fromUserId: string, payload: WebRtcSignalPayload) => void;
+  /** Server refused a live-stage frame because this Circle's host is on the Free plan. */
+  onUpgradeRequired?: (code: string) => void;
+  /** Another reader was turned away because the Circle is full. */
+  onJoinBlocked?: (payload: {
+    displayName: string;
+    memberCount: number;
+    maxMembers: number;
+  }) => void;
+  /** This reader was turned away because the Circle is full. */
+  onCircleFull?: (payload: {
+    memberCount?: number;
+    maxMembers?: number;
+    hostName?: string;
+  }) => void;
   /** The reader's current percent, read when progress is sent. */
   progressPctRef?: RefObject<number | null>;
 }
@@ -177,6 +191,9 @@ export function useGroupSync({
   onHostFocus,
   onLaserHighlight,
   onWebRtcSignal,
+  onUpgradeRequired,
+  onJoinBlocked,
+  onCircleFull,
   progressPctRef,
 }: UseGroupSyncOptions) {
   const [groupMeta, setGroupMeta] = useState<GroupMeta | null>(null);
@@ -205,6 +222,12 @@ export function useGroupSync({
   onLaserRef.current = onLaserHighlight;
   const onWebRtcRef = useRef(onWebRtcSignal);
   onWebRtcRef.current = onWebRtcSignal;
+  const onUpgradeRequiredRef = useRef(onUpgradeRequired);
+  onUpgradeRequiredRef.current = onUpgradeRequired;
+  const onJoinBlockedRef = useRef(onJoinBlocked);
+  onJoinBlockedRef.current = onJoinBlocked;
+  const onCircleFullRef = useRef(onCircleFull);
+  onCircleFullRef.current = onCircleFull;
 
   const isSyncedGroup = Boolean(groupId && groupId !== DEFAULT_GROUP_ID);
 
@@ -284,7 +307,21 @@ export function useGroupSync({
       await putMember(groupId, userId, profile);
       announcedProfileRef.current = key;
       void refreshRoster();
-    } catch {
+    } catch (err) {
+      if (
+        err instanceof Error &&
+        'code' in err &&
+        (err as { code?: string }).code === 'CIRCLE_FULL'
+      ) {
+        const body = (err as { body?: Record<string, unknown> }).body;
+        onCircleFullRef.current?.({
+          memberCount:
+            typeof body?.member_count === 'number' ? body.member_count : undefined,
+          maxMembers:
+            typeof body?.max_members === 'number' ? body.max_members : undefined,
+          hostName: typeof body?.host_name === 'string' ? body.host_name : undefined,
+        });
+      }
       // Retried on the next connect
     }
   }, [groupId, userId, isSyncedGroup, refreshRoster]);
@@ -467,6 +504,16 @@ export function useGroupSync({
           onLaserRef.current?.(msg.payload as LaserHighlightPayload);
         } else if (msg.type === 'WEBRTC_SIGNAL') {
           onWebRtcRef.current?.(msg.userId, msg.payload as WebRtcSignalPayload);
+        } else if (msg.type === 'ERROR') {
+          if (msg.code) onUpgradeRequiredRef.current?.(msg.code);
+        } else if (msg.type === 'JOIN_BLOCKED') {
+          onJoinBlockedRef.current?.(
+            msg.payload as {
+              displayName: string;
+              memberCount: number;
+              maxMembers: number;
+            }
+          );
         }
       },
       (status) => {

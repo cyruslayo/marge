@@ -3,6 +3,23 @@ import type { Annotation } from '../core/types';
 export type GroupMode = 'byo_epub' | 'author_beta';
 export type PlanTier = 'free' | 'book_club_pro' | 'author_pass';
 
+export interface GroupEntitlements {
+  effectiveTier: 'free' | 'book_club_pro' | 'author_pass';
+  maxMembers: 3 | 50;
+  /** Null means unlimited. */
+  maxVoiceMemos: 5 | null;
+  liveStageAllowed: boolean;
+  editorialAllowed: boolean;
+  isExpired: boolean;
+}
+
+export interface BlockedJoinRequest {
+  id: string;
+  user_id: string;
+  display_name: string | null;
+  attempted_at: number;
+}
+
 export interface GroupMeta {
   id: string;
   title: string;
@@ -11,8 +28,11 @@ export interface GroupMeta {
   shingle_signature: number[];
   host_user_id: string;
   plan_tier: PlanTier;
+  plan_expires_at: number | null;
   author_epub_key: string | null;
   created_at: number;
+  entitlements: GroupEntitlements | null;
+  blocked_join_requests: BlockedJoinRequest[];
 }
 
 export interface CreateGroupRequest {
@@ -78,11 +98,15 @@ export interface WsMessage<T = unknown> {
     | 'HOST_FOCUS'
     | 'PRESENCE'
     | 'LASER_HIGHLIGHT'
-    | 'WEBRTC_SIGNAL';
+    | 'WEBRTC_SIGNAL'
+    | 'JOIN_BLOCKED'
+    | 'ERROR';
   groupId: string;
   userId: string;
   payload: T;
   timestamp: number;
+  /** Present on server ERROR frames (for example UPGRADE_REQUIRED). */
+  code?: string;
 }
 
 /** Stable per-device reader id. Previously lived in sessionStorage (one id per tab). */
@@ -144,9 +168,9 @@ export interface MeResponse {
 export const GUEST_ENTITLEMENTS: Entitlements = {
   tier: 'guest',
   pro_expires_at: null,
-  max_hosted_circles: 1,
-  max_circle_members: 5,
-  max_voice_memos_per_circle: 3,
+  max_hosted_circles: 0,
+  max_circle_members: 3,
+  max_voice_memos_per_circle: 0,
 };
 
 const AUTH_CACHE_KEY = 'marge:auth-session';
@@ -247,11 +271,30 @@ export function clearSavedGroupForDoc(ctsHash: string): void {
   }
 }
 
+export class ApiError extends Error {
+  status: number;
+  code?: string;
+  body: unknown;
+
+  constructor(message: string, status: number, code?: string, body?: unknown) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+    this.body = body;
+  }
+}
+
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init);
-  const data = (await res.json().catch(() => ({}))) as T & { error?: string };
+  const data = (await res.json().catch(() => ({}))) as T & { error?: string; code?: string };
   if (!res.ok) {
-    throw new Error(data.error || `Request failed (${res.status})`);
+    throw new ApiError(
+      data.error || `Request failed (${res.status})`,
+      res.status,
+      data.code,
+      data
+    );
   }
   return data;
 }
@@ -305,16 +348,16 @@ export function entitlementsForUser(user: AuthUser | null): Entitlements {
     return {
       tier: 'book_club_pro',
       pro_expires_at: user.pro_expires_at,
-      max_hosted_circles: 25,
+      max_hosted_circles: 50,
       max_circle_members: 50,
-      max_voice_memos_per_circle: 100,
+      max_voice_memos_per_circle: 1000,
     };
   }
   return {
     tier: 'free',
     pro_expires_at: user.pro_expires_at,
-    max_hosted_circles: 2,
-    max_circle_members: 8,
+    max_hosted_circles: 1,
+    max_circle_members: 3,
     max_voice_memos_per_circle: 5,
   };
 }
@@ -413,6 +456,220 @@ export async function createGroup(input: CreateGroupRequest): Promise<GroupMeta>
 
 export async function getGroup(groupId: string): Promise<GroupMeta> {
   return fetchJson<GroupMeta>(`/api/groups/${encodeURIComponent(groupId)}`);
+}
+
+export type BillingSku =
+  | 'book_club_pro_monthly'
+  | 'book_club_pro_yearly'
+  | 'author_pass'
+  | 'edition_purchase';
+
+export interface PaystackInitializeResult {
+  authorization_url: string | null;
+  reference: string;
+  devUpgraded: boolean;
+  plan_tier: PlanTier;
+  sku?: BillingSku;
+  amount_kobo?: number;
+}
+
+export interface PaystackInitializeInput {
+  sku?: BillingSku;
+  /** Legacy Circle-level upgrade path. */
+  tier?: Exclude<PlanTier, 'free'>;
+  groupId?: string | null;
+  /** A member paying for another Circle's host. */
+  sponsorGroupId?: string | null;
+  editionId?: string | null;
+  email: string;
+  callbackUrl?: string;
+}
+
+/** Starts a plan, sponsorship or edition purchase. Dev mode fulfils immediately. */
+export async function initializePaystack(
+  input: PaystackInitializeInput
+): Promise<PaystackInitializeResult> {
+  return fetchJson<PaystackInitializeResult>('/api/paystack/initialize', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+    body: JSON.stringify(input),
+  });
+}
+
+export interface PaystackVerifyResult {
+  verified: boolean;
+  status: string;
+  groupId?: string | null;
+  plan_tier?: PlanTier;
+  sku?: BillingSku | null;
+  edition_id?: string | null;
+  already_processed?: boolean;
+}
+
+export async function verifyPaystackReference(
+  reference: string
+): Promise<PaystackVerifyResult> {
+  return fetchJson<PaystackVerifyResult>(
+    `/api/paystack/verify/${encodeURIComponent(reference)}`,
+    { credentials: 'include' }
+  );
+}
+
+export interface PaymentReceipt {
+  reference: string;
+  user_id: string | null;
+  group_id: string | null;
+  edition_id: string | null;
+  sku: string;
+  amount_kobo: number;
+  currency: string;
+  status: string;
+  created_at: number;
+  paid_at: number | null;
+}
+
+export interface BillingSummary {
+  tier: AuthTier;
+  plan: AuthTier;
+  pro_expires_at: number | null;
+  pro_active: boolean;
+  hosted_circle_count: number;
+  hosted_circles: number;
+  entitlements: Entitlements;
+  receipts: PaymentReceipt[];
+  payments: PaymentReceipt[];
+}
+
+export async function getBillingSummary(): Promise<BillingSummary> {
+  return fetchJson<BillingSummary>('/api/billing/summary', { credentials: 'include' });
+}
+
+export interface PromoRedeemResponse {
+  ok: boolean;
+  code: string;
+  sku: string;
+  duration_days: number;
+  uses: number;
+  max_uses: number;
+  pro_expires_at: number | null;
+}
+
+export async function redeemPromoCode(
+  code: string,
+  groupId?: string | null
+): Promise<PromoRedeemResponse> {
+  return fetchJson<PromoRedeemResponse>('/api/billing/promo/redeem', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+    body: JSON.stringify({ code, ...(groupId ? { groupId } : {}) }),
+  });
+}
+
+export interface AppNotification {
+  id: string;
+  user_id: string;
+  kind: string;
+  title: string;
+  body: string;
+  url: string;
+  group_id: string | null;
+  read_at: number | null;
+  created_at: number;
+}
+
+export interface NotificationListResponse {
+  notifications: AppNotification[];
+  unread_count: number;
+}
+
+export interface NotificationPrefs {
+  user_id: string;
+  replies: boolean;
+  circle_activity: boolean;
+  live_stage: boolean;
+  host_alerts: boolean;
+}
+
+export async function getNotifications(): Promise<NotificationListResponse> {
+  return fetchJson<NotificationListResponse>('/api/notifications', {
+    credentials: 'include',
+  });
+}
+
+export async function markNotificationsRead(
+  input: { id?: string; all?: boolean } = {}
+): Promise<{ ok: boolean; marked: number; unread_count: number }> {
+  return fetchJson<{ ok: boolean; marked: number; unread_count: number }>(
+    '/api/notifications/read',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify(input),
+    }
+  );
+}
+
+export async function getNotificationPrefs(): Promise<NotificationPrefs> {
+  return fetchJson<NotificationPrefs>('/api/notifications/prefs', {
+    credentials: 'include',
+  });
+}
+
+export async function updateNotificationPrefs(
+  patch: Partial<Omit<NotificationPrefs, 'user_id'>>
+): Promise<NotificationPrefs> {
+  return fetchJson<NotificationPrefs>('/api/notifications/prefs', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+    body: JSON.stringify(patch),
+  });
+}
+
+export async function getPushVapidKey(): Promise<{ publicKey: string | null }> {
+  return fetchJson<{ publicKey: string | null }>('/api/push/vapid-key');
+}
+
+export async function savePushSubscription(input: {
+  endpoint: string;
+  keys: { p256dh: string; auth: string };
+}): Promise<unknown> {
+  return fetchJson<unknown>('/api/push/subscribe', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+    body: JSON.stringify(input),
+  });
+}
+
+export async function deletePushSubscription(
+  endpoint: string
+): Promise<{ ok: boolean; removed: boolean }> {
+  return fetchJson<{ ok: boolean; removed: boolean }>('/api/push/subscribe', {
+    method: 'DELETE',
+    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+    body: JSON.stringify({ endpoint }),
+  });
+}
+
+/** Clears the host's demand-pull banner after they have seen the blocked join requests. */
+export async function dismissJoinAttempts(
+  groupId: string,
+  userId?: string
+): Promise<{ ok: boolean; dismissed: number }> {
+  return fetchJson<{ ok: boolean; dismissed: number }>(
+    `/api/groups/${encodeURIComponent(groupId)}/join-attempts/dismiss`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify(userId ? { user_id: userId } : {}),
+    }
+  );
 }
 
 export async function listGroupAnnotations(groupId: string): Promise<SyncedAnnotationWire[]> {
@@ -640,11 +897,18 @@ export interface PublishedEdition {
   track_kind: 'commentary' | 'study_guide' | 'club_archive';
   blob_key: string;
   annotation_count: number;
+  /** Zero means free to attach. Stored in kobo. */
+  price_kobo: number;
+  creator_subaccount: string | null;
+  /** True when the signed-in reader already owns a paid track (or it is free). */
+  owned?: boolean;
   created_at: number;
 }
 
 export async function listPublishedEditions(): Promise<PublishedEdition[]> {
-  const res = await fetchJson<{ editions: PublishedEdition[] }>('/api/editions');
+  const res = await fetchJson<{ editions: PublishedEdition[] }>('/api/editions', {
+    credentials: 'include',
+  });
   return res.editions;
 }
 
@@ -658,12 +922,32 @@ export async function publishEdition(input: {
   track_kind: 'commentary' | 'study_guide' | 'club_archive';
   blob_key: string;
   annotation_count: number;
+  price_kobo?: number;
+  creator_subaccount?: string | null;
 }): Promise<PublishedEdition> {
   return fetchJson<PublishedEdition>('/api/editions', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(input),
   });
+}
+
+/** Downloads an edition with entitlement enforcement on the server. */
+export async function downloadEditionBlob(editionId: string): Promise<ArrayBuffer> {
+  const res = await fetch(
+    `/api/editions/${encodeURIComponent(editionId)}/download`,
+    { credentials: 'include' }
+  );
+  if (!res.ok) {
+    const data = (await res.json().catch(() => ({}))) as { error?: string; code?: string };
+    throw new ApiError(
+      data.error || `Failed to download edition (${res.status})`,
+      res.status,
+      data.code,
+      data
+    );
+  }
+  return res.arrayBuffer();
 }
 
 export interface ProgressExtras {
@@ -704,6 +988,8 @@ export interface GroupSummary {
   members: GroupSummaryMember[];
   online_user_ids: string[];
   new_annotation_count: number;
+  entitlements?: GroupEntitlements | null;
+  blocked_join_requests?: BlockedJoinRequest[];
 }
 
 export interface GroupMember {

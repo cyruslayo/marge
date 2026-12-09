@@ -6,13 +6,16 @@ import type {
 } from '../workers/rpcTypes';
 import {
   getClientUserId,
+  getNotifications,
   getOwnUserIds,
   getProfile,
   getSavedGroupForDoc,
+  type AppNotification,
   type MeResponse,
   type ReaderProfile,
 } from '../workers/syncClient';
 import { mediaClient, storageClient } from '../workers/workerClient';
+import { BillingSheet } from './BillingSheet';
 import { BookCard } from './BookCard';
 import { BookCover } from './BookCover';
 import { BookListRow } from './BookListRow';
@@ -53,6 +56,9 @@ const EditionsSheet = lazy(() =>
   import('./EditionsSheet').then((m) => ({ default: m.EditionsSheet }))
 );
 const SearchSheet = lazy(() => import('./SearchSheet').then((m) => ({ default: m.SearchSheet })));
+const NotificationsSheet = lazy(() =>
+  import('./NotificationsSheet').then((m) => ({ default: m.NotificationsSheet }))
+);
 const VaultSyncSheet = lazy(() =>
   import('./VaultSyncSheet').then((m) => ({ default: m.VaultSyncSheet }))
 );
@@ -85,7 +91,14 @@ interface LibraryShelfProps {
   onDismissBanner?: () => void;
   /** Signed-in account, when the app has one. Guests see a Sign in button. */
   me?: MeResponse | null;
-  onOpenAccount?: () => void;
+  onOpenAccount?: (reason?: string) => void;
+  onRequireUpgrade?: (
+    reason?: string,
+    groupId?: string | null,
+    tier?: 'book_club_pro' | 'author_pass'
+  ) => void;
+  /** Re-read the account after a renewal or promo redemption. */
+  onRefreshMe?: () => void;
 }
 
 function accountPlanLabel(me?: MeResponse | null): string {
@@ -109,10 +122,15 @@ export function LibraryShelf({
   onDismissBanner,
   me,
   onOpenAccount,
+  onRequireUpgrade,
+  onRefreshMe,
 }: LibraryShelfProps) {
   const [ingesting, setIngesting] = useState(false);
   const [dragActive, setDragActive] = useState(false);
   const [infoOpen, setInfoOpen] = useState(false);
+  const [billingOpen, setBillingOpen] = useState(false);
+  const [notificationsOpen, setNotificationsOpen] = useState(false);
+  const [unreadNotifications, setUnreadNotifications] = useState(0);
   const [ftsSearchOpen, setFtsSearchOpen] = useState(false);
   const [vaultOpen, setVaultOpen] = useState(false);
   const [editionsOpen, setEditionsOpen] = useState(false);
@@ -140,6 +158,29 @@ export function LibraryShelf({
       cancelled = true;
     };
   }, [documents, readerId]);
+  // The bell badge refreshes when the app regains focus or the inbox closes.
+  useEffect(() => {
+    if (!me?.user) {
+      setUnreadNotifications(0);
+      return;
+    }
+    let cancelled = false;
+    const refresh = () => {
+      void getNotifications()
+        .then((list) => {
+          if (!cancelled) setUnreadNotifications(list.unread_count);
+        })
+        .catch(() => {
+          // Offline: keep the last badge count.
+        });
+    };
+    refresh();
+    window.addEventListener('focus', refresh);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('focus', refresh);
+    };
+  }, [me?.user?.id, notificationsOpen]);
   // The search text is deliberately not persisted.
   const [search, setSearch] = useState('');
   const [selecting, setSelecting] = useState(false);
@@ -150,6 +191,21 @@ export function LibraryShelf({
     onChanged: onDocumentsChanged,
   });
   const { sort, filter, view } = prefs;
+
+  const personalBookCount = documents.filter((doc) => !doc.sample_id).length;
+  const guestBookLimitReached = !me?.user && personalBookCount >= 2;
+
+  const blockedJoinRequest = useMemo(() => {
+    const seen = new Set<string>();
+    for (const circle of circles.values()) {
+      for (const request of circle.blockedJoinRequests ?? []) {
+        if (seen.has(request.id)) continue;
+        seen.add(request.id);
+        return { request, groupId: circle.groupId };
+      }
+    }
+    return null;
+  }, [circles]);
 
   useEffect(() => {
     saveLibraryPrefs(prefs);
@@ -250,8 +306,18 @@ export function LibraryShelf({
   const canImport = storageMode === 'opfs';
   const temporary = storageMode === 'memory';
   const importDisabled = ingesting || !canImport;
+
+  /** Guests can keep two personal books plus the Sample Book. */
+  function guestImportAllowed(): boolean {
+    if (!guestBookLimitReached) return true;
+    onOpenAccount?.('Sign in free to add unlimited books.');
+    return false;
+  }
+
   const openPicker = () => {
-    if (canImport) fileInputRef.current?.click();
+    if (!canImport) return;
+    if (!guestImportAllowed()) return;
+    fileInputRef.current?.click();
   };
 
   async function openSample() {
@@ -396,6 +462,7 @@ export function LibraryShelf({
       setError('Please select a valid .epub or .marge file.');
       return;
     }
+    if (!guestImportAllowed()) return;
     const arrayBuf = await file.arrayBuffer();
     const bytes = new Uint8Array(arrayBuf);
     await ingestAndOpen(bytes);
@@ -408,6 +475,38 @@ export function LibraryShelf({
     if (file) {
       void handleFile(file);
     }
+  }
+
+  /** Opens a notification's target in place, without a full page reload. */
+  function openNotification(notification: AppNotification) {
+    setNotificationsOpen(false);
+    const target = new URL(notification.url || '/', window.location.origin);
+    if (target.searchParams.get('upgrade') === 'circle') {
+      onRequireUpgrade?.(
+        'A reader tried to join your Circle. Unlock up to 50 seats with Book Club Pro.',
+        target.searchParams.get('group'),
+        'book_club_pro'
+      );
+      return;
+    }
+    const hash = target.hash;
+    if (hash === '#notes') {
+      onOpenNotes?.(null);
+      return;
+    }
+    if (hash.startsWith('#notes/')) {
+      onOpenNotes?.(decodeURIComponent(hash.slice('#notes/'.length)));
+      return;
+    }
+    if (hash.startsWith('#read/')) {
+      const ctsHash = decodeURIComponent(hash.slice('#read/'.length));
+      const doc = documents.find((d) => d.cts_hash === ctsHash);
+      if (doc) {
+        onOpenBook(doc);
+        return;
+      }
+    }
+    window.location.assign(`${target.pathname}${target.search}${target.hash}`);
   }
 
   return (
@@ -454,6 +553,29 @@ export function LibraryShelf({
             )}
             <button
               type="button"
+              onClick={() => setNotificationsOpen(true)}
+              aria-label={
+                unreadNotifications > 0
+                  ? `Notifications, ${unreadNotifications} unread`
+                  : 'Notifications'
+              }
+              className="relative flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl text-stone-700 transition-colors hover:bg-stone-200/50 cursor-pointer"
+            >
+              <svg viewBox="0 0 20 20" className="h-5 w-5 stroke-current" fill="none" strokeWidth="1.7">
+                <path
+                  d="M5 8a5 5 0 0 1 10 0c0 3 .8 4.2 1.5 5h-13C4.2 12.2 5 11 5 8Z"
+                  strokeLinejoin="round"
+                />
+                <path d="M8 15.5a2 2 0 0 0 4 0" strokeLinecap="round" />
+              </svg>
+              {unreadNotifications > 0 && (
+                <span className="absolute right-1 top-1 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-amber-700 px-1 text-[10px] font-semibold leading-none text-white">
+                  {unreadNotifications > 9 ? '9+' : unreadNotifications}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
               disabled={importDisabled}
               onClick={openPicker}
               className="flex min-h-[44px] items-center gap-1.5 rounded-xl bg-stone-900 px-3.5 text-sm font-medium text-white shadow-xs transition-transform duration-100 ease-out hover:bg-stone-800 active:scale-[0.97] disabled:opacity-50 cursor-pointer"
@@ -463,7 +585,7 @@ export function LibraryShelf({
             </button>
             <button
               type="button"
-              onClick={onOpenAccount}
+              onClick={() => onOpenAccount?.()}
               aria-label={me?.user ? `Account: ${me.user.email}` : 'Sign in'}
               className="flex min-h-[44px] items-center gap-1.5 rounded-xl px-1.5 text-stone-700 transition-colors hover:bg-stone-200/50 cursor-pointer"
             >
@@ -547,6 +669,30 @@ export function LibraryShelf({
               </>
             )}
           </nav>
+        )}
+
+        {blockedJoinRequest && (
+          <section className="flex flex-col gap-3 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3.5 text-sm text-amber-950 sm:flex-row sm:items-center sm:justify-between">
+            <p className="leading-relaxed">
+              <strong>
+                {blockedJoinRequest.request.display_name?.trim() || 'A reader'}
+              </strong>{' '}
+              tried to join your Circle — unlock up to 50 seats for ₦2,000/mo
+            </p>
+            <button
+              type="button"
+              onClick={() =>
+                onRequireUpgrade?.(
+                  'A reader tried to join your Circle. Unlock up to 50 seats with Book Club Pro.',
+                  blockedJoinRequest.groupId,
+                  'book_club_pro'
+                )
+              }
+              className="min-h-[40px] shrink-0 rounded-xl bg-amber-700 px-4 text-xs font-semibold text-white hover:bg-amber-800 active:scale-95 cursor-pointer"
+            >
+              Upgrade
+            </button>
+          </section>
         )}
 
         {!loading && shelfDocs.length > 0 && (
@@ -955,6 +1101,25 @@ export function LibraryShelf({
             </span>
           </button>
 
+          <button
+            type="button"
+            onClick={() => {
+              setInfoOpen(false);
+              setBillingOpen(true);
+            }}
+            className="flex min-h-[44px] w-full items-center justify-between gap-3 rounded-2xl border border-stone-200 bg-white p-4 text-left transition-colors hover:bg-stone-50 cursor-pointer"
+          >
+            <span className="min-w-0">
+              <span className="block text-sm font-medium text-stone-800">Billing &amp; Receipts</span>
+              <span className="block truncate text-xs text-stone-500">
+                Plan, expiry date and payment history
+              </span>
+            </span>
+            <span className="shrink-0 text-stone-400" aria-hidden="true">
+              →
+            </span>
+          </button>
+
           <div className="rounded-2xl border border-stone-200 bg-white p-4 space-y-2">
             <div className="flex items-center justify-between gap-2">
               <span className="text-sm font-medium text-stone-800">Device Storage</span>
@@ -1082,6 +1247,8 @@ export function LibraryShelf({
             open
             onClose={() => setVaultOpen(false)}
             onSynced={() => void onDocumentsChanged()}
+            me={me}
+            onRequireAuth={onOpenAccount}
           />
         </Suspense>
       )}
@@ -1093,9 +1260,36 @@ export function LibraryShelf({
             onClose={() => setEditionsOpen(false)}
             documents={documents}
             onAttached={(target) => onOpenBook(target)}
+            me={me}
+            onNeedSignIn={onOpenAccount}
+            onPurchased={onRefreshMe}
           />
         </Suspense>
       )}
+
+      {notificationsOpen && (
+        <Suspense fallback={null}>
+          <NotificationsSheet
+            open
+            onClose={() => setNotificationsOpen(false)}
+            me={me ?? null}
+            onNeedSignIn={() => {
+              setNotificationsOpen(false);
+              onOpenAccount?.();
+            }}
+            onOpenNotification={openNotification}
+            onUnreadChange={setUnreadNotifications}
+          />
+        </Suspense>
+      )}
+
+      <BillingSheet
+        open={billingOpen}
+        onClose={() => setBillingOpen(false)}
+        me={me ?? null}
+        onNeedSignIn={onOpenAccount}
+        onUpgraded={onRefreshMe}
+      />
 
       {commonplaceOpen && (
         <Suspense fallback={null}>
