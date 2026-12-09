@@ -3,6 +3,7 @@ import { createHlcState, tickHlc } from '../core/hlc';
 import { type Annotation, CTS_SCHEMA_VERSION } from '../core/types';
 import { storageClient } from '../workers/workerClient';
 import type {
+  Bookmark,
   StorageMode,
   StoredDocumentWithProgress,
   VisibleAnnotation,
@@ -121,6 +122,7 @@ export function ReaderView({
   const [noteKey, setNoteKey] = useState<string | null>(null);
   const [legacyBannerDismissed, setLegacyBannerDismissed] = useState(false);
   const [pulsedBlockIndex, setPulsedBlockIndex] = useState<number | null>(null);
+  const [bookmarks, setBookmarks] = useState<Bookmark[]>([]);
   const [hintDismissed, setHintDismissed] = useState<boolean>(() => {
     try { return window.localStorage.getItem(HINT_DISMISSED_KEY) === '1'; } catch { return false; }
   });
@@ -391,6 +393,48 @@ export function ReaderView({
     if (doc) progressPctRef.current = currentProgressPct;
   }, [doc, currentProgressPct, progressPctRef]);
 
+  const refreshBookmarks = useCallback(async () => {
+    if (!doc || typeof storageClient.listBookmarks !== 'function') return;
+    try {
+      const list = await storageClient.listBookmarks({ cts_hash: doc.cts_hash });
+      setBookmarks(list);
+    } catch {
+      // Bookmarks stay as they are when storage is unavailable.
+    }
+  }, [doc]);
+
+  useEffect(() => {
+    void refreshBookmarks();
+  }, [refreshBookmarks]);
+
+  const currentBlockIndex = position?.blockIndex ?? highWaterBlock;
+  const currentBlock = useMemo(
+    () => doc?.blocks.find((b) => b.block_index === currentBlockIndex) ?? null,
+    [doc, currentBlockIndex]
+  );
+  const isCurrentBookmarked = bookmarks.some((b) => b.block_index === currentBlockIndex);
+
+  const toggleCurrentBookmark = useCallback(async () => {
+    if (!doc || !currentBlock || typeof storageClient.toggleBookmark !== 'function') return;
+    const snippet = currentBlock.text.replace(/\s+/g, ' ').trim().slice(0, 160);
+    try {
+      const result = await storageClient.toggleBookmark({
+        cts_hash: doc.cts_hash,
+        block_index: currentBlock.block_index,
+        chapter_index: currentBlock.chapter_index,
+        chapter_title: currentChapter?.title ?? currentBlock.chapter_title ?? null,
+        snippet,
+      });
+      setBookmarks((prev) => {
+        const rest = prev.filter((b) => b.block_index !== currentBlock.block_index);
+        if (!result.bookmarked || !result.bookmark) return rest;
+        return [...rest, result.bookmark].sort((a, b) => a.block_index - b.block_index);
+      });
+    } catch {
+      // A failed toggle leaves the list untouched.
+    }
+  }, [doc, currentBlock, currentChapter?.title]);
+
   const {
     toast,
     created: offerCreated,
@@ -585,6 +629,8 @@ export function ReaderView({
         hasReturnLocation={nav.hasReturnLocation}
         syncStatus={connectionStatus}
         hasActiveGroup={isSyncedGroup}
+        isBookmarked={isCurrentBookmarked}
+        onToggleBookmark={() => void toggleCurrentBookmark()}
         onBack={() => {
           clearActiveSwipeHighlight();
           onBack();
@@ -661,8 +707,20 @@ export function ReaderView({
         activeChapterIndex={activeChapterIndex}
         highWaterBlock={highWaterBlock}
         progressPct={currentProgressPct}
+        bookmarks={bookmarks}
         onClose={() => setActiveSheet('none')}
         onSelectEntry={(ch, blk, anchor) => nav.jumpToLocation(ch, blk, anchor, false)}
+        onSelectBookmark={(bookmark) => {
+          setActiveSheet('none');
+          nav.jumpToLocation(bookmark.chapter_index, bookmark.block_index, undefined, false);
+        }}
+        onDeleteBookmark={(bookmark) => {
+          if (typeof storageClient.deleteBookmark !== 'function') return;
+          void storageClient
+            .deleteBookmark({ id: bookmark.id })
+            .then(() => refreshBookmarks())
+            .catch(() => {});
+        }}
       />
 
       <TypographySheet

@@ -261,6 +261,25 @@ export interface VaultConfig {
   updated_at: number;
 }
 
+/** A ribbon the reader placed on a block. One per block per book. */
+export interface Bookmark {
+  id: string;
+  cts_hash: string;
+  block_index: number;
+  chapter_index: number;
+  chapter_title: string | null;
+  snippet: string;
+  created_at: number;
+}
+
+export interface ToggleBookmarkInput {
+  cts_hash: string;
+  block_index: number;
+  chapter_index: number;
+  chapter_title?: string | null;
+  snippet: string;
+}
+
 export interface StorageRpcMap {
   init: {
     params: undefined;
@@ -478,6 +497,18 @@ export interface StorageRpcMap {
   };
   setVaultCursor: {
     params: { last_seq: number };
+    result: { ok: true };
+  };
+  listBookmarks: {
+    params: { cts_hash: string };
+    result: Bookmark[];
+  };
+  toggleBookmark: {
+    params: ToggleBookmarkInput;
+    result: { bookmarked: boolean; bookmark: Bookmark | null };
+  };
+  deleteBookmark: {
+    params: { id: string };
     result: { ok: true };
   };
 }

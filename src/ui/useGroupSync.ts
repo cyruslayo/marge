@@ -116,6 +116,7 @@ export async function applyInboundAnnotation(
     group_id: groupId,
     author_id: wire.author_id,
     type: wire.type,
+    highlight_color: wire.highlight_color,
     anchor: wire.anchor,
     body_text: wire.body_text,
     audio_remote_url: wire.audio_remote_url,

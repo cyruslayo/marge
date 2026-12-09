@@ -1,3 +1,4 @@
+import { DEFAULT_HIGHLIGHT_COLOR } from '../core/types';
 import type { VisibleAnnotation } from '../workers/rpcTypes';
 import type { Roster } from '../workers/syncClient';
 import { formatRelativeTime } from './libraryProgress';
@@ -40,6 +41,13 @@ export function NoteEntry({ note, roster, now, canDelete, onDelete, onOpen }: No
             {author.name}
           </span>
           <span className="flex items-center gap-1 text-[11px] text-stone-500">
+            <span
+              aria-hidden="true"
+              style={{
+                backgroundColor: `var(--hl-${note.highlight_color ?? DEFAULT_HIGHLIGHT_COLOR}-solid)`,
+              }}
+              className="h-2 w-2 rounded-full"
+            />
             <span aria-hidden="true">{kind.glyph}</span>
             {kind.label}
           </span>

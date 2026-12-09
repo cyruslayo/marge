@@ -191,7 +191,11 @@ export function Notebook({
 
   const pct = Math.round(progressOf(doc));
   const filtersActive =
-    filters.type !== 'all' || filters.person !== 'everyone' || filters.chapter !== 'all' || filters.query.trim() !== '';
+    filters.type !== 'all' ||
+    filters.person !== 'everyone' ||
+    filters.chapter !== 'all' ||
+    filters.color !== 'all' ||
+    filters.query.trim() !== '';
 
   function exportMarkdown() {
     const slug = doc.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'book';

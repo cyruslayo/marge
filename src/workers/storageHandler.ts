@@ -12,6 +12,7 @@ import {
   buildClearDocumentTombstoneSql,
   buildCreatePassageLinkSql,
   buildDeleteAnnotationSql,
+  buildDeleteBookmarkSql,
   buildDeleteDocBlocksFtsSql,
   buildDeleteDocumentSql,
   buildDeleteNoteFtsSql,
@@ -19,6 +20,7 @@ import {
   buildDocumentCtsPathSql,
   buildEnqueueOutboxSql,
   buildFailOutboxSql,
+  buildFindBookmarkAtSql,
   buildGetDeviceIdentitySql,
   buildGetGroupKeySql,
   buildGetPositionSql,
@@ -29,6 +31,7 @@ import {
   buildInsertBlockFtsSql,
   buildInsertNoteFtsSql,
   buildListAnnotationReactionOpsSql,
+  buildListBookmarksSql,
   buildListDocumentAudioPathsSql,
   buildListDueOutboxSql,
   buildListPassageLinksSql,
@@ -43,6 +46,7 @@ import {
   buildRestoreDocumentSql,
   buildSafeFtsQuery,
   buildSaveAnnotationSql,
+  buildSaveBookmarkSql,
   buildSaveDeviceIdentitySql,
   buildSaveGroupKeySql,
   buildSavePositionSql,
@@ -64,6 +68,7 @@ import {
   buildVisibleAnnotationsSql,
   buildVisibleCountsByDocSql,
   mapRowToBlockSearchHit,
+  mapRowToBookmark,
   mapRowToDeviceIdentity,
   mapRowToHotspot,
   mapRowToNoteSearchHit,
@@ -677,6 +682,45 @@ export async function handleStorageRpc<M extends keyof StorageRpcMap>(
       const db = await ensureDb();
       const { last_seq } = params as StorageRpcMap['setVaultCursor']['params'];
       const q = buildSetVaultCursorSql(last_seq, Date.now());
+      runStatement(db, q.sql, q.params);
+      return { ok: true } as StorageRpcMap[M]['result'];
+    }
+
+    case 'listBookmarks': {
+      const db = await ensureDb();
+      const { cts_hash } = params as StorageRpcMap['listBookmarks']['params'];
+      const q = buildListBookmarksSql(cts_hash);
+      return queryRows(db, q.sql, q.params).map(mapRowToBookmark) as StorageRpcMap[M]['result'];
+    }
+
+    case 'toggleBookmark': {
+      const db = await ensureDb();
+      const input = params as StorageRpcMap['toggleBookmark']['params'];
+      const existingQ = buildFindBookmarkAtSql(input.cts_hash, input.block_index);
+      const existing = queryRows(db, existingQ.sql, existingQ.params)[0];
+      if (existing) {
+        const delQ = buildDeleteBookmarkSql(String(existing.id));
+        runStatement(db, delQ.sql, delQ.params);
+        return { bookmarked: false, bookmark: null } as StorageRpcMap[M]['result'];
+      }
+      const bookmark = {
+        id: globalThis.crypto.randomUUID(),
+        cts_hash: input.cts_hash,
+        block_index: input.block_index,
+        chapter_index: input.chapter_index,
+        chapter_title: input.chapter_title ?? null,
+        snippet: input.snippet,
+        created_at: Date.now(),
+      };
+      const saveQ = buildSaveBookmarkSql(bookmark);
+      runStatement(db, saveQ.sql, saveQ.params);
+      return { bookmarked: true, bookmark } as StorageRpcMap[M]['result'];
+    }
+
+    case 'deleteBookmark': {
+      const db = await ensureDb();
+      const { id } = params as StorageRpcMap['deleteBookmark']['params'];
+      const q = buildDeleteBookmarkSql(id);
       runStatement(db, q.sql, q.params);
       return { ok: true } as StorageRpcMap[M]['result'];
     }

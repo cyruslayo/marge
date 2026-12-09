@@ -251,6 +251,12 @@ export function createStorageClient(
       storageRpc.call('saveVaultConfig', input),
     setVaultCursor: (input: StorageRpcMap['setVaultCursor']['params']) =>
       storageRpc.call('setVaultCursor', input),
+    listBookmarks: (input: StorageRpcMap['listBookmarks']['params']) =>
+      storageRpc.call('listBookmarks', input),
+    toggleBookmark: (input: StorageRpcMap['toggleBookmark']['params']) =>
+      storageRpc.call('toggleBookmark', input),
+    deleteBookmark: (input: StorageRpcMap['deleteBookmark']['params']) =>
+      storageRpc.call('deleteBookmark', input),
   };
 }
 

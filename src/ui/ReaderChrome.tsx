@@ -31,6 +31,9 @@ interface ReaderChromeProps {
   onToggleCommentary?: () => void;
   syncStatus?: 'offline' | 'connecting' | 'connected';
   hasActiveGroup?: boolean;
+  /** The block in view is bookmarked. */
+  isBookmarked?: boolean;
+  onToggleBookmark?: () => void;
 }
 
 export function ReaderChrome({
@@ -62,6 +65,8 @@ export function ReaderChrome({
   onToggleCommentary,
   syncStatus = 'offline',
   hasActiveGroup = false,
+  isBookmarked = false,
+  onToggleBookmark,
 }: ReaderChromeProps) {
   const showHud = visible && !selectionActive;
   const safeTotalPages = Math.max(1, totalPages);
@@ -163,6 +168,36 @@ export function ReaderChrome({
                   <path d="M4 11V9a6 6 0 0 1 12 0v2" strokeLinecap="round" />
                   <rect x="3" y="11" width="3" height="5" rx="1.2" />
                   <rect x="14" y="11" width="3" height="5" rx="1.2" />
+                </svg>
+              </button>
+            )}
+            {onToggleBookmark && (
+              <button
+                type="button"
+                onClick={onToggleBookmark}
+                aria-label={isBookmarked ? 'Remove bookmark' : 'Bookmark this page'}
+                aria-pressed={isBookmarked}
+                title={isBookmarked ? 'Remove bookmark' : 'Bookmark this page'}
+                style={
+                  isBookmarked
+                    ? {
+                        backgroundColor: 'var(--reader-highlight)',
+                        color: 'var(--reader-accent)',
+                      }
+                    : undefined
+                }
+                className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl px-2 transition-transform duration-100 ease-out hover:opacity-80 active:scale-95 cursor-pointer"
+              >
+                <svg
+                  viewBox="0 0 20 20"
+                  className="h-4.5 w-4.5 stroke-current"
+                  fill={isBookmarked ? 'currentColor' : 'none'}
+                  strokeWidth="1.7"
+                >
+                  <path
+                    d="M5.5 3.5h9a1 1 0 0 1 1 1V17l-5.5-3.4L4.5 17V4.5a1 1 0 0 1 1-1z"
+                    strokeLinejoin="round"
+                  />
                 </svg>
               </button>
             )}

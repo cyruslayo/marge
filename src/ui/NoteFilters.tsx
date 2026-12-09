@@ -1,3 +1,8 @@
+import {
+  HIGHLIGHT_COLORS,
+  HIGHLIGHT_COLOR_LABELS,
+  type HighlightColor,
+} from '../core/types';
 import type { NoteFilters as NoteFilterState, NoteTypeFilter } from './notesModel';
 
 interface NoteFiltersProps {
@@ -54,6 +59,41 @@ export function NoteFilters({ filters, onChange, people, chapters, books }: Note
             {chip.label}
           </button>
         ))}
+      </div>
+
+      <div role="group" aria-label="Highlight color" className="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          aria-pressed={filters.color === 'all'}
+          onClick={() => set({ color: 'all' })}
+          className={`min-h-[32px] rounded-full border px-3 text-xs font-medium transition-colors cursor-pointer ${
+            filters.color === 'all'
+              ? 'border-stone-700 bg-stone-800 text-white'
+              : 'border-stone-200 bg-white text-stone-600 hover:bg-stone-100'
+          }`}
+        >
+          All colors
+        </button>
+        {HIGHLIGHT_COLORS.map((color: HighlightColor) => {
+          const on = filters.color === color;
+          return (
+            <button
+              key={color}
+              type="button"
+              aria-label={HIGHLIGHT_COLOR_LABELS[color]}
+              title={`${HIGHLIGHT_COLOR_LABELS[color]} highlights`}
+              aria-pressed={on}
+              onClick={() => set({ color: on ? 'all' : color })}
+              style={{
+                backgroundColor: `var(--hl-${color}-solid)`,
+                boxShadow: on
+                  ? '0 0 0 2px #FFFFFF, 0 0 0 4px #1C1917'
+                  : '0 0 0 1px rgba(28, 25, 23, 0.12)',
+              }}
+              className="h-6 w-6 rounded-full transition-transform duration-100 ease-out hover:scale-110 active:scale-95 cursor-pointer"
+            />
+          );
+        })}
       </div>
 
       <div role="group" aria-label="Person" className="flex flex-wrap gap-1.5">

@@ -1,4 +1,6 @@
+import type { HighlightColor } from '../core/types';
 import type {
+  Bookmark,
   ChapterHotspot,
   DocumentMetaFieldsInput,
   DocumentMetaInput,
@@ -65,6 +67,7 @@ CREATE TABLE IF NOT EXISTS annotations (
   group_id TEXT NOT NULL,
   author_id TEXT NOT NULL,
   type TEXT CHECK(type IN ('highlight', 'comment', 'voice', 'scribble')),
+  highlight_color TEXT DEFAULT 'amber',
   source_cts_hash TEXT NOT NULL,
   block_index INTEGER NOT NULL,
   start_offset INTEGER NOT NULL,
@@ -92,6 +95,23 @@ CREATE TABLE IF NOT EXISTS annotations (
 
 CREATE INDEX IF NOT EXISTS idx_annotations_anchor
   ON annotations(doc_hash, group_id, block_index, end_offset);
+
+-- A reader's placed ribbon. One row per block, removed by a second tap.
+CREATE TABLE IF NOT EXISTS bookmarks (
+  id TEXT PRIMARY KEY,
+  cts_hash TEXT NOT NULL,
+  block_index INTEGER NOT NULL,
+  chapter_index INTEGER NOT NULL,
+  chapter_title TEXT,
+  snippet TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_bookmarks_doc
+  ON bookmarks(cts_hash, block_index);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_bookmarks_doc_block
+  ON bookmarks(cts_hash, block_index);
 
 CREATE TABLE IF NOT EXISTS local_resolved_anchors (
   annotation_id TEXT PRIMARY KEY,
@@ -226,7 +246,7 @@ CREATE TABLE IF NOT EXISTS vault_config (
 );
 `;
 
-export const CURRENT_SCHEMA_VERSION = 3;
+export const CURRENT_SCHEMA_VERSION = 4;
 
 export interface MigrationDbLike {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -248,6 +268,16 @@ const V3_ANNOTATION_COLUMNS: Array<{ name: string; def: string }> = [
   { name: 'signer_public_jwk', def: 'TEXT' },
 ];
 
+const V4_ANNOTATION_COLUMNS: Array<{ name: string; def: string }> = [
+  { name: 'highlight_color', def: "TEXT DEFAULT 'amber'" },
+];
+
+const ANNOTATION_COLUMNS_TO_ADD = [
+  ...V2_ANNOTATION_COLUMNS,
+  ...V3_ANNOTATION_COLUMNS,
+  ...V4_ANNOTATION_COLUMNS,
+];
+
 export function runSchemaMigrations(db: MigrationDbLike): void {
   db.exec(SCHEMA_MIGRATION_SQL);
 
@@ -258,18 +288,21 @@ export function runSchemaMigrations(db: MigrationDbLike): void {
   }) as Array<{ user_version?: number }>;
   const currentVersion = Number(versionRows[0]?.user_version ?? 0);
 
-  if (currentVersion < CURRENT_SCHEMA_VERSION) {
-    const cols = db.exec({
-      sql: 'PRAGMA table_info(annotations)',
-      rowMode: 'object',
-      returnValue: 'resultRows',
-    }) as Array<{ name?: string }>;
-    const existing = new Set(cols.map((c) => String(c.name ?? '')));
-    for (const col of [...V2_ANNOTATION_COLUMNS, ...V3_ANNOTATION_COLUMNS]) {
-      if (!existing.has(col.name)) {
-        db.exec(`ALTER TABLE annotations ADD COLUMN ${col.name} ${col.def}`);
-      }
+  // Columns are checked even at the current version: a table created by an
+  // older build can still be missing one that the SQL above only declares for
+  // new databases.
+  const cols = db.exec({
+    sql: 'PRAGMA table_info(annotations)',
+    rowMode: 'object',
+    returnValue: 'resultRows',
+  }) as Array<{ name?: string }>;
+  const existing = new Set(cols.map((c) => String(c.name ?? '')));
+  for (const col of ANNOTATION_COLUMNS_TO_ADD) {
+    if (!existing.has(col.name)) {
+      db.exec(`ALTER TABLE annotations ADD COLUMN ${col.name} ${col.def}`);
     }
+  }
+  if (currentVersion < CURRENT_SCHEMA_VERSION) {
     db.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION}`);
   }
 }
@@ -385,6 +418,10 @@ export function buildPurgeDocumentSqls(ctsHash: string): SqlQuery[] {
     },
     {
       sql: `DELETE FROM document_meta WHERE cts_hash = ? AND ${stillDeleted}`,
+      params: [ctsHash, ctsHash],
+    },
+    {
+      sql: `DELETE FROM bookmarks WHERE cts_hash = ? AND ${stillDeleted}`,
       params: [ctsHash, ctsHash],
     },
     {
@@ -586,14 +623,14 @@ export function buildSaveAnnotationSql(input: SaveAnnotationInput): SqlQuery {
   return {
     sql: `
       INSERT OR REPLACE INTO annotations (
-        id, doc_hash, group_id, author_id, type,
+        id, doc_hash, group_id, author_id, type, highlight_color,
         source_cts_hash, block_index, start_offset, end_offset, relative_progress,
         exact, prefix, suffix,
         body_text, audio_opfs_path, audio_remote_url, waveform_peaks,
         sync_status, created_at,
         parent_id, updated_at, hlc, reactions_json, transcript_text,
         unlock_at_block, unlock_chapter_title, signature, signer_public_jwk
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `,
     params: [
       input.id,
@@ -601,6 +638,7 @@ export function buildSaveAnnotationSql(input: SaveAnnotationInput): SqlQuery {
       input.group_id,
       input.author_id,
       input.type,
+      input.highlight_color ?? 'amber',
       input.anchor.source_cts_hash,
       input.anchor.block_index,
       input.anchor.start_offset,
@@ -747,6 +785,7 @@ const VISIBLE_NOTE_COLUMNS = `
         a.group_id,
         a.author_id,
         a.type,
+        a.highlight_color,
         a.source_cts_hash,
         a.block_index,
         a.start_offset,
@@ -996,6 +1035,9 @@ export function mapRowToVisibleAnnotation(row: Record<string, unknown>): Visible
     group_id: String(row.group_id),
     author_id: String(row.author_id),
     type: row.type as VisibleAnnotation['type'],
+    ...(row.highlight_color != null
+      ? { highlight_color: String(row.highlight_color) as HighlightColor }
+      : {}),
     anchor: {
       source_cts_hash: String(row.source_cts_hash),
       block_index: Number(row.block_index),
@@ -1536,5 +1578,70 @@ export function mapRowToVaultConfig(row: Record<string, unknown>): VaultConfig {
     key_b64: String(row.key_b64),
     last_seq: Number(row.last_seq ?? 0),
     updated_at: Number(row.updated_at ?? 0),
+  };
+}
+
+// --- Bookmarks ---
+
+export function buildListBookmarksSql(ctsHash: string): SqlQuery {
+  return {
+    sql: `
+      SELECT id, cts_hash, block_index, chapter_index, chapter_title, snippet, created_at
+      FROM bookmarks
+      WHERE cts_hash = ?
+      ORDER BY block_index ASC, created_at ASC
+    `,
+    params: [ctsHash],
+  };
+}
+
+/** The ribbon is one per block, so a second tap finds the existing row to remove. */
+export function buildFindBookmarkAtSql(ctsHash: string, blockIndex: number): SqlQuery {
+  return {
+    sql: `
+      SELECT id, cts_hash, block_index, chapter_index, chapter_title, snippet, created_at
+      FROM bookmarks
+      WHERE cts_hash = ? AND block_index = ?
+      LIMIT 1
+    `,
+    params: [ctsHash, blockIndex],
+  };
+}
+
+export function buildSaveBookmarkSql(bookmark: Bookmark): SqlQuery {
+  return {
+    sql: `
+      INSERT INTO bookmarks (id, cts_hash, block_index, chapter_index, chapter_title, snippet, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        chapter_index = excluded.chapter_index,
+        chapter_title = excluded.chapter_title,
+        snippet = excluded.snippet
+    `,
+    params: [
+      bookmark.id,
+      bookmark.cts_hash,
+      bookmark.block_index,
+      bookmark.chapter_index,
+      bookmark.chapter_title ?? null,
+      bookmark.snippet,
+      bookmark.created_at,
+    ],
+  };
+}
+
+export function buildDeleteBookmarkSql(id: string): SqlQuery {
+  return { sql: 'DELETE FROM bookmarks WHERE id = ?', params: [id] };
+}
+
+export function mapRowToBookmark(row: Record<string, unknown>): Bookmark {
+  return {
+    id: String(row.id),
+    cts_hash: String(row.cts_hash),
+    block_index: Number(row.block_index),
+    chapter_index: Number(row.chapter_index),
+    chapter_title: row.chapter_title != null ? String(row.chapter_title) : null,
+    snippet: String(row.snippet ?? ''),
+    created_at: Number(row.created_at ?? 0),
   };
 }

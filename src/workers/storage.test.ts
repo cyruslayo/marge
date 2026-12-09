@@ -16,6 +16,11 @@ import {
   buildRestoreDocumentSql,
   SQL_LIST_DELETED_DOCUMENTS,
   buildDeleteAnnotationSql,
+  buildDeleteBookmarkSql,
+  buildFindBookmarkAtSql,
+  buildListBookmarksSql,
+  buildSaveBookmarkSql,
+  mapRowToBookmark,
   buildMarkSampleSql,
   buildPurgeAnnotationSql,
   buildRestoreAnnotationSql,
@@ -1763,5 +1768,134 @@ describe('Phase 1 Local-First Core (Migrations, Outbox, Cursors, FTS5)', () => {
       })
     );
     expect(unsealed.map((r) => r.id)).toEqual(['pred-1']);
+  });
+});
+
+describe('Sprint 2B: highlight inks and bookmarks', () => {
+  function annotationInput(overrides: Record<string, unknown> = {}) {
+    return {
+      id: 'hl-1',
+      doc_hash: 'book-1',
+      group_id: 'group-1',
+      author_id: 'me',
+      type: 'highlight' as const,
+      anchor: {
+        source_cts_hash: 'book-1',
+        block_index: 3,
+        start_offset: 0,
+        end_offset: 8,
+        relative_progress: 0.03,
+        exact: 'passage',
+        prefix: '',
+        suffix: '',
+      },
+      created_at: 4000,
+      ...overrides,
+    };
+  }
+
+  it('persists highlight_color on save and returns it from notebook queries', () => {
+    const db = new DatabaseSync(':memory:');
+    runSchemaMigrations({ exec: (arg: unknown) => {
+      if (typeof arg === 'string') {
+        db.exec(arg);
+        return db;
+      }
+      const opts = arg as { sql: string; bind?: unknown[]; returnValue?: string };
+      const stmt = db.prepare(opts.sql);
+      const params = (opts.bind ?? []) as never[];
+      if (opts.returnValue === 'resultRows') return stmt.all(...params);
+      stmt.run(...params);
+      return db;
+    } });
+
+    const input = annotationInput({ highlight_color: 'sage' });
+    execQuery(db, buildSaveAnnotationSql(input));
+    execQuery(db, buildUpsertResolvedAnchorSql(input));
+    execQuery(db, buildSaveAnnotationSql(annotationInput({ id: 'hl-2', highlight_color: undefined })));
+    execQuery(db, buildUpsertResolvedAnchorSql(annotationInput({ id: 'hl-2' })));
+
+    const visible = allQuery(
+      db,
+      buildVisibleAnnotationsSql({
+        local_doc_hash: 'book-1',
+        group_id: 'group-1',
+        current_user_id: 'me',
+        start_block: 0,
+        end_block: 10,
+      })
+    ).map(mapRowToVisibleAnnotation);
+
+    expect(visible.find((a) => a.id === 'hl-1')?.highlight_color).toBe('sage');
+    expect(visible.find((a) => a.id === 'hl-2')?.highlight_color).toBe('amber');
+
+    const notebook = allQuery(
+      db,
+      buildBookNotebookSql({ local_doc_hash: 'book-1', viewer_ids: ['me'] })
+    ).map(mapRowToVisibleAnnotation);
+    expect(notebook.find((a) => a.id === 'hl-1')?.highlight_color).toBe('sage');
+  });
+
+  it('adds highlight_color to a legacy annotations table', () => {
+    const db = new DatabaseSync(':memory:');
+    db.exec(`
+      CREATE TABLE annotations (
+        id TEXT PRIMARY KEY, doc_hash TEXT NOT NULL, group_id TEXT NOT NULL,
+        author_id TEXT NOT NULL, type TEXT, source_cts_hash TEXT NOT NULL,
+        block_index INTEGER NOT NULL, start_offset INTEGER NOT NULL,
+        end_offset INTEGER NOT NULL, relative_progress REAL NOT NULL,
+        exact TEXT NOT NULL, prefix TEXT NOT NULL, suffix TEXT NOT NULL,
+        body_text TEXT, audio_opfs_path TEXT, audio_remote_url TEXT,
+        waveform_peaks BLOB, sync_status TEXT NOT NULL DEFAULT 'local',
+        created_at INTEGER NOT NULL
+      );
+      PRAGMA user_version = 1;
+    `);
+    runSchemaMigrations({ exec: (arg: unknown) => {
+      if (typeof arg === 'string') {
+        db.exec(arg);
+        return db;
+      }
+      const opts = arg as { sql: string; bind?: unknown[]; returnValue?: string };
+      const stmt = db.prepare(opts.sql);
+      const params = (opts.bind ?? []) as never[];
+      if (opts.returnValue === 'resultRows') return stmt.all(...params);
+      stmt.run(...params);
+      return db;
+    } });
+
+    const cols = db.prepare('PRAGMA table_info(annotations)').all() as Array<{ name: string }>;
+    expect(cols.map((c) => c.name)).toContain('highlight_color');
+  });
+
+  it('toggles, lists, and deletes bookmarks one block at a time', () => {
+    const db = new DatabaseSync(':memory:');
+    db.exec(SCHEMA_MIGRATION_SQL);
+
+    const first = {
+      id: 'bm-2',
+      cts_hash: 'book-1',
+      block_index: 20,
+      chapter_index: 1,
+      chapter_title: 'Two',
+      snippet: 'second ribbon',
+      created_at: 2000,
+    };
+    execQuery(db, buildSaveBookmarkSql({ ...first, id: 'bm-1', block_index: 10, snippet: 'first ribbon' }));
+
+    // A find for an unmarked block returns nothing; marking it then finds the row.
+    expect(allQuery(db, buildFindBookmarkAtSql('book-1', 20))).toHaveLength(0);
+    execQuery(db, buildSaveBookmarkSql(first));
+    const found = allQuery(db, buildFindBookmarkAtSql('book-1', 20)).map(mapRowToBookmark);
+    expect(found).toHaveLength(1);
+    expect(found[0]).toMatchObject({ id: 'bm-2', chapter_title: 'Two', snippet: 'second ribbon' });
+
+    const listed = allQuery(db, buildListBookmarksSql('book-1')).map(mapRowToBookmark);
+    expect(listed.map((b) => b.block_index)).toEqual([10, 20]);
+
+    // A second tap on the same block removes it.
+    execQuery(db, buildDeleteBookmarkSql(found[0].id));
+    expect(allQuery(db, buildListBookmarksSql('book-1')).map(mapRowToBookmark)).toHaveLength(1);
+    expect(allQuery(db, buildListBookmarksSql('book-1')).map(mapRowToBookmark)[0].block_index).toBe(10);
   });
 });
