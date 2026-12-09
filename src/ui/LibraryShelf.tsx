@@ -51,6 +51,7 @@ import { importMargeArchive } from '../core/margeArchive';
 import { jaccardSimilarity } from '../core/textNormalize';
 import { StorageBanner } from './StorageBanner';
 import { UndoToast } from './UndoToast';
+import { usePwaInstall } from './usePwaInstall';
 
 const CommonplaceSheet = lazy(() =>
   import('./CommonplaceSheet').then((m) => ({ default: m.CommonplaceSheet }))
@@ -184,6 +185,9 @@ export function LibraryShelf({
   // Visible note totals per book, for the chips. Offline or failing storage shows none.
   const [noteCounts, setNoteCounts] = useState<Record<string, number>>({});
   const [readingStats, setReadingStats] = useState<ReadingStats | null>(null);
+  const { canInstall, isIosHint, install, dismiss: dismissInstall } = usePwaInstall();
+  // A file handed over by the OS share sheet is opened once, on the boot that receives it.
+  const sharedBootHandled = useRef(false);
 
   const loadShelves = useCallback(async () => {
     if (
@@ -651,6 +655,64 @@ export function LibraryShelf({
     }
   }
 
+  // "Share to Marge": the service worker parks the shared file in its own cache and
+  // sends the browser back to /?shared=1. Open that file once storage is ready.
+  useEffect(() => {
+    if (sharedBootHandled.current || typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('shared') !== '1') return;
+    // Wait for the storage answer so OPFS imports are allowed (and cannot flash an error).
+    if (storageMode === null) return;
+    sharedBootHandled.current = true;
+
+    const clearShareParam = () => {
+      const next = new URL(window.location.href);
+      next.searchParams.delete('shared');
+      window.history.replaceState(
+        window.history.state,
+        '',
+        `${next.pathname}${next.search}${next.hash}`
+      );
+    };
+
+    if (storageMode !== 'opfs' || typeof caches === 'undefined') {
+      clearShareParam();
+      if (storageMode !== 'opfs') {
+        setError('Shared books need a browser that can save them. Try Chrome or Safari.');
+      }
+      return;
+    }
+
+    const sharedUrl = new URL('/__shared-file', window.location.origin).href;
+    void (async () => {
+      try {
+        const cache = await caches.open('marge-share-v1');
+        const cached = await cache.match(sharedUrl);
+        clearShareParam();
+        if (!cached) return;
+
+        const blob = await cached.blob();
+        await cache.delete(sharedUrl);
+
+        const rawName = cached.headers.get('X-Shared-Filename') ?? '';
+        let name = 'shared-book.epub';
+        if (rawName) {
+          try {
+            name = decodeURIComponent(rawName);
+          } catch {
+            name = rawName;
+          }
+        }
+        const type = cached.headers.get('Content-Type') ?? blob.type;
+        const file = new File([blob], name, { type });
+        await handleFile(file);
+      } catch (err) {
+        clearShareParam();
+        setError(err instanceof Error ? err.message : 'Could not open the shared file.');
+      }
+    })();
+  }, [storageMode]);
+
   /** Opens a notification's target in place, without a full page reload. */
   function openNotification(notification: AppNotification) {
     setNotificationsOpen(false);
@@ -856,6 +918,49 @@ export function LibraryShelf({
             </span>
             <span>{formatReadingTotal(readingStats.totalSeconds)} read</span>
           </div>
+        )}
+
+        {(canInstall || isIosHint) && (
+          <section
+            aria-label="Install Marge"
+            className="flex flex-col gap-3 rounded-2xl border border-stone-200 bg-white/85 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between"
+          >
+            <div className="flex min-w-0 items-start gap-3">
+              <img
+                src="/icons/icon-192.png"
+                alt=""
+                aria-hidden="true"
+                className="h-9 w-9 shrink-0 rounded-lg"
+              />
+              <div className="min-w-0">
+                <p className="text-sm font-medium text-stone-800">Install Marge</p>
+                <p className="mt-0.5 text-xs leading-relaxed text-stone-600">
+                  {isIosHint
+                    ? 'Tap Share, then “Add to Home Screen” to read offline and share books straight to Marge.'
+                    : 'Add Marge to your home screen for offline reading and one-tap Share to Marge.'}
+                </p>
+              </div>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5 self-end sm:self-auto">
+              {canInstall && (
+                <button
+                  type="button"
+                  onClick={() => void install()}
+                  className="min-h-[36px] rounded-xl bg-stone-900 px-3.5 text-xs font-semibold text-white transition-transform duration-100 ease-out hover:bg-stone-800 active:scale-[0.97] cursor-pointer"
+                >
+                  Install
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={dismissInstall}
+                aria-label="Dismiss install prompt"
+                className="flex min-h-[36px] min-w-[36px] items-center justify-center rounded-xl text-stone-400 hover:bg-stone-100 hover:text-stone-700 cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
+          </section>
         )}
 
         {blockedJoinRequest && (
@@ -1400,6 +1505,32 @@ export function LibraryShelf({
               →
             </span>
           </button>
+
+          {(canInstall || isIosHint) && (
+            <div className="rounded-2xl border border-stone-200 bg-white p-4 space-y-2">
+              <div className="flex items-center justify-between gap-3">
+                <span className="text-sm font-medium text-stone-800">Install App</span>
+                {canInstall ? (
+                  <button
+                    type="button"
+                    onClick={() => void install()}
+                    className="min-h-[36px] shrink-0 rounded-xl bg-stone-900 px-3.5 text-xs font-semibold text-white hover:bg-stone-800 active:scale-[0.97] cursor-pointer"
+                  >
+                    Install
+                  </button>
+                ) : (
+                  <span className="shrink-0 rounded-full border border-amber-200 bg-amber-50 px-2.5 py-0.5 text-[11px] font-semibold text-amber-900">
+                    Add to Home Screen
+                  </span>
+                )}
+              </div>
+              <p className="text-xs leading-relaxed text-stone-600">
+                {canInstall
+                  ? 'Run Marge full screen, offline, and share books to it from any app.'
+                  : 'Tap the Share button in Safari, then choose “Add to Home Screen” to install Marge.'}
+              </p>
+            </div>
+          )}
 
           <div className="rounded-2xl border border-stone-200 bg-white p-4 space-y-2">
             <div className="flex items-center justify-between gap-2">

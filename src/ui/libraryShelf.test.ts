@@ -306,4 +306,25 @@ describe('library toolbar', () => {
     await pressKey(document.body, 'Escape');
     expect(document.querySelector('input[type="checkbox"]')).toBeNull();
   });
+
+  it('offers to install Marge once the browser prompts, and remembers dismissal', async () => {
+    await mount();
+    expect(document.body.textContent).not.toContain('Install Marge');
+
+    const event = new Event('beforeinstallprompt', { cancelable: true });
+    Object.defineProperty(event, 'prompt', { value: vi.fn(async () => undefined) });
+    Object.defineProperty(event, 'userChoice', {
+      value: Promise.resolve({ outcome: 'dismissed', platform: 'web' }),
+    });
+    await act(async () => {
+      window.dispatchEvent(event);
+    });
+
+    expect(document.body.textContent).toContain('Install Marge');
+    await click(labelled('Dismiss install prompt'));
+    expect(document.body.textContent).not.toContain('Install Marge');
+    expect(
+      Number(window.localStorage.getItem('marge:install-dismissed'))
+    ).toBeGreaterThan(0);
+  });
 });
