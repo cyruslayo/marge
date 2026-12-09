@@ -1,6 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createHlcState, tickHlc } from '../core/hlc';
-import { type Annotation, CTS_SCHEMA_VERSION } from '../core/types';
+import { countWords, toLocalDayKey } from '../core/readingStats';
+import { type Annotation, type CanonicalBlock, CTS_SCHEMA_VERSION } from '../core/types';
 import { storageClient } from '../workers/workerClient';
 import type {
   Bookmark,
@@ -25,6 +26,9 @@ import { ImageLightbox } from './ImageLightbox';
 import { RosterContext, ThreadActionsContext } from './InlineThread';
 import { NoteSheet } from './NoteSheet';
 import { CommentaryBar } from './CommentaryBar';
+import { ReadAloudBar } from './ReadAloudBar';
+import { scrollBehavior } from './motion';
+import { useReadAloud } from './useReadAloud';
 
 const ChapterPulseSheet = lazy(() =>
   import('./ChapterPulseSheet').then((m) => ({ default: m.ChapterPulseSheet }))
@@ -130,6 +134,13 @@ export function ReaderView({
   // The article's parent is the untranslated page box, so its right edge is the text's.
   const hasSidePanelRoom = useSidePanelFits(canvasEl?.parentElement ?? null);
   const lastScrollYRef = useRef<number>(0);
+  // Seconds and blocks since the last activity flush, kept outside React state.
+  const readActivityRef = useRef({
+    seconds: 0,
+    blocks: 0,
+    lastTick: 0,
+    lastBlock: null as number | null,
+  });
 
   const {
     doc,
@@ -162,6 +173,8 @@ export function ReaderView({
     groupId: activeGroupId,
     userId,
   });
+
+  const readAloud = useReadAloud({ doc });
 
   const updatePrefs = useCallback((patch: Partial<ReaderPrefs>) => {
     setPrefs((prev) => {
@@ -414,6 +427,129 @@ export function ReaderView({
   );
   const isCurrentBookmarked = bookmarks.some((b) => b.block_index === currentBlockIndex);
 
+  // Reading-time estimates cover this point to the end of the chapter and of the book.
+  const remainingWords = useMemo(() => {
+    if (!doc) return { chapter: 0, book: 0 };
+    const wordsFromHere = (blocks: CanonicalBlock[]) =>
+      blocks.reduce(
+        (total, block) =>
+          block.block_index >= currentBlockIndex ? total + countWords(block.text) : total,
+        0
+      );
+    return {
+      chapter: wordsFromHere(doc.blocks.filter((b) => b.chapter_index === activeChapterIndex)),
+      book: wordsFromHere(doc.blocks),
+    };
+  }, [doc, activeChapterIndex, currentBlockIndex]);
+
+  // Count time and progress toward the daily streak while the tab is visible, flushing
+  // every 30 seconds and again when the book closes.
+  useEffect(() => {
+    if (!doc) return;
+    if (typeof storageClient.recordReadingActivity !== 'function') return;
+    const tracker = readActivityRef.current;
+    tracker.seconds = 0;
+    tracker.blocks = 0;
+    tracker.lastBlock = null;
+    tracker.lastTick = Date.now();
+
+    const flush = () => {
+      if (tracker.seconds <= 0 && tracker.blocks <= 0) return;
+      const seconds = tracker.seconds;
+      const blocks = tracker.blocks;
+      tracker.seconds = 0;
+      tracker.blocks = 0;
+      void storageClient
+        .recordReadingActivity({
+          day_key: toLocalDayKey(),
+          seconds_delta: seconds,
+          blocks_delta: blocks,
+        })
+        .catch(() => {
+          // A failed flush is dropped; the next one starts clean.
+        });
+    };
+    const accumulate = (visible: boolean) => {
+      const now = Date.now();
+      if (visible) tracker.seconds += Math.max(0, Math.floor((now - tracker.lastTick) / 1000));
+      tracker.lastTick = now;
+    };
+    const tick = () => {
+      accumulate(document.visibilityState === 'visible');
+      flush();
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        tracker.lastTick = Date.now();
+        return;
+      }
+      accumulate(true);
+      flush();
+    };
+
+    const onPageHide = () => {
+      accumulate(document.visibilityState === 'visible');
+      flush();
+    };
+    const timer = window.setInterval(tick, 30_000);
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('pagehide', onPageHide);
+      accumulate(document.visibilityState === 'visible');
+      flush();
+    };
+  }, [doc]);
+
+  useEffect(() => {
+    if (!doc) return;
+    const tracker = readActivityRef.current;
+    if (tracker.lastBlock === null) {
+      tracker.lastBlock = currentBlockIndex;
+      return;
+    }
+    if (currentBlockIndex > tracker.lastBlock) {
+      tracker.blocks += currentBlockIndex - tracker.lastBlock;
+    }
+    tracker.lastBlock = currentBlockIndex;
+  }, [doc, currentBlockIndex]);
+
+  // Follow the spoken paragraph: turn the page in paginated mode, or bring it into view.
+  const lastAutoScrolledRef = useRef<number | null>(null);
+  useEffect(() => {
+    const index = readAloud.activeBlockIndex;
+    if (index == null || !doc || loading) return;
+    if (lastAutoScrolledRef.current === index) return;
+    const block = doc.blocks.find((b) => b.block_index === index);
+    if (!block) return;
+    lastAutoScrolledRef.current = index;
+    if (prefs.readingMode === 'paginated' || block.chapter_index !== activeChapterIndex) {
+      nav.jumpToLocation(block.chapter_index, index);
+      return;
+    }
+    const el = canvasEl?.querySelector<HTMLElement>(`[data-block-index="${index}"]`);
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    if (rect.top < 80 || rect.bottom > window.innerHeight - 80) {
+      el.scrollIntoView({ behavior: scrollBehavior(), block: 'center' });
+    }
+  }, [
+    readAloud.activeBlockIndex,
+    doc,
+    loading,
+    prefs.readingMode,
+    activeChapterIndex,
+    canvasEl,
+    nav.jumpToLocation,
+  ]);
+
+  const toggleReadAloud = useCallback(() => {
+    if (readAloud.status === 'idle') readAloud.start(currentBlockIndex);
+    else readAloud.stop();
+  }, [readAloud, currentBlockIndex]);
+
   const toggleCurrentBookmark = useCallback(async () => {
     if (!doc || !currentBlock || typeof storageClient.toggleBookmark !== 'function') return;
     const snippet = currentBlock.text.replace(/\s+/g, ' ').trim().slice(0, 160);
@@ -631,6 +767,11 @@ export function ReaderView({
         hasActiveGroup={isSyncedGroup}
         isBookmarked={isCurrentBookmarked}
         onToggleBookmark={() => void toggleCurrentBookmark()}
+        listening={readAloud.status !== 'idle'}
+        readAloudSupported={readAloud.supported}
+        onToggleListen={toggleReadAloud}
+        remainingChapterWords={remainingWords.chapter}
+        remainingBookWords={remainingWords.book}
         onBack={() => {
           clearActiveSwipeHighlight();
           onBack();
@@ -677,6 +818,7 @@ export function ReaderView({
         pendingPageTargetRef={nav.pendingPageTargetRef}
         wasRecentSwipe={wasRecentSwipe}
         pulsedBlockIndex={pulsedBlockIndex}
+        activeReadBlockIndex={readAloud.activeBlockIndex}
         onCanvasRef={setCanvasEl}
         onCenterTap={() => setChromeVisible((prev) => !prev)}
         onTurnPage={nav.handleTurnPage}
@@ -911,6 +1053,22 @@ export function ReaderView({
           );
         }}
         onToggleLiveVoice={isSyncedGroup ? () => void liveStage.toggleLiveVoice() : undefined}
+      />
+
+      <ReadAloudBar
+        status={readAloud.status}
+        rate={readAloud.rate}
+        voices={readAloud.voices}
+        voiceURI={readAloud.voiceURI}
+        activeBlockIndex={readAloud.activeBlockIndex}
+        onTogglePlay={
+          readAloud.status === 'playing' ? readAloud.pause : readAloud.resume
+        }
+        onPrev={readAloud.prevBlock}
+        onNext={readAloud.nextBlock}
+        onCycleSpeed={readAloud.cycleRate}
+        onSelectVoice={readAloud.setVoice}
+        onClose={readAloud.stop}
       />
 
       {liveStage.activeLaser && (

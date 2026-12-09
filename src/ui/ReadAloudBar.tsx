@@ -1,0 +1,153 @@
+import type { ReadAloudRate, ReadAloudStatus } from './useReadAloud';
+
+interface ReadAloudBarProps {
+  status: ReadAloudStatus;
+  rate: ReadAloudRate;
+  voices: SpeechSynthesisVoice[];
+  voiceURI: string;
+  activeBlockIndex: number | null;
+  onTogglePlay: () => void;
+  onPrev: () => void;
+  onNext: () => void;
+  onCycleSpeed: () => void;
+  onSelectVoice: (voiceURI: string) => void;
+  onClose: () => void;
+}
+
+function rateLabel(rate: ReadAloudRate): string {
+  return rate === 1 || rate === 2 ? `${rate.toFixed(1)}×` : `${rate}×`;
+}
+
+/** A compact floating pill above the reader footer while read-aloud is active. */
+export function ReadAloudBar({
+  status,
+  rate,
+  voices,
+  voiceURI,
+  activeBlockIndex,
+  onTogglePlay,
+  onPrev,
+  onNext,
+  onCycleSpeed,
+  onSelectVoice,
+  onClose,
+}: ReadAloudBarProps) {
+  if (status === 'idle') return null;
+
+  const playing = status === 'playing';
+  const shownVoices = voices.slice(0, 60);
+
+  return (
+    <div
+      data-interactive="true"
+      style={{
+        backgroundColor: 'var(--reader-surface, #FFFFFF)',
+        borderColor: 'var(--reader-border, #E7E5E4)',
+        color: 'var(--reader-text, #1C1917)',
+        bottom: 'calc(6.75rem + env(safe-area-inset-bottom, 0px))',
+      }}
+      className="fixed left-1/2 z-30 flex w-[calc(100%-1.5rem)] max-w-xl -translate-x-1/2 items-center gap-1.5 rounded-full border px-2 py-1.5 shadow-lg backdrop-blur-md animate-fade-in"
+      role="group"
+      aria-label="Read aloud controls"
+    >
+      <button
+        type="button"
+        onClick={onTogglePlay}
+        aria-label={playing ? 'Pause read aloud' : 'Resume read aloud'}
+        style={{ backgroundColor: 'var(--reader-accent, #B45309)', color: '#FFFFFF' }}
+        className="flex min-h-[38px] min-w-[38px] shrink-0 items-center justify-center rounded-full cursor-pointer active:scale-95"
+      >
+        {playing ? (
+          <svg viewBox="0 0 20 20" className="h-4 w-4 fill-current" aria-hidden="true">
+            <rect x="5.5" y="4" width="3.2" height="12" rx="0.8" />
+            <rect x="11.3" y="4" width="3.2" height="12" rx="0.8" />
+          </svg>
+        ) : (
+          <svg viewBox="0 0 20 20" className="h-4 w-4 fill-current" aria-hidden="true">
+            <path d="M6 4.2l9 5.8-9 5.8z" />
+          </svg>
+        )}
+      </button>
+
+      <button
+        type="button"
+        onClick={onPrev}
+        aria-label="Previous paragraph"
+        style={{ color: 'var(--reader-muted, #78716C)' }}
+        className="flex min-h-[36px] w-8 shrink-0 items-center justify-center rounded-full cursor-pointer hover:opacity-80 active:scale-95"
+      >
+        <svg viewBox="0 0 20 20" className="h-4 w-4 stroke-current" fill="none" strokeWidth="1.8">
+          <path d="M12.5 5.5L8 10l4.5 4.5" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      </button>
+      <button
+        type="button"
+        onClick={onNext}
+        aria-label="Next paragraph"
+        style={{ color: 'var(--reader-muted, #78716C)' }}
+        className="flex min-h-[36px] w-8 shrink-0 items-center justify-center rounded-full cursor-pointer hover:opacity-80 active:scale-95"
+      >
+        <svg viewBox="0 0 20 20" className="h-4 w-4 stroke-current" fill="none" strokeWidth="1.8">
+          <path d="M7.5 5.5L12 10l-4.5 4.5" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      </button>
+
+      <span
+        style={{ color: 'var(--reader-muted, #78716C)' }}
+        className="hidden min-w-0 flex-1 truncate text-center text-[11px] font-medium sm:block"
+        aria-live="polite"
+      >
+        {activeBlockIndex != null ? `Reading · paragraph ${activeBlockIndex + 1}` : 'Listening'}
+      </span>
+
+      <span className="sr-only" aria-live="polite">
+        {playing ? 'Reading aloud' : 'Read aloud paused'}
+      </span>
+
+      <button
+        type="button"
+        onClick={onCycleSpeed}
+        aria-label={`Reading speed ${rateLabel(rate)}. Change speed`}
+        style={{ borderColor: 'var(--reader-border, #E7E5E4)' }}
+        className="marge-tabular min-h-[34px] shrink-0 rounded-full border px-2.5 font-mono text-[11px] font-medium cursor-pointer hover:opacity-80 active:scale-95"
+      >
+        {rateLabel(rate)}
+      </button>
+
+      <label className="sr-only" htmlFor="read-aloud-voice">
+        Read-aloud voice
+      </label>
+      <select
+        id="read-aloud-voice"
+        value={voiceURI}
+        onChange={(event) => onSelectVoice(event.target.value)}
+        aria-label="Read-aloud voice"
+        title="Choose the voice"
+        style={{
+          backgroundColor: 'var(--reader-surface, #FFFFFF)',
+          borderColor: 'var(--reader-border, #E7E5E4)',
+          color: 'var(--reader-text, #1C1917)',
+        }}
+        className="max-w-[6.5rem] shrink-0 rounded-full border px-1.5 py-1.5 text-[11px] sm:max-w-[9.5rem] sm:px-2 cursor-pointer"
+      >
+        <option value="">System voice</option>
+        {shownVoices.map((voice) => (
+          <option key={voice.voiceURI} value={voice.voiceURI}>
+            {voice.name}
+            {voice.localService ? '' : ' · online'}
+          </option>
+        ))}
+      </select>
+
+      <button
+        type="button"
+        onClick={onClose}
+        aria-label="Close read aloud"
+        style={{ color: 'var(--reader-muted, #78716C)' }}
+        className="flex min-h-[34px] min-w-[34px] shrink-0 items-center justify-center rounded-full text-xs cursor-pointer hover:opacity-80 active:scale-95"
+      >
+        ✕
+      </button>
+    </div>
+  );
+}

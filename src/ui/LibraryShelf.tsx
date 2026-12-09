@@ -1,5 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import type {
+  ReadingStats,
   StorageMode,
   StorageReason,
   StoredDocumentWithProgress,
@@ -106,6 +107,16 @@ function accountPlanLabel(me?: MeResponse | null): string {
   return me.entitlements.tier === 'book_club_pro' ? 'Book Club Pro' : 'Free plan';
 }
 
+/** Compact total reading time: `45s`, `12m`, `3.5h`. */
+function formatReadingTotal(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return '0m';
+  if (seconds < 60) return `${Math.round(seconds)}s`;
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 60) return `${minutes}m`;
+  const hours = seconds / 3600;
+  return `${hours >= 10 ? Math.round(hours) : Math.round(hours * 10) / 10}h`;
+}
+
 export function LibraryShelf({
   documents,
   storageMode,
@@ -143,6 +154,33 @@ export function LibraryShelf({
   const circles = useLibraryCircles(documents);
   // Visible note totals per book, for the chips. Offline or failing storage shows none.
   const [noteCounts, setNoteCounts] = useState<Record<string, number>>({});
+  const [readingStats, setReadingStats] = useState<ReadingStats | null>(null);
+  // The streak strip refreshes when the shelf mounts, when books change, and on return
+  // from the reader.
+  useEffect(() => {
+    if (documents.length === 0) {
+      setReadingStats(null);
+      return;
+    }
+    let cancelled = false;
+    const load = () => {
+      if (typeof storageClient.getReadingStats !== 'function') return;
+      void storageClient
+        .getReadingStats()
+        .then((stats) => {
+          if (!cancelled) setReadingStats(stats);
+        })
+        .catch(() => {
+          // Leave the last calm totals in place when storage is busy.
+        });
+    };
+    load();
+    window.addEventListener('focus', load);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('focus', load);
+    };
+  }, [documents.length]);
   useEffect(() => {
     let cancelled = false;
     const viewerIds = [readerId, ...getOwnUserIds()];
@@ -676,6 +714,21 @@ export function LibraryShelf({
               </>
             )}
           </nav>
+        )}
+
+        {!loading && readingStats && shelfDocs.length > 0 && (
+          <div className="flex flex-wrap items-center justify-center gap-x-1.5 gap-y-0.5 text-[11px] font-medium text-stone-500">
+            <span aria-hidden="true">🔥</span>
+            <span>{readingStats.currentStreak}-day streak</span>
+            <span aria-hidden="true" className="text-stone-300">
+              ·
+            </span>
+            <span>{readingStats.booksFinished} finished</span>
+            <span aria-hidden="true" className="text-stone-300">
+              ·
+            </span>
+            <span>{formatReadingTotal(readingStats.totalSeconds)} read</span>
+          </div>
         )}
 
         {blockedJoinRequest && (

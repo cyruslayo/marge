@@ -1,3 +1,4 @@
+import { estimateReadingMinutes, formatTimeLeft } from '../core/readingStats';
 import type { ReaderReadingMode } from './readerPrefs';
 
 interface ReaderChromeProps {
@@ -34,6 +35,13 @@ interface ReaderChromeProps {
   /** The block in view is bookmarked. */
   isBookmarked?: boolean;
   onToggleBookmark?: () => void;
+  /** Read-aloud state, surfaced as a Listen button in the top bar. */
+  listening?: boolean;
+  readAloudSupported?: boolean;
+  onToggleListen?: () => void;
+  /** Words from here to the end of the chapter and of the book, for the quiet estimate. */
+  remainingChapterWords?: number;
+  remainingBookWords?: number;
 }
 
 export function ReaderChrome({
@@ -67,6 +75,11 @@ export function ReaderChrome({
   hasActiveGroup = false,
   isBookmarked = false,
   onToggleBookmark,
+  listening = false,
+  readAloudSupported = true,
+  onToggleListen,
+  remainingChapterWords = 0,
+  remainingBookWords = 0,
 }: ReaderChromeProps) {
   const showHud = visible && !selectionActive;
   const safeTotalPages = Math.max(1, totalPages);
@@ -75,6 +88,14 @@ export function ReaderChrome({
   const chapterPct = Math.round(Math.max(0, Math.min(1, chapterFraction)) * 100);
   // Scrolling prose passes under the quiet lines, so they need paper behind them.
   const isScroll = readingMode === 'scroll';
+  const chapterMinutes = estimateReadingMinutes(remainingChapterWords);
+  const bookMinutes = estimateReadingMinutes(remainingBookWords);
+  const estimateLabel =
+    chapterMinutes > 0
+      ? `${formatTimeLeft(chapterMinutes)} left in ch.`
+      : bookMinutes > 0
+        ? `${formatTimeLeft(bookMinutes)} left`
+        : null;
 
   return (
     <>
@@ -109,7 +130,10 @@ export function ReaderChrome({
               ? `Page ${clampedPage + 1} of ${safeTotalPages} · Ch. ${chapterNumber}`
               : runningHeaderTitle}
           </span>
-          <span className="marge-tabular shrink-0 font-mono">{progressPct}%</span>
+          <span className="marge-tabular shrink-0 font-mono">
+            {estimateLabel ? `${estimateLabel} · ` : ''}
+            {progressPct}%
+          </span>
         </div>
       </div>
 
@@ -148,6 +172,43 @@ export function ReaderChrome({
           </div>
 
           <div className="flex items-center gap-1 shrink-0">
+            {onToggleListen && (
+              <button
+                type="button"
+                onClick={onToggleListen}
+                disabled={!readAloudSupported}
+                aria-pressed={listening}
+                aria-label={
+                  listening
+                    ? 'Stop reading aloud'
+                    : readAloudSupported
+                      ? 'Listen to this book'
+                      : 'Read aloud is not supported in this browser'
+                }
+                title={
+                  readAloudSupported
+                    ? listening
+                      ? 'Stop reading aloud'
+                      : 'Listen to this book'
+                    : 'Read aloud is not supported in this browser'
+                }
+                style={
+                  listening
+                    ? {
+                        backgroundColor: 'var(--reader-highlight)',
+                        color: 'var(--reader-accent)',
+                      }
+                    : undefined
+                }
+                className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl px-2 transition-transform duration-100 ease-out hover:opacity-80 active:scale-95 disabled:opacity-40 cursor-pointer"
+              >
+                <svg viewBox="0 0 20 20" className="h-4.5 w-4.5 stroke-current" fill="none" strokeWidth="1.7">
+                  <path d="M4 12V9.5a6 6 0 0 1 12 0V12" strokeLinecap="round" />
+                  <rect x="3" y="11.5" width="3.2" height="5" rx="1.4" />
+                  <rect x="13.8" y="11.5" width="3.2" height="5" rx="1.4" />
+                </svg>
+              </button>
+            )}
             {onToggleCommentary && (
               <button
                 type="button"

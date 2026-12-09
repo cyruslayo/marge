@@ -1,3 +1,4 @@
+import { computeStreakDays } from '../core/readingStats';
 import type { HighlightColor } from '../core/types';
 import type {
   Bookmark,
@@ -16,6 +17,8 @@ import type {
   MarkAudioCachedInput,
   OutboxEntry,
   PassageLink,
+  ReadingStats,
+  RecordReadingActivityInput,
   SaveAnnotationInput,
   SearchHit,
   StoredDeviceIdentity,
@@ -199,6 +202,14 @@ CREATE TABLE IF NOT EXISTS reading_telemetry (
   PRIMARY KEY (cts_hash, block_index)
 );
 
+-- One row per local reading day, for the streak and total-time strip on the shelf.
+CREATE TABLE IF NOT EXISTS reading_daily_log (
+  day_key TEXT PRIMARY KEY,
+  seconds_read INTEGER NOT NULL DEFAULT 0,
+  blocks_read INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS group_keys (
   group_id TEXT PRIMARY KEY,
   key_b64 TEXT NOT NULL,
@@ -246,7 +257,7 @@ CREATE TABLE IF NOT EXISTS vault_config (
 );
 `;
 
-export const CURRENT_SCHEMA_VERSION = 4;
+export const CURRENT_SCHEMA_VERSION = 5;
 
 export interface MigrationDbLike {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -1643,5 +1654,78 @@ export function mapRowToBookmark(row: Record<string, unknown>): Bookmark {
     chapter_title: row.chapter_title != null ? String(row.chapter_title) : null,
     snippet: String(row.snippet ?? ''),
     created_at: Number(row.created_at ?? 0),
+  };
+}
+
+// --- Reading activity & daily streaks ---
+
+/** Adds this flush's seconds and blocks to the day's row, creating it on first read. */
+export function buildRecordReadingActivitySql(
+  input: RecordReadingActivityInput,
+  now = Date.now()
+): SqlQuery {
+  const seconds = Number.isFinite(input.seconds_delta)
+    ? Math.max(0, Math.trunc(input.seconds_delta))
+    : 0;
+  const blocks = Number.isFinite(input.blocks_delta)
+    ? Math.max(0, Math.trunc(input.blocks_delta))
+    : 0;
+  return {
+    sql: `
+      INSERT INTO reading_daily_log (day_key, seconds_read, blocks_read, updated_at)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(day_key) DO UPDATE SET
+        seconds_read = reading_daily_log.seconds_read + excluded.seconds_read,
+        blocks_read = reading_daily_log.blocks_read + excluded.blocks_read,
+        updated_at = excluded.updated_at
+    `,
+    params: [input.day_key, seconds, blocks, now],
+  };
+}
+
+export function buildReadingStatsSql(todayKey: string): SqlQuery {
+  return {
+    sql: `
+      SELECT
+        COALESCE((SELECT SUM(seconds_read) FROM reading_daily_log), 0) AS total_seconds,
+        COALESCE(
+          (SELECT seconds_read FROM reading_daily_log WHERE day_key = ?),
+          0
+        ) AS today_seconds,
+        COALESCE(
+          (
+            SELECT COUNT(*)
+            FROM document_meta dm
+            WHERE dm.finished_at IS NOT NULL
+              AND NOT EXISTS (
+                SELECT 1 FROM deleted_documents dd WHERE dd.cts_hash = dm.cts_hash
+              )
+          ),
+          0
+        ) AS books_finished
+    `,
+    params: [todayKey],
+  };
+}
+
+export function buildReadingDayKeysSql(): SqlQuery {
+  return {
+    sql: 'SELECT day_key FROM reading_daily_log ORDER BY day_key ASC',
+    params: [],
+  };
+}
+
+export function mapRowToReadingStats(
+  row: Record<string, unknown>,
+  dayKeys: string[],
+  todayKey: string
+): ReadingStats {
+  const streak = computeStreakDays(dayKeys, todayKey);
+  return {
+    currentStreak: streak.current,
+    longestStreak: streak.longest,
+    totalSeconds: Number(row.total_seconds ?? 0),
+    booksFinished: Number(row.books_finished ?? 0),
+    todaySeconds: Number(row.today_seconds ?? 0),
   };
 }

@@ -23,6 +23,9 @@ import {
   mapRowToBookmark,
   buildMarkSampleSql,
   buildPurgeAnnotationSql,
+  buildReadingDayKeysSql,
+  buildReadingStatsSql,
+  buildRecordReadingActivitySql,
   buildRestoreAnnotationSql,
   buildGetPositionSql,
   buildSavePositionSql,
@@ -45,6 +48,7 @@ import {
   buildVisibleCountsByDocSql,
   mapRowToNotebookAnnotation,
   mapRowToHotspot,
+  mapRowToReadingStats,
   mapRowToStoredDocument,
   mapRowToVisibleAnnotation,
   mapRowToVoicePrefetch,
@@ -1897,5 +1901,101 @@ describe('Sprint 2B: highlight inks and bookmarks', () => {
     execQuery(db, buildDeleteBookmarkSql(found[0].id));
     expect(allQuery(db, buildListBookmarksSql('book-1')).map(mapRowToBookmark)).toHaveLength(1);
     expect(allQuery(db, buildListBookmarksSql('book-1')).map(mapRowToBookmark)[0].block_index).toBe(10);
+  });
+});
+
+describe('Sprint 2C: reading activity and daily streaks', () => {
+  function statsFor(db: InstanceType<typeof DatabaseSync>, todayKey: string) {
+    const row = allQuery(db, buildReadingStatsSql(todayKey))[0] ?? {};
+    const days = allQuery(db, buildReadingDayKeysSql()).map((r) => String(r.day_key));
+    return mapRowToReadingStats(row, days, todayKey);
+  }
+
+  it('accumulates seconds and blocks per day into streak, totals, and today', () => {
+    const db = new DatabaseSync(':memory:');
+    db.exec(SCHEMA_MIGRATION_SQL);
+
+    execQuery(
+      db,
+      buildRecordReadingActivitySql(
+        { day_key: '2026-01-01', seconds_delta: 600, blocks_delta: 4 },
+        1000
+      )
+    );
+    execQuery(
+      db,
+      buildRecordReadingActivitySql(
+        { day_key: '2026-01-02', seconds_delta: 1200, blocks_delta: 9 },
+        2000
+      )
+    );
+    execQuery(
+      db,
+      buildRecordReadingActivitySql(
+        { day_key: '2026-01-02', seconds_delta: 300, blocks_delta: 2 },
+        3000
+      )
+    );
+
+    expect(statsFor(db, '2026-01-02')).toEqual({
+      currentStreak: 2,
+      longestStreak: 2,
+      totalSeconds: 2100,
+      booksFinished: 0,
+      todaySeconds: 1500,
+    });
+
+    const row = allQuery(db, {
+      sql: 'SELECT seconds_read, blocks_read FROM reading_daily_log WHERE day_key = ?',
+      params: ['2026-01-02'],
+    })[0];
+    expect(row).toMatchObject({ seconds_read: 1500, blocks_read: 11 });
+  });
+
+  it('breaks the current streak after a missed day while keeping the longest', () => {
+    const db = new DatabaseSync(':memory:');
+    db.exec(SCHEMA_MIGRATION_SQL);
+    for (const day of ['2026-02-01', '2026-02-02', '2026-02-03', '2026-02-06']) {
+      execQuery(
+        db,
+        buildRecordReadingActivitySql({ day_key: day, seconds_delta: 60, blocks_delta: 1 }, 1)
+      );
+    }
+
+    expect(statsFor(db, '2026-02-08')).toMatchObject({
+      currentStreak: 0,
+      longestStreak: 3,
+      totalSeconds: 240,
+      todaySeconds: 0,
+    });
+  });
+
+  it('counts finished books and ignores removed ones', () => {
+    const db = new DatabaseSync(':memory:');
+    db.exec(SCHEMA_MIGRATION_SQL);
+    for (const [hash, pct] of [
+      ['finished-1', 100],
+      ['finished-2', 99.6],
+      ['still-reading', 40],
+      ['removed', 100],
+    ] as const) {
+      execQuery(db, buildUpdateReadingStatsSql({ cts_hash: hash, progress_pct: pct, now: 1 }));
+    }
+    execQuery(db, buildDeleteDocumentSql('removed', 2));
+
+    expect(statsFor(db, '2026-03-01').booksFinished).toBe(2);
+  });
+
+  it('clamps negative or non-finite deltas to zero', () => {
+    const db = new DatabaseSync(':memory:');
+    db.exec(SCHEMA_MIGRATION_SQL);
+    execQuery(
+      db,
+      buildRecordReadingActivitySql(
+        { day_key: '2026-04-01', seconds_delta: -30, blocks_delta: Number.NaN },
+        1
+      )
+    );
+    expect(statsFor(db, '2026-04-01')).toMatchObject({ totalSeconds: 0, todaySeconds: 0 });
   });
 });

@@ -55,6 +55,23 @@ export interface UpdateReadingStatsInput {
   now?: number;
 }
 
+/** One flush of reading time, attributed to a local calendar day. */
+export interface RecordReadingActivityInput {
+  /** Local day as `YYYY-MM-DD`. */
+  day_key: string;
+  seconds_delta: number;
+  blocks_delta: number;
+}
+
+/** The shelf's calm daily-streak strip. */
+export interface ReadingStats {
+  currentStreak: number;
+  longestStreak: number;
+  totalSeconds: number;
+  booksFinished: number;
+  todaySeconds: number;
+}
+
 export interface StoredDocumentWithProgress {
   cts_hash: string;
   title: string;
@@ -324,6 +341,14 @@ export interface StorageRpcMap {
   updateReadingStats: {
     params: Omit<UpdateReadingStatsInput, 'now'>;
     result: { ok: true };
+  };
+  recordReadingActivity: {
+    params: RecordReadingActivityInput;
+    result: { ok: true };
+  };
+  getReadingStats: {
+    params: undefined;
+    result: ReadingStats;
   };
   touchOpened: {
     params: { cts_hash: string };

@@ -173,6 +173,9 @@ export function createStorageClient(
       storageRpc.call('upsertDocumentMeta', input),
     updateReadingStats: (input: StorageRpcMap['updateReadingStats']['params']) =>
       storageRpc.call('updateReadingStats', input),
+    recordReadingActivity: (input: StorageRpcMap['recordReadingActivity']['params']) =>
+      storageRpc.call('recordReadingActivity', input),
+    getReadingStats: () => storageRpc.call('getReadingStats', undefined),
     touchOpened: (input: StorageRpcMap['touchOpened']['params']) =>
       storageRpc.call('touchOpened', input),
     listDocumentsMissingMeta: () => storageRpc.call('listDocumentsMissingMeta', undefined),

@@ -1,5 +1,6 @@
 import sqlite3InitModule, { type Database } from '@sqlite.org/sqlite-wasm';
 import { materializeReactions, type ReactionOp } from '../core/reactionCrdt';
+import { toLocalDayKey } from '../core/readingStats';
 import { purgeHiddenAnnotations } from './annotationSweep';
 import { removeOpfsFile } from './opfsPath';
 import type { SearchHit, StorageRpcMap } from './rpcTypes';
@@ -42,6 +43,9 @@ import {
   buildNewlyUnsealedPredictionsSql,
   buildPurgeAnnotationSql,
   buildPurgeDocumentSqls,
+  buildReadingDayKeysSql,
+  buildReadingStatsSql,
+  buildRecordReadingActivitySql,
   buildRestoreAnnotationSql,
   buildRestoreDocumentSql,
   buildSafeFtsQuery,
@@ -75,6 +79,7 @@ import {
   mapRowToNotebookAnnotation,
   mapRowToOutboxEntry,
   mapRowToPassageLink,
+  mapRowToReadingStats,
   mapRowToReadingPosition,
   mapRowToStoredDocument,
   mapRowToTelemetryEntry,
@@ -179,6 +184,24 @@ export async function handleStorageRpc<M extends keyof StorageRpcMap>(
       const q = buildUpdateReadingStatsSql({ ...input, now: Date.now() });
       runStatement(db, q.sql, q.params);
       return { ok: true } as StorageRpcMap[M]['result'];
+    }
+
+    case 'recordReadingActivity': {
+      const db = await ensureDb();
+      const input = params as StorageRpcMap['recordReadingActivity']['params'];
+      const q = buildRecordReadingActivitySql(input, Date.now());
+      runStatement(db, q.sql, q.params);
+      return { ok: true } as StorageRpcMap[M]['result'];
+    }
+
+    case 'getReadingStats': {
+      const db = await ensureDb();
+      const todayKey = toLocalDayKey();
+      const statsQ = buildReadingStatsSql(todayKey);
+      const row = queryRows(db, statsQ.sql, statsQ.params)[0] ?? {};
+      const keysQ = buildReadingDayKeysSql();
+      const dayKeys = queryRows(db, keysQ.sql, keysQ.params).map((r) => String(r.day_key));
+      return mapRowToReadingStats(row, dayKeys, todayKey) as StorageRpcMap[M]['result'];
     }
 
     case 'touchOpened': {
