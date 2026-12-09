@@ -32,6 +32,7 @@ import {
   setLastViewedNotesAt,
   type SocketStatus,
   type SyncedAnnotationWire,
+  type StageControlPayload,
   uploadBlob,
   type WebRtcSignalPayload,
 } from '../workers/syncClient';
@@ -49,6 +50,8 @@ interface UseGroupSyncOptions {
   onHostFocus: (payload: HostFocusPayload) => void;
   onLaserHighlight?: (payload: LaserHighlightPayload) => void;
   onWebRtcSignal?: (fromUserId: string, payload: WebRtcSignalPayload) => void;
+  /** A host control or hand raise relayed by another reader. */
+  onStageControl?: (fromUserId: string, payload: StageControlPayload) => void;
   /** Server refused a live-stage frame because this Circle's host is on the Free plan. */
   onUpgradeRequired?: (code: string) => void;
   /** Another reader was turned away because the Circle is full. */
@@ -196,6 +199,7 @@ export function useGroupSync({
   onHostFocus,
   onLaserHighlight,
   onWebRtcSignal,
+  onStageControl,
   onUpgradeRequired,
   onJoinBlocked,
   onCircleFull,
@@ -230,6 +234,8 @@ export function useGroupSync({
   onLaserRef.current = onLaserHighlight;
   const onWebRtcRef = useRef(onWebRtcSignal);
   onWebRtcRef.current = onWebRtcSignal;
+  const onStageControlRef = useRef(onStageControl);
+  onStageControlRef.current = onStageControl;
   const onUpgradeRequiredRef = useRef(onUpgradeRequired);
   onUpgradeRequiredRef.current = onUpgradeRequired;
   const onJoinBlockedRef = useRef(onJoinBlocked);
@@ -515,6 +521,11 @@ export function useGroupSync({
           onLaserRef.current?.(msg.payload as LaserHighlightPayload);
         } else if (msg.type === 'WEBRTC_SIGNAL') {
           onWebRtcRef.current?.(msg.userId, msg.payload as WebRtcSignalPayload);
+        } else if (msg.type === 'STAGE_CONTROL') {
+          const control = msg.payload as StageControlPayload | undefined;
+          if (control && typeof control.action === 'string') {
+            onStageControlRef.current?.(msg.userId, control);
+          }
         } else if (msg.type === 'ERROR') {
           if (msg.code === 'CIRCLE_ARCHIVED' || msg.code === 'BANNED_FROM_CIRCLE') {
             if (docRef.current) clearSavedGroupForDoc(docRef.current.cts_hash);
@@ -713,7 +724,10 @@ export function useGroupSync({
   );
 
   const sendWs = useCallback(
-    (type: 'LASER_HIGHLIGHT' | 'WEBRTC_SIGNAL', payload: unknown) => {
+    (
+      type: 'LASER_HIGHLIGHT' | 'WEBRTC_SIGNAL' | 'STAGE_CONTROL',
+      payload: unknown
+    ) => {
       if (!isSyncedGroup) return false;
       return socketRef.current?.send(type, payload) ?? false;
     },

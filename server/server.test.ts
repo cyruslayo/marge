@@ -3589,3 +3589,221 @@ describe('Sprint 3C spoiler-gated Chapter Lounge & @mentions', () => {
     expect(behindNote.title).not.toContain(secret);
   });
 });
+
+describe('Sprint 3D TURN ICE config & Live Stage host controls', () => {
+  let stageTmpDir: string;
+  let stageServer: ReturnType<typeof createMargeServer>;
+  let stageBase: string;
+  let stunOnlyServer: ReturnType<typeof createMargeServer>;
+  let stunOnlyBase: string;
+
+  beforeAll(async () => {
+    stageTmpDir = mkdtempSync(path.join(os.tmpdir(), 'marge-sprint3d-'));
+    stageServer = createMargeServer({
+      dbPath: ':memory:',
+      blobsDir: path.join(stageTmpDir, 'blobs'),
+      port: 0,
+      rateLimitPerMinute: 0,
+      // Comma-separated, the shape Cloudflare Calls / Metered dashboards hand out.
+      turnServers: 'turn:relay.marge.test:3478, turns:relay.marge.test:5349',
+      turnUsername: 'turn-reader',
+      turnCredential: 'turn-secret',
+    });
+    stageBase = `http://127.0.0.1:${await stageServer.start(0)}`;
+
+    stunOnlyServer = createMargeServer({
+      dbPath: ':memory:',
+      blobsDir: path.join(stageTmpDir, 'stun-blobs'),
+      port: 0,
+      rateLimitPerMinute: 0,
+    });
+    stunOnlyBase = `http://127.0.0.1:${await stunOnlyServer.start(0)}`;
+  });
+
+  afterAll(async () => {
+    await stageServer.close();
+    await stunOnlyServer.close();
+    rmSync(stageTmpDir, { recursive: true, force: true });
+  });
+
+  function stageGroup(hostUserId = 'stage-host', pro = false) {
+    const id = `s3d-${crypto.randomUUID().slice(0, 8)}`;
+    const group = stageServer.repo.createGroup({
+      id,
+      mode: 'byo_epub',
+      title: `Stage ${id}`,
+      cts_hash: `hash-${id}`,
+      shingle_signature: [1, 2, 3],
+      host_user_id: hostUserId,
+    });
+    if (pro) {
+      stageServer.repo.updateGroupPlan(
+        id,
+        'book_club_pro',
+        null,
+        Date.now() + 30 * 24 * 60 * 60 * 1000
+      );
+    }
+    return group;
+  }
+
+  it('serves Google STUN by default and includes configured TURN credentials', async () => {
+    const stunOnly = (await (
+      await fetch(`${stunOnlyBase}/api/webrtc/ice-servers`)
+    ).json()) as { iceServers: unknown[] };
+    expect(stunOnly.iceServers).toEqual([{ urls: 'stun:stun.l.google.com:19302' }]);
+
+    const configured = (await (
+      await fetch(`${stageBase}/api/webrtc/ice-servers`)
+    ).json()) as { iceServers: Array<{ urls: unknown; username?: string; credential?: string }> };
+    expect(configured.iceServers).toHaveLength(2);
+    expect(configured.iceServers[0]).toEqual({ urls: 'stun:stun.l.google.com:19302' });
+    expect(configured.iceServers[1]).toEqual({
+      urls: ['turn:relay.marge.test:3478', 'turns:relay.marge.test:5349'],
+      username: 'turn-reader',
+      credential: 'turn-secret',
+    });
+  });
+
+  it('blocks STAGE_CONTROL with UPGRADE_REQUIRED on a Free Circle', async () => {
+    const group = stageGroup();
+    const wsBase = stageBase.replace(/^http/, 'ws');
+    const alice = await connectSocket(wsBase, group.id, 'alice');
+    const bob = await connectSocket(wsBase, group.id, 'bob');
+    try {
+      await waitForPresence(bob, 'bob', ['alice', 'bob']);
+      alice.ws.send(
+        JSON.stringify({
+          type: 'STAGE_CONTROL',
+          payload: { action: 'RAISE_HAND', raised: true, userName: 'Alice' },
+        })
+      );
+
+      const error = await waitUntil(
+        () => alice.frames.find((frame) => frame.type === 'ERROR'),
+        'ERROR UPGRADE_REQUIRED frame'
+      );
+      expect(error).toMatchObject({ type: 'ERROR', code: 'UPGRADE_REQUIRED' });
+
+      await sleep(120);
+      expect(bob.frames.some((frame) => frame.type === 'STAGE_CONTROL')).toBe(false);
+    } finally {
+      await closeSocket(alice);
+      await closeSocket(bob);
+    }
+  });
+
+  it('relays SYNC_PAGE and MUTE_ALL only when the Circle host sends them', async () => {
+    const group = stageGroup('stage-host', true);
+    const wsBase = stageBase.replace(/^http/, 'ws');
+    const host = await connectSocket(wsBase, group.id, 'stage-host');
+    const member = await connectSocket(wsBase, group.id, 'stage-member');
+    try {
+      await waitForPresence(member, 'stage-member', ['stage-host', 'stage-member']);
+
+      // A member cannot move the room or mute it.
+      member.ws.send(
+        JSON.stringify({
+          type: 'STAGE_CONTROL',
+          payload: {
+            action: 'SYNC_PAGE',
+            chapterIndex: 7,
+            blockIndex: 99,
+            hostName: 'Impostor',
+          },
+        })
+      );
+      member.ws.send(
+        JSON.stringify({ type: 'STAGE_CONTROL', payload: { action: 'MUTE_ALL', hostName: 'Impostor' } })
+      );
+      await sleep(150);
+      expect(host.frames.some((frame) => frame.type === 'STAGE_CONTROL')).toBe(false);
+
+      host.ws.send(
+        JSON.stringify({
+          type: 'STAGE_CONTROL',
+          payload: { action: 'SYNC_PAGE', chapterIndex: 4, blockIndex: 42, hostName: 'Ada' },
+        })
+      );
+      const sync = await waitUntil(
+        () =>
+          member.frames.find(
+            (frame) =>
+              frame.type === 'STAGE_CONTROL' &&
+              (frame.payload as { action?: string }).action === 'SYNC_PAGE'
+          ),
+        'SYNC_PAGE WebSocket frame'
+      );
+      expect(sync.userId).toBe('stage-host');
+      expect(sync.payload).toMatchObject({
+        action: 'SYNC_PAGE',
+        chapterIndex: 4,
+        blockIndex: 42,
+        hostName: 'Ada',
+      });
+
+      host.ws.send(
+        JSON.stringify({ type: 'STAGE_CONTROL', payload: { action: 'MUTE_ALL', hostName: 'Ada' } })
+      );
+      const muteAll = await waitUntil(
+        () =>
+          member.frames.find(
+            (frame) =>
+              frame.type === 'STAGE_CONTROL' &&
+              (frame.payload as { action?: string }).action === 'MUTE_ALL'
+          ),
+        'MUTE_ALL WebSocket frame'
+      );
+      expect(muteAll.userId).toBe('stage-host');
+      expect(muteAll.payload).toMatchObject({ action: 'MUTE_ALL', hostName: 'Ada' });
+    } finally {
+      await closeSocket(host);
+      await closeSocket(member);
+    }
+  });
+
+  it('relays RAISE_HAND from any member on a Pro Circle', async () => {
+    const group = stageGroup('raise-host', true);
+    const wsBase = stageBase.replace(/^http/, 'ws');
+    const host = await connectSocket(wsBase, group.id, 'raise-host');
+    const member = await connectSocket(wsBase, group.id, 'raise-member');
+    try {
+      await waitForPresence(member, 'raise-member', ['raise-host', 'raise-member']);
+
+      member.ws.send(
+        JSON.stringify({
+          type: 'STAGE_CONTROL',
+          payload: { action: 'RAISE_HAND', raised: true, userName: 'Bola' },
+        })
+      );
+      const raised = await waitUntil(
+        () => host.frames.find((frame) => frame.type === 'STAGE_CONTROL'),
+        'RAISE_HAND WebSocket frame'
+      );
+      expect(raised.userId).toBe('raise-member');
+      expect(raised.payload).toMatchObject({
+        action: 'RAISE_HAND',
+        raised: true,
+        userName: 'Bola',
+      });
+
+      member.ws.send(
+        JSON.stringify({
+          type: 'STAGE_CONTROL',
+          payload: { action: 'RAISE_HAND', raised: false, userName: 'Bola' },
+        })
+      );
+      const lowered = await waitUntil(
+        () =>
+          host.frames
+            .filter((frame) => frame.type === 'STAGE_CONTROL')
+            .find((frame) => (frame.payload as { raised?: boolean }).raised === false),
+        'lowered RAISE_HAND frame'
+      );
+      expect(lowered.payload).toMatchObject({ action: 'RAISE_HAND', raised: false });
+    } finally {
+      await closeSocket(host);
+      await closeSocket(member);
+    }
+  });
+});

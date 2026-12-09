@@ -17,6 +17,7 @@ import {
   type LaserHighlightPayload,
   listGroupCheckpoints,
   type MeResponse,
+  type StageControlPayload,
   type WebRtcSignalPayload,
 } from '../workers/syncClient';
 import { ActionDock } from './ActionDock';
@@ -304,6 +305,9 @@ export function ReaderView({
 
   const laserHandlerRef = useRef<((p: LaserHighlightPayload) => void) | null>(null);
   const webrtcHandlerRef = useRef<((from: string, p: WebRtcSignalPayload) => void) | null>(null);
+  const stageControlHandlerRef = useRef<
+    ((from: string, p: StageControlPayload) => void) | null
+  >(null);
 
   const {
     groupMeta,
@@ -325,6 +329,7 @@ export function ReaderView({
     onHostFocus: shieldGuard.receiveHostFocus,
     onLaserHighlight: (p) => laserHandlerRef.current?.(p),
     onWebRtcSignal: (from, p) => webrtcHandlerRef.current?.(from, p),
+    onStageControl: (from, p) => stageControlHandlerRef.current?.(from, p),
     onUpgradeRequired: () =>
       onRequireUpgrade?.(
         'Live Stage is included with Book Club Pro. Upgrade to unlock Laser and Live Voice.',
@@ -347,6 +352,7 @@ export function ReaderView({
   });
   laserHandlerRef.current = liveStage.handleLaserInbound;
   webrtcHandlerRef.current = (from, p) => void liveStage.handleWebRtcSignal(from, p);
+  stageControlHandlerRef.current = liveStage.handleStageControl;
 
   useReadingTelemetry({
     ctsHash: doc?.cts_hash,
@@ -1067,6 +1073,29 @@ export function ReaderView({
           );
         }}
         onToggleLiveVoice={isSyncedGroup ? () => void liveStage.toggleLiveVoice() : undefined}
+        muted={liveStage.muted}
+        onToggleMute={liveStage.toggleMute}
+        handRaised={liveStage.handRaised}
+        raisedHands={liveStage.raisedHands}
+        onToggleRaiseHand={() =>
+          liveStage.toggleRaiseHand(getProfile()?.display_name ?? 'You')
+        }
+        isHost={isHost}
+        onSyncPage={
+          isHost
+            ? () =>
+                liveStage.broadcastSyncPage(
+                  activeChapterIndex,
+                  currentBlockIndex,
+                  getProfile()?.display_name ?? 'Host'
+                )
+            : undefined
+        }
+        onMuteAll={
+          isHost
+            ? () => liveStage.broadcastMuteAll(getProfile()?.display_name ?? 'Host')
+            : undefined
+        }
       />
 
       <ReadAloudBar
@@ -1085,19 +1114,70 @@ export function ReaderView({
         onClose={readAloud.stop}
       />
 
-      {liveStage.activeLaser && (
-        <div
-          style={{
-            backgroundColor: 'var(--reader-surface, #FFFFFF)',
-            borderColor: '#be123c',
-            color: 'var(--reader-text, #1C1917)',
-          }}
-          className="fixed top-16 left-1/2 z-40 w-[calc(100%-2rem)] max-w-md -translate-x-1/2 rounded-2xl border px-3.5 py-2 text-xs shadow-lg"
-        >
-          <span className="font-semibold text-rose-700">
-            {liveStage.activeLaser.authorName || 'Circle reader'} pointed:
-          </span>{' '}
-          <span className="italic">&ldquo;{liveStage.activeLaser.exact}&rdquo;</span>
+      {(liveStage.pendingSync || liveStage.notice || liveStage.activeLaser) && (
+        <div className="fixed top-16 left-1/2 z-40 flex w-[calc(100%-2rem)] max-w-md -translate-x-1/2 flex-col gap-2">
+          {liveStage.pendingSync && (
+            <div
+              style={{
+                backgroundColor: 'var(--reader-surface, #FFFFFF)',
+                borderColor: '#0369A1',
+                color: 'var(--reader-text, #1C1917)',
+              }}
+              className="flex items-center gap-2 rounded-2xl border px-3.5 py-2 text-xs shadow-lg"
+            >
+              <span className="min-w-0 flex-1">
+                <span className="font-semibold">{liveStage.pendingSync.hostName}</span> jumped to
+                Ch. {liveStage.pendingSync.chapterIndex + 1} — Follow
+              </span>
+              <button
+                type="button"
+                onClick={liveStage.acceptSyncPage}
+                style={{ backgroundColor: '#0369A1', color: '#FFFFFF' }}
+                className="min-h-[32px] shrink-0 rounded-xl px-3 text-xs font-medium cursor-pointer"
+              >
+                Follow
+              </button>
+              <button
+                type="button"
+                onClick={liveStage.dismissSyncPage}
+                aria-label="Dismiss page sync"
+                className="min-h-[32px] min-w-[32px] shrink-0 rounded-xl text-xs opacity-70 cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
+          )}
+
+          {liveStage.notice && (
+            <div
+              role="status"
+              aria-live="polite"
+              style={{
+                backgroundColor: 'var(--reader-surface, #FFFFFF)',
+                borderColor: 'var(--reader-border, #E7E5E4)',
+                color: 'var(--reader-text, #1C1917)',
+              }}
+              className="rounded-2xl border px-3.5 py-2 text-xs shadow-lg"
+            >
+              {liveStage.notice}
+            </div>
+          )}
+
+          {liveStage.activeLaser && (
+            <div
+              style={{
+                backgroundColor: 'var(--reader-surface, #FFFFFF)',
+                borderColor: '#be123c',
+                color: 'var(--reader-text, #1C1917)',
+              }}
+              className="rounded-2xl border px-3.5 py-2 text-xs shadow-lg"
+            >
+              <span className="font-semibold text-rose-700">
+                {liveStage.activeLaser.authorName || 'Circle reader'} pointed:
+              </span>{' '}
+              <span className="italic">&ldquo;{liveStage.activeLaser.exact}&rdquo;</span>
+            </div>
+          )}
         </div>
       )}
 

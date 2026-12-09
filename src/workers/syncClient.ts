@@ -90,6 +90,40 @@ export interface WebRtcSignalPayload {
   data: unknown;
 }
 
+/** Host controls and hand raises sent over the Circle socket. */
+export type StageControlPayload =
+  | { action: 'SYNC_PAGE'; chapterIndex: number; blockIndex: number; hostName: string }
+  | { action: 'MUTE_ALL'; hostName: string }
+  | { action: 'RAISE_HAND'; raised: boolean; userName: string };
+
+/** One ICE server entry as returned by GET /api/webrtc/ice-servers. */
+export interface IceServerConfig {
+  urls: string | string[];
+  username?: string;
+  credential?: string;
+}
+
+/** The connectivity fallback when the relay configuration cannot be fetched. */
+export const DEFAULT_ICE_SERVERS: IceServerConfig[] = [
+  { urls: 'stun:stun.l.google.com:19302' },
+];
+
+/**
+ * ICE servers for Live Voice: Google STUN plus any TURN relay the server
+ * advertises. Never throws; an offline server keeps the STUN default.
+ */
+export async function getIceServers(): Promise<IceServerConfig[]> {
+  try {
+    const res = await fetchJson<{ iceServers?: IceServerConfig[] }>('/api/webrtc/ice-servers');
+    if (Array.isArray(res.iceServers) && res.iceServers.length > 0) {
+      return res.iceServers;
+    }
+  } catch {
+    // Offline or misconfigured relay: fall back to STUN below.
+  }
+  return DEFAULT_ICE_SERVERS;
+}
+
 /** Sent to the whole room on connect and disconnect. */
 export interface PresencePayload {
   online: string[];
@@ -103,6 +137,7 @@ export interface WsMessage<T = unknown> {
     | 'PRESENCE'
     | 'LASER_HIGHLIGHT'
     | 'WEBRTC_SIGNAL'
+    | 'STAGE_CONTROL'
     | 'JOIN_BLOCKED'
     | 'MEMBER_REMOVED'
     | 'LOUNGE_MESSAGE'

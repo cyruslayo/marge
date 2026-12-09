@@ -1,7 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { resolveEditionAnchor } from '../core/editionMatcher';
 import type { CanonicalDocument, SyncedAnnotationAnchor } from '../core/types';
-import type { LaserHighlightPayload, WebRtcSignalPayload } from '../workers/syncClient';
+import {
+  DEFAULT_ICE_SERVERS,
+  getIceServers,
+  type IceServerConfig,
+  type LaserHighlightPayload,
+  type StageControlPayload,
+  type WebRtcSignalPayload,
+} from '../workers/syncClient';
 
 export interface ActiveLaser {
   blockIndex: number;
@@ -9,13 +16,32 @@ export interface ActiveLaser {
   authorName?: string;
 }
 
+/** A host page jump waiting for this reader's consent. */
+export interface PendingSyncPage {
+  chapterIndex: number;
+  blockIndex: number;
+  hostName: string;
+}
+
+/** A reader with a raised hand, surfaced as a badge in the commentary bar. */
+export interface RaisedHand {
+  userId: string;
+  userName: string;
+}
+
 interface UseLiveStageOptions {
   doc: CanonicalDocument | null;
   userId: string;
   isSyncedGroup: boolean;
-  sendWs: (type: 'LASER_HIGHLIGHT' | 'WEBRTC_SIGNAL', payload: unknown) => boolean;
+  sendWs: (
+    type: 'LASER_HIGHLIGHT' | 'WEBRTC_SIGNAL' | 'STAGE_CONTROL',
+    payload: unknown
+  ) => boolean;
   onPulseBlock: (chapterIndex: number, blockIndex: number) => void;
 }
+
+/** How long a transient Live Stage notice stays on screen. */
+const NOTICE_MS = 4000;
 
 export function useLiveStage({
   doc,
@@ -28,12 +54,31 @@ export function useLiveStage({
   const [voiceActive, setVoiceActive] = useState(false);
   const [voicePeerCount, setVoicePeerCount] = useState(0);
   const [voiceError, setVoiceError] = useState<string | null>(null);
+  const [muted, setMuted] = useState(false);
+  const [handRaised, setHandRaised] = useState(false);
+  const [raisedHands, setRaisedHands] = useState<RaisedHand[]>([]);
+  const [pendingSync, setPendingSync] = useState<PendingSyncPage | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
   const laserTimerRef = useRef<number | null>(null);
+  const noticeTimerRef = useRef<number | null>(null);
   const peersRef = useRef<Map<string, RTCPeerConnection>>(new Map());
   const remoteAudiosRef = useRef<Map<string, HTMLAudioElement>>(new Map());
   const streamRef = useRef<MediaStream | null>(null);
   const voiceActiveRef = useRef(false);
   voiceActiveRef.current = voiceActive;
+  const mutedRef = useRef(false);
+  const handRaisedRef = useRef(false);
+  const pendingSyncRef = useRef<PendingSyncPage | null>(null);
+  // Google STUN until the server's relay configuration arrives.
+  const iceServersRef = useRef<IceServerConfig[]>(DEFAULT_ICE_SERVERS);
+  const iceServersLoadedRef = useRef(false);
+
+  const showNotice = useCallback((message: string) => {
+    setNotice(message);
+    if (noticeTimerRef.current !== null) window.clearTimeout(noticeTimerRef.current);
+    noticeTimerRef.current = window.setTimeout(() => setNotice(null), NOTICE_MS);
+  }, []);
 
   const cleanupVoice = useCallback(() => {
     for (const pc of peersRef.current.values()) pc.close();
@@ -46,11 +91,19 @@ export function useLiveStage({
     streamRef.current?.getTracks().forEach((t) => t.stop());
     streamRef.current = null;
     setVoicePeerCount(0);
+    setMuted(false);
+    mutedRef.current = false;
+    setHandRaised(false);
+    handRaisedRef.current = false;
+    setRaisedHands([]);
+    pendingSyncRef.current = null;
+    setPendingSync(null);
   }, []);
 
   useEffect(() => {
     return () => {
       if (laserTimerRef.current !== null) window.clearTimeout(laserTimerRef.current);
+      if (noticeTimerRef.current !== null) window.clearTimeout(noticeTimerRef.current);
       cleanupVoice();
     };
   }, [cleanupVoice]);
@@ -90,7 +143,7 @@ export function useLiveStage({
         throw new Error('WebRTC is unavailable in this browser');
       }
       const pc = new RTCPeerConnection({
-        iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
+        iceServers: iceServersRef.current as RTCIceServer[],
       });
       if (streamRef.current) {
         for (const track of streamRef.current.getTracks()) {
@@ -170,6 +223,109 @@ export function useLiveStage({
     [isSyncedGroup, userId, ensurePeer, sendWs]
   );
 
+  /** Any member toggles their hand; the server relays it to the rest of the Circle. */
+  const toggleRaiseHand = useCallback(
+    (userName: string) => {
+      const next = !handRaisedRef.current;
+      handRaisedRef.current = next;
+      setHandRaised(next);
+      const name = userName.trim() || 'You';
+      setRaisedHands((hands) => {
+        const rest = hands.filter((hand) => hand.userId !== userId);
+        return next ? [...rest, { userId, userName: name }] : rest;
+      });
+      if (isSyncedGroup) {
+        sendWs('STAGE_CONTROL', {
+          action: 'RAISE_HAND',
+          raised: next,
+          userName: name,
+        } satisfies StageControlPayload);
+      }
+    },
+    [userId, isSyncedGroup, sendWs]
+  );
+
+  /** Host-only: pull every reader to the same page. */
+  const broadcastSyncPage = useCallback(
+    (chapterIndex: number, blockIndex: number, hostName: string) => {
+      if (!isSyncedGroup) return false;
+      return sendWs('STAGE_CONTROL', {
+        action: 'SYNC_PAGE',
+        chapterIndex,
+        blockIndex,
+        hostName: hostName.trim() || 'Host',
+      } satisfies StageControlPayload);
+    },
+    [isSyncedGroup, sendWs]
+  );
+
+  /** Host-only: mute every member's microphone. */
+  const broadcastMuteAll = useCallback(
+    (hostName: string) => {
+      if (!isSyncedGroup) return false;
+      return sendWs('STAGE_CONTROL', {
+        action: 'MUTE_ALL',
+        hostName: hostName.trim() || 'Host',
+      } satisfies StageControlPayload);
+    },
+    [isSyncedGroup, sendWs]
+  );
+
+  const handleStageControl = useCallback(
+    (fromUserId: string, payload: StageControlPayload) => {
+      if (!isSyncedGroup || fromUserId === userId || !payload) return;
+      if (payload.action === 'RAISE_HAND') {
+        const name = payload.userName?.trim() || 'A reader';
+        setRaisedHands((hands) => {
+          const rest = hands.filter((hand) => hand.userId !== fromUserId);
+          return payload.raised ? [...rest, { userId: fromUserId, userName: name }] : rest;
+        });
+        return;
+      }
+      if (payload.action === 'MUTE_ALL') {
+        mutedRef.current = true;
+        setMuted(true);
+        if (streamRef.current) {
+          for (const track of streamRef.current.getAudioTracks()) track.enabled = false;
+        }
+        showNotice('Host muted everyone');
+        return;
+      }
+      if (payload.action === 'SYNC_PAGE') {
+        const pending: PendingSyncPage = {
+          chapterIndex: Number.isFinite(payload.chapterIndex) ? payload.chapterIndex : 0,
+          blockIndex: Number.isFinite(payload.blockIndex) ? payload.blockIndex : 0,
+          hostName: payload.hostName?.trim() || 'Host',
+        };
+        pendingSyncRef.current = pending;
+        setPendingSync(pending);
+      }
+    },
+    [isSyncedGroup, userId, showNotice]
+  );
+
+  const toggleMute = useCallback(() => {
+    const next = !mutedRef.current;
+    mutedRef.current = next;
+    setMuted(next);
+    if (streamRef.current) {
+      for (const track of streamRef.current.getAudioTracks()) track.enabled = !next;
+    }
+  }, []);
+
+  /** Follows the host's page jump. Only an explicit tap clears the pending pill. */
+  const acceptSyncPage = useCallback(() => {
+    const target = pendingSyncRef.current;
+    pendingSyncRef.current = null;
+    setPendingSync(null);
+    if (target) onPulseBlock(target.chapterIndex, target.blockIndex);
+  }, [onPulseBlock]);
+
+  const dismissSyncPage = useCallback(() => {
+    pendingSyncRef.current = null;
+    setPendingSync(null);
+  }, []);
+
   const toggleLiveVoice = useCallback(async () => {
     if (voiceActive) {
       cleanupVoice();
@@ -182,7 +338,17 @@ export function useLiveStage({
       if (!navigator?.mediaDevices?.getUserMedia) {
         throw new Error('Microphone unavailable');
       }
+      // Resolve the relay list once per session so every peer, including the
+      // ones created from an inbound offer, uses the same ICE configuration.
+      if (!iceServersLoadedRef.current) {
+        iceServersLoadedRef.current = true;
+        const servers = await getIceServers();
+        if (servers.length > 0) iceServersRef.current = servers;
+      }
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (mutedRef.current) {
+        for (const track of stream.getAudioTracks()) track.enabled = false;
+      }
       streamRef.current = stream;
       setVoiceActive(true);
       sendWs('WEBRTC_SIGNAL', {
@@ -200,9 +366,21 @@ export function useLiveStage({
     voiceActive,
     voicePeerCount,
     voiceError,
+    muted,
+    handRaised,
+    raisedHands,
+    pendingSync,
+    notice,
     sendLaser,
     handleLaserInbound,
     handleWebRtcSignal,
+    handleStageControl,
     toggleLiveVoice,
+    toggleMute,
+    toggleRaiseHand,
+    broadcastSyncPage,
+    broadcastMuteAll,
+    acceptSyncPage,
+    dismissSyncPage,
   };
 }

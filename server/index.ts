@@ -56,6 +56,22 @@ export interface MargeServerOptions {
   vapidSubject?: string;
   /** Injectable push transport for tests, so no network request leaves the process. */
   pushDispatcher?: PushDispatcher;
+  /**
+   * TURN relay URLs for Live Voice (Cloudflare Calls, Metered TURN, …). Accepts an
+   * array or a comma-separated string. Falls back to TURN_URLS.
+   */
+  turnServers?: string | string[];
+  /** TURN credential username. Falls back to TURN_USERNAME. */
+  turnUsername?: string;
+  /** TURN credential (static secret or short-lived token). Falls back to TURN_CREDENTIAL. */
+  turnCredential?: string;
+}
+
+/** One RTCIceServer entry as returned by GET /api/webrtc/ice-servers. */
+export interface IceServerConfig {
+  urls: string | string[];
+  username?: string;
+  credential?: string;
 }
 
 /** The payload the service worker turns into a visible notification. */
@@ -441,11 +457,75 @@ function normalizeProgressPct(value: unknown): number | null {
   return Math.min(100, Math.max(0, value));
 }
 
+/** Host controls and hand raises relayed to the Circle over STAGE_CONTROL. */
+export type StageControlPayload =
+  | { action: 'SYNC_PAGE'; chapterIndex: number; blockIndex: number; hostName: string }
+  | { action: 'MUTE_ALL'; hostName: string }
+  | { action: 'RAISE_HAND'; raised: boolean; userName: string };
+
+const STAGE_NAME_MAX_LENGTH = 60;
+
+function clampStageName(value: unknown, fallback: string): string {
+  if (typeof value !== 'string') return fallback;
+  return value.trim().slice(0, STAGE_NAME_MAX_LENGTH) || fallback;
+}
+
+/** Validates a client STAGE_CONTROL payload, or null when it is malformed. */
+function normalizeStageControl(payload: unknown): StageControlPayload | null {
+  if (!payload || typeof payload !== 'object') return null;
+  const input = payload as Record<string, unknown>;
+  if (input.action === 'SYNC_PAGE') {
+    if (typeof input.chapterIndex !== 'number' || !Number.isFinite(input.chapterIndex)) return null;
+    if (typeof input.blockIndex !== 'number' || !Number.isFinite(input.blockIndex)) return null;
+    return {
+      action: 'SYNC_PAGE',
+      chapterIndex: Math.max(0, Math.floor(input.chapterIndex)),
+      blockIndex: Math.max(0, Math.floor(input.blockIndex)),
+      hostName: clampStageName(input.hostName, 'the host'),
+    };
+  }
+  if (input.action === 'MUTE_ALL') {
+    return { action: 'MUTE_ALL', hostName: clampStageName(input.hostName, 'the host') };
+  }
+  if (input.action === 'RAISE_HAND') {
+    if (typeof input.raised !== 'boolean') return null;
+    return {
+      action: 'RAISE_HAND',
+      raised: input.raised,
+      userName: clampStageName(input.userName, 'A reader'),
+    };
+  }
+  return null;
+}
+
+/** Splits TURN_URLS-style configuration into clean, non-empty entries. */
+function parseTurnServerUrls(raw: string | string[] | undefined): string[] {
+  const entries = Array.isArray(raw) ? raw : typeof raw === 'string' ? raw.split(',') : [];
+  return entries.map((entry) => entry.trim()).filter(Boolean);
+}
+
 export function createMargeServer(options: MargeServerOptions = {}) {
   const repo: ServerRepository = createServerRepository(options.dbPath);
   const blobsDir = options.blobsDir ?? path.resolve(process.cwd(), 'server/blobs');
   mkdirSync(blobsDir, { recursive: true });
   const requireAuth = options.requireAuth ?? false;
+
+  // Live Voice ICE configuration: Google STUN is always available, TURN is added
+  // only when the deployment supplies relay URLs (Cloudflare Calls, Metered, …).
+  const turnServerUrls = parseTurnServerUrls(options.turnServers ?? process.env.TURN_URLS);
+  const turnUsername = options.turnUsername ?? process.env.TURN_USERNAME;
+  const turnCredential = options.turnCredential ?? process.env.TURN_CREDENTIAL;
+  const iceServers: IceServerConfig[] = [{ urls: 'stun:stun.l.google.com:19302' }];
+  if (turnServerUrls.length > 0) {
+    const turnEntry: IceServerConfig = { urls: turnServerUrls };
+    if (typeof turnUsername === 'string' && turnUsername.trim()) {
+      turnEntry.username = turnUsername.trim();
+    }
+    if (typeof turnCredential === 'string' && turnCredential.trim()) {
+      turnEntry.credential = turnCredential.trim();
+    }
+    iceServers.push(turnEntry);
+  }
 
   // Web Push configuration. Keys are optional: without them notifications still
   // land in the in-app inbox, only the browser delivery is skipped.
@@ -1213,6 +1293,13 @@ export function createMargeServer(options: MargeServerOptions = {}) {
       // GET /api/push/vapid-key
       if (method === 'GET' && pathname === '/api/push/vapid-key') {
         sendJson(res, 200, { publicKey: vapidPublicKey });
+        return;
+      }
+
+      // GET /api/webrtc/ice-servers
+      // Public by design: ICE server entries carry no reader data, only relay config.
+      if (method === 'GET' && pathname === '/api/webrtc/ice-servers') {
+        sendJson(res, 200, { iceServers });
         return;
       }
 
@@ -3375,7 +3462,9 @@ export function createMargeServer(options: MargeServerOptions = {}) {
             payload?: unknown;
           };
           const isLiveStageFrame =
-            msg.type === 'LASER_HIGHLIGHT' || msg.type === 'WEBRTC_SIGNAL';
+            msg.type === 'LASER_HIGHLIGHT' ||
+            msg.type === 'WEBRTC_SIGNAL' ||
+            msg.type === 'STAGE_CONTROL';
           if (isLiveStageFrame) {
             const entitlements = repo.resolveGroupEntitlements(groupId);
             if (entitlements && !entitlements.liveStageAllowed) {
@@ -3384,6 +3473,25 @@ export function createMargeServer(options: MargeServerOptions = {}) {
               }
               return;
             }
+          }
+          if (msg.type === 'STAGE_CONTROL') {
+            const control = normalizeStageControl(msg.payload);
+            if (!control) return;
+            // Page sync and mute-all belong to the Circle host. Hand raises are
+            // open to every member. Non-host attempts are dropped, not echoed.
+            if (control.action !== 'RAISE_HAND') {
+              const stageGroup = repo.getGroup(groupId);
+              if (!stageGroup || userId !== stageGroup.host_user_id) return;
+            }
+            broadcastToGroup(groupId, ws, {
+              type: 'STAGE_CONTROL',
+              groupId,
+              userId,
+              payload: control,
+              timestamp: Date.now(),
+            });
+            notifyLiveStageStarted(groupId, userId);
+            return;
           }
           if (
             msg.type === 'ANNOTATION_UPSERT' ||
