@@ -3,14 +3,18 @@ import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import * as webpush from 'web-push';
 import { WebSocket, WebSocketServer } from 'ws';
 import {
   createServerRepository,
   SESSION_TTL_MS,
   type GroupMode,
+  type NotificationPrefsRecord,
+  type NotificationRecord,
   type PaymentRecord,
   type PlanTier,
   type PublishedEditionRecord,
+  type PushSubscriptionRecord,
   type ServerRepository,
   type UserRecord,
 } from './db';
@@ -42,6 +46,44 @@ export interface MargeServerOptions {
   resendFrom?: string;
   /** Hosting a new Circle requires a signed-in session. Defaults to false for API compatibility. */
   requireAuth?: boolean;
+  /** VAPID public key for Web Push. Falls back to VAPID_PUBLIC_KEY. */
+  vapidPublicKey?: string;
+  /** VAPID private key for Web Push. Falls back to VAPID_PRIVATE_KEY. */
+  vapidPrivateKey?: string;
+  /** VAPID subject (a mailto: or https: URL). Falls back to VAPID_SUBJECT. */
+  vapidSubject?: string;
+  /** Injectable push transport for tests, so no network request leaves the process. */
+  pushDispatcher?: PushDispatcher;
+}
+
+/** The payload the service worker turns into a visible notification. */
+export interface PushPayload {
+  title: string;
+  body: string;
+  url: string;
+  kind: string;
+  groupId?: string | null;
+}
+
+export interface PushDispatchResult {
+  ok: boolean;
+  statusCode?: number;
+  /** Set when the push service says the subscription no longer exists. */
+  shouldPrune?: boolean;
+}
+
+export type PushDispatcher = (
+  subscription: PushSubscriptionRecord,
+  payload: PushPayload
+) => Promise<PushDispatchResult> | PushDispatchResult;
+
+/** What a notification event carries before it is stored. */
+export interface NotificationEvent {
+  kind: string;
+  title: string;
+  body: string;
+  url: string;
+  groupId?: string | null;
 }
 
 export type EntitlementTier = 'guest' | 'free' | 'book_club_pro';
@@ -81,6 +123,23 @@ function entitlementsFor(user: UserRecord | null, now = Date.now()): Entitlement
   const pro = user.pro_expires_at != null && user.pro_expires_at > now;
   if (pro) return { ...PRO_ENTITLEMENTS, pro_expires_at: user.pro_expires_at };
   return { ...FREE_ENTITLEMENTS, pro_expires_at: user.pro_expires_at ?? null };
+}
+
+/** Maps a notification kind onto the category toggle the reader controls. */
+function notificationPrefAllows(prefs: NotificationPrefsRecord, kind: string): boolean {
+  switch (kind) {
+    case 'reply':
+      return prefs.replies;
+    case 'annotation':
+      return prefs.circle_activity;
+    case 'live_stage':
+      return prefs.live_stage;
+    case 'join_blocked':
+    case 'revision':
+      return prefs.host_alerts;
+    default:
+      return true;
+  }
 }
 
 const SESSION_COOKIE = 'marge_session';
@@ -315,7 +374,7 @@ function sendJson(res: http.ServerResponse, status: number, body: unknown): void
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Methods': 'GET, POST, PUT, OPTIONS',
+    'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type, x-paystack-signature, x-marge-sig',
   });
   res.end(json);
@@ -352,6 +411,180 @@ export function createMargeServer(options: MargeServerOptions = {}) {
   const blobsDir = options.blobsDir ?? path.resolve(process.cwd(), 'server/blobs');
   mkdirSync(blobsDir, { recursive: true });
   const requireAuth = options.requireAuth ?? false;
+
+  // Web Push configuration. Keys are optional: without them notifications still
+  // land in the in-app inbox, only the browser delivery is skipped.
+  const vapidPublicKey = options.vapidPublicKey ?? process.env.VAPID_PUBLIC_KEY ?? null;
+  const vapidPrivateKey = options.vapidPrivateKey ?? process.env.VAPID_PRIVATE_KEY ?? null;
+  const vapidSubject =
+    options.vapidSubject ?? process.env.VAPID_SUBJECT ?? 'mailto:support@marge.app';
+
+  let webPushReady = false;
+  if (vapidPublicKey && vapidPrivateKey) {
+    try {
+      webpush.setVapidDetails(vapidSubject, vapidPublicKey, vapidPrivateKey);
+      webPushReady = true;
+    } catch (err) {
+      console.error('[marge-push] Invalid VAPID configuration', err);
+    }
+  }
+
+  const defaultPushDispatcher: PushDispatcher = async (subscription, payload) => {
+    if (!webPushReady) return { ok: false };
+    try {
+      const result = await webpush.sendNotification(
+        {
+          endpoint: subscription.endpoint,
+          keys: { p256dh: subscription.p256dh, auth: subscription.auth },
+        },
+        JSON.stringify(payload)
+      );
+      return { ok: true, statusCode: result.statusCode };
+    } catch (err) {
+      const statusCode = (err as { statusCode?: number }).statusCode ?? 0;
+      return {
+        ok: false,
+        statusCode,
+        shouldPrune: statusCode === 404 || statusCode === 410,
+      };
+    }
+  };
+
+  const dispatchPush = options.pushDispatcher ?? defaultPushDispatcher;
+
+  /**
+   * Spoiler-safe dispatch: the caller decides the wording. This helper always
+   * stores the inbox row and then pushes to every live subscription, pruning
+   * endpoints the push service reports as gone (404/410).
+   */
+  async function notifyUser(
+    userId: string,
+    event: NotificationEvent
+  ): Promise<NotificationRecord | null> {
+    if (!userId) return null;
+    const prefs = repo.getNotificationPrefs(userId);
+    if (!notificationPrefAllows(prefs, event.kind)) return null;
+
+    const record = repo.createNotification({
+      user_id: userId,
+      kind: event.kind,
+      title: event.title,
+      body: event.body,
+      url: event.url,
+      group_id: event.groupId ?? null,
+    });
+
+    const subscriptions = repo.listPushSubscriptions(userId);
+    await Promise.all(
+      subscriptions.map(async (subscription) => {
+        try {
+          const result = await dispatchPush(subscription, {
+            title: event.title,
+            body: event.body,
+            url: event.url,
+            kind: event.kind,
+            groupId: event.groupId ?? null,
+          });
+          if (
+            result.shouldPrune ||
+            result.statusCode === 404 ||
+            result.statusCode === 410
+          ) {
+            repo.deletePushSubscription(subscription.endpoint);
+          }
+        } catch {
+          // A failing push transport must never break the triggering request.
+        }
+      })
+    );
+    return record;
+  }
+
+  /** Fire-and-forget wrapper so request handlers never wait on the push network. */
+  function dispatchNotification(userId: string, event: NotificationEvent): void {
+    void notifyUser(userId, event).catch((err) => {
+      console.error('[marge-notifications] dispatch failed', err);
+    });
+  }
+
+  /**
+   * Fans a new annotation out to the other members of the Circle. The wording
+   * depends on each reader's watermark: notes ahead of it stay generic so the
+   * push payload never leaks a chapter, block or note body.
+   */
+  function notifyAnnotationCreated(
+    groupId: string,
+    payload: Record<string, unknown>,
+    authorId: string
+  ): void {
+    const group = repo.getGroup(groupId);
+    if (!group) return;
+    const members = repo.listMembers(groupId);
+    const authorName =
+      (typeof payload.author_name === 'string' && payload.author_name.trim()) ||
+      members.find((member) => member.user_id === authorId)?.display_name?.trim() ||
+      'A reader';
+    const anchor = payload.anchor as { block_index?: unknown } | undefined;
+    const noteBlock =
+      typeof anchor?.block_index === 'number' && Number.isFinite(anchor.block_index)
+        ? anchor.block_index
+        : 0;
+    const noteLabel = payload.type === 'voice' ? 'a voice memo' : 'a note';
+    const bookUrl = `/#notes/${encodeURIComponent(group.cts_hash)}`;
+    const alreadyNotified = new Set<string>([authorId]);
+
+    const parentId = typeof payload.parent_id === 'string' ? payload.parent_id : null;
+    if (parentId) {
+      const parent = repo.getAnnotation(parentId);
+      if (parent && parent.author_id && parent.author_id !== authorId) {
+        alreadyNotified.add(parent.author_id);
+        dispatchNotification(parent.author_id, {
+          kind: 'reply',
+          title: `${authorName} replied to your note in ${group.title}`,
+          body: 'Open the thread to reply back.',
+          url: bookUrl,
+          groupId: group.id,
+        });
+      }
+    }
+
+    for (const member of members) {
+      if (!member.user_id || alreadyNotified.has(member.user_id)) continue;
+      const highWater = member.high_water_block ?? 0;
+      const safe = noteBlock <= highWater;
+      dispatchNotification(member.user_id, {
+        kind: 'annotation',
+        title: safe
+          ? `${authorName} left ${noteLabel} in ${group.title}`
+          : `New notes waiting ahead in ${group.title}`,
+        body: safe ? 'Tap to open the thread.' : 'Tap to catch up without spoilers.',
+        url: safe ? bookUrl : '/',
+        groupId: group.id,
+      });
+    }
+  }
+
+  const LIVE_STAGE_NOTIFY_WINDOW_MS = 15 * 60 * 1000;
+  const liveStageNotifiedAt = new Map<string, number>();
+
+  /** The first Live Stage frame in fifteen minutes wakes the Circle once. */
+  function notifyLiveStageStarted(groupId: string, senderUserId: string): void {
+    const now = Date.now();
+    if (now - (liveStageNotifiedAt.get(groupId) ?? 0) < LIVE_STAGE_NOTIFY_WINDOW_MS) return;
+    liveStageNotifiedAt.set(groupId, now);
+    const group = repo.getGroup(groupId);
+    if (!group) return;
+    for (const member of repo.listMembers(groupId)) {
+      if (!member.user_id || member.user_id === senderUserId) continue;
+      dispatchNotification(member.user_id, {
+        kind: 'live_stage',
+        title: `${group.title} circle is Live on Stage`,
+        body: 'Tap to join the session.',
+        url: `/#read/${encodeURIComponent(group.cts_hash)}`,
+        groupId,
+      });
+    }
+  }
 
   /** The public access facts every group response carries. */
   function groupAccessFields(groupId: string) {
@@ -659,7 +892,7 @@ export function createMargeServer(options: MargeServerOptions = {}) {
     if (method === 'OPTIONS') {
       res.writeHead(204, {
         'Access-Control-Allow-Origin': '*',
-        'Access-Control-Allow-Methods': 'GET, POST, PUT, OPTIONS',
+        'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
         'Access-Control-Allow-Headers': 'Content-Type, x-paystack-signature, x-marge-sig',
       });
       res.end();
@@ -857,6 +1090,152 @@ export function createMargeServer(options: MargeServerOptions = {}) {
         return;
       }
 
+      // GET /api/push/vapid-key
+      if (method === 'GET' && pathname === '/api/push/vapid-key') {
+        sendJson(res, 200, { publicKey: vapidPublicKey });
+        return;
+      }
+
+      // POST /api/push/subscribe
+      if (method === 'POST' && pathname === '/api/push/subscribe') {
+        const user = userFromRequest(req);
+        if (!user) {
+          sendJson(res, 401, {
+            error: 'Sign in to enable push notifications',
+            code: 'AUTH_REQUIRED',
+          });
+          return;
+        }
+        const raw = await readRawBody(req);
+        const body = JSON.parse(raw.toString('utf8') || '{}') as {
+          endpoint?: unknown;
+          keys?: { p256dh?: unknown; auth?: unknown };
+          p256dh?: unknown;
+          auth?: unknown;
+        };
+        const endpoint = typeof body.endpoint === 'string' ? body.endpoint.trim() : '';
+        const p256dh =
+          typeof body.keys?.p256dh === 'string'
+            ? body.keys.p256dh
+            : typeof body.p256dh === 'string'
+              ? body.p256dh
+              : '';
+        const auth =
+          typeof body.keys?.auth === 'string'
+            ? body.keys.auth
+            : typeof body.auth === 'string'
+              ? body.auth
+              : '';
+        if (!endpoint || !p256dh || !auth) {
+          sendJson(res, 400, {
+            error: 'A push subscription needs an endpoint and p256dh/auth keys',
+          });
+          return;
+        }
+        const saved = repo.savePushSubscription(user.id, { endpoint, p256dh, auth });
+        sendJson(res, 201, saved);
+        return;
+      }
+
+      // DELETE /api/push/subscribe
+      if (method === 'DELETE' && pathname === '/api/push/subscribe') {
+        const user = userFromRequest(req);
+        if (!user) {
+          sendJson(res, 401, {
+            error: 'Sign in to manage push notifications',
+            code: 'AUTH_REQUIRED',
+          });
+          return;
+        }
+        const raw = await readRawBody(req);
+        const body = JSON.parse(raw.toString('utf8') || '{}') as { endpoint?: unknown };
+        const endpoint = typeof body.endpoint === 'string' ? body.endpoint.trim() : '';
+        if (!endpoint) {
+          sendJson(res, 400, { error: 'Missing endpoint' });
+          return;
+        }
+        const removed = repo.deletePushSubscription(endpoint, user.id);
+        sendJson(res, 200, { ok: true, removed });
+        return;
+      }
+
+      // GET /api/notifications
+      if (method === 'GET' && pathname === '/api/notifications') {
+        const user = userFromRequest(req);
+        if (!user) {
+          sendJson(res, 401, {
+            error: 'Sign in to view notifications',
+            code: 'AUTH_REQUIRED',
+          });
+          return;
+        }
+        sendJson(res, 200, repo.listNotifications(user.id, 50));
+        return;
+      }
+
+      // POST /api/notifications/read
+      if (method === 'POST' && pathname === '/api/notifications/read') {
+        const user = userFromRequest(req);
+        if (!user) {
+          sendJson(res, 401, {
+            error: 'Sign in to update notifications',
+            code: 'AUTH_REQUIRED',
+          });
+          return;
+        }
+        const raw = await readRawBody(req);
+        const body = JSON.parse(raw.toString('utf8') || '{}') as {
+          id?: unknown;
+          ids?: unknown;
+          all?: unknown;
+        };
+        let ids: string[] | null = null;
+        if (typeof body.id === 'string' && body.id.trim()) {
+          ids = [body.id.trim()];
+        } else if (Array.isArray(body.ids)) {
+          ids = body.ids.filter(
+            (value): value is string => typeof value === 'string' && value.length > 0
+          );
+        } else if (body.all !== true && body.id === undefined && body.ids === undefined) {
+          ids = null;
+        }
+        const marked = repo.markNotificationsRead(user.id, ids);
+        const { unread_count } = repo.listNotifications(user.id, 1);
+        sendJson(res, 200, { ok: true, marked, unread_count });
+        return;
+      }
+
+      // GET/PUT /api/notifications/prefs
+      if (pathname === '/api/notifications/prefs') {
+        const user = userFromRequest(req);
+        if (!user) {
+          sendJson(res, 401, {
+            error: 'Sign in to manage notification settings',
+            code: 'AUTH_REQUIRED',
+          });
+          return;
+        }
+        if (method === 'GET') {
+          sendJson(res, 200, repo.getNotificationPrefs(user.id));
+          return;
+        }
+        if (method === 'PUT') {
+          const raw = await readRawBody(req);
+          const body = JSON.parse(raw.toString('utf8') || '{}') as Record<string, unknown>;
+          const patch: Partial<Omit<NotificationPrefsRecord, 'user_id'>> = {};
+          for (const key of [
+            'replies',
+            'circle_activity',
+            'live_stage',
+            'host_alerts',
+          ] as const) {
+            if (typeof body[key] === 'boolean') patch[key] = body[key] as boolean;
+          }
+          sendJson(res, 200, repo.updateNotificationPrefs(user.id, patch));
+          return;
+        }
+      }
+
       // POST /api/groups
       if (method === 'POST' && pathname === '/api/groups') {
         const raw = await readRawBody(req);
@@ -1025,6 +1404,14 @@ export function createMargeServer(options: MargeServerOptions = {}) {
             body.display_name ?? null
           );
           const displayName = attempt.display_name?.trim() || 'A reader';
+          const group = repo.getGroup(groupId);
+          dispatchNotification(group?.host_user_id ?? 'the-host', {
+            kind: 'join_blocked',
+            title: `${displayName} tried to join ${group?.title ?? 'your Circle'}`,
+            body: 'Unlock up to 50 seats for ₦2,000/mo.',
+            url: `/?upgrade=circle&group=${encodeURIComponent(groupId)}`,
+            groupId,
+          });
           broadcastToGroup(groupId, null, {
             type: 'JOIN_BLOCKED',
             groupId,
@@ -1171,7 +1558,8 @@ export function createMargeServer(options: MargeServerOptions = {}) {
             return;
           }
           const annotationType = (payload as { type?: unknown }).type;
-          if (annotationType === 'voice' && !repo.hasAnnotation(payload.id)) {
+          const isNewAnnotation = !repo.hasAnnotation(payload.id);
+          if (annotationType === 'voice' && isNewAnnotation) {
             const entitlements = repo.resolveGroupEntitlements(groupId);
             if (
               entitlements &&
@@ -1196,6 +1584,16 @@ export function createMargeServer(options: MargeServerOptions = {}) {
             typeof payload.hlc === 'string' ? payload.hlc : null,
             typeof payload.updated_at === 'number' ? payload.updated_at : null
           );
+          if (
+            isNewAnnotation &&
+            !(payload as { deleted_at?: unknown }).deleted_at
+          ) {
+            notifyAnnotationCreated(
+              groupId,
+              payload as unknown as Record<string, unknown>,
+              payload.author_id
+            );
+          }
           sendJson(res, 200, { ok: true, id: saved.id, seq: saved.seq });
           return;
         }
@@ -1310,6 +1708,20 @@ export function createMargeServer(options: MargeServerOptions = {}) {
             author_epub_key: body.author_epub_key,
             label: body.label ?? null,
           });
+          const actor = userFromRequest(req);
+          for (const member of repo.listMembers(groupId)) {
+            if (!member.user_id || member.user_id === group.host_user_id) continue;
+            if (actor && member.user_id === actor.id) continue;
+            dispatchNotification(member.user_id, {
+              kind: 'revision',
+              title: `New draft uploaded for ${group.title}`,
+              body: body.label?.trim()
+                ? body.label.trim()
+                : 'A new revision is ready to read.',
+              url: `/#read/${encodeURIComponent(group.cts_hash)}`,
+              groupId,
+            });
+          }
           sendJson(res, 201, created);
           return;
         }
@@ -2276,6 +2688,9 @@ export function createMargeServer(options: MargeServerOptions = {}) {
               payload: msg.payload,
               timestamp: Date.now(),
             });
+          }
+          if (isLiveStageFrame) {
+            notifyLiveStageStarted(groupId, userId);
           }
         } catch {
           // Ignore malformed WS frames

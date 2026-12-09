@@ -6,9 +6,11 @@ import type {
 } from '../workers/rpcTypes';
 import {
   getClientUserId,
+  getNotifications,
   getOwnUserIds,
   getProfile,
   getSavedGroupForDoc,
+  type AppNotification,
   type MeResponse,
   type ReaderProfile,
 } from '../workers/syncClient';
@@ -54,6 +56,9 @@ const EditionsSheet = lazy(() =>
   import('./EditionsSheet').then((m) => ({ default: m.EditionsSheet }))
 );
 const SearchSheet = lazy(() => import('./SearchSheet').then((m) => ({ default: m.SearchSheet })));
+const NotificationsSheet = lazy(() =>
+  import('./NotificationsSheet').then((m) => ({ default: m.NotificationsSheet }))
+);
 const VaultSyncSheet = lazy(() =>
   import('./VaultSyncSheet').then((m) => ({ default: m.VaultSyncSheet }))
 );
@@ -124,6 +129,8 @@ export function LibraryShelf({
   const [dragActive, setDragActive] = useState(false);
   const [infoOpen, setInfoOpen] = useState(false);
   const [billingOpen, setBillingOpen] = useState(false);
+  const [notificationsOpen, setNotificationsOpen] = useState(false);
+  const [unreadNotifications, setUnreadNotifications] = useState(0);
   const [ftsSearchOpen, setFtsSearchOpen] = useState(false);
   const [vaultOpen, setVaultOpen] = useState(false);
   const [editionsOpen, setEditionsOpen] = useState(false);
@@ -151,6 +158,29 @@ export function LibraryShelf({
       cancelled = true;
     };
   }, [documents, readerId]);
+  // The bell badge refreshes when the app regains focus or the inbox closes.
+  useEffect(() => {
+    if (!me?.user) {
+      setUnreadNotifications(0);
+      return;
+    }
+    let cancelled = false;
+    const refresh = () => {
+      void getNotifications()
+        .then((list) => {
+          if (!cancelled) setUnreadNotifications(list.unread_count);
+        })
+        .catch(() => {
+          // Offline: keep the last badge count.
+        });
+    };
+    refresh();
+    window.addEventListener('focus', refresh);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('focus', refresh);
+    };
+  }, [me?.user?.id, notificationsOpen]);
   // The search text is deliberately not persisted.
   const [search, setSearch] = useState('');
   const [selecting, setSelecting] = useState(false);
@@ -447,6 +477,38 @@ export function LibraryShelf({
     }
   }
 
+  /** Opens a notification's target in place, without a full page reload. */
+  function openNotification(notification: AppNotification) {
+    setNotificationsOpen(false);
+    const target = new URL(notification.url || '/', window.location.origin);
+    if (target.searchParams.get('upgrade') === 'circle') {
+      onRequireUpgrade?.(
+        'A reader tried to join your Circle. Unlock up to 50 seats with Book Club Pro.',
+        target.searchParams.get('group'),
+        'book_club_pro'
+      );
+      return;
+    }
+    const hash = target.hash;
+    if (hash === '#notes') {
+      onOpenNotes?.(null);
+      return;
+    }
+    if (hash.startsWith('#notes/')) {
+      onOpenNotes?.(decodeURIComponent(hash.slice('#notes/'.length)));
+      return;
+    }
+    if (hash.startsWith('#read/')) {
+      const ctsHash = decodeURIComponent(hash.slice('#read/'.length));
+      const doc = documents.find((d) => d.cts_hash === ctsHash);
+      if (doc) {
+        onOpenBook(doc);
+        return;
+      }
+    }
+    window.location.assign(`${target.pathname}${target.search}${target.hash}`);
+  }
+
   return (
     <div className="min-h-dvh bg-[#FAF8F4] text-stone-900">
       <input
@@ -489,6 +551,29 @@ export function LibraryShelf({
                 <span className="hidden sm:inline">Find</span>
               </button>
             )}
+            <button
+              type="button"
+              onClick={() => setNotificationsOpen(true)}
+              aria-label={
+                unreadNotifications > 0
+                  ? `Notifications, ${unreadNotifications} unread`
+                  : 'Notifications'
+              }
+              className="relative flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl text-stone-700 transition-colors hover:bg-stone-200/50 cursor-pointer"
+            >
+              <svg viewBox="0 0 20 20" className="h-5 w-5 stroke-current" fill="none" strokeWidth="1.7">
+                <path
+                  d="M5 8a5 5 0 0 1 10 0c0 3 .8 4.2 1.5 5h-13C4.2 12.2 5 11 5 8Z"
+                  strokeLinejoin="round"
+                />
+                <path d="M8 15.5a2 2 0 0 0 4 0" strokeLinecap="round" />
+              </svg>
+              {unreadNotifications > 0 && (
+                <span className="absolute right-1 top-1 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-amber-700 px-1 text-[10px] font-semibold leading-none text-white">
+                  {unreadNotifications > 9 ? '9+' : unreadNotifications}
+                </span>
+              )}
+            </button>
             <button
               type="button"
               disabled={importDisabled}
@@ -1178,6 +1263,22 @@ export function LibraryShelf({
             me={me}
             onNeedSignIn={onOpenAccount}
             onPurchased={onRefreshMe}
+          />
+        </Suspense>
+      )}
+
+      {notificationsOpen && (
+        <Suspense fallback={null}>
+          <NotificationsSheet
+            open
+            onClose={() => setNotificationsOpen(false)}
+            me={me ?? null}
+            onNeedSignIn={() => {
+              setNotificationsOpen(false);
+              onOpenAccount?.();
+            }}
+            onOpenNotification={openNotification}
+            onUnreadChange={setUnreadNotifications}
           />
         </Suspense>
       )}

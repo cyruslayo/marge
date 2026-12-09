@@ -264,6 +264,69 @@ export interface EditionEntitlementRecord {
   granted_at: number;
 }
 
+/** A browser PushSubscription, stored per signed-in reader. */
+export interface PushSubscriptionRecord {
+  endpoint: string;
+  user_id: string;
+  p256dh: string;
+  auth: string;
+  created_at: number;
+}
+
+export interface PushSubscriptionInput {
+  endpoint: string;
+  p256dh: string;
+  auth: string;
+  created_at?: number;
+}
+
+export type NotificationKind =
+  | 'join_blocked'
+  | 'reply'
+  | 'annotation'
+  | 'live_stage'
+  | 'revision'
+  | (string & {});
+
+export interface NotificationRecord {
+  id: string;
+  user_id: string;
+  kind: NotificationKind;
+  title: string;
+  body: string;
+  url: string;
+  group_id: string | null;
+  read_at: number | null;
+  created_at: number;
+}
+
+export interface CreateNotificationInput {
+  id?: string;
+  user_id: string;
+  kind: NotificationKind;
+  title: string;
+  body: string;
+  url: string;
+  group_id?: string | null;
+  read_at?: number | null;
+  created_at?: number;
+}
+
+export interface NotificationPrefsRecord {
+  user_id: string;
+  replies: boolean;
+  circle_activity: boolean;
+  live_stage: boolean;
+  host_alerts: boolean;
+}
+
+export type NotificationPrefsPatch = Partial<Omit<NotificationPrefsRecord, 'user_id'>>;
+
+export interface NotificationListRecord {
+  notifications: NotificationRecord[];
+  unread_count: number;
+}
+
 export interface ServerRepository {
   createGroup(input: CreateGroupInput): GroupRecord;
   getGroup(id: string): GroupRecord | null;
@@ -286,6 +349,7 @@ export interface ServerRepository {
   dismissJoinAttempts(groupId: string, attemptIds?: string[]): number;
   countVoiceMemos(groupId: string): number;
   hasAnnotation(id: string): boolean;
+  getAnnotation(id: string): SyncedAnnotationRecord | null;
   upsertAnnotation(
     groupId: string,
     docHash: string,
@@ -376,6 +440,20 @@ export interface ServerRepository {
   getUserByEmail(email: string): UserRecord | null;
   getUserById(id: string): UserRecord | null;
   getUserByGoogleSub(googleSub: string): UserRecord | null;
+  savePushSubscription(
+    userId: string,
+    input: PushSubscriptionInput
+  ): PushSubscriptionRecord;
+  deletePushSubscription(endpoint: string, userId?: string): boolean;
+  listPushSubscriptions(userId: string): PushSubscriptionRecord[];
+  createNotification(input: CreateNotificationInput): NotificationRecord;
+  listNotifications(userId: string, limit?: number): NotificationListRecord;
+  markNotificationsRead(userId: string, ids?: string[] | null, now?: number): number;
+  getNotificationPrefs(userId: string): NotificationPrefsRecord;
+  updateNotificationPrefs(
+    userId: string,
+    patch: NotificationPrefsPatch
+  ): NotificationPrefsRecord;
   createOtp(
     email: string,
     code: string,
@@ -591,6 +669,40 @@ CREATE TABLE IF NOT EXISTS circle_join_attempts (
 
 CREATE INDEX IF NOT EXISTS idx_join_attempts_group
   ON circle_join_attempts(group_id, dismissed, attempted_at);
+
+CREATE TABLE IF NOT EXISTS push_subscriptions (
+  endpoint TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  p256dh TEXT NOT NULL,
+  auth TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_push_subscriptions_user
+  ON push_subscriptions(user_id);
+
+CREATE TABLE IF NOT EXISTS notifications (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  title TEXT NOT NULL,
+  body TEXT NOT NULL,
+  url TEXT NOT NULL,
+  group_id TEXT,
+  read_at INTEGER,
+  created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_notifications_user
+  ON notifications(user_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS notification_prefs (
+  user_id TEXT PRIMARY KEY,
+  replies INTEGER NOT NULL DEFAULT 1,
+  circle_activity INTEGER NOT NULL DEFAULT 1,
+  live_stage INTEGER NOT NULL DEFAULT 1,
+  host_alerts INTEGER NOT NULL DEFAULT 1
+);
 `;
 
 function mapGroupRow(row: Record<string, unknown>): GroupRecord {
@@ -700,6 +812,40 @@ function mapEntitlementRow(row: Record<string, unknown>): EditionEntitlementReco
     edition_id: String(row.edition_id),
     reference: strOrNull(row.reference),
     granted_at: Number(row.granted_at),
+  };
+}
+
+function mapPushSubscriptionRow(row: Record<string, unknown>): PushSubscriptionRecord {
+  return {
+    endpoint: String(row.endpoint),
+    user_id: String(row.user_id),
+    p256dh: String(row.p256dh),
+    auth: String(row.auth),
+    created_at: Number(row.created_at),
+  };
+}
+
+function mapNotificationRow(row: Record<string, unknown>): NotificationRecord {
+  return {
+    id: String(row.id),
+    user_id: String(row.user_id),
+    kind: String(row.kind),
+    title: String(row.title),
+    body: String(row.body),
+    url: String(row.url),
+    group_id: strOrNull(row.group_id),
+    read_at: numOrNull(row.read_at),
+    created_at: Number(row.created_at),
+  };
+}
+
+function mapNotificationPrefsRow(row: Record<string, unknown>): NotificationPrefsRecord {
+  return {
+    user_id: String(row.user_id),
+    replies: Number(row.replies ?? 1) !== 0,
+    circle_activity: Number(row.circle_activity ?? 1) !== 0,
+    live_stage: Number(row.live_stage ?? 1) !== 0,
+    host_alerts: Number(row.host_alerts ?? 1) !== 0,
   };
 }
 
@@ -889,6 +1035,55 @@ export function createServerRepository(
   const stmtGetProgressFor = db.prepare(
     'SELECT user_id, high_water_block, total_blocks, progress_pct FROM reading_progress_snapshots WHERE group_id = ?'
   );
+  const stmtSavePushSubscription = db.prepare(`
+    INSERT INTO push_subscriptions (endpoint, user_id, p256dh, auth, created_at)
+    VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(endpoint) DO UPDATE SET
+      user_id = excluded.user_id,
+      p256dh = excluded.p256dh,
+      auth = excluded.auth
+  `);
+  const stmtDeletePushSubscription = db.prepare(
+    'DELETE FROM push_subscriptions WHERE endpoint = ?'
+  );
+  const stmtDeleteUserPushSubscription = db.prepare(
+    'DELETE FROM push_subscriptions WHERE endpoint = ? AND user_id = ?'
+  );
+  const stmtListPushSubscriptions = db.prepare(
+    'SELECT * FROM push_subscriptions WHERE user_id = ? ORDER BY created_at DESC'
+  );
+  const stmtInsertNotification = db.prepare(`
+    INSERT INTO notifications (
+      id, user_id, kind, title, body, url, group_id, read_at, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  const stmtListNotifications = db.prepare(`
+    SELECT * FROM notifications
+    WHERE user_id = ?
+    ORDER BY created_at DESC, id DESC
+    LIMIT ?
+  `);
+  const stmtCountUnreadNotifications = db.prepare(
+    'SELECT COUNT(*) AS total FROM notifications WHERE user_id = ? AND read_at IS NULL'
+  );
+  const stmtMarkAllNotificationsRead = db.prepare(
+    'UPDATE notifications SET read_at = ? WHERE user_id = ? AND read_at IS NULL'
+  );
+  const stmtMarkNotificationRead = db.prepare(
+    'UPDATE notifications SET read_at = ? WHERE user_id = ? AND id = ? AND read_at IS NULL'
+  );
+  const stmtGetNotificationPrefs = db.prepare(
+    'SELECT * FROM notification_prefs WHERE user_id = ?'
+  );
+  const stmtUpsertNotificationPrefs = db.prepare(`
+    INSERT INTO notification_prefs (user_id, replies, circle_activity, live_stage, host_alerts)
+    VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(user_id) DO UPDATE SET
+      replies = excluded.replies,
+      circle_activity = excluded.circle_activity,
+      live_stage = excluded.live_stage,
+      host_alerts = excluded.host_alerts
+  `);
 
   function mapJoinAttemptRow(row: Record<string, unknown>): JoinAttemptRecord {
     return {
@@ -1057,6 +1252,22 @@ export function createServerRepository(
 
     hasAnnotation(id) {
       return Boolean(stmtGetAnnotationById.get(id));
+    },
+
+    getAnnotation(id) {
+      const row = stmtGetAnnotationById.get(id) as Record<string, unknown> | undefined;
+      if (!row) return null;
+      return {
+        id: String(row.id),
+        group_id: String(row.group_id),
+        doc_hash: String(row.doc_hash),
+        author_id: String(row.author_id),
+        payload_json: String(row.payload_json),
+        created_at: Number(row.created_at),
+        seq: Number(row.seq ?? 0),
+        hlc: strOrNull(row.hlc),
+        updated_at: numOrNull(row.updated_at),
+      };
     },
 
     upsertAnnotation(
@@ -1654,6 +1865,121 @@ export function createServerRepository(
         )
         .all(userId) as Record<string, unknown>[];
       return rows.map(mapEntitlementRow);
+    },
+
+    savePushSubscription(userId, input) {
+      const createdAt = input.created_at ?? Date.now();
+      stmtSavePushSubscription.run(
+        input.endpoint,
+        userId,
+        input.p256dh,
+        input.auth,
+        createdAt
+      );
+      const row = db
+        .prepare('SELECT * FROM push_subscriptions WHERE endpoint = ?')
+        .get(input.endpoint) as Record<string, unknown>;
+      return mapPushSubscriptionRow(row);
+    },
+
+    deletePushSubscription(endpoint, userId) {
+      const info =
+        userId === undefined
+          ? stmtDeletePushSubscription.run(endpoint)
+          : stmtDeleteUserPushSubscription.run(endpoint, userId);
+      return Number(info.changes ?? 0) > 0;
+    },
+
+    listPushSubscriptions(userId) {
+      const rows = stmtListPushSubscriptions.all(userId) as Record<string, unknown>[];
+      return rows.map(mapPushSubscriptionRow);
+    },
+
+    createNotification(input) {
+      const createdAt = input.created_at ?? Date.now();
+      const id = input.id ?? crypto.randomUUID();
+      stmtInsertNotification.run(
+        id,
+        input.user_id,
+        input.kind,
+        input.title,
+        input.body,
+        input.url,
+        input.group_id ?? null,
+        input.read_at ?? null,
+        createdAt
+      );
+      const row = db.prepare('SELECT * FROM notifications WHERE id = ?').get(id) as Record<
+        string,
+        unknown
+      >;
+      return mapNotificationRow(row);
+    },
+
+    listNotifications(userId, limit = 50) {
+      const rows = stmtListNotifications.all(
+        userId,
+        Math.max(1, Math.trunc(limit))
+      ) as Record<string, unknown>[];
+      const unreadRow = stmtCountUnreadNotifications.get(userId) as
+        | { total?: number }
+        | undefined;
+      return {
+        notifications: rows.map(mapNotificationRow),
+        unread_count: Number(unreadRow?.total ?? 0),
+      };
+    },
+
+    markNotificationsRead(userId, ids = null, now = Date.now()) {
+      const targets =
+        ids === null
+          ? null
+          : ids.filter((id) => typeof id === 'string' && id.length > 0);
+      if (targets === null) {
+        const info = stmtMarkAllNotificationsRead.run(now, userId);
+        return Number(info.changes ?? 0);
+      }
+      let marked = 0;
+      for (const id of targets) {
+        const info = stmtMarkNotificationRead.run(now, userId, id);
+        marked += Number(info.changes ?? 0);
+      }
+      return marked;
+    },
+
+    getNotificationPrefs(userId) {
+      const row = stmtGetNotificationPrefs.get(userId) as
+        | Record<string, unknown>
+        | undefined;
+      if (!row) {
+        return {
+          user_id: userId,
+          replies: true,
+          circle_activity: true,
+          live_stage: true,
+          host_alerts: true,
+        };
+      }
+      return mapNotificationPrefsRow(row);
+    },
+
+    updateNotificationPrefs(userId, patch) {
+      const current = this.getNotificationPrefs(userId);
+      const next: NotificationPrefsRecord = {
+        user_id: userId,
+        replies: patch.replies ?? current.replies,
+        circle_activity: patch.circle_activity ?? current.circle_activity,
+        live_stage: patch.live_stage ?? current.live_stage,
+        host_alerts: patch.host_alerts ?? current.host_alerts,
+      };
+      stmtUpsertNotificationPrefs.run(
+        userId,
+        next.replies ? 1 : 0,
+        next.circle_activity ? 1 : 0,
+        next.live_stage ? 1 : 0,
+        next.host_alerts ? 1 : 0
+      );
+      return this.getNotificationPrefs(userId);
     },
 
     upsertUserByEmail(input) {

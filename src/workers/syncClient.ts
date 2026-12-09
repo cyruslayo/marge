@@ -567,6 +567,95 @@ export async function redeemPromoCode(
   });
 }
 
+export interface AppNotification {
+  id: string;
+  user_id: string;
+  kind: string;
+  title: string;
+  body: string;
+  url: string;
+  group_id: string | null;
+  read_at: number | null;
+  created_at: number;
+}
+
+export interface NotificationListResponse {
+  notifications: AppNotification[];
+  unread_count: number;
+}
+
+export interface NotificationPrefs {
+  user_id: string;
+  replies: boolean;
+  circle_activity: boolean;
+  live_stage: boolean;
+  host_alerts: boolean;
+}
+
+export async function getNotifications(): Promise<NotificationListResponse> {
+  return fetchJson<NotificationListResponse>('/api/notifications', {
+    credentials: 'include',
+  });
+}
+
+export async function markNotificationsRead(
+  input: { id?: string; all?: boolean } = {}
+): Promise<{ ok: boolean; marked: number; unread_count: number }> {
+  return fetchJson<{ ok: boolean; marked: number; unread_count: number }>(
+    '/api/notifications/read',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify(input),
+    }
+  );
+}
+
+export async function getNotificationPrefs(): Promise<NotificationPrefs> {
+  return fetchJson<NotificationPrefs>('/api/notifications/prefs', {
+    credentials: 'include',
+  });
+}
+
+export async function updateNotificationPrefs(
+  patch: Partial<Omit<NotificationPrefs, 'user_id'>>
+): Promise<NotificationPrefs> {
+  return fetchJson<NotificationPrefs>('/api/notifications/prefs', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+    body: JSON.stringify(patch),
+  });
+}
+
+export async function getPushVapidKey(): Promise<{ publicKey: string | null }> {
+  return fetchJson<{ publicKey: string | null }>('/api/push/vapid-key');
+}
+
+export async function savePushSubscription(input: {
+  endpoint: string;
+  keys: { p256dh: string; auth: string };
+}): Promise<unknown> {
+  return fetchJson<unknown>('/api/push/subscribe', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+    body: JSON.stringify(input),
+  });
+}
+
+export async function deletePushSubscription(
+  endpoint: string
+): Promise<{ ok: boolean; removed: boolean }> {
+  return fetchJson<{ ok: boolean; removed: boolean }>('/api/push/subscribe', {
+    method: 'DELETE',
+    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+    body: JSON.stringify({ endpoint }),
+  });
+}
+
 /** Clears the host's demand-pull banner after they have seen the blocked join requests. */
 export async function dismissJoinAttempts(
   groupId: string,

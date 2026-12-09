@@ -5,7 +5,7 @@ import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
 import { generateSigningKeyPair, signPayload } from '../src/core/signing';
-import { createMargeServer, type GoogleIdentity } from './index';
+import { createMargeServer, type GoogleIdentity, type PushPayload } from './index';
 
 interface TestFrame {
   type: string;
@@ -2072,5 +2072,469 @@ describe('Sprint 1C Paystack monetization', () => {
       headers: bearer(other.token),
     });
     expect(otherDownload.status).toBe(403);
+  });
+});
+
+describe('Sprint 1D spoiler-safe web push & notifications', () => {
+  let pushTmpDir: string;
+  let pushBase: string;
+  let pushServer: ReturnType<typeof createMargeServer>;
+  const delivered: Array<{ endpoint: string; payload: PushPayload }> = [];
+  const endpointStatus = new Map<string, number>();
+  const vapidPublic = 'BTestVapidPublicKeySprint1D';
+
+  beforeAll(async () => {
+    pushTmpDir = mkdtempSync(path.join(os.tmpdir(), 'marge-push-test-'));
+    pushServer = createMargeServer({
+      dbPath: ':memory:',
+      blobsDir: path.join(pushTmpDir, 'blobs'),
+      port: 0,
+      requireAuth: true,
+      vapidPublicKey: vapidPublic,
+      pushDispatcher: (subscription, payload) => {
+        delivered.push({ endpoint: subscription.endpoint, payload });
+        const status = endpointStatus.get(subscription.endpoint) ?? 201;
+        if (status === 404 || status === 410) {
+          return { ok: false, statusCode: status, shouldPrune: true };
+        }
+        return { ok: true, statusCode: status };
+      },
+    });
+    pushBase = `http://127.0.0.1:${await pushServer.start(0)}`;
+  });
+
+  afterAll(async () => {
+    await pushServer.close();
+    rmSync(pushTmpDir, { recursive: true, force: true });
+  });
+
+  function account(email: string): { id: string; token: string } {
+    const user = pushServer.repo.upsertUserByEmail({ email });
+    const token = `push-token-${crypto.randomUUID()}`;
+    pushServer.repo.createSession(user.id, sha256Hex(token));
+    return { id: user.id, token };
+  }
+
+  function bearer(token: string): Record<string, string> {
+    return { Authorization: `Bearer ${token}` };
+  }
+
+  function postJson(
+    pathname: string,
+    body: unknown,
+    token?: string
+  ): Promise<Response> {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (token) headers.Authorization = `Bearer ${token}`;
+    return fetch(`${pushBase}${pathname}`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+    });
+  }
+
+  function putJson(
+    pathname: string,
+    body: unknown,
+    token?: string
+  ): Promise<Response> {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (token) headers.Authorization = `Bearer ${token}`;
+    return fetch(`${pushBase}${pathname}`, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify(body),
+    });
+  }
+
+  function createGroup(hostUserId: string, title: string) {
+    const id = `s1d-${crypto.randomUUID().slice(0, 8)}`;
+    return pushServer.repo.createGroup({
+      id,
+      mode: 'byo_epub',
+      title,
+      cts_hash: `hash-${id}`,
+      shingle_signature: [1, 2, 3],
+      host_user_id: hostUserId,
+    });
+  }
+
+  function joinCircle(
+    groupId: string,
+    userId: string,
+    displayName: string
+  ): Promise<Response> {
+    return putJson(`/api/groups/${groupId}/members/me`, {
+      user_id: userId,
+      display_name: displayName,
+    });
+  }
+
+  function setProgress(
+    groupId: string,
+    userId: string,
+    highWaterBlock: number,
+    totalBlocks = 100
+  ): Promise<Response> {
+    return postJson(`/api/groups/${groupId}/progress`, {
+      user_id: userId,
+      high_water_block: highWaterBlock,
+      total_blocks: totalBlocks,
+    });
+  }
+
+  function subscribe(
+    token: string,
+    endpoint: string,
+    p256dh = 'test-p256dh',
+    auth = 'test-auth'
+  ): Promise<Response> {
+    return postJson(
+      '/api/push/subscribe',
+      { endpoint, keys: { p256dh, auth } },
+      token
+    );
+  }
+
+  type NotificationJson = {
+    id: string;
+    kind: string;
+    title: string;
+    body: string;
+    url: string;
+    group_id: string | null;
+    read_at: number | null;
+    created_at: number;
+  };
+
+  async function notificationList(
+    token: string
+  ): Promise<{ notifications: NotificationJson[]; unread_count: number }> {
+    const res = await fetch(`${pushBase}/api/notifications`, {
+      headers: bearer(token),
+    });
+    expect(res.status).toBe(200);
+    return (await res.json()) as {
+      notifications: NotificationJson[];
+      unread_count: number;
+    };
+  }
+
+  it('exposes the VAPID key and saves, lists and removes push subscriptions', async () => {
+    const keyRes = await fetch(`${pushBase}/api/push/vapid-key`);
+    expect(keyRes.status).toBe(200);
+    expect(await keyRes.json()).toEqual({ publicKey: vapidPublic });
+
+    expect(
+      (
+        await postJson('/api/push/subscribe', {
+          endpoint: 'https://push.example.com/anonymous',
+          keys: { p256dh: 'p', auth: 'a' },
+        })
+      ).status
+    ).toBe(401);
+
+    const reader = account('s1d-subscriber@example.com');
+    const other = account('s1d-subscriber-other@example.com');
+    const endpoint = 'https://push.example.com/device-alpha';
+
+    const saved = await subscribe(reader.token, endpoint, 'p256dh-alpha', 'auth-alpha');
+    expect(saved.status).toBe(201);
+    const subscriptions = pushServer.repo.listPushSubscriptions(reader.id);
+    expect(subscriptions).toHaveLength(1);
+    expect(subscriptions[0]).toMatchObject({
+      endpoint,
+      user_id: reader.id,
+      p256dh: 'p256dh-alpha',
+      auth: 'auth-alpha',
+    });
+
+    const defaults = await fetch(`${pushBase}/api/notifications/prefs`, {
+      headers: bearer(reader.token),
+    });
+    expect(await defaults.json()).toMatchObject({
+      replies: true,
+      circle_activity: true,
+      live_stage: true,
+      host_alerts: true,
+    });
+    const updated = await putJson(
+      '/api/notifications/prefs',
+      { circle_activity: false },
+      reader.token
+    );
+    expect(await updated.json()).toMatchObject({
+      replies: true,
+      circle_activity: false,
+      live_stage: true,
+      host_alerts: true,
+    });
+
+    // Another account cannot delete this reader's subscription.
+    const foreign = await fetch(`${pushBase}/api/push/subscribe`, {
+      method: 'DELETE',
+      headers: { ...bearer(other.token), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ endpoint }),
+    });
+    expect(await foreign.json()).toMatchObject({ ok: true, removed: false });
+    expect(pushServer.repo.listPushSubscriptions(reader.id)).toHaveLength(1);
+
+    const removed = await fetch(`${pushBase}/api/push/subscribe`, {
+      method: 'DELETE',
+      headers: { ...bearer(reader.token), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ endpoint }),
+    });
+    expect(await removed.json()).toMatchObject({ ok: true, removed: true });
+    expect(pushServer.repo.listPushSubscriptions(reader.id)).toHaveLength(0);
+  });
+
+  it('creates a host notification and dispatches push when Reader #4 is blocked', async () => {
+    const host = account('s1d-seat-host@example.com');
+    const group = createGroup(host.id, 'The Sealed Circle');
+    expect((await joinCircle(group.id, host.id, 'Host Hana')).status).toBe(200);
+    expect((await joinCircle(group.id, 'seat-one', 'Ada')).status).toBe(200);
+    expect((await joinCircle(group.id, 'seat-two', 'Bola')).status).toBe(200);
+    expect((await subscribe(host.token, 'https://push.example.com/host-seat')).status).toBe(
+      201
+    );
+    delivered.length = 0;
+
+    const fourth = await joinCircle(group.id, 'seat-four', 'Reader Four');
+    expect(fourth.status).toBe(403);
+    expect(await fourth.json()).toMatchObject({ code: 'CIRCLE_FULL', max_members: 3 });
+
+    const inbox = await notificationList(host.token);
+    expect(inbox.unread_count).toBe(1);
+    expect(inbox.notifications).toHaveLength(1);
+    expect(inbox.notifications[0]).toMatchObject({
+      kind: 'join_blocked',
+      group_id: group.id,
+      title: 'Reader Four tried to join The Sealed Circle',
+      body: 'Unlock up to 50 seats for ₦2,000/mo.',
+      read_at: null,
+    });
+    expect(inbox.notifications[0].url).toContain('upgrade=circle');
+    expect(inbox.notifications[0].url).toContain(`group=${group.id}`);
+
+    const push = await waitUntil(
+      () =>
+        delivered.find((item) => item.endpoint === 'https://push.example.com/host-seat'),
+      'host JOIN_BLOCKED push'
+    );
+    expect(push.payload).toMatchObject({
+      kind: 'join_blocked',
+      title: 'Reader Four tried to join The Sealed Circle',
+    });
+  });
+
+  it('never leaks a note ahead of a member watermark into their inbox or push', async () => {
+    const host = account('s1d-spoiler-host@example.com');
+    const group = createGroup(host.id, 'The Quiet Tide');
+    const author = account('s1d-spoiler-author@example.com');
+    const safe = account('s1d-spoiler-safe@example.com');
+    const behind = account('s1d-spoiler-behind@example.com');
+
+    expect((await joinCircle(group.id, author.id, 'Ada Author')).status).toBe(200);
+    expect((await joinCircle(group.id, safe.id, 'Safe Reader')).status).toBe(200);
+    expect((await joinCircle(group.id, behind.id, 'Behind Reader')).status).toBe(200);
+    expect(
+      (await subscribe(safe.token, 'https://push.example.com/safe-reader')).status
+    ).toBe(201);
+    expect(
+      (await subscribe(behind.token, 'https://push.example.com/behind-reader')).status
+    ).toBe(201);
+    delivered.length = 0;
+
+    expect((await setProgress(group.id, safe.id, 90)).status).toBe(200);
+    expect((await setProgress(group.id, behind.id, 20)).status).toBe(200);
+
+    const secret = 'THE-SPOILER-SECRET-IS-THE-BUTLER';
+    const posted = await postJson(`/api/groups/${group.id}/annotations`, {
+      id: `ann-${crypto.randomUUID().slice(0, 8)}`,
+      doc_hash: group.cts_hash,
+      author_id: author.id,
+      author_name: 'Ada',
+      type: 'comment',
+      anchor: {
+        source_cts_hash: group.cts_hash,
+        block_index: 80,
+        start_offset: 0,
+        end_offset: 8,
+        relative_progress: 0.8,
+        exact: 'The butler',
+        prefix: '',
+        suffix: '',
+      },
+      body_text: secret,
+      created_at: Date.now(),
+    });
+    expect(posted.status).toBe(200);
+
+    const safeInbox = await notificationList(safe.token);
+    const behindInbox = await notificationList(behind.token);
+    expect(safeInbox.notifications).toHaveLength(1);
+    expect(behindInbox.notifications).toHaveLength(1);
+
+    const safeNote = safeInbox.notifications[0];
+    expect(safeNote.kind).toBe('annotation');
+    expect(safeNote.title).toBe('Ada left a note in The Quiet Tide');
+    expect(safeNote.url).toContain('#notes/');
+    expect(safeNote.title).not.toContain(secret);
+    expect(safeNote.body).not.toContain(secret);
+
+    const behindNote = behindInbox.notifications[0];
+    expect(behindNote.kind).toBe('annotation');
+    expect(behindNote.title).toBe('New notes waiting ahead in The Quiet Tide');
+    expect(behindNote.body).toBe('Tap to catch up without spoilers.');
+    expect(behindNote.url).toBe('/');
+    expect(behindNote.title).not.toContain('80');
+    expect(behindNote.body).not.toContain('80');
+    expect(JSON.stringify(behindNote)).not.toContain(secret);
+
+    const behindPush = await waitUntil(
+      () =>
+        delivered.find(
+          (item) => item.endpoint === 'https://push.example.com/behind-reader'
+        ),
+      'spoiler-safe push'
+    );
+    expect(behindPush.payload.title).toBe('New notes waiting ahead in The Quiet Tide');
+    expect(JSON.stringify(behindPush.payload)).not.toContain(secret);
+
+    const safePush = await waitUntil(
+      () =>
+        delivered.find((item) => item.endpoint === 'https://push.example.com/safe-reader'),
+      'safe push'
+    );
+    expect(safePush.payload.title).toBe('Ada left a note in The Quiet Tide');
+    expect(JSON.stringify(safePush.payload)).not.toContain(secret);
+  });
+
+  it('notifies a parent note author about replies without leaking the reply text', async () => {
+    const host = account('s1d-reply-host@example.com');
+    const group = createGroup(host.id, 'Thread Book');
+    const parentAuthor = account('s1d-reply-parent@example.com');
+    const replier = account('s1d-reply-writer@example.com');
+    expect((await joinCircle(group.id, parentAuthor.id, 'Parent Pat')).status).toBe(200);
+    expect((await joinCircle(group.id, replier.id, 'Reply Rae')).status).toBe(200);
+
+    const parentId = `parent-${crypto.randomUUID().slice(0, 8)}`;
+    expect(
+      (
+        await postJson(`/api/groups/${group.id}/annotations`, {
+          id: parentId,
+          doc_hash: group.cts_hash,
+          author_id: parentAuthor.id,
+          type: 'comment',
+          anchor: {
+            source_cts_hash: group.cts_hash,
+            block_index: 5,
+            start_offset: 0,
+            end_offset: 4,
+            relative_progress: 0.05,
+            exact: 'note',
+            prefix: '',
+            suffix: '',
+          },
+          body_text: 'What did you think of this line?',
+          created_at: Date.now(),
+        })
+      ).status
+    ).toBe(200);
+
+    const replySecret = 'REPLY-ONLY-SECRET-TEXT';
+    expect(
+      (
+        await postJson(`/api/groups/${group.id}/annotations`, {
+          id: `reply-${crypto.randomUUID().slice(0, 8)}`,
+          doc_hash: group.cts_hash,
+          author_id: replier.id,
+          author_name: 'Rae',
+          parent_id: parentId,
+          type: 'comment',
+          anchor: {
+            source_cts_hash: group.cts_hash,
+            block_index: 5,
+            start_offset: 0,
+            end_offset: 4,
+            relative_progress: 0.05,
+            exact: 'note',
+            prefix: '',
+            suffix: '',
+          },
+          body_text: replySecret,
+          created_at: Date.now(),
+        })
+      ).status
+    ).toBe(200);
+
+    const parentInbox = await notificationList(parentAuthor.token);
+    expect(parentInbox.notifications).toHaveLength(1);
+    expect(parentInbox.notifications[0]).toMatchObject({
+      kind: 'reply',
+      title: 'Rae replied to your note in Thread Book',
+    });
+    expect(JSON.stringify(parentInbox.notifications[0])).not.toContain(replySecret);
+  });
+
+  it('prunes a subscription when the push service answers 410 Gone', async () => {
+    const host = account('s1d-stale-host@example.com');
+    const group = createGroup(host.id, 'Gone Circle');
+    expect((await joinCircle(group.id, host.id, 'Host')).status).toBe(200);
+    expect((await joinCircle(group.id, 'gone-one', 'One')).status).toBe(200);
+    expect((await joinCircle(group.id, 'gone-two', 'Two')).status).toBe(200);
+
+    const endpoint = 'https://push.example.com/stale-device';
+    expect((await subscribe(host.token, endpoint)).status).toBe(201);
+    endpointStatus.set(endpoint, 410);
+    delivered.length = 0;
+
+    try {
+      expect((await joinCircle(group.id, 'gone-four', 'Four')).status).toBe(403);
+      await waitUntil(
+        () => pushServer.repo.listPushSubscriptions(host.id).length === 0,
+        'stale subscription pruning'
+      );
+      expect(delivered.some((item) => item.endpoint === endpoint)).toBe(true);
+      // The inbox row survives even when the browser endpoint is gone.
+      const inbox = await notificationList(host.token);
+      expect(inbox.notifications.some((item) => item.kind === 'join_blocked')).toBe(true);
+    } finally {
+      endpointStatus.delete(endpoint);
+    }
+  });
+
+  it('marks a single notification or the whole inbox read', async () => {
+    const host = account('s1d-read-host@example.com');
+    const group = createGroup(host.id, 'Read Circle');
+    expect((await joinCircle(group.id, host.id, 'Host')).status).toBe(200);
+    expect((await joinCircle(group.id, 'read-one', 'One')).status).toBe(200);
+    expect((await joinCircle(group.id, 'read-two', 'Two')).status).toBe(200);
+    expect((await joinCircle(group.id, 'read-four', 'Four')).status).toBe(403);
+    expect((await joinCircle(group.id, 'read-five', 'Five')).status).toBe(403);
+
+    const before = await notificationList(host.token);
+    expect(before.notifications.length).toBeGreaterThanOrEqual(2);
+    expect(before.unread_count).toBe(before.notifications.length);
+
+    const specific = await postJson(
+      '/api/notifications/read',
+      { id: before.notifications[0].id },
+      host.token
+    );
+    expect(specific.status).toBe(200);
+    expect(await specific.json()).toMatchObject({
+      ok: true,
+      marked: 1,
+      unread_count: before.notifications.length - 1,
+    });
+
+    const all = await postJson('/api/notifications/read', { all: true }, host.token);
+    expect(all.status).toBe(200);
+    expect(await all.json()).toMatchObject({ ok: true, unread_count: 0 });
+
+    const after = await notificationList(host.token);
+    expect(after.unread_count).toBe(0);
+    expect(after.notifications.every((item) => item.read_at != null)).toBe(true);
   });
 });
