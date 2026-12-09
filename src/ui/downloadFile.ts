@@ -14,6 +14,16 @@ export function downloadMarkdown(filename: string, markdown: string): void {
   downloadTextFile(filename, markdown, 'text/markdown');
 }
 
+/** Save a comma-separated spreadsheet. */
+export function downloadCsv(filename: string, csv: string): void {
+  downloadTextFile(filename, csv, 'text/csv');
+}
+
+/** Save a self-contained HTML page, such as a printable study guide. */
+export function downloadHtml(filename: string, html: string): void {
+  downloadTextFile(filename, html, 'text/html');
+}
+
 /** Save binary bytes (such as a .marge archive) through a temporary object URL. */
 export function downloadBinaryFile(
   filename: string,

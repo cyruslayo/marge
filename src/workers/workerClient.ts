@@ -171,8 +171,13 @@ export function createStorageClient(
     listDeletedDocuments: () => storageRpc.call('listDeletedDocuments', undefined),
     upsertDocumentMeta: (input: StorageRpcMap['upsertDocumentMeta']['params']) =>
       storageRpc.call('upsertDocumentMeta', input),
+    updateDocumentTitle: (input: StorageRpcMap['updateDocumentTitle']['params']) =>
+      storageRpc.call('updateDocumentTitle', input),
     updateReadingStats: (input: StorageRpcMap['updateReadingStats']['params']) =>
       storageRpc.call('updateReadingStats', input),
+    recordReadingActivity: (input: StorageRpcMap['recordReadingActivity']['params']) =>
+      storageRpc.call('recordReadingActivity', input),
+    getReadingStats: () => storageRpc.call('getReadingStats', undefined),
     touchOpened: (input: StorageRpcMap['touchOpened']['params']) =>
       storageRpc.call('touchOpened', input),
     listDocumentsMissingMeta: () => storageRpc.call('listDocumentsMissingMeta', undefined),
@@ -251,6 +256,20 @@ export function createStorageClient(
       storageRpc.call('saveVaultConfig', input),
     setVaultCursor: (input: StorageRpcMap['setVaultCursor']['params']) =>
       storageRpc.call('setVaultCursor', input),
+    listBookmarks: (input: StorageRpcMap['listBookmarks']['params']) =>
+      storageRpc.call('listBookmarks', input),
+    toggleBookmark: (input: StorageRpcMap['toggleBookmark']['params']) =>
+      storageRpc.call('toggleBookmark', input),
+    deleteBookmark: (input: StorageRpcMap['deleteBookmark']['params']) =>
+      storageRpc.call('deleteBookmark', input),
+    listShelves: () => storageRpc.call('listShelves', undefined),
+    createShelf: (input: StorageRpcMap['createShelf']['params']) =>
+      storageRpc.call('createShelf', input),
+    deleteShelf: (input: StorageRpcMap['deleteShelf']['params']) =>
+      storageRpc.call('deleteShelf', input),
+    setBookShelves: (input: StorageRpcMap['setBookShelves']['params']) =>
+      storageRpc.call('setBookShelves', input),
+    listBookShelfMap: () => storageRpc.call('listBookShelfMap', undefined),
   };
 }
 
@@ -262,6 +281,13 @@ function createMediaClient() {
       }) as unknown as WorkerLike
   );
   return {
+    ingestDocument: (bytes: Uint8Array, filename: string) => {
+      const transferable =
+        bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+          ? [bytes.buffer as ArrayBuffer]
+          : [];
+      return mediaRpc.call('ingestDocument', { bytes, filename }, transferable);
+    },
     ingestEpub: (epubBytes: Uint8Array) =>
       mediaRpc.call('ingestEpub', { epubBytes }, [epubBytes.buffer]),
     readCanonicalDocument: (opfs_cts_path: string) =>
@@ -274,6 +300,13 @@ function createMediaClient() {
       mediaRpc.call('deleteAudioBlob', { audio_opfs_path }),
     readAssetBlob: (opfs_path: string, mime_type: string) =>
       mediaRpc.call('readAssetBlob', { opfs_path, mime_type }),
+    writeCoverImage: (cts_hash: string, bytes: Uint8Array, mime_type: string) => {
+      const transferable =
+        bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+          ? [bytes.buffer as ArrayBuffer]
+          : [];
+      return mediaRpc.call('writeCoverImage', { cts_hash, bytes, mime_type }, transferable);
+    },
     evictOldAudio: (maxBytes?: number) =>
       mediaRpc.call('evictOldAudio', { maxBytes }),
     deleteDocumentFiles: (input: MediaRpcMap['deleteDocumentFiles']['params']) =>

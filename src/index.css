@@ -303,6 +303,16 @@
   animation: host-focus-pulse 2.2s ease-out both;
 }
 
+/* The paragraph being read aloud: a calm tint and a hairline ring, no layout shift. */
+.marge-read-aloud-active {
+  border-radius: 8px;
+  background-color: var(--reader-highlight-rest, rgba(217, 119, 6, 0.14));
+  box-shadow: 0 0 0 1px var(--reader-highlight, rgba(217, 119, 6, 0.24));
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+  transition: background-color 220ms ease-out, box-shadow 220ms ease-out;
+}
+
 .animate-sheet-up {
   animation: sheet-up 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
@@ -450,10 +460,35 @@
 /* No padding or line-height change: marking a passage must never move text. */
 .marge-mark {
   padding: 0;
-  background-color: var(--reader-highlight-rest);
+  background-color: var(--mark-rest, var(--reader-highlight-rest));
   color: inherit;
   cursor: pointer;
   transition: background-color 300ms;
+}
+
+.marge-mark[data-highlight-color='amber'] {
+  --mark: var(--hl-amber, var(--reader-highlight));
+  --mark-rest: var(--hl-amber-rest, var(--reader-highlight-rest));
+}
+
+.marge-mark[data-highlight-color='sage'] {
+  --mark: var(--hl-sage, var(--reader-highlight));
+  --mark-rest: var(--hl-sage-rest, var(--reader-highlight-rest));
+}
+
+.marge-mark[data-highlight-color='sky'] {
+  --mark: var(--hl-sky, var(--reader-highlight));
+  --mark-rest: var(--hl-sky-rest, var(--reader-highlight-rest));
+}
+
+.marge-mark[data-highlight-color='rose'] {
+  --mark: var(--hl-rose, var(--reader-highlight));
+  --mark-rest: var(--hl-rose-rest, var(--reader-highlight-rest));
+}
+
+.marge-mark[data-highlight-color='lavender'] {
+  --mark: var(--hl-lavender, var(--reader-highlight));
+  --mark-rest: var(--hl-lavender-rest, var(--reader-highlight-rest));
 }
 
 .marge-mark[data-threaded] {
@@ -464,7 +499,7 @@
 }
 
 .marge-mark[data-active] {
-  background-color: var(--reader-highlight);
+  background-color: var(--mark, var(--reader-highlight));
 }
 
 /* Out of flow in both states, so revealing it on focus does not repaginate. */
@@ -682,6 +717,15 @@ ul.marge-list ul.marge-list {
   font-variant-numeric: tabular-nums;
 }
 
+/* Five inks, shared by the reader marks, the dock swatches and the notebook dots. */
+:root {
+  --hl-amber-solid: #d97706;
+  --hl-sage-solid: #4f7d5c;
+  --hl-sky-solid: #3577a8;
+  --hl-rose-solid: #b83b67;
+  --hl-lavender-solid: #7a63b8;
+}
+
 .marge-theme-paper {
   --reader-bg: #FAF8F5;
   --reader-chrome-bg: rgba(250, 248, 245, 0.90);
@@ -692,6 +736,16 @@ ul.marge-list ul.marge-list {
   --reader-accent: #B45309;
   --reader-highlight: rgba(217, 119, 6, 0.26);
   --reader-highlight-rest: rgba(217, 119, 6, 0.15);
+  --hl-amber: rgba(217, 119, 6, 0.30);
+  --hl-amber-rest: rgba(217, 119, 6, 0.17);
+  --hl-sage: rgba(79, 125, 92, 0.28);
+  --hl-sage-rest: rgba(79, 125, 92, 0.16);
+  --hl-sky: rgba(53, 119, 168, 0.26);
+  --hl-sky-rest: rgba(53, 119, 168, 0.14);
+  --hl-rose: rgba(184, 59, 103, 0.24);
+  --hl-rose-rest: rgba(184, 59, 103, 0.14);
+  --hl-lavender: rgba(122, 99, 184, 0.26);
+  --hl-lavender-rest: rgba(122, 99, 184, 0.15);
 }
 
 .marge-theme-sepia {
@@ -704,6 +758,16 @@ ul.marge-list ul.marge-list {
   --reader-accent: #9A4D10;
   --reader-highlight: rgba(180, 83, 9, 0.24);
   --reader-highlight-rest: rgba(180, 83, 9, 0.14);
+  --hl-amber: rgba(180, 83, 9, 0.28);
+  --hl-amber-rest: rgba(180, 83, 9, 0.16);
+  --hl-sage: rgba(72, 112, 82, 0.28);
+  --hl-sage-rest: rgba(72, 112, 82, 0.16);
+  --hl-sky: rgba(42, 103, 143, 0.26);
+  --hl-sky-rest: rgba(42, 103, 143, 0.14);
+  --hl-rose: rgba(158, 51, 87, 0.24);
+  --hl-rose-rest: rgba(158, 51, 87, 0.14);
+  --hl-lavender: rgba(105, 83, 158, 0.28);
+  --hl-lavender-rest: rgba(105, 83, 158, 0.16);
 }
 
 .marge-theme-night {
@@ -716,4 +780,14 @@ ul.marge-list ul.marge-list {
   --reader-accent: #D97706;
   --reader-highlight: rgba(217, 119, 6, 0.35);
   --reader-highlight-rest: rgba(217, 119, 6, 0.18);
+  --hl-amber: rgba(245, 158, 11, 0.36);
+  --hl-amber-rest: rgba(245, 158, 11, 0.20);
+  --hl-sage: rgba(110, 190, 140, 0.32);
+  --hl-sage-rest: rgba(110, 190, 140, 0.18);
+  --hl-sky: rgba(96, 165, 250, 0.34);
+  --hl-sky-rest: rgba(96, 165, 250, 0.19);
+  --hl-rose: rgba(244, 114, 182, 0.32);
+  --hl-rose-rest: rgba(244, 114, 182, 0.18);
+  --hl-lavender: rgba(167, 139, 250, 0.34);
+  --hl-lavender-rest: rgba(167, 139, 250, 0.19);
 }

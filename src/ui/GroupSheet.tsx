@@ -43,6 +43,28 @@ interface GroupSheetProps {
 
 const MATCH_THRESHOLD = 0.85;
 
+const SUPPORTED_MANUSCRIPT = /\.(epub|pdf|docx|md|markdown|txt)$/i;
+
+function manuscriptExtension(filename: string): string {
+  const extension = filename.toLowerCase().split('.').pop() ?? '';
+  return extension === 'markdown' ? 'md' : extension;
+}
+
+function manuscriptMimeType(filename: string): string {
+  switch (manuscriptExtension(filename)) {
+    case 'pdf':
+      return 'application/pdf';
+    case 'docx':
+      return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+    case 'md':
+      return 'text/markdown';
+    case 'txt':
+      return 'text/plain';
+    default:
+      return 'application/epub+zip';
+  }
+}
+
 export function GroupSheet({
   open,
   onClose,
@@ -127,8 +149,8 @@ export function GroupSheet({
     return null;
   }, [documents, joinMeta]);
 
-  async function ingestBytesAndSave(bytes: Uint8Array) {
-    const ingested = await mediaClient.ingestEpub(bytes);
+  async function ingestBytesAndSave(bytes: Uint8Array, filename: string) {
+    const ingested = await mediaClient.ingestDocument(bytes, filename);
     await storageClient.upsertDocument({
       cts_hash: ingested.cts_hash,
       title: ingested.title,
@@ -179,11 +201,17 @@ export function GroupSheet({
           throw new Error('Please confirm you hold the rights to distribute this manuscript.');
         }
         if (!authorEpubFile) {
-          throw new Error('Please attach your .epub manuscript for beta readers.');
+          throw new Error(
+            'Please attach your manuscript (EPUB, PDF, DOCX, or Markdown) for beta readers.'
+          );
+        }
+        if (!SUPPORTED_MANUSCRIPT.test(authorEpubFile.name)) {
+          throw new Error('Beta manuscripts must be EPUB, PDF, DOCX, Markdown, or TXT.');
         }
         const buf = await authorEpubFile.arrayBuffer();
-        const key = `manuscript_${targetDoc.cts_hash.slice(0, 12)}_${Date.now()}.epub`;
-        await uploadBlob(key, buf, 'application/epub+zip');
+        const extension = manuscriptExtension(authorEpubFile.name);
+        const key = `manuscript_${targetDoc.cts_hash.slice(0, 12)}_${Date.now()}.${extension}`;
+        await uploadBlob(key, buf, manuscriptMimeType(authorEpubFile.name));
         authorEpubKey = key;
       }
 
@@ -272,8 +300,8 @@ export function GroupSheet({
       setError('Add your name in this circle first.');
       return;
     }
-    if (!file.name.toLowerCase().endsWith('.epub')) {
-      setError('Please drop a valid .epub file.');
+    if (!SUPPORTED_MANUSCRIPT.test(file.name)) {
+      setError('Please drop a valid EPUB, PDF, DOCX, Markdown, or TXT file.');
       return;
     }
     setJoining(true);
@@ -282,7 +310,7 @@ export function GroupSheet({
       if (!(await reserveSeat())) return;
       const buf = await file.arrayBuffer();
       const bytes = new Uint8Array(buf);
-      const { doc, ingested } = await ingestBytesAndSave(bytes);
+      const { doc, ingested } = await ingestBytesAndSave(bytes, file.name);
 
       if (joinMeta.mode === 'byo_epub') {
         const sim =
@@ -327,7 +355,8 @@ export function GroupSheet({
       if (!(await reserveSeat())) return;
       const buf = await downloadBlob(joinMeta.author_epub_key);
       const bytes = new Uint8Array(buf);
-      const { doc } = await ingestBytesAndSave(bytes);
+      const filename = joinMeta.author_epub_key.split('/').pop() || 'manuscript.epub';
+      const { doc } = await ingestBytesAndSave(bytes, filename);
       if (typeof window !== 'undefined') {
         const keyFromUrl = extractKeyFromHash(window.location.hash);
         if (keyFromUrl && typeof storageClient.saveGroupKey === 'function') {
@@ -528,7 +557,7 @@ export function GroupSheet({
                   Drop your copy of {joinMeta.title} to join.
                 </h3>
                 <p className="text-xs leading-relaxed text-stone-600">
-                  Marge never hosts copyrighted books. Drop your own <code className="font-mono">.epub</code>{' '}
+                  Marge never hosts copyrighted books. Drop your own EPUB, PDF, DOCX, or Markdown
                   copy — we verify text similarity locally (&ge;85%) and sync notes across editions.
                 </p>
 
@@ -561,7 +590,7 @@ export function GroupSheet({
                 <input
                   ref={joinFileRef}
                   type="file"
-                  accept=".epub,application/epub+zip"
+                  accept=".epub,.pdf,.docx,.md,.txt,.marge,application/epub+zip,application/pdf,application/octet-stream"
                   className="hidden"
                   onChange={(e) => {
                     const f = e.target.files?.[0];
@@ -597,7 +626,9 @@ export function GroupSheet({
                   }`}
                 >
                   <p className="text-xs font-medium text-stone-800">
-                    {joining ? 'Verifying edition...' : 'Drop .epub here or tap to select'}
+                    {joining
+                      ? 'Verifying edition...'
+                      : 'Drop EPUB, PDF, DOCX, or Markdown here or tap to select'}
                   </p>
                 </div>
               </div>
@@ -659,7 +690,9 @@ export function GroupSheet({
                 }`}
               >
                 <div className="text-xs font-semibold">BYO-EPUB Club</div>
-                <div className="mt-0.5 text-[11px] opacity-75">Each reader brings their own EPUB</div>
+                <div className="mt-0.5 text-[11px] opacity-75">
+                  Each reader brings their own copy
+                </div>
               </button>
               <button
                 type="button"
@@ -672,7 +705,7 @@ export function GroupSheet({
                 }`}
               >
                 <div className="text-xs font-semibold">Author Beta Circle</div>
-                <div className="mt-0.5 text-[11px] opacity-75">Host shares the EPUB with the circle</div>
+                <div className="mt-0.5 text-[11px] opacity-75">Host shares the manuscript with the circle</div>
               </button>
             </div>
 
@@ -687,7 +720,7 @@ export function GroupSheet({
                 <input
                   ref={authorFileRef}
                   type="file"
-                  accept=".epub,application/epub+zip"
+                  accept=".epub,.pdf,.docx,.md,.txt,.marge,application/epub+zip,application/pdf,application/octet-stream"
                   className="hidden"
                   onChange={(e) => {
                     const f = e.target.files?.[0] ?? null;
@@ -701,7 +734,7 @@ export function GroupSheet({
                 >
                   {authorEpubFile
                     ? `Selected: ${authorEpubFile.name}`
-                    : 'Attach .epub Manuscript for Beta Readers'}
+                    : 'Attach Manuscript (EPUB, PDF, DOCX, or Markdown)'}
                 </button>
                 <label className="flex items-start gap-2.5 text-xs text-stone-700 cursor-pointer">
                   <input

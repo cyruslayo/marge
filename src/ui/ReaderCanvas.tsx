@@ -97,6 +97,8 @@ interface ReaderCanvasProps {
   /** Keyboard annotation of a whole passage. */
   onSelectBlock: (blockIndex: number, element: HTMLElement) => void;
   pulsedBlockIndex?: number | null;
+  /** The paragraph read aloud right now, given a quiet editorial tint. */
+  activeReadBlockIndex?: number | null;
 }
 
 function isTocLinkOnlyBlock(block: CanonicalBlock): boolean {
@@ -154,6 +156,7 @@ export function ReaderCanvas({
   onGoToChapter,
   onSelectBlock,
   pulsedBlockIndex = null,
+  activeReadBlockIndex = null,
 }: ReaderCanvasProps) {
   const isPaginated = prefs.readingMode === 'paginated';
   const roster = useContext(RosterContext);
@@ -601,14 +604,18 @@ export function ReaderCanvas({
         parts.push(<span key={`${keyPrefix}-${partIdx++}`}>{slice}</span>);
       } else {
         // Anything with a body is a thread, not a plain highlight.
-        const threaded = span.annotation_ids
+        const anns = span.annotation_ids
           .map((id) => annotationsById.get(id))
-          .find((a) => a && a.type !== 'highlight');
+          .filter((a): a is VisibleAnnotation => Boolean(a));
+        const threaded = anns.find((a) => a.type !== 'highlight');
         const author = getAuthorMeta(threaded?.author_id ?? CURRENT_USER_ID, roster);
         const isMulti = span.annotation_ids.length > 1;
         const isSelected =
           activeThread?.blockIndex === blockIndex &&
           span.annotation_ids.some((id) => activeThread.annotationIds.includes(id));
+        const ink = anns.find(
+          (a) => (a.type === 'highlight' || a.type === 'scribble') && a.highlight_color
+        )?.highlight_color;
 
         parts.push(
           <mark
@@ -616,6 +623,7 @@ export function ReaderCanvas({
             data-annotation-span="true"
             data-threaded={threaded ? 'true' : undefined}
             data-active={isSelected ? 'true' : undefined}
+            data-highlight-color={ink ?? 'amber'}
             onClick={(e) => {
               e.stopPropagation();
               toggleThread(blockIndex, span.annotation_ids, e.currentTarget);
@@ -907,7 +915,9 @@ export function ReaderCanvas({
     isPulsed: boolean
   ) {
     const kind = block.kind;
-    const pulse = isPulsed ? ' marge-host-focus-pulse rounded-lg' : '';
+    const pulse = `${isPulsed ? ' marge-host-focus-pulse rounded-lg' : ''}${
+      activeReadBlockIndex === block.block_index ? ' marge-read-aloud-active' : ''
+    }`;
     const anchorAttr = block.anchor_ids?.join(' ');
 
     if (kind === 'image' && block.image) {

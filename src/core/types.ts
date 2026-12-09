@@ -1,5 +1,26 @@
 import type { ReactionOp } from './reactionCrdt';
 
+/** The five reader highlight inks. Each maps to a theme-aware CSS variable. */
+export type HighlightColor = 'amber' | 'sage' | 'sky' | 'rose' | 'lavender';
+
+export const HIGHLIGHT_COLORS: readonly HighlightColor[] = [
+  'amber',
+  'sage',
+  'sky',
+  'rose',
+  'lavender',
+] as const;
+
+export const DEFAULT_HIGHLIGHT_COLOR: HighlightColor = 'amber';
+
+export const HIGHLIGHT_COLOR_LABELS: Record<HighlightColor, string> = {
+  amber: 'Amber',
+  sage: 'Sage',
+  sky: 'Sky',
+  rose: 'Rose',
+  lavender: 'Lavender',
+};
+
 export type BlockKind =
   | 'heading'
   | 'paragraph'
@@ -157,6 +178,8 @@ export interface Annotation {
   group_id: string;
   author_id: string;
   type: 'highlight' | 'comment' | 'voice' | 'scribble';
+  /** Ink of a highlight, or the margin colour of a comment. Defaults to amber. */
+  highlight_color?: HighlightColor;
   anchor: SyncedAnnotationAnchor;
   body_text?: string;
   audio_opfs_path?: string;

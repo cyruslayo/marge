@@ -1,5 +1,6 @@
 import sqlite3InitModule, { type Database } from '@sqlite.org/sqlite-wasm';
 import { materializeReactions, type ReactionOp } from '../core/reactionCrdt';
+import { toLocalDayKey } from '../core/readingStats';
 import { purgeHiddenAnnotations } from './annotationSweep';
 import { removeOpfsFile } from './opfsPath';
 import type { SearchHit, StorageRpcMap } from './rpcTypes';
@@ -9,16 +10,22 @@ import {
   buildAllNotesSql,
   buildBookNotebookSql,
   buildChapterHotspotsSql,
+  buildClearBookShelvesSql,
   buildClearDocumentTombstoneSql,
   buildCreatePassageLinkSql,
+  buildCreateShelfSql,
   buildDeleteAnnotationSql,
+  buildDeleteBookmarkSql,
   buildDeleteDocBlocksFtsSql,
   buildDeleteDocumentSql,
   buildDeleteNoteFtsSql,
   buildDeletePassageLinkSql,
+  buildDeleteShelfSqls,
   buildDocumentCtsPathSql,
   buildEnqueueOutboxSql,
   buildFailOutboxSql,
+  buildFindBookmarkAtSql,
+  buildFindShelfByNameSql,
   buildGetDeviceIdentitySql,
   buildGetGroupKeySql,
   buildGetPositionSql,
@@ -27,8 +34,10 @@ import {
   buildHiddenCountSql,
   buildInitProgressSql,
   buildInsertBlockFtsSql,
+  buildInsertBookShelfSql,
   buildInsertNoteFtsSql,
   buildListAnnotationReactionOpsSql,
+  buildListBookmarksSql,
   buildListDocumentAudioPathsSql,
   buildListDueOutboxSql,
   buildListPassageLinksSql,
@@ -39,10 +48,14 @@ import {
   buildNewlyUnsealedPredictionsSql,
   buildPurgeAnnotationSql,
   buildPurgeDocumentSqls,
+  buildReadingDayKeysSql,
+  buildReadingStatsSql,
+  buildRecordReadingActivitySql,
   buildRestoreAnnotationSql,
   buildRestoreDocumentSql,
   buildSafeFtsQuery,
   buildSaveAnnotationSql,
+  buildSaveBookmarkSql,
   buildSaveDeviceIdentitySql,
   buildSaveGroupKeySql,
   buildSavePositionSql,
@@ -54,6 +67,7 @@ import {
   buildTouchOpenedSql,
   buildUpcomingVoicePrefetchSql,
   buildUpdateAnnotationReactionsSql,
+  buildUpdateDocumentTitleSql,
   buildUpdateProgressSql,
   buildUpdateReadingStatsSql,
   buildUpsertDocumentMetaSql,
@@ -64,21 +78,27 @@ import {
   buildVisibleAnnotationsSql,
   buildVisibleCountsByDocSql,
   mapRowToBlockSearchHit,
+  mapRowToBookmark,
   mapRowToDeviceIdentity,
   mapRowToHotspot,
   mapRowToNoteSearchHit,
   mapRowToNotebookAnnotation,
   mapRowToOutboxEntry,
   mapRowToPassageLink,
+  mapRowToReadingStats,
   mapRowToReadingPosition,
+  mapRowToShelf,
   mapRowToStoredDocument,
   mapRowToTelemetryEntry,
   mapRowToVaultConfig,
   mapRowToVisibleAnnotation,
   mapRowToVoicePrefetch,
+  mapRowsToBookShelfMap,
+  SQL_LIST_BOOK_SHELVES,
   SQL_LIST_DELETED_DOCUMENTS,
   SQL_LIST_DOCUMENTS,
   SQL_LIST_DOCUMENTS_MISSING_META,
+  SQL_LIST_SHELVES,
   type SqlBindValue,
 } from './storageSchema';
 
@@ -168,12 +188,40 @@ export async function handleStorageRpc<M extends keyof StorageRpcMap>(
       return { ok: true } as StorageRpcMap[M]['result'];
     }
 
+    case 'updateDocumentTitle': {
+      const db = await ensureDb();
+      const { cts_hash, title } = params as StorageRpcMap['updateDocumentTitle']['params'];
+      const clean = String(title ?? '').trim();
+      if (!clean) throw new Error('A book title cannot be empty.');
+      const q = buildUpdateDocumentTitleSql(cts_hash, clean);
+      runStatement(db, q.sql, q.params);
+      return { ok: true } as StorageRpcMap[M]['result'];
+    }
+
     case 'updateReadingStats': {
       const db = await ensureDb();
       const input = params as StorageRpcMap['updateReadingStats']['params'];
       const q = buildUpdateReadingStatsSql({ ...input, now: Date.now() });
       runStatement(db, q.sql, q.params);
       return { ok: true } as StorageRpcMap[M]['result'];
+    }
+
+    case 'recordReadingActivity': {
+      const db = await ensureDb();
+      const input = params as StorageRpcMap['recordReadingActivity']['params'];
+      const q = buildRecordReadingActivitySql(input, Date.now());
+      runStatement(db, q.sql, q.params);
+      return { ok: true } as StorageRpcMap[M]['result'];
+    }
+
+    case 'getReadingStats': {
+      const db = await ensureDb();
+      const todayKey = toLocalDayKey();
+      const statsQ = buildReadingStatsSql(todayKey);
+      const row = queryRows(db, statsQ.sql, statsQ.params)[0] ?? {};
+      const keysQ = buildReadingDayKeysSql();
+      const dayKeys = queryRows(db, keysQ.sql, keysQ.params).map((r) => String(r.day_key));
+      return mapRowToReadingStats(row, dayKeys, todayKey) as StorageRpcMap[M]['result'];
     }
 
     case 'touchOpened': {
@@ -679,6 +727,98 @@ export async function handleStorageRpc<M extends keyof StorageRpcMap>(
       const q = buildSetVaultCursorSql(last_seq, Date.now());
       runStatement(db, q.sql, q.params);
       return { ok: true } as StorageRpcMap[M]['result'];
+    }
+
+    case 'listBookmarks': {
+      const db = await ensureDb();
+      const { cts_hash } = params as StorageRpcMap['listBookmarks']['params'];
+      const q = buildListBookmarksSql(cts_hash);
+      return queryRows(db, q.sql, q.params).map(mapRowToBookmark) as StorageRpcMap[M]['result'];
+    }
+
+    case 'toggleBookmark': {
+      const db = await ensureDb();
+      const input = params as StorageRpcMap['toggleBookmark']['params'];
+      const existingQ = buildFindBookmarkAtSql(input.cts_hash, input.block_index);
+      const existing = queryRows(db, existingQ.sql, existingQ.params)[0];
+      if (existing) {
+        const delQ = buildDeleteBookmarkSql(String(existing.id));
+        runStatement(db, delQ.sql, delQ.params);
+        return { bookmarked: false, bookmark: null } as StorageRpcMap[M]['result'];
+      }
+      const bookmark = {
+        id: globalThis.crypto.randomUUID(),
+        cts_hash: input.cts_hash,
+        block_index: input.block_index,
+        chapter_index: input.chapter_index,
+        chapter_title: input.chapter_title ?? null,
+        snippet: input.snippet,
+        created_at: Date.now(),
+      };
+      const saveQ = buildSaveBookmarkSql(bookmark);
+      runStatement(db, saveQ.sql, saveQ.params);
+      return { bookmarked: true, bookmark } as StorageRpcMap[M]['result'];
+    }
+
+    case 'deleteBookmark': {
+      const db = await ensureDb();
+      const { id } = params as StorageRpcMap['deleteBookmark']['params'];
+      const q = buildDeleteBookmarkSql(id);
+      runStatement(db, q.sql, q.params);
+      return { ok: true } as StorageRpcMap[M]['result'];
+    }
+
+    case 'listShelves': {
+      const db = await ensureDb();
+      return queryRows(db, SQL_LIST_SHELVES).map(mapRowToShelf) as StorageRpcMap[M]['result'];
+    }
+
+    case 'createShelf': {
+      const db = await ensureDb();
+      const { name } = params as StorageRpcMap['createShelf']['params'];
+      const clean = String(name ?? '').trim();
+      if (!clean) throw new Error('A shelf name is required.');
+      const existingQ = buildFindShelfByNameSql(clean);
+      const existing = queryRows(db, existingQ.sql, existingQ.params)[0];
+      if (existing) return mapRowToShelf(existing) as StorageRpcMap[M]['result'];
+      const shelf = {
+        id: globalThis.crypto.randomUUID(),
+        name: clean,
+        created_at: Date.now(),
+      };
+      const q = buildCreateShelfSql(shelf);
+      runStatement(db, q.sql, q.params);
+      return shelf as StorageRpcMap[M]['result'];
+    }
+
+    case 'deleteShelf': {
+      const db = await ensureDb();
+      const { id } = params as StorageRpcMap['deleteShelf']['params'];
+      db.transaction(() => {
+        for (const q of buildDeleteShelfSqls(id)) runStatement(db, q.sql, q.params);
+      });
+      return { ok: true } as StorageRpcMap[M]['result'];
+    }
+
+    case 'setBookShelves': {
+      const db = await ensureDb();
+      const { cts_hash, shelf_ids } = params as StorageRpcMap['setBookShelves']['params'];
+      const unique = [...new Set((shelf_ids ?? []).map(String).filter(Boolean))];
+      const now = Date.now();
+      db.transaction(() => {
+        const clearQ = buildClearBookShelvesSql(cts_hash);
+        runStatement(db, clearQ.sql, clearQ.params);
+        for (const shelfId of unique) {
+          const q = buildInsertBookShelfSql(shelfId, cts_hash, now);
+          runStatement(db, q.sql, q.params);
+        }
+      });
+      return { ok: true } as StorageRpcMap[M]['result'];
+    }
+
+    case 'listBookShelfMap': {
+      const db = await ensureDb();
+      return mapRowsToBookShelfMap(queryRows(db, SQL_LIST_BOOK_SHELVES)) as StorageRpcMap[M]['result'];
     }
 
     default:

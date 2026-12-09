@@ -55,6 +55,23 @@ export interface UpdateReadingStatsInput {
   now?: number;
 }
 
+/** One flush of reading time, attributed to a local calendar day. */
+export interface RecordReadingActivityInput {
+  /** Local day as `YYYY-MM-DD`. */
+  day_key: string;
+  seconds_delta: number;
+  blocks_delta: number;
+}
+
+/** The shelf's calm daily-streak strip. */
+export interface ReadingStats {
+  currentStreak: number;
+  longestStreak: number;
+  totalSeconds: number;
+  booksFinished: number;
+  todaySeconds: number;
+}
+
 export interface StoredDocumentWithProgress {
   cts_hash: string;
   title: string;
@@ -261,6 +278,32 @@ export interface VaultConfig {
   updated_at: number;
 }
 
+/** A ribbon the reader placed on a block. One per block per book. */
+export interface Bookmark {
+  id: string;
+  cts_hash: string;
+  block_index: number;
+  chapter_index: number;
+  chapter_title: string | null;
+  snippet: string;
+  created_at: number;
+}
+
+/** A reader-made collection shown as a chip on the library shelf. */
+export interface Shelf {
+  id: string;
+  name: string;
+  created_at: number;
+}
+
+export interface ToggleBookmarkInput {
+  cts_hash: string;
+  block_index: number;
+  chapter_index: number;
+  chapter_title?: string | null;
+  snippet: string;
+}
+
 export interface StorageRpcMap {
   init: {
     params: undefined;
@@ -302,9 +345,21 @@ export interface StorageRpcMap {
     params: DocumentMetaFieldsInput;
     result: { ok: true };
   };
+  updateDocumentTitle: {
+    params: { cts_hash: string; title: string };
+    result: { ok: true };
+  };
   updateReadingStats: {
     params: Omit<UpdateReadingStatsInput, 'now'>;
     result: { ok: true };
+  };
+  recordReadingActivity: {
+    params: RecordReadingActivityInput;
+    result: { ok: true };
+  };
+  getReadingStats: {
+    params: undefined;
+    result: ReadingStats;
   };
   touchOpened: {
     params: { cts_hash: string };
@@ -480,6 +535,38 @@ export interface StorageRpcMap {
     params: { last_seq: number };
     result: { ok: true };
   };
+  listBookmarks: {
+    params: { cts_hash: string };
+    result: Bookmark[];
+  };
+  toggleBookmark: {
+    params: ToggleBookmarkInput;
+    result: { bookmarked: boolean; bookmark: Bookmark | null };
+  };
+  deleteBookmark: {
+    params: { id: string };
+    result: { ok: true };
+  };
+  listShelves: {
+    params: undefined;
+    result: Shelf[];
+  };
+  createShelf: {
+    params: { name: string };
+    result: Shelf;
+  };
+  deleteShelf: {
+    params: { id: string };
+    result: { ok: true };
+  };
+  setBookShelves: {
+    params: { cts_hash: string; shelf_ids: string[] };
+    result: { ok: true };
+  };
+  listBookShelfMap: {
+    params: undefined;
+    result: Record<string, string[]>;
+  };
 }
 
 export interface IngestEpubResult {
@@ -493,7 +580,15 @@ export interface IngestEpubResult {
   cover_asset_id?: string;
 }
 
+export type DocumentFormat = 'epub' | 'pdf' | 'docx' | 'md' | 'txt';
+
 export interface MediaRpcMap {
+  /** Import any supported book file, dispatched on its filename extension. */
+  ingestDocument: {
+    params: { bytes: Uint8Array; filename: string };
+    result: IngestEpubResult;
+  };
+  /** EPUB-only alias kept for callers and tests written before multi-format import. */
   ingestEpub: {
     params: { epubBytes: Uint8Array };
     result: IngestEpubResult;
@@ -522,6 +617,11 @@ export interface MediaRpcMap {
   readAssetBlob: {
     params: { opfs_path: string; mime_type: string };
     result: { buffer: ArrayBuffer; mime_type: string };
+  };
+  /** Writes a reader-chosen cover image under the book's asset folder. */
+  writeCoverImage: {
+    params: { cts_hash: string; bytes: Uint8Array; mime_type: string };
+    result: { asset_id: string; opfs_path: string; mime_type: string };
   };
   evictOldAudio: {
     params: { maxBytes?: number };

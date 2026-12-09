@@ -1,5 +1,17 @@
 import { useEffect, useRef, useState } from 'react';
-import type { Annotation, ChapterMeta } from '../core/types';
+import {
+  DEFAULT_HIGHLIGHT_COLOR,
+  HIGHLIGHT_COLORS,
+  HIGHLIGHT_COLOR_LABELS,
+  type Annotation,
+  type ChapterMeta,
+  type HighlightColor,
+} from '../core/types';
+import {
+  isDictionaryCandidate,
+  lookupWord,
+  type DictionaryResult,
+} from '../core/dictionary';
 import { transcribeAudio } from '../workers/syncClient';
 import { mediaClient, storageClient } from '../workers/workerClient';
 import {
@@ -12,7 +24,7 @@ import type { SelectionResult } from './useOneSwipe';
 import { useVoiceRecorder } from './useVoiceRecorder';
 import type { RecordedVoiceResult } from './useVoiceRecorder';
 
-type DockMode = 'menu' | 'comment' | 'voice' | 'link';
+type DockMode = 'menu' | 'comment' | 'voice' | 'link' | 'define';
 
 interface ActionDockProps {
   selection: SelectionResult;
@@ -46,6 +58,8 @@ export function ActionDock({
   onRequireAuth,
 }: ActionDockProps) {
   const [mode, setMode] = useState<DockMode>('menu');
+  const [highlightColor, setHighlightColor] = useState<HighlightColor>(DEFAULT_HIGHLIGHT_COLOR);
+  const [dictionary, setDictionary] = useState<DictionaryResult | null>(null);
   const [commentText, setCommentText] = useState('');
   const [sealChapterIdx, setSealChapterIdx] = useState<string>('');
   const [linkQuery, setLinkQuery] = useState('');
@@ -94,7 +108,7 @@ export function ActionDock({
 
   // A tap anywhere else dismisses the floating menu.
   useEffect(() => {
-    if (mode !== 'menu') return;
+    if (mode !== 'menu' && mode !== 'define') return;
     const handleClick = (e: MouseEvent) => {
       // The path is fixed at dispatch, so it still holds a menu that has since re-rendered.
       const inside = e
@@ -132,7 +146,7 @@ export function ActionDock({
 
   // Dismiss floating menu if user scrolls more than 60px away from the selection
   useEffect(() => {
-    if (mode !== 'menu') return;
+    if (mode !== 'menu' && mode !== 'define') return;
     const initialScrollY = window.scrollY;
     const handleScroll = () => {
       if (Math.abs(window.scrollY - initialScrollY) > 60) {
@@ -196,7 +210,7 @@ export function ActionDock({
     };
   }, [mode, selection.rect.bottom]);
 
-  async function saveHighlight() {
+  async function saveHighlight(color: HighlightColor = highlightColor) {
     setSaving(true);
     setError(null);
     try {
@@ -206,6 +220,7 @@ export function ActionDock({
         group_id: groupId,
         author_id: authorId,
         type: 'highlight',
+        highlight_color: color,
         anchor: selection.anchor,
         created_at: Date.now(),
       };
@@ -216,6 +231,22 @@ export function ActionDock({
     } finally {
       setSaving(false);
     }
+  }
+
+  function pickHighlightColor(color: HighlightColor) {
+    setHighlightColor(color);
+  }
+
+  /** A swatch in the menu is a one-tap highlight in that ink. */
+  function highlightWithColor(color: HighlightColor) {
+    setHighlightColor(color);
+    void saveHighlight(color);
+  }
+
+  function openDictionary() {
+    setMode('define');
+    setDictionary(null);
+    void lookupWord(selection.anchor.exact).then((result) => setDictionary(result));
   }
 
   async function saveComment() {
@@ -234,6 +265,7 @@ export function ActionDock({
         group_id: groupId,
         author_id: authorId,
         type: 'comment',
+        highlight_color: highlightColor,
         anchor: selection.anchor,
         body_text: trimmed,
         created_at: Date.now(),
@@ -344,6 +376,97 @@ export function ActionDock({
   const menuButton =
     'min-h-[44px] flex-1 rounded-xl px-2 text-xs font-medium transition-transform duration-100 ease-out marge-hover active:scale-95 cursor-pointer';
 
+  const colorSwatches = (onPick: (color: HighlightColor) => void) => (
+    <div
+      role="group"
+      aria-label="Highlight color"
+      className="flex items-center justify-center gap-2.5 px-1 pb-1.5 pt-0.5"
+    >
+      {HIGHLIGHT_COLORS.map((color) => (
+        <button
+          key={color}
+          type="button"
+          disabled={saving}
+          aria-label={`${HIGHLIGHT_COLOR_LABELS[color]} highlight`}
+          title={HIGHLIGHT_COLOR_LABELS[color]}
+          aria-pressed={highlightColor === color}
+          onClick={() => onPick(color)}
+          style={{
+            backgroundColor: `var(--hl-${color}-solid, #D97706)`,
+            boxShadow:
+              highlightColor === color
+                ? '0 0 0 2px var(--reader-surface, #FFFFFF), 0 0 0 3.5px var(--reader-text, #1C1917)'
+                : undefined,
+          }}
+          className="h-6 w-6 rounded-full border border-black/10 transition-transform duration-100 ease-out hover:scale-110 active:scale-95 focus-visible:outline-2 focus-visible:outline-offset-2 cursor-pointer"
+        />
+      ))}
+    </div>
+  );
+
+  if (mode === 'define') {
+    return (
+      <div
+        ref={dockRef}
+        data-action-dock="true"
+        data-interactive="true"
+        style={{ left: `${left}px`, top: `${top}px`, width: `${dockWidth}px` }}
+        className="fixed z-40 rounded-2xl border marge-panel p-2 shadow-xl backdrop-blur-md animate-fade-in"
+      >
+        <div className="flex items-start justify-between gap-2 px-1 pt-0.5">
+          <div className="min-w-0">
+            <p className="truncate text-sm font-semibold">
+              {dictionary?.word ?? selection.anchor.exact}
+            </p>
+            {dictionary?.phonetic && (
+              <p className="marge-muted truncate text-[11px] font-mono">{dictionary.phonetic}</p>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={onCancel}
+            aria-label="Close dictionary"
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl text-xs marge-muted marge-hover cursor-pointer"
+          >
+            ✕
+          </button>
+        </div>
+        {!dictionary ? (
+          <p className="px-1 py-3 text-xs marge-muted">Looking up…</p>
+        ) : dictionary.error ? (
+          <p className="px-1 py-2 text-xs marge-muted" role="status">
+            {dictionary.error}
+          </p>
+        ) : (
+          <div className="max-h-64 space-y-2.5 overflow-y-auto px-1 pb-1 pt-1.5">
+            {dictionary.meanings.slice(0, 3).map((meaning, mi) => (
+              <section key={`${meaning.partOfSpeech}-${mi}`} className="space-y-1">
+                <p className="text-[11px] font-semibold uppercase tracking-wide marge-muted">
+                  {meaning.partOfSpeech}
+                </p>
+                <ol className="list-decimal space-y-1 pl-4 text-xs leading-snug">
+                  {meaning.definitions.slice(0, 3).map((def, di) => (
+                    <li key={di}>
+                      {def.definition}
+                      {def.example && (
+                        <span className="mt-0.5 block italic marge-muted">
+                          “{def.example}”
+                        </span>
+                      )}
+                    </li>
+                  ))}
+                </ol>
+              </section>
+            ))}
+            {dictionary.cached && (
+              <p className="text-[10px] marge-muted">From your offline cache.</p>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  }
+
   if (mode === 'menu') {
     return (
       <div
@@ -353,13 +476,19 @@ export function ActionDock({
         style={{ left: `${left}px`, top: `${top}px`, width: `${dockWidth}px` }}
         className="fixed z-40 rounded-2xl border marge-panel p-1.5 shadow-xl backdrop-blur-md animate-fade-in"
       >
+        {!onRemoveHighlight && colorSwatches(highlightWithColor)}
         <div className="flex items-center justify-between gap-1">
           {onRemoveHighlight ? (
             <button type="button" onClick={onRemoveHighlight} className={`${menuButton} whitespace-nowrap`}>
               Remove highlight
             </button>
           ) : (
-            <button type="button" disabled={saving} onClick={saveHighlight} className={menuButton}>
+            <button
+              type="button"
+              disabled={saving}
+              onClick={() => void saveHighlight()}
+              className={menuButton}
+            >
               Highlight
             </button>
           )}
@@ -369,6 +498,11 @@ export function ActionDock({
           <button type="button" onClick={openVoiceRecorder} className={menuButton}>
             Voice
           </button>
+          {!onRemoveHighlight && isDictionaryCandidate(selection.anchor.exact) && (
+            <button type="button" onClick={openDictionary} className={menuButton}>
+              Define
+            </button>
+          )}
           {!onRemoveHighlight && (
             <>
               <button
@@ -461,9 +595,13 @@ export function ActionDock({
             <span className="block text-xs font-semibold uppercase tracking-wider marge-muted">
               Add margin note
             </span>
-            <p className="line-clamp-2 border-l-2 border-amber-400 pl-2.5 text-xs italic marge-muted">
+            <p
+              style={{ borderColor: `var(--hl-${highlightColor}-solid, #D97706)` }}
+              className="line-clamp-2 border-l-2 pl-2.5 text-xs italic marge-muted"
+            >
               &ldquo;{selection.anchor.exact}&rdquo;
             </p>
+            {colorSwatches(pickHighlightColor)}
             <textarea
               autoFocus
               rows={3}

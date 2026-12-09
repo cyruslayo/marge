@@ -118,7 +118,11 @@ export function AllNotes({ documents, userId, onBack, onOpenInBook }: AllNotesPr
   }, [notes]);
 
   const filtersActive =
-    filters.type !== 'all' || filters.person !== 'everyone' || filters.book !== 'all' || filters.query.trim() !== '';
+    filters.type !== 'all' ||
+    filters.person !== 'everyone' ||
+    filters.book !== 'all' ||
+    filters.color !== 'all' ||
+    filters.query.trim() !== '';
 
   function openNote(note: VisibleAnnotation) {
     const doc = documents.find((d) => d.cts_hash === note.local_doc_hash);

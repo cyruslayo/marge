@@ -21,6 +21,8 @@ export function BookListRow({
   circle,
   noteCount = 0,
   onNotes,
+  onAddToShelf,
+  onEditDetails,
 }: BookEntryProps) {
   const pct = progressOf(doc);
   const activity = latestActivityAt(doc);
@@ -101,6 +103,8 @@ export function BookListRow({
           title={doc.title}
           onRemove={() => onRemove(doc)}
           onNotes={onNotes ? () => onNotes(doc) : undefined}
+          onEditDetails={onEditDetails ? () => onEditDetails(doc) : undefined}
+          onAddToShelf={onAddToShelf ? () => onAddToShelf(doc) : undefined}
         />
       </div>
     </div>

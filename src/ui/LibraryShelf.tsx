@@ -1,5 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import type {
+  ReadingStats,
+  Shelf,
   StorageMode,
   StorageReason,
   StoredDocumentWithProgress,
@@ -62,6 +64,12 @@ const NotificationsSheet = lazy(() =>
 const VaultSyncSheet = lazy(() =>
   import('./VaultSyncSheet').then((m) => ({ default: m.VaultSyncSheet }))
 );
+const BookMetaSheet = lazy(() =>
+  import('./BookMetaSheet').then((m) => ({ default: m.BookMetaSheet }))
+);
+const BookShelfPicker = lazy(() =>
+  import('./BookShelfPicker').then((m) => ({ default: m.BookShelfPicker }))
+);
 import { useBookDelete, useFinishPendingBookDeletions } from './useBookDelete';
 import { useMetaBackfill } from './useMetaBackfill';
 
@@ -106,6 +114,16 @@ function accountPlanLabel(me?: MeResponse | null): string {
   return me.entitlements.tier === 'book_club_pro' ? 'Book Club Pro' : 'Free plan';
 }
 
+/** Compact total reading time: `45s`, `12m`, `3.5h`. */
+function formatReadingTotal(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return '0m';
+  if (seconds < 60) return `${Math.round(seconds)}s`;
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 60) return `${minutes}m`;
+  const hours = seconds / 3600;
+  return `${hours >= 10 ? Math.round(hours) : Math.round(hours * 10) / 10}h`;
+}
+
 export function LibraryShelf({
   documents,
   storageMode,
@@ -140,9 +158,75 @@ export function LibraryShelf({
   const [profile, setProfileState] = useState<ReaderProfile | null>(() => getProfile());
   const [editingProfile, setEditingProfile] = useState(false);
   const [prefs, setPrefs] = useState<LibraryPrefs>(() => loadLibraryPrefs());
+  const [shelves, setShelves] = useState<Shelf[]>([]);
+  const [bookShelfMap, setBookShelfMap] = useState<Record<string, string[]>>({});
+  const [activeShelf, setActiveShelf] = useState<string | null>(null);
+  const [shelfManagerOpen, setShelfManagerOpen] = useState(false);
+  const [newShelfName, setNewShelfName] = useState('');
+  const [shelfBusy, setShelfBusy] = useState(false);
+  const [shelfError, setShelfError] = useState<string | null>(null);
+  const [shelfPickerDoc, setShelfPickerDoc] = useState<StoredDocumentWithProgress | null>(null);
+  const [metaDoc, setMetaDoc] = useState<StoredDocumentWithProgress | null>(null);
   const circles = useLibraryCircles(documents);
   // Visible note totals per book, for the chips. Offline or failing storage shows none.
   const [noteCounts, setNoteCounts] = useState<Record<string, number>>({});
+  const [readingStats, setReadingStats] = useState<ReadingStats | null>(null);
+
+  const loadShelves = useCallback(async () => {
+    if (
+      typeof storageClient.listShelves !== 'function' ||
+      typeof storageClient.listBookShelfMap !== 'function'
+    ) {
+      return;
+    }
+    try {
+      const [list, map] = await Promise.all([
+        storageClient.listShelves(),
+        storageClient.listBookShelfMap(),
+      ]);
+      setShelves(list);
+      setBookShelfMap(map);
+    } catch {
+      // Storage busy or offline: keep whatever chip strip is already shown.
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadShelves();
+  }, [loadShelves, documents.length]);
+
+  // A shelf deleted in another tab should not leave the shelf view empty.
+  useEffect(() => {
+    if (activeShelf && !shelves.some((shelf) => shelf.id === activeShelf)) {
+      setActiveShelf(null);
+    }
+  }, [activeShelf, shelves]);
+  // The streak strip refreshes when the shelf mounts, when books change, and on return
+  // from the reader.
+  useEffect(() => {
+    if (documents.length === 0) {
+      setReadingStats(null);
+      return;
+    }
+    let cancelled = false;
+    const load = () => {
+      if (typeof storageClient.getReadingStats !== 'function') return;
+      void storageClient
+        .getReadingStats()
+        .then((stats) => {
+          if (!cancelled) setReadingStats(stats);
+        })
+        .catch(() => {
+          // Leave the last calm totals in place when storage is busy.
+        });
+    };
+    load();
+    window.addEventListener('focus', load);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('focus', load);
+    };
+  }, [documents.length]);
   useEffect(() => {
     let cancelled = false;
     const viewerIds = [readerId, ...getOwnUserIds()];
@@ -220,10 +304,11 @@ export function LibraryShelf({
     []
   );
 
-  const shelfDocs = useMemo(
-    () => documents.filter((doc) => !pendingHidden.has(doc.cts_hash)),
-    [documents, pendingHidden]
-  );
+  const shelfDocs = useMemo(() => {
+    const live = documents.filter((doc) => !pendingHidden.has(doc.cts_hash));
+    if (!activeShelf) return live;
+    return live.filter((doc) => (bookShelfMap[doc.cts_hash] ?? []).includes(activeShelf));
+  }, [documents, pendingHidden, activeShelf, bookShelfMap]);
 
   // Circle membership lives in localStorage and changes without a reload of the documents, so
   // it is read on every render. The key makes the memos below notice a book joining a circle.
@@ -256,6 +341,9 @@ export function LibraryShelf({
     filter === 'all'
       ? 'All books'
       : (FILTER_OPTIONS.find((o) => o.value === filter)?.label ?? 'Books');
+  const activeShelfName = activeShelf
+    ? (shelves.find((shelf) => shelf.id === activeShelf)?.name ?? null)
+    : null;
 
   const toggleSelected = useCallback((ctsHash: string) => {
     setSelected((prev) => {
@@ -270,6 +358,54 @@ export function LibraryShelf({
     setSelecting(false);
     setSelected(new Set());
   }, []);
+
+  function shelfCount(shelfId: string): number {
+    return documents.filter((doc) => (bookShelfMap[doc.cts_hash] ?? []).includes(shelfId)).length;
+  }
+
+  async function createShelf(name: string): Promise<Shelf | null> {
+    const clean = name.trim();
+    if (!clean) return null;
+    try {
+      const shelf = await storageClient.createShelf({ name: clean });
+      await loadShelves();
+      return shelf;
+    } catch (err) {
+      setShelfError(err instanceof Error ? err.message : 'Could not create this shelf.');
+      return null;
+    }
+  }
+
+  async function handleCreateShelfFromManager() {
+    setShelfBusy(true);
+    setShelfError(null);
+    const shelf = await createShelf(newShelfName);
+    if (shelf) {
+      setNewShelfName('');
+      setActiveShelf(shelf.id);
+    }
+    setShelfBusy(false);
+  }
+
+  async function handleDeleteShelf(id: string) {
+    if (!window.confirm('Delete this shelf? The books stay in your library.')) return;
+    setShelfBusy(true);
+    setShelfError(null);
+    try {
+      await storageClient.deleteShelf({ id });
+      if (activeShelf === id) setActiveShelf(null);
+      await loadShelves();
+    } catch (err) {
+      setShelfError(err instanceof Error ? err.message : 'Could not delete this shelf.');
+    } finally {
+      setShelfBusy(false);
+    }
+  }
+
+  async function handleSaveBookShelves(ctsHash: string, shelfIds: string[]) {
+    await storageClient.setBookShelves({ cts_hash: ctsHash, shelf_ids: shelfIds });
+    await loadShelves();
+  }
 
   function removeSelected() {
     if (selectedDocs.length === 0) return;
@@ -337,13 +473,13 @@ export function LibraryShelf({
     }
   }
 
-  async function ingestAndOpen(bytes: Uint8Array) {
+  async function ingestAndOpen(bytes: Uint8Array, filename: string) {
     setIngesting(true);
     setError(null);
     setInfoOpen(false);
     try {
-      // Note: ingestEpub transfers/detaches bytes.buffer — never reuse `bytes` after this call
-      const ingested = await mediaClient.ingestEpub(bytes);
+      // Note: ingestDocument transfers/detaches bytes.buffer — never reuse `bytes` after this call
+      const ingested = await mediaClient.ingestDocument(bytes, filename);
       await storageClient.upsertDocument({
         cts_hash: ingested.cts_hash,
         title: ingested.title,
@@ -394,7 +530,7 @@ export function LibraryShelf({
         };
       onOpenBook(opened);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to import EPUB');
+      setError(err instanceof Error ? err.message : 'Failed to import document');
     } finally {
       setIngesting(false);
     }
@@ -458,14 +594,21 @@ export function LibraryShelf({
       await importMargeFile(file);
       return;
     }
-    if (!lower.endsWith('.epub')) {
-      setError('Please select a valid .epub or .marge file.');
+    const supported =
+      lower.endsWith('.epub') ||
+      lower.endsWith('.pdf') ||
+      lower.endsWith('.docx') ||
+      lower.endsWith('.md') ||
+      lower.endsWith('.markdown') ||
+      lower.endsWith('.txt');
+    if (!supported) {
+      setError('Please select a valid EPUB, PDF, DOCX, Markdown, TXT, or .marge file.');
       return;
     }
     if (!guestImportAllowed()) return;
     const arrayBuf = await file.arrayBuffer();
     const bytes = new Uint8Array(arrayBuf);
-    await ingestAndOpen(bytes);
+    await ingestAndOpen(bytes, file.name);
   }
 
   function handleDrop(e: React.DragEvent<HTMLDivElement>) {
@@ -514,7 +657,7 @@ export function LibraryShelf({
       <input
         ref={fileInputRef}
         type="file"
-        accept=".epub,.marge,application/epub+zip,application/zip"
+        accept=".epub,.pdf,.docx,.md,.txt,.marge,application/epub+zip,application/pdf,application/octet-stream"
         className="hidden"
         disabled={!canImport}
         onChange={(e) => {
@@ -671,6 +814,21 @@ export function LibraryShelf({
           </nav>
         )}
 
+        {!loading && readingStats && shelfDocs.length > 0 && (
+          <div className="flex flex-wrap items-center justify-center gap-x-1.5 gap-y-0.5 text-[11px] font-medium text-stone-500">
+            <span aria-hidden="true">🔥</span>
+            <span>{readingStats.currentStreak}-day streak</span>
+            <span aria-hidden="true" className="text-stone-300">
+              ·
+            </span>
+            <span>{readingStats.booksFinished} finished</span>
+            <span aria-hidden="true" className="text-stone-300">
+              ·
+            </span>
+            <span>{formatReadingTotal(readingStats.totalSeconds)} read</span>
+          </div>
+        )}
+
         {blockedJoinRequest && (
           <section className="flex flex-col gap-3 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3.5 text-sm text-amber-950 sm:flex-row sm:items-center sm:justify-between">
             <p className="leading-relaxed">
@@ -714,6 +872,59 @@ export function LibraryShelf({
           </div>
         )}
 
+        {!loading && documents.length > 0 && (
+          <div
+            role="group"
+            aria-label="Custom shelves"
+            className="-mx-4 flex items-center gap-2 overflow-x-auto px-4 pb-1 sm:mx-0 sm:px-0"
+          >
+            <button
+              type="button"
+              aria-pressed={activeShelf === null}
+              onClick={() => setActiveShelf(null)}
+              className={`flex min-h-[34px] shrink-0 items-center gap-1.5 rounded-full border px-3 text-xs font-medium cursor-pointer ${
+                activeShelf === null
+                  ? 'border-stone-900 bg-stone-900 text-white'
+                  : 'border-stone-200 bg-white text-stone-700 hover:bg-stone-100'
+              }`}
+            >
+              All
+              <span className={`tabular-nums text-[11px] ${activeShelf === null ? 'text-stone-300' : 'text-stone-500'}`}>
+                {documents.length}
+              </span>
+            </button>
+            {shelves.map((shelf) => {
+              const pressed = activeShelf === shelf.id;
+              return (
+                <button
+                  key={shelf.id}
+                  type="button"
+                  aria-pressed={pressed}
+                  onClick={() => setActiveShelf(pressed ? null : shelf.id)}
+                  className={`flex min-h-[34px] shrink-0 items-center gap-1.5 rounded-full border px-3 text-xs font-medium cursor-pointer ${
+                    pressed
+                      ? 'border-amber-700 bg-amber-50 text-amber-900'
+                      : 'border-stone-200 bg-white text-stone-700 hover:bg-stone-100'
+                  }`}
+                >
+                  <span className="max-w-[10rem] truncate">{shelf.name}</span>
+                  <span className="tabular-nums text-[11px] text-stone-500">{shelfCount(shelf.id)}</span>
+                </button>
+              );
+            })}
+            <button
+              type="button"
+              onClick={() => {
+                setShelfError(null);
+                setShelfManagerOpen(true);
+              }}
+              className="flex min-h-[34px] shrink-0 items-center rounded-full border border-dashed border-stone-300 bg-white px-3 text-xs font-medium text-stone-600 hover:border-stone-400 hover:text-stone-900 cursor-pointer"
+            >
+              + New shelf
+            </button>
+          </div>
+        )}
+
         {/* Desktop-only drag-and-drop zone */}
         <section
           onDragOver={(e) => {
@@ -745,8 +956,7 @@ export function LibraryShelf({
               'Importing is off while books cannot be saved'
             ) : (
               <>
-                Drop an <code className="font-mono text-xs">.epub</code> file here, or click to
-                browse
+                Drop an EPUB, PDF, DOCX, or Markdown file here, or click to browse
               </>
             )}
           </p>
@@ -783,7 +993,7 @@ export function LibraryShelf({
           <p className="py-12 text-center text-sm text-stone-500">
             Opening your local library...
           </p>
-        ) : shelfDocs.length === 0 ? (
+        ) : documents.length === 0 ? (
           <section className="rounded-3xl border border-stone-200 bg-white p-7 text-center shadow-xs space-y-5">
             <div className="space-y-2">
               <h2 className="marge-serif text-2xl font-semibold text-stone-900">
@@ -794,7 +1004,7 @@ export function LibraryShelf({
                   'A book added now would be lost on reload. See the notice at the top of the page.'
                 ) : (
                   <>
-                    Import any DRM-free <code className="font-mono text-xs">.epub</code> or load
+                    Import any DRM-free EPUB, PDF, DOCX, or Markdown file, or load
                     the sample book to try swipe annotations, voice memos, and Spoiler Shield.
                   </>
                 )}
@@ -815,9 +1025,26 @@ export function LibraryShelf({
                 onClick={openPicker}
                 className="min-h-[44px] rounded-xl border border-stone-300 bg-white px-5 text-sm font-medium text-stone-800 transition-transform duration-100 ease-out hover:bg-stone-50 active:scale-[0.97] disabled:opacity-50 cursor-pointer"
               >
-                Import EPUB
+                Import book
               </button>
             </div>
+          </section>
+        ) : shelfDocs.length === 0 ? (
+          <section className="rounded-2xl border border-stone-200 bg-white p-6 text-center space-y-3">
+            <h2 className="marge-serif text-xl font-semibold text-stone-900">
+              No books on this shelf
+            </h2>
+            <p className="text-sm text-stone-600">
+              Add books from any book&apos;s <span className="font-medium">⋯</span> menu, or
+              switch back to the whole shelf.
+            </p>
+            <button
+              type="button"
+              onClick={() => setActiveShelf(null)}
+              className="min-h-[40px] rounded-xl border border-stone-300 bg-white px-4 text-sm font-medium text-stone-800 hover:bg-stone-50 cursor-pointer"
+            >
+              Show all books
+            </button>
           </section>
         ) : (
           <>
@@ -872,6 +1099,8 @@ export function LibraryShelf({
                         title={heroDoc.title}
                         onRemove={() => void removeBooks([heroDoc])}
                         onNotes={() => onOpenNotes?.(heroDoc.cts_hash)}
+                        onEditDetails={() => setMetaDoc(heroDoc)}
+                        onAddToShelf={() => setShelfPickerDoc(heroDoc)}
                       />
                     </div>
                   </div>
@@ -892,14 +1121,14 @@ export function LibraryShelf({
               {showHero ? (
                 listDocs.length > 0 && (
                   <h2 className="text-xs font-semibold uppercase tracking-wider text-stone-500">
-                    Your Shelf ({listDocs.length})
+                    {activeShelfName ?? 'Your Shelf'} ({listDocs.length})
                   </h2>
                 )
               ) : (
                 <h2 className="text-xs font-semibold uppercase tracking-wider text-stone-500">
                   {search.trim()
                     ? `${visible.length} ${visible.length === 1 ? 'result' : 'results'}`
-                    : `${filterHeading} (${visible.length})`}
+                    : `${activeShelfName ?? filterHeading} (${visible.length})`}
                 </h2>
               )}
 
@@ -938,6 +1167,8 @@ export function LibraryShelf({
                       noteCount={noteCounts[doc.cts_hash] ?? 0}
                       onNotes={(d) => onOpenNotes?.(d.cts_hash)}
                       onRemove={(d) => void removeBooks([d])}
+                      onEditDetails={setMetaDoc}
+                      onAddToShelf={setShelfPickerDoc}
                     />
                   ))}
                 </div>
@@ -956,6 +1187,8 @@ export function LibraryShelf({
                       noteCount={noteCounts[doc.cts_hash] ?? 0}
                       onNotes={(d) => onOpenNotes?.(d.cts_hash)}
                       onRemove={(d) => void removeBooks([d])}
+                      onEditDetails={setMetaDoc}
+                      onAddToShelf={setShelfPickerDoc}
                     />
                   ))}
                 </div>
@@ -1306,6 +1539,106 @@ export function LibraryShelf({
           />
         </Suspense>
       )}
+
+      {shelfPickerDoc && (
+        <Suspense fallback={null}>
+          <BookShelfPicker
+            open
+            doc={shelfPickerDoc}
+            shelves={shelves}
+            assigned={bookShelfMap[shelfPickerDoc.cts_hash] ?? []}
+            onClose={() => setShelfPickerDoc(null)}
+            onSave={(ids) => handleSaveBookShelves(shelfPickerDoc.cts_hash, ids)}
+            onCreateShelf={async (name) => {
+              const shelf = await createShelf(name);
+              if (!shelf) throw new Error('Could not create this shelf.');
+              return shelf;
+            }}
+          />
+        </Suspense>
+      )}
+
+      {metaDoc && (
+        <Suspense fallback={null}>
+          <BookMetaSheet
+            open
+            doc={metaDoc}
+            onClose={() => setMetaDoc(null)}
+            onChanged={async () => {
+              await onDocumentsChanged();
+            }}
+          />
+        </Suspense>
+      )}
+
+      <BottomSheet
+        open={shelfManagerOpen}
+        onClose={() => setShelfManagerOpen(false)}
+        title="Shelves"
+        subtitle="Group books your way"
+      >
+        <div className="space-y-4 pb-2">
+          {shelves.length === 0 ? (
+            <p className="rounded-xl border border-dashed border-stone-300 px-3.5 py-3 text-sm text-stone-600">
+              No shelves yet. Name one below, then add books from their <span className="font-medium">⋯</span> menu.
+            </p>
+          ) : (
+            <ul className="divide-y divide-stone-100 rounded-2xl border border-stone-200 bg-white">
+              {shelves.map((shelf) => (
+                <li key={shelf.id} className="flex min-h-[48px] items-center gap-3 px-3">
+                  <span className="min-w-0 flex-1 truncate text-sm text-stone-800">{shelf.name}</span>
+                  <span className="shrink-0 text-xs tabular-nums text-stone-500">
+                    {shelfCount(shelf.id)} {shelfCount(shelf.id) === 1 ? 'book' : 'books'}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={shelfBusy}
+                    onClick={() => void handleDeleteShelf(shelf.id)}
+                    className="min-h-[36px] shrink-0 rounded-lg px-2 text-xs font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-50 cursor-pointer"
+                  >
+                    Delete
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+
+          <div className="space-y-2 rounded-2xl border border-stone-200 bg-white p-3">
+            <span className="block text-xs font-semibold uppercase tracking-wide text-stone-500">
+              New shelf
+            </span>
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                value={newShelfName}
+                onChange={(e) => setNewShelfName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    void handleCreateShelfFromManager();
+                  }
+                }}
+                maxLength={80}
+                placeholder="e.g. Favourites"
+                className="min-h-[40px] min-w-0 flex-1 rounded-xl border border-stone-300 bg-white px-3 text-sm text-stone-900 focus:border-amber-700 focus:outline-none focus:ring-2 focus:ring-amber-700/25"
+              />
+              <button
+                type="button"
+                disabled={shelfBusy || !newShelfName.trim()}
+                onClick={() => void handleCreateShelfFromManager()}
+                className="min-h-[40px] shrink-0 rounded-xl bg-stone-900 px-3.5 text-sm font-semibold text-white hover:bg-stone-800 disabled:opacity-50 cursor-pointer"
+              >
+                {shelfBusy ? 'Creating…' : 'Create'}
+              </button>
+            </div>
+            {shelfError && (
+              <p role="alert" className="rounded-lg bg-rose-50 px-2.5 py-1.5 text-xs text-rose-800">
+                {shelfError}
+              </p>
+            )}
+          </div>
+        </div>
+      </BottomSheet>
     </div>
   );
 }

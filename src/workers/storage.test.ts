@@ -9,15 +9,33 @@ import {
 } from './rpcTypes';
 import {
   buildChapterHotspotsSql,
+  buildClearBookShelvesSql,
   buildClearDocumentTombstoneSql,
+  buildCreateShelfSql,
   buildDeleteDocumentSql,
+  buildDeleteShelfSqls,
+  buildFindShelfByNameSql,
+  buildInsertBookShelfSql,
   buildListDocumentAudioPathsSql,
   buildPurgeDocumentSqls,
   buildRestoreDocumentSql,
+  SQL_LIST_BOOK_SHELVES,
+  SQL_LIST_SHELVES,
+  mapRowToShelf,
+  mapRowsToBookShelfMap,
+  buildUpdateDocumentTitleSql,
   SQL_LIST_DELETED_DOCUMENTS,
   buildDeleteAnnotationSql,
+  buildDeleteBookmarkSql,
+  buildFindBookmarkAtSql,
+  buildListBookmarksSql,
+  buildSaveBookmarkSql,
+  mapRowToBookmark,
   buildMarkSampleSql,
   buildPurgeAnnotationSql,
+  buildReadingDayKeysSql,
+  buildReadingStatsSql,
+  buildRecordReadingActivitySql,
   buildRestoreAnnotationSql,
   buildGetPositionSql,
   buildSavePositionSql,
@@ -40,6 +58,7 @@ import {
   buildVisibleCountsByDocSql,
   mapRowToNotebookAnnotation,
   mapRowToHotspot,
+  mapRowToReadingStats,
   mapRowToStoredDocument,
   mapRowToVisibleAnnotation,
   mapRowToVoicePrefetch,
@@ -1763,5 +1782,353 @@ describe('Phase 1 Local-First Core (Migrations, Outbox, Cursors, FTS5)', () => {
       })
     );
     expect(unsealed.map((r) => r.id)).toEqual(['pred-1']);
+  });
+});
+
+describe('Sprint 2B: highlight inks and bookmarks', () => {
+  function annotationInput(overrides: Record<string, unknown> = {}) {
+    return {
+      id: 'hl-1',
+      doc_hash: 'book-1',
+      group_id: 'group-1',
+      author_id: 'me',
+      type: 'highlight' as const,
+      anchor: {
+        source_cts_hash: 'book-1',
+        block_index: 3,
+        start_offset: 0,
+        end_offset: 8,
+        relative_progress: 0.03,
+        exact: 'passage',
+        prefix: '',
+        suffix: '',
+      },
+      created_at: 4000,
+      ...overrides,
+    };
+  }
+
+  it('persists highlight_color on save and returns it from notebook queries', () => {
+    const db = new DatabaseSync(':memory:');
+    runSchemaMigrations({ exec: (arg: unknown) => {
+      if (typeof arg === 'string') {
+        db.exec(arg);
+        return db;
+      }
+      const opts = arg as { sql: string; bind?: unknown[]; returnValue?: string };
+      const stmt = db.prepare(opts.sql);
+      const params = (opts.bind ?? []) as never[];
+      if (opts.returnValue === 'resultRows') return stmt.all(...params);
+      stmt.run(...params);
+      return db;
+    } });
+
+    const input = annotationInput({ highlight_color: 'sage' });
+    execQuery(db, buildSaveAnnotationSql(input));
+    execQuery(db, buildUpsertResolvedAnchorSql(input));
+    execQuery(db, buildSaveAnnotationSql(annotationInput({ id: 'hl-2', highlight_color: undefined })));
+    execQuery(db, buildUpsertResolvedAnchorSql(annotationInput({ id: 'hl-2' })));
+
+    const visible = allQuery(
+      db,
+      buildVisibleAnnotationsSql({
+        local_doc_hash: 'book-1',
+        group_id: 'group-1',
+        current_user_id: 'me',
+        start_block: 0,
+        end_block: 10,
+      })
+    ).map(mapRowToVisibleAnnotation);
+
+    expect(visible.find((a) => a.id === 'hl-1')?.highlight_color).toBe('sage');
+    expect(visible.find((a) => a.id === 'hl-2')?.highlight_color).toBe('amber');
+
+    const notebook = allQuery(
+      db,
+      buildBookNotebookSql({ local_doc_hash: 'book-1', viewer_ids: ['me'] })
+    ).map(mapRowToVisibleAnnotation);
+    expect(notebook.find((a) => a.id === 'hl-1')?.highlight_color).toBe('sage');
+  });
+
+  it('adds highlight_color to a legacy annotations table', () => {
+    const db = new DatabaseSync(':memory:');
+    db.exec(`
+      CREATE TABLE annotations (
+        id TEXT PRIMARY KEY, doc_hash TEXT NOT NULL, group_id TEXT NOT NULL,
+        author_id TEXT NOT NULL, type TEXT, source_cts_hash TEXT NOT NULL,
+        block_index INTEGER NOT NULL, start_offset INTEGER NOT NULL,
+        end_offset INTEGER NOT NULL, relative_progress REAL NOT NULL,
+        exact TEXT NOT NULL, prefix TEXT NOT NULL, suffix TEXT NOT NULL,
+        body_text TEXT, audio_opfs_path TEXT, audio_remote_url TEXT,
+        waveform_peaks BLOB, sync_status TEXT NOT NULL DEFAULT 'local',
+        created_at INTEGER NOT NULL
+      );
+      PRAGMA user_version = 1;
+    `);
+    runSchemaMigrations({ exec: (arg: unknown) => {
+      if (typeof arg === 'string') {
+        db.exec(arg);
+        return db;
+      }
+      const opts = arg as { sql: string; bind?: unknown[]; returnValue?: string };
+      const stmt = db.prepare(opts.sql);
+      const params = (opts.bind ?? []) as never[];
+      if (opts.returnValue === 'resultRows') return stmt.all(...params);
+      stmt.run(...params);
+      return db;
+    } });
+
+    const cols = db.prepare('PRAGMA table_info(annotations)').all() as Array<{ name: string }>;
+    expect(cols.map((c) => c.name)).toContain('highlight_color');
+  });
+
+  it('toggles, lists, and deletes bookmarks one block at a time', () => {
+    const db = new DatabaseSync(':memory:');
+    db.exec(SCHEMA_MIGRATION_SQL);
+
+    const first = {
+      id: 'bm-2',
+      cts_hash: 'book-1',
+      block_index: 20,
+      chapter_index: 1,
+      chapter_title: 'Two',
+      snippet: 'second ribbon',
+      created_at: 2000,
+    };
+    execQuery(db, buildSaveBookmarkSql({ ...first, id: 'bm-1', block_index: 10, snippet: 'first ribbon' }));
+
+    // A find for an unmarked block returns nothing; marking it then finds the row.
+    expect(allQuery(db, buildFindBookmarkAtSql('book-1', 20))).toHaveLength(0);
+    execQuery(db, buildSaveBookmarkSql(first));
+    const found = allQuery(db, buildFindBookmarkAtSql('book-1', 20)).map(mapRowToBookmark);
+    expect(found).toHaveLength(1);
+    expect(found[0]).toMatchObject({ id: 'bm-2', chapter_title: 'Two', snippet: 'second ribbon' });
+
+    const listed = allQuery(db, buildListBookmarksSql('book-1')).map(mapRowToBookmark);
+    expect(listed.map((b) => b.block_index)).toEqual([10, 20]);
+
+    // A second tap on the same block removes it.
+    execQuery(db, buildDeleteBookmarkSql(found[0].id));
+    expect(allQuery(db, buildListBookmarksSql('book-1')).map(mapRowToBookmark)).toHaveLength(1);
+    expect(allQuery(db, buildListBookmarksSql('book-1')).map(mapRowToBookmark)[0].block_index).toBe(10);
+  });
+});
+
+describe('Sprint 2C: reading activity and daily streaks', () => {
+  function statsFor(db: InstanceType<typeof DatabaseSync>, todayKey: string) {    const row = allQuery(db, buildReadingStatsSql(todayKey))[0] ?? {};
+    const days = allQuery(db, buildReadingDayKeysSql()).map((r) => String(r.day_key));
+    return mapRowToReadingStats(row, days, todayKey);
+  }
+
+  it('accumulates seconds and blocks per day into streak, totals, and today', () => {
+    const db = new DatabaseSync(':memory:');
+    db.exec(SCHEMA_MIGRATION_SQL);
+
+    execQuery(
+      db,
+      buildRecordReadingActivitySql(
+        { day_key: '2026-01-01', seconds_delta: 600, blocks_delta: 4 },
+        1000
+      )
+    );
+    execQuery(
+      db,
+      buildRecordReadingActivitySql(
+        { day_key: '2026-01-02', seconds_delta: 1200, blocks_delta: 9 },
+        2000
+      )
+    );
+    execQuery(
+      db,
+      buildRecordReadingActivitySql(
+        { day_key: '2026-01-02', seconds_delta: 300, blocks_delta: 2 },
+        3000
+      )
+    );
+
+    expect(statsFor(db, '2026-01-02')).toEqual({
+      currentStreak: 2,
+      longestStreak: 2,
+      totalSeconds: 2100,
+      booksFinished: 0,
+      todaySeconds: 1500,
+    });
+
+    const row = allQuery(db, {
+      sql: 'SELECT seconds_read, blocks_read FROM reading_daily_log WHERE day_key = ?',
+      params: ['2026-01-02'],
+    })[0];
+    expect(row).toMatchObject({ seconds_read: 1500, blocks_read: 11 });
+  });
+
+  it('breaks the current streak after a missed day while keeping the longest', () => {
+    const db = new DatabaseSync(':memory:');
+    db.exec(SCHEMA_MIGRATION_SQL);
+    for (const day of ['2026-02-01', '2026-02-02', '2026-02-03', '2026-02-06']) {
+      execQuery(
+        db,
+        buildRecordReadingActivitySql({ day_key: day, seconds_delta: 60, blocks_delta: 1 }, 1)
+      );
+    }
+
+    expect(statsFor(db, '2026-02-08')).toMatchObject({
+      currentStreak: 0,
+      longestStreak: 3,
+      totalSeconds: 240,
+      todaySeconds: 0,
+    });
+  });
+
+  it('counts finished books and ignores removed ones', () => {
+    const db = new DatabaseSync(':memory:');
+    db.exec(SCHEMA_MIGRATION_SQL);
+    for (const [hash, pct] of [
+      ['finished-1', 100],
+      ['finished-2', 99.6],
+      ['still-reading', 40],
+      ['removed', 100],
+    ] as const) {
+      execQuery(db, buildUpdateReadingStatsSql({ cts_hash: hash, progress_pct: pct, now: 1 }));
+    }
+    execQuery(db, buildDeleteDocumentSql('removed', 2));
+
+    expect(statsFor(db, '2026-03-01').booksFinished).toBe(2);
+  });
+
+  it('clamps negative or non-finite deltas to zero', () => {
+    const db = new DatabaseSync(':memory:');
+    db.exec(SCHEMA_MIGRATION_SQL);
+    execQuery(
+      db,
+      buildRecordReadingActivitySql(
+        { day_key: '2026-04-01', seconds_delta: -30, blocks_delta: Number.NaN },
+        1
+      )
+    );
+    expect(statsFor(db, '2026-04-01')).toMatchObject({ totalSeconds: 0, todaySeconds: 0 });
+  });
+});
+
+describe('Sprint 2D: custom shelves and metadata', () => {
+  const SHELF_A = { id: 'shelf-a', name: 'Favourites', created_at: 1000 };
+  const SHELF_B = { id: 'shelf-b', name: 'Read in 2026', created_at: 2000 };
+
+  function setup() {
+    const db = new DatabaseSync(':memory:');
+    db.exec(SCHEMA_MIGRATION_SQL);
+    for (const shelf of [SHELF_A, SHELF_B]) {
+      execQuery(db, buildCreateShelfSql(shelf));
+    }
+    for (const [hash, title] of [
+      ['book-one', 'First Book'],
+      ['book-two', 'Second Book'],
+    ]) {
+      execQuery(
+        db,
+        buildUpsertDocumentSql(
+          {
+            cts_hash: hash,
+            title,
+            opfs_cts_path: `/docs/${hash}.cts.json`,
+            total_blocks: 10,
+            shingle_signature: [1],
+          },
+          1000
+        )
+      );
+      execQuery(db, buildInitProgressSql(hash, 1000));
+    }
+    return db;
+  }
+
+  const shelves = (db: InstanceType<typeof DatabaseSync>) =>
+    db.prepare(SQL_LIST_SHELVES).all().map((row) => mapRowToShelf(row as Record<string, unknown>));
+
+  const assignments = (db: InstanceType<typeof DatabaseSync>) =>
+    mapRowsToBookShelfMap(
+      db.prepare(SQL_LIST_BOOK_SHELVES).all() as Record<string, unknown>[]
+    );
+
+  it('lists shelves in creation order and finds one by its unique name', () => {
+    const db = setup();
+    expect(shelves(db)).toEqual([SHELF_A, SHELF_B]);
+
+    const q = buildFindShelfByNameSql('Favourites');
+    expect(allQuery(db, q).map(mapRowToShelf)).toEqual([SHELF_A]);
+    expect(allQuery(db, buildFindShelfByNameSql('Missing'))).toHaveLength(0);
+
+    expect(() =>
+      execQuery(db, buildCreateShelfSql({ id: 'shelf-c', name: 'Favourites', created_at: 3000 }))
+    ).toThrow();
+  });
+
+  it('assigns a book to several shelves and replaces the set on the next save', () => {
+    const db = setup();
+    execQuery(db, buildInsertBookShelfSql(SHELF_A.id, 'book-one', 100));
+    execQuery(db, buildInsertBookShelfSql(SHELF_B.id, 'book-one', 200));
+    execQuery(db, buildInsertBookShelfSql(SHELF_A.id, 'book-two', 300));
+
+    expect(assignments(db)).toEqual({
+      'book-one': [SHELF_A.id, SHELF_B.id],
+      'book-two': [SHELF_A.id],
+    });
+
+    // Saving a new set is a full replacement for that book only.
+    execQuery(db, buildClearBookShelvesSql('book-one'));
+    execQuery(db, buildInsertBookShelfSql(SHELF_B.id, 'book-one', 400));
+    expect(assignments(db)).toEqual({
+      'book-one': [SHELF_B.id],
+      'book-two': [SHELF_A.id],
+    });
+
+    // The composite primary key makes a repeated assignment a no-op.
+    execQuery(db, buildInsertBookShelfSql(SHELF_B.id, 'book-one', 500));
+    expect(assignments(db)['book-one']).toEqual([SHELF_B.id]);
+  });
+
+  it('deletes a shelf and its memberships without touching the books or other shelves', () => {
+    const db = setup();
+    execQuery(db, buildInsertBookShelfSql(SHELF_A.id, 'book-one', 100));
+    execQuery(db, buildInsertBookShelfSql(SHELF_B.id, 'book-one', 200));
+
+    for (const q of buildDeleteShelfSqls(SHELF_A.id)) execQuery(db, q);
+
+    expect(shelves(db)).toEqual([SHELF_B]);
+    expect(assignments(db)).toEqual({ 'book-one': [SHELF_B.id] });
+    const titles = db
+      .prepare('SELECT title FROM documents ORDER BY cts_hash')
+      .all()
+      .map((row) => row.title);
+    expect(titles).toEqual(['First Book', 'Second Book']);
+  });
+
+  it('renames a document without changing its author or progress', () => {
+    const db = setup();
+    execQuery(db, buildUpsertDocumentMetaSql({ cts_hash: 'book-one', author: 'Ada', language: 'en' }));
+    execQuery(
+      db,
+      buildUpdateReadingStatsSql({ cts_hash: 'book-one', progress_pct: 40, now: 2000 })
+    );
+
+    execQuery(db, buildUpdateDocumentTitleSql('book-one', 'A Better Title'));
+    const doc = mapRowToStoredDocument(
+      allQuery(db, { sql: SQL_LIST_DOCUMENTS, params: [] }).find(
+        (row) => row.cts_hash === 'book-one'
+      )!
+    );
+    expect(doc.title).toBe('A Better Title');
+    expect(doc.author).toBe('Ada');
+    expect(doc.progress_pct).toBe(40);
+  });
+
+  it('purges shelf memberships with the removed book', () => {
+    const db = setup();
+    execQuery(db, buildInsertBookShelfSql(SHELF_A.id, 'book-one', 100));
+    execQuery(db, buildInsertBookShelfSql(SHELF_A.id, 'book-two', 200));
+
+    execQuery(db, buildDeleteDocumentSql('book-one', 300));
+    for (const q of buildPurgeDocumentSqls('book-one')) execQuery(db, q);
+
+    expect(assignments(db)).toEqual({ 'book-two': [SHELF_A.id] });
   });
 });

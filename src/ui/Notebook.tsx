@@ -19,7 +19,7 @@ import {
 } from '../workers/syncClient';
 import { mediaClient, storageClient } from '../workers/workerClient';
 import { BookCover } from './BookCover';
-import { downloadBinaryFile, downloadMarkdown } from './downloadFile';
+import { downloadBinaryFile, downloadCsv, downloadHtml, downloadMarkdown } from './downloadFile';
 import { NoteEntry } from './NoteEntry';
 import { NoteFilters } from './NoteFilters';
 import {
@@ -27,9 +27,14 @@ import {
   filterNotes,
   groupByChapter,
   type NoteFilters as NoteFilterState,
-  notesToMarkdown,
   peopleIn,
 } from './notesModel';
+import {
+  exportNotebookCsv,
+  exportNotebookMarkdown,
+  exportStudyGuideHtml,
+  type NotebookExportNote,
+} from '../core/notebookExport';
 import { progressOf } from './libraryProgress';
 import { DEFAULT_GROUP_ID, getAuthorMeta } from './readerHelpers';
 import { isOwnAnnotation, useAnnotationUndo } from './useAnnotationUndo';
@@ -77,7 +82,10 @@ export function Notebook({
   const [members, setMembers] = useState<GroupMember[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [archiveNotice, setArchiveNotice] = useState<string | null>(null);
+  const [exportOpen, setExportOpen] = useState(false);
   const margeInputRef = useRef<HTMLInputElement | null>(null);
+  const exportMenuRef = useRef<HTMLDivElement | null>(null);
+  const exportButtonRef = useRef<HTMLButtonElement | null>(null);
 
   const refresh = useCallback(async () => {
     try {
@@ -189,21 +197,76 @@ export function Notebook({
   }, [notes, chapterOf, chapterTitle]);
   const people = useMemo(() => peopleIn(notes, viewerIds, roster), [notes, viewerIds, roster]);
 
+  // The exporters work on a plain shape, so chapter labels come from the current grouping.
+  const exportNotes = useMemo<NotebookExportNote[]>(
+    () =>
+      groups.flatMap((group) =>
+        group.notes.map((note) => ({
+          chapter: group.title,
+          type: note.type,
+          color: note.highlight_color ?? null,
+          quote: note.anchor.exact,
+          note: note.type === 'comment' ? (note.body_text ?? null) : null,
+          transcript: note.type === 'voice' ? (note.transcript_text ?? null) : null,
+          created_at: note.created_at,
+        }))
+      ),
+    [groups]
+  );
+
+  useEffect(() => {
+    if (!exportOpen) return;
+    const handlePointerDown = (event: PointerEvent) => {
+      if (!exportMenuRef.current?.contains(event.target as Node)) setExportOpen(false);
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      setExportOpen(false);
+      exportButtonRef.current?.focus();
+    };
+    document.addEventListener('pointerdown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [exportOpen]);
+
   const pct = Math.round(progressOf(doc));
   const filtersActive =
-    filters.type !== 'all' || filters.person !== 'everyone' || filters.chapter !== 'all' || filters.query.trim() !== '';
+    filters.type !== 'all' ||
+    filters.person !== 'everyone' ||
+    filters.chapter !== 'all' ||
+    filters.color !== 'all' ||
+    filters.query.trim() !== '';
+
+  function exportSlug(): string {
+    return doc.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'book';
+  }
 
   function exportMarkdown() {
-    const slug = doc.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'book';
+    const slug = exportSlug();
     downloadMarkdown(
       `notes-${slug}.md`,
-      notesToMarkdown({
-        title: doc.title,
-        groups,
-        roster,
-        now: Date.now(),
-        scopeLabel: `${visible.length} of ${notes.length} notes`,
-      })
+      exportNotebookMarkdown(doc.title, doc.author, exportNotes)
+    );
+    setArchiveNotice(`Exported ${exportNotes.length} note(s) to notes-${slug}.md`);
+  }
+
+  function handleExportCsv() {
+    const slug = exportSlug();
+    downloadCsv(`notes-${slug}.csv`, exportNotebookCsv(doc.title, exportNotes));
+    setArchiveNotice(`Exported ${exportNotes.length} note(s) to notes-${slug}.csv`);
+  }
+
+  function handleExportStudyGuide() {
+    const slug = exportSlug();
+    downloadHtml(
+      `study-guide-${slug}.html`,
+      exportStudyGuideHtml(doc.title, doc.author, exportNotes)
+    );
+    setArchiveNotice(
+      `Study guide saved. Open study-guide-${slug}.html and choose “Print / Save as PDF”.`
     );
   }
 
@@ -477,22 +540,76 @@ export function Notebook({
             >
               Publish Track
             </button>
-            <button
-              type="button"
-              onClick={() => void handleExportMarge()}
-              disabled={visible.length === 0}
-              className="min-h-[40px] rounded-xl border border-stone-200 bg-white px-3 text-xs font-semibold text-stone-700 hover:bg-stone-100 disabled:opacity-50 cursor-pointer"
-            >
-              Export .marge
-            </button>
-            <button
-              type="button"
-              onClick={exportMarkdown}
-              disabled={visible.length === 0}
-              className="min-h-[40px] rounded-xl border border-stone-200 bg-white px-3 text-xs font-semibold text-stone-700 hover:bg-stone-100 disabled:opacity-50 cursor-pointer"
-            >
-              Export Markdown
-            </button>
+            <div ref={exportMenuRef} className="relative">
+              <button
+                ref={exportButtonRef}
+                type="button"
+                aria-haspopup="menu"
+                aria-expanded={exportOpen}
+                onClick={() => setExportOpen((v) => !v)}
+                disabled={visible.length === 0}
+                className="flex min-h-[40px] items-center gap-1 rounded-xl border border-stone-200 bg-white px-3 text-xs font-semibold text-stone-700 hover:bg-stone-100 disabled:opacity-50 cursor-pointer"
+              >
+                <span>Export</span>
+                <span aria-hidden="true" className="text-stone-500">▾</span>
+              </button>
+              {exportOpen && (
+                <div
+                  role="menu"
+                  aria-label="Export notes"
+                  className="absolute right-0 z-30 mt-1 min-w-[14rem] rounded-xl border border-stone-200 bg-white p-1 shadow-lg"
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setExportOpen(false);
+                      exportMarkdown();
+                    }}
+                    className="flex min-h-[40px] w-full items-center justify-between rounded-lg px-3 text-left text-sm text-stone-800 hover:bg-stone-100 cursor-pointer"
+                  >
+                    <span>Markdown</span>
+                    <span className="text-xs text-stone-400">.md</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setExportOpen(false);
+                      handleExportCsv();
+                    }}
+                    className="flex min-h-[40px] w-full items-center justify-between rounded-lg px-3 text-left text-sm text-stone-800 hover:bg-stone-100 cursor-pointer"
+                  >
+                    <span>Spreadsheet</span>
+                    <span className="text-xs text-stone-400">.csv</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setExportOpen(false);
+                      handleExportStudyGuide();
+                    }}
+                    className="flex min-h-[40px] w-full items-center justify-between rounded-lg px-3 text-left text-sm text-stone-800 hover:bg-stone-100 cursor-pointer"
+                  >
+                    <span>Study Guide</span>
+                    <span className="text-xs text-stone-400">Print / PDF</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setExportOpen(false);
+                      void handleExportMarge();
+                    }}
+                    className="flex min-h-[40px] w-full items-center justify-between rounded-lg px-3 text-left text-sm text-stone-800 hover:bg-stone-100 cursor-pointer"
+                  >
+                    <span>Archive</span>
+                    <span className="text-xs text-stone-400">.marge</span>
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         </div>
         {archiveNotice && (

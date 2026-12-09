@@ -1,3 +1,5 @@
+import type { HighlightColor } from '../core/types';
+import { DEFAULT_HIGHLIGHT_COLOR } from '../core/types';
 import type { VisibleAnnotation } from '../workers/rpcTypes';
 import type { Roster } from '../workers/syncClient';
 import { getAuthorMeta } from './readerHelpers';
@@ -16,6 +18,8 @@ export interface NoteFilters {
   chapter: number | 'all';
   /** Local book hash, or 'all'. All-notes only. */
   book: string | 'all';
+  /** Highlight ink, or 'all'. */
+  color: HighlightColor | 'all';
   query: string;
 }
 
@@ -24,6 +28,7 @@ export const DEFAULT_NOTE_FILTERS: NoteFilters = {
   person: 'everyone',
   chapter: 'all',
   book: 'all',
+  color: 'all',
   query: '',
 };
 
@@ -57,6 +62,14 @@ export function matchesPerson(
   return note.author_id === person;
 }
 
+export function matchesColor(
+  note: VisibleAnnotation,
+  color: HighlightColor | 'all'
+): boolean {
+  if (color === 'all') return true;
+  return (note.highlight_color ?? DEFAULT_HIGHLIGHT_COLOR) === color;
+}
+
 /**
  * Text search over the quoted passage and the comment. Voice memos store JSON metadata in
  * body_text, so that is never searched.
@@ -77,6 +90,7 @@ export function filterNotes<T extends VisibleAnnotation>(
   return notes.filter((note) => {
     if (!matchesType(note, filters.type)) return false;
     if (!matchesPerson(note, filters.person, ctx.viewerIds)) return false;
+    if (!matchesColor(note, filters.color)) return false;
     if (filters.chapter !== 'all' && ctx.chapterOf?.(note.local_block_index) !== filters.chapter) {
       return false;
     }

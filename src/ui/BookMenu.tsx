@@ -5,10 +5,14 @@ interface BookMenuProps {
   onRemove: () => void;
   /** Opens this book's notebook. Omitted where there is no notebook to open. */
   onNotes?: () => void;
+  /** Opens the metadata & cover editor. Omitted where editing is unavailable. */
+  onEditDetails?: () => void;
+  /** Opens the shelf checklist for this book. */
+  onAddToShelf?: () => void;
 }
 
 /** A small ⋯ menu for one book. Closes on Escape and on any click outside it. */
-export function BookMenu({ title, onRemove, onNotes }: BookMenuProps) {
+export function BookMenu({ title, onRemove, onNotes, onEditDetails, onAddToShelf }: BookMenuProps) {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const buttonRef = useRef<HTMLButtonElement | null>(null);
@@ -51,6 +55,32 @@ export function BookMenu({ title, onRemove, onNotes }: BookMenuProps) {
           role="menu"
           className="absolute right-0 z-30 mt-1 min-w-[12rem] rounded-xl border border-stone-200 bg-white p-1 shadow-lg"
         >
+          {onEditDetails && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setOpen(false);
+                onEditDetails();
+              }}
+              className="flex min-h-[40px] w-full items-center rounded-lg px-3 text-left text-sm text-stone-800 hover:bg-stone-100 cursor-pointer"
+            >
+              Edit details
+            </button>
+          )}
+          {onAddToShelf && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setOpen(false);
+                onAddToShelf();
+              }}
+              className="flex min-h-[40px] w-full items-center rounded-lg px-3 text-left text-sm text-stone-800 hover:bg-stone-100 cursor-pointer"
+            >
+              Add to shelf…
+            </button>
+          )}
           {onNotes && (
             <button
               type="button"

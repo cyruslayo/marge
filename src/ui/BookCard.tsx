@@ -19,6 +19,10 @@ export interface BookEntryProps {
   /** Visible notes on this book; the chip shows when there is at least one. */
   noteCount?: number;
   onNotes?: (doc: StoredDocumentWithProgress) => void;
+  /** Opens the shelf checklist for this book. */
+  onAddToShelf?: (doc: StoredDocumentWithProgress) => void;
+  /** Opens the metadata & cover editor for this book. */
+  onEditDetails?: (doc: StoredDocumentWithProgress) => void;
 }
 
 /**
@@ -36,6 +40,8 @@ export function BookCard({
   circle,
   noteCount = 0,
   onNotes,
+  onAddToShelf,
+  onEditDetails,
 }: BookEntryProps) {
   const pct = progressOf(doc);
 
@@ -116,6 +122,8 @@ export function BookCard({
             title={doc.title}
             onRemove={() => onRemove(doc)}
             onNotes={onNotes ? () => onNotes(doc) : undefined}
+            onEditDetails={onEditDetails ? () => onEditDetails(doc) : undefined}
+            onAddToShelf={onAddToShelf ? () => onAddToShelf(doc) : undefined}
           />
         </div>
       </div>
