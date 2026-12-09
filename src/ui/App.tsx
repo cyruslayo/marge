@@ -11,15 +11,17 @@ import {
   type MeResponse,
 } from '../workers/syncClient';
 import { onBookDeleted, storageClient } from '../workers/workerClient';
-import { AuthSheet } from './AuthSheet';
 import { LibraryShelf } from './LibraryShelf';
-import { UpgradeSheet } from './UpgradeSheet';
 import type { PendingJump } from './ReaderView';
 
 const AllNotes = lazy(() => import('./AllNotes').then((m) => ({ default: m.AllNotes })));
+const AuthSheet = lazy(() => import('./AuthSheet').then((m) => ({ default: m.AuthSheet })));
 const GroupSheet = lazy(() => import('./GroupSheet').then((m) => ({ default: m.GroupSheet })));
 const Notebook = lazy(() => import('./Notebook').then((m) => ({ default: m.Notebook })));
 const ReaderView = lazy(() => import('./ReaderView').then((m) => ({ default: m.ReaderView })));
+const UpgradeSheet = lazy(() =>
+  import('./UpgradeSheet').then((m) => ({ default: m.UpgradeSheet }))
+);
 
 interface HistoryState {
   view?: 'shelf' | 'reader' | 'notes' | 'allnotes';
@@ -113,7 +115,9 @@ export default function App() {
     const params = new URLSearchParams(window.location.search);
     const reference = params.get('paystack_ref');
     const sponsor = params.get('sponsor');
-    if (!reference && !sponsor) return;
+    const upgrade = params.get('upgrade');
+    const upgradeGroup = params.get('group');
+    if (!reference && !sponsor && upgrade !== 'circle') return;
 
     if (reference) {
       params.delete('paystack_ref');
@@ -141,6 +145,15 @@ export default function App() {
         null,
         'book_club_pro',
         sponsor
+      );
+    }
+    if (upgrade === 'circle') {
+      params.delete('upgrade');
+      params.delete('group');
+      openUpgrade(
+        'A reader tried to join your Circle — unlock up to 50 seats for ₦2,000/mo.',
+        upgradeGroup,
+        'book_club_pro'
       );
     }
     const search = params.toString();
@@ -458,7 +471,7 @@ export default function App() {
   ) : null;
 
   const accessSheets = (
-    <>
+    <Suspense fallback={null}>
       <AuthSheet
         open={authOpen}
         onClose={() => {
@@ -492,7 +505,7 @@ export default function App() {
           void refreshMe();
         }}
       />
-    </>
+    </Suspense>
   );
 
   if (activeBook) {

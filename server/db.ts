@@ -332,6 +332,7 @@ export interface ServerRepository {
   getGroup(id: string): GroupRecord | null;
   getGroupByPaystackReference(reference: string): GroupRecord | null;
   countGroupsHostedBy(hostUserId: string, now?: number): number;
+  listGroupsHostedBy(hostUserId: string, now?: number): GroupRecord[];
   updateGroupPlan(
     id: string,
     planTier: PlanTier,
@@ -926,6 +927,12 @@ export function createServerRepository(
      WHERE host_user_id = ?
        AND (plan_expires_at IS NULL OR plan_expires_at > ?)`
   );
+  const stmtListHostedGroups = db.prepare(
+    `SELECT * FROM groups
+     WHERE host_user_id = ?
+       AND (plan_expires_at IS NULL OR plan_expires_at > ?)
+     ORDER BY created_at DESC`
+  );
   const stmtUpdatePlan = db.prepare(`
     UPDATE groups
     SET plan_tier = ?,
@@ -1149,6 +1156,12 @@ export function createServerRepository(
         | { total?: number }
         | undefined;
       return Number(row?.total ?? 0);
+    },
+
+    listGroupsHostedBy(hostUserId, now = Date.now()) {
+      return (stmtListHostedGroups.all(hostUserId, now) as Record<string, unknown>[]).map(
+        mapGroupRow
+      );
     },
 
     updateGroupPlan(id, planTier, paystackReference = null, planExpiresAt = null) {

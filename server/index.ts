@@ -99,15 +99,15 @@ export interface Entitlements {
 export const GUEST_ENTITLEMENTS: Entitlements = {
   tier: 'guest',
   pro_expires_at: null,
-  max_hosted_circles: 1,
-  max_circle_members: 5,
-  max_voice_memos_per_circle: 3,
+  max_hosted_circles: 0,
+  max_circle_members: 0,
+  max_voice_memos_per_circle: 0,
 };
 
 const FREE_ENTITLEMENTS: Omit<Entitlements, 'pro_expires_at'> = {
   tier: 'free',
-  max_hosted_circles: 2,
-  max_circle_members: 8,
+  max_hosted_circles: 1,
+  max_circle_members: 3,
   max_voice_memos_per_circle: 5,
 };
 
@@ -373,11 +373,43 @@ function sendJson(res: http.ServerResponse, status: number, body: unknown): void
   const json = JSON.stringify(body);
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
-    'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, x-paystack-signature, x-marge-sig',
   });
   res.end(json);
+}
+
+/**
+ * CORS for cookie-backed sessions. A wildcard origin cannot carry credentials,
+ * so reflect a concrete Origin, allow credentials and vary on Origin. The
+ * wildcard is only safe when the caller sent no Origin at all.
+ */
+function corsHeaders(req: http.IncomingMessage): Record<string, string> {
+  const origin = req.headers.origin;
+  const methods = 'GET, POST, PUT, DELETE, OPTIONS';
+  const headers = 'Content-Type, Authorization, x-paystack-signature, x-marge-sig';
+  if (!origin) {
+    return {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Methods': methods,
+      'Access-Control-Allow-Headers': headers,
+    };
+  }
+
+  const configured = process.env.CORS_ORIGIN?.trim();
+  if (configured && configured !== origin) {
+    return {
+      Vary: 'Origin',
+      'Access-Control-Allow-Methods': methods,
+      'Access-Control-Allow-Headers': headers,
+    };
+  }
+
+  return {
+    'Access-Control-Allow-Origin': origin,
+    'Access-Control-Allow-Credentials': 'true',
+    'Access-Control-Allow-Methods': methods,
+    'Access-Control-Allow-Headers': headers,
+    Vary: 'Origin',
+  };
 }
 
 const DISPLAY_NAME_MAX_LENGTH = 40;
@@ -719,7 +751,6 @@ export function createMargeServer(options: MargeServerOptions = {}) {
       res.writeHead(200, {
         'Content-Type': r2Res.headers.get('content-type') ?? 'application/octet-stream',
         'Content-Length': String(arr.byteLength),
-        'Access-Control-Allow-Origin': '*',
       });
       res.end(arr);
       return;
@@ -739,7 +770,6 @@ export function createMargeServer(options: MargeServerOptions = {}) {
     res.writeHead(200, {
       'Content-Type': contentType,
       'Content-Length': String(buf.byteLength),
-      'Access-Control-Allow-Origin': '*',
     });
     res.end(buf);
   }
@@ -890,13 +920,13 @@ export function createMargeServer(options: MargeServerOptions = {}) {
   const server = http.createServer(async (req, res) => {
     const method = req.method ?? 'GET';
     if (method === 'OPTIONS') {
-      res.writeHead(204, {
-        'Access-Control-Allow-Origin': '*',
-        'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-        'Access-Control-Allow-Headers': 'Content-Type, x-paystack-signature, x-marge-sig',
-      });
+      res.writeHead(204, corsHeaders(req));
       res.end();
       return;
+    }
+
+    for (const [name, value] of Object.entries(corsHeaders(req))) {
+      res.setHeader(name, value);
     }
 
     const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
@@ -1247,7 +1277,6 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           shingle_signature?: number[];
           host_user_id?: string;
           author_epub_key?: string | null;
-          plan_tier?: PlanTier;
           host_public_jwk?: string | null;
         };
 
@@ -1299,7 +1328,8 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           shingle_signature: body.shingle_signature,
           host_user_id: hostUserId,
           author_epub_key: body.mode === 'byo_epub' ? null : body.author_epub_key,
-          plan_tier: body.plan_tier ?? 'free',
+          // Paid tiers are only granted by Paystack settlement or promo redemption.
+          plan_tier: 'free',
           host_public_jwk: typeof body.host_public_jwk === 'string' ? body.host_public_jwk : null,
         });
 
@@ -1474,13 +1504,11 @@ export function createMargeServer(options: MargeServerOptions = {}) {
         }
         const raw = await readRawBody(req);
         const body = JSON.parse(raw.toString('utf8') || '{}') as {
-          user_id?: unknown;
           attempt_ids?: unknown;
         };
         const sessionUser = userFromRequest(req);
-        const requesterId =
-          sessionUser?.id ?? (typeof body.user_id === 'string' ? body.user_id : null);
-        if (requesterId && requesterId !== group.host_user_id) {
+        const requesterId = sessionUser?.id ?? null;
+        if (!requesterId || requesterId !== group.host_user_id) {
           sendJson(res, 403, { error: 'Only the Circle host can dismiss join requests' });
           return;
         }
@@ -1623,11 +1651,17 @@ export function createMargeServer(options: MargeServerOptions = {}) {
             return;
           }
           // Member upsert first so the returned snapshot carries the current name/color.
+          // A progress ping must not become a back door past the Circle's seat cap.
           if (repo.getGroup(groupId)) {
-            repo.upsertMember(groupId, body.user_id, {
-              display_name: body.display_name ?? null,
-              color: body.color ?? null,
-            });
+            const entitlements = repo.resolveGroupEntitlements(groupId);
+            const members = repo.listMembers(groupId);
+            const alreadyMember = members.some((m) => m.user_id === body.user_id);
+            if (!entitlements || alreadyMember || members.length < entitlements.maxMembers) {
+              repo.upsertMember(groupId, body.user_id, {
+                display_name: body.display_name ?? null,
+                color: body.color ?? null,
+              });
+            }
           }
           const snap = repo.upsertProgress(
             groupId,
@@ -1845,6 +1879,29 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           return;
         }
         if (method === 'POST') {
+          if (requireAuth) {
+            const publisher = userFromRequest(req);
+            const now = Date.now();
+            const proActive =
+              publisher?.pro_expires_at != null && publisher.pro_expires_at > now;
+            const hostsAuthorPass = publisher
+              ? repo
+                  .listGroupsHostedBy(publisher.id, now)
+                  .some(
+                    (group) =>
+                      repo.resolveGroupEntitlements(group.id, now)?.effectiveTier ===
+                      'author_pass'
+                  )
+              : false;
+            if (!proActive && !hostsAuthorPass) {
+              sendJson(res, 403, {
+                error:
+                  'Book Club Pro or an active Author Pass is required to publish a Living Edition',
+                code: 'UPGRADE_REQUIRED',
+              });
+              return;
+            }
+          }
           const raw = await readRawBody(req);
           const body = JSON.parse(raw.toString('utf8') || '{}') as {
             id?: string;
@@ -2531,16 +2588,13 @@ export function createMargeServer(options: MargeServerOptions = {}) {
         const raw = await readRawBody(req);
         const body = JSON.parse(raw.toString('utf8') || '{}') as {
           code?: unknown;
-          email?: unknown;
           groupId?: unknown;
         };
         if (typeof body.code !== 'string' || !body.code.trim()) {
           sendJson(res, 400, { error: 'Enter a promo code' });
           return;
         }
-        const sessionUser = userFromRequest(req);
-        const fallbackEmail = normalizeEmail(body.email);
-        const user = sessionUser ?? (fallbackEmail ? repo.getUserByEmail(fallbackEmail) : null);
+        const user = userFromRequest(req);
         if (!user) {
           sendJson(res, 401, { error: 'Sign in to redeem a promo code', code: 'AUTH_REQUIRED' });
           return;

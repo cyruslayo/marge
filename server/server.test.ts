@@ -79,7 +79,7 @@ function waitForPresence(
   );
 }
 
-async function createTestGroup(base: string, id: string, planTier = 'free'): Promise<void> {
+async function createTestGroup(base: string, id: string): Promise<void> {
   const res = await fetch(`${base}/api/groups`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -90,7 +90,6 @@ async function createTestGroup(base: string, id: string, planTier = 'free'): Pro
       cts_hash: `hash-${id}`,
       shingle_signature: [1, 2, 3],
       host_user_id: 'host-test',
-      plan_tier: planTier,
     }),
   });
   expect(res.status).toBe(201);
@@ -875,7 +874,18 @@ describe('Marge Sync, Blob & Paystack Server', () => {
 
   it('relays LASER_HIGHLIGHT and WEBRTC_SIGNAL WebSocket frames on a Pro Circle', async () => {
     const gid = 'live-stage-room';
-    await createTestGroup(baseUrl, gid, 'book_club_pro');
+    await createTestGroup(baseUrl, gid);
+    // Client-supplied plan_tier is ignored, so upgrade through the billing path.
+    const upgrade = await fetch(`${baseUrl}/api/paystack/initialize`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        tier: 'book_club_pro',
+        groupId: gid,
+        email: 'live-stage@marge.app',
+      }),
+    });
+    expect(upgrade.status).toBe(200);
     const wsBase = baseUrl.replace(/^http/, 'ws');
 
     const alice = await connectSocket(wsBase, gid, 'alice');
@@ -898,6 +908,21 @@ describe('Marge Sync, Blob & Paystack Server', () => {
 
     await closeSocket(alice);
     await closeSocket(bob);
+  });
+
+  it('reflects a concrete Origin with credentials for cross-origin cookie sessions', async () => {
+    const crossOrigin = await fetch(`${baseUrl}/api/health`, {
+      headers: { Origin: 'https://app.example.com' },
+    });
+    expect(crossOrigin.headers.get('access-control-allow-origin')).toBe(
+      'https://app.example.com'
+    );
+    expect(crossOrigin.headers.get('access-control-allow-credentials')).toBe('true');
+    expect(crossOrigin.headers.get('vary')).toContain('Origin');
+    expect(crossOrigin.headers.get('access-control-allow-headers')).toContain('Authorization');
+
+    const sameOrigin = await fetch(`${baseUrl}/api/health`);
+    expect(sameOrigin.headers.get('access-control-allow-origin')).toBe('*');
   });
 
   it('rejects oversized JSON payloads with 413 Payload Too Large', async () => {
@@ -1144,9 +1169,9 @@ describe('Marge passwordless accounts', () => {
     expect(body.entitlements).toMatchObject({
       tier: 'guest',
       pro_expires_at: null,
-      max_hosted_circles: 1,
-      max_circle_members: 5,
-      max_voice_memos_per_circle: 3,
+      max_hosted_circles: 0,
+      max_circle_members: 0,
+      max_voice_memos_per_circle: 0,
     });
   });
 
@@ -1446,6 +1471,90 @@ describe('Sprint 1B three-tier entitlements', () => {
     expect((await createCircle(pro.token, 'pro-host-second')).status).toBe(201);
   });
 
+  it('ignores a client-supplied plan_tier when creating a Circle', async () => {
+    const host = createAccount('forged-plan-host@example.com');
+    const res = await fetch(`${tierBase}/api/groups`, {
+      method: 'POST',
+      headers: authHeaders(host.token),
+      body: JSON.stringify({
+        id: 'forged-author-pass',
+        mode: 'byo_epub',
+        title: 'Forged Author Pass',
+        cts_hash: 'hash-forged-author-pass',
+        shingle_signature: [1, 2, 3],
+        host_user_id: host.id,
+        plan_tier: 'author_pass',
+      }),
+    });
+    expect(res.status).toBe(201);
+    const created = (await res.json()) as {
+      plan_tier: string;
+      entitlements: GroupEntitlementsJson;
+    };
+    expect(created.plan_tier).toBe('free');
+    expect(created.entitlements.effectiveTier).toBe('free');
+  });
+
+  it('requires Pro or an active Author Pass host to publish editions when auth is required', async () => {
+    const editionBody = (id: string) => ({
+      id,
+      cts_hash: `hash-${id}`,
+      title: `Edition ${id}`,
+      shingle_signature: [1, 2, 3],
+      creator_name: 'Creator',
+      edition_title: `Track ${id}`,
+      track_kind: 'commentary',
+      blob_key: `${id}.marge`,
+      annotation_count: 1,
+    });
+
+    const anonymous = await fetch(`${tierBase}/api/editions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(editionBody('edition-anon')),
+    });
+    expect(anonymous.status).toBe(403);
+
+    const free = createAccount('edition-free@example.com');
+    const freeRes = await fetch(`${tierBase}/api/editions`, {
+      method: 'POST',
+      headers: authHeaders(free.token),
+      body: JSON.stringify(editionBody('edition-free')),
+    });
+    expect(freeRes.status).toBe(403);
+    expect(await freeRes.json()).toMatchObject({ code: 'UPGRADE_REQUIRED' });
+
+    const pro = createAccount('edition-pro@example.com', Date.now() + 24 * 60 * 60 * 1000);
+    expect(
+      (
+        await fetch(`${tierBase}/api/editions`, {
+          method: 'POST',
+          headers: authHeaders(pro.token),
+          body: JSON.stringify(editionBody('edition-pro')),
+        })
+      ).status
+    ).toBe(201);
+
+    const author = createAccount('edition-author@example.com');
+    createGroup({
+      id: 'edition-author-circle',
+      mode: 'author_beta',
+      host_user_id: author.id,
+      author_epub_key: 'edition-author.epub',
+      plan_tier: 'author_pass',
+      plan_expires_at: Date.now() + 60_000,
+    });
+    expect(
+      (
+        await fetch(`${tierBase}/api/editions`, {
+          method: 'POST',
+          headers: authHeaders(author.token),
+          body: JSON.stringify(editionBody('edition-author')),
+        })
+      ).status
+    ).toBe(201);
+  });
+
   it('turns away Reader #4, logs the attempt, and broadcasts JOIN_BLOCKED to the host', async () => {
     const host = createAccount('seat-host@example.com');
     const group = createGroup({ id: 'seat-cap', host_user_id: host.id });
@@ -1505,7 +1614,7 @@ describe('Sprint 1B three-tier entitlements', () => {
         `${tierBase}/api/groups/${group.id}/join-attempts/dismiss`,
         {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: authHeaders(host.token),
           body: JSON.stringify({ user_id: host.id }),
         }
       );
@@ -1519,6 +1628,46 @@ describe('Sprint 1B three-tier entitlements', () => {
     } finally {
       await closeSocket(hostSocket);
     }
+  });
+
+  it('does not let a progress ping add a fourth member past the seat cap', async () => {
+    const host = createAccount('progress-seat-host@example.com');
+    const group = createGroup({ id: 'progress-seat-cap', host_user_id: host.id });
+
+    expect((await putMember(group.id, host.id, 'Host Hana')).status).toBe(200);
+    expect((await putMember(group.id, 'progress-one', 'Ada')).status).toBe(200);
+    expect((await putMember(group.id, 'progress-two', 'Bola')).status).toBe(200);
+
+    const progress = await fetch(`${tierBase}/api/groups/${group.id}/progress`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        user_id: 'progress-four',
+        high_water_block: 2,
+        total_blocks: 10,
+        display_name: 'Reader Four',
+      }),
+    });
+    expect(progress.status).toBe(200);
+
+    const members = (await (
+      await fetch(`${tierBase}/api/groups/${group.id}/members`)
+    ).json()) as Array<{ user_id: string }>;
+    expect(members).toHaveLength(3);
+    expect(members.map((m) => m.user_id)).not.toContain('progress-four');
+  });
+
+  it('refuses to dismiss join attempts without the host session', async () => {
+    const host = createAccount('dismiss-anon-host@example.com');
+    const group = createGroup({ id: 'dismiss-anonymous', host_user_id: host.id });
+
+    const res = await fetch(`${tierBase}/api/groups/${group.id}/join-attempts/dismiss`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      // Even claiming the host's id in the body must not substitute for a session.
+      body: JSON.stringify({ user_id: host.id }),
+    });
+    expect(res.status).toBe(403);
   });
 
   it('lets a Pro host fill 50 seats and passes unlimited voice memos to Free members', async () => {
@@ -1955,6 +2104,15 @@ describe('Sprint 1C Paystack monetization', () => {
       user.token
     );
     expect(unknown.status).toBe(404);
+  });
+
+  it('rejects an unauthenticated promo redemption even when an email is supplied', async () => {
+    const res = await postJson(devBase, '/api/billing/promo/redeem', {
+      code: 'LAUNCHSEED',
+      email: 's1c-promo@example.com',
+    });
+    expect(res.status).toBe(401);
+    expect(await res.json()).toMatchObject({ code: 'AUTH_REQUIRED' });
   });
 
   it('refuses the dev auto-upgrade fallback in production without a Paystack key', async () => {
