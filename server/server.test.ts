@@ -34,9 +34,15 @@ async function waitUntil<T>(read: () => T | undefined, label: string, timeoutMs 
   }
 }
 
-function connectSocket(wsBase: string, groupId: string, userId: string): Promise<TestSocket> {
+function connectSocket(
+  wsBase: string,
+  groupId: string,
+  userId: string,
+  headers?: Record<string, string>
+): Promise<TestSocket> {
   const ws = new WebSocket(
-    `${wsBase}/ws?groupId=${encodeURIComponent(groupId)}&userId=${encodeURIComponent(userId)}`
+    `${wsBase}/ws?groupId=${encodeURIComponent(groupId)}&userId=${encodeURIComponent(userId)}`,
+    headers ? { headers } : undefined
   );
   const socket: TestSocket = { ws, frames: [] };
   ws.on('message', (data) => {
@@ -3588,6 +3594,36 @@ describe('Sprint 3C spoiler-gated Chapter Lounge & @mentions', () => {
     expect(JSON.stringify(behindNote)).not.toContain(secret);
     expect(behindNote.title).not.toContain(secret);
   });
+
+  it('never returns a chapter above max_chapter even when chapter names it', async () => {
+    const host = account('s3c-ceiling-host@example.com');
+    const group = groupFor(host.id, 'The Ceiling');
+
+    const above = await postMessage(
+      group.id,
+      { chapter_index: 5, body: 'Chapter six secret', author_id: host.id },
+      host.token
+    );
+    expect(above.status).toBe(201);
+    const atCeiling = await postMessage(
+      group.id,
+      { chapter_index: 2, body: 'Chapter three, allowed', author_id: host.id },
+      host.token
+    );
+    expect(atCeiling.status).toBe(201);
+
+    // Naming the locked chapter as well must not bypass the ceiling.
+    const blocked = await getMessages(group.id, { chapter: 5, max_chapter: 2 });
+    expect(blocked.messages).toEqual([]);
+    expect(blocked.locked_chapter_counts).toEqual({ 5: 1 });
+
+    // A chapter at the ceiling is still readable.
+    const visible = await getMessages(group.id, { chapter: 2, max_chapter: 2 });
+    expect(visible.messages.map((message) => message.body)).toEqual([
+      'Chapter three, allowed',
+    ]);
+    expect(visible.locked_chapter_counts).toEqual({ 5: 1 });
+  });
 });
 
 describe('Sprint 3D TURN ICE config & Live Stage host controls', () => {
@@ -3596,6 +3632,8 @@ describe('Sprint 3D TURN ICE config & Live Stage host controls', () => {
   let stageBase: string;
   let stunOnlyServer: ReturnType<typeof createMargeServer>;
   let stunOnlyBase: string;
+  let authStageServer: ReturnType<typeof createMargeServer>;
+  let authStageBase: string;
 
   beforeAll(async () => {
     stageTmpDir = mkdtempSync(path.join(os.tmpdir(), 'marge-sprint3d-'));
@@ -3618,11 +3656,21 @@ describe('Sprint 3D TURN ICE config & Live Stage host controls', () => {
       rateLimitPerMinute: 0,
     });
     stunOnlyBase = `http://127.0.0.1:${await stunOnlyServer.start(0)}`;
+
+    authStageServer = createMargeServer({
+      dbPath: ':memory:',
+      blobsDir: path.join(stageTmpDir, 'auth-blobs'),
+      port: 0,
+      rateLimitPerMinute: 0,
+      requireAuth: true,
+    });
+    authStageBase = `http://127.0.0.1:${await authStageServer.start(0)}`;
   });
 
   afterAll(async () => {
     await stageServer.close();
     await stunOnlyServer.close();
+    await authStageServer.close();
     rmSync(stageTmpDir, { recursive: true, force: true });
   });
 
@@ -3804,6 +3852,96 @@ describe('Sprint 3D TURN ICE config & Live Stage host controls', () => {
     } finally {
       await closeSocket(host);
       await closeSocket(member);
+    }
+  });
+
+  it('resolves a signed-in reader from their session and ignores a spoofed userId', async () => {
+    const hostUser = authStageServer.repo.upsertUserByEmail({
+      email: 's3d-stage-host@example.com',
+    });
+    const attacker = authStageServer.repo.upsertUserByEmail({
+      email: 's3d-stage-attacker@example.com',
+    });
+    const groupId = `s3d-${crypto.randomUUID().slice(0, 8)}`;
+    authStageServer.repo.createGroup({
+      id: groupId,
+      mode: 'byo_epub',
+      title: `Auth Stage ${groupId}`,
+      cts_hash: `hash-${groupId}`,
+      shingle_signature: [1, 2, 3],
+      host_user_id: hostUser.id,
+    });
+    authStageServer.repo.updateGroupPlan(
+      groupId,
+      'book_club_pro',
+      null,
+      Date.now() + 30 * 24 * 60 * 60 * 1000
+    );
+
+    const attackerToken = `s3d-attacker-${crypto.randomUUID()}`;
+    authStageServer.repo.createSession(attacker.id, sha256Hex(attackerToken));
+    const hostToken = `s3d-host-${crypto.randomUUID()}`;
+    authStageServer.repo.createSession(hostUser.id, sha256Hex(hostToken));
+    const wsBase = authStageBase.replace(/^http/, 'ws');
+
+    const observer = await connectSocket(wsBase, groupId, 'auth-observer');
+    // The attacker puts the host's id in the query string but carries their own session.
+    const attackerWs = await connectSocket(wsBase, groupId, hostUser.id, {
+      Authorization: `Bearer ${attackerToken}`,
+    });
+    let hostWs: TestSocket | null = null;
+    try {
+      const presence = await waitUntil(
+        () =>
+          presenceFrames(observer).find((frame) =>
+            frame.payload.online?.includes(attacker.id)
+          ),
+        'presence carrying the session identity'
+      );
+      expect(presence.payload.online).not.toContain(hostUser.id);
+
+      attackerWs.ws.send(
+        JSON.stringify({
+          type: 'STAGE_CONTROL',
+          payload: { action: 'MUTE_ALL', hostName: 'Spoofed Host' },
+        })
+      );
+      attackerWs.ws.send(
+        JSON.stringify({
+          type: 'STAGE_CONTROL',
+          payload: {
+            action: 'SYNC_PAGE',
+            chapterIndex: 9,
+            blockIndex: 90,
+            hostName: 'Spoofed Host',
+          },
+        })
+      );
+      await sleep(150);
+      expect(observer.frames.some((frame) => frame.type === 'STAGE_CONTROL')).toBe(false);
+      expect(attackerWs.frames.some((frame) => frame.type === 'STAGE_CONTROL')).toBe(false);
+
+      // The real host, authenticated as themselves, can still mute the room.
+      hostWs = await connectSocket(wsBase, groupId, hostUser.id, {
+        Authorization: `Bearer ${hostToken}`,
+      });
+      hostWs.ws.send(
+        JSON.stringify({ type: 'STAGE_CONTROL', payload: { action: 'MUTE_ALL', hostName: 'Ada' } })
+      );
+      const relayed = await waitUntil(
+        () =>
+          observer.frames.find(
+            (frame) =>
+              frame.type === 'STAGE_CONTROL' &&
+              (frame.payload as { action?: string }).action === 'MUTE_ALL'
+          ),
+        'authenticated host MUTE_ALL frame'
+      );
+      expect(relayed.userId).toBe(hostUser.id);
+    } finally {
+      await closeSocket(attackerWs);
+      if (hostWs) await closeSocket(hostWs);
+      await closeSocket(observer);
     }
   });
 });

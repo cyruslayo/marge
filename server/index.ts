@@ -2309,7 +2309,11 @@ export function createMargeServer(options: MargeServerOptions = {}) {
 
           let visible = all;
           const ceiling = maxChapter ?? chapter;
-          if (chapter != null) {
+          if (chapter != null && maxChapter != null && chapter > maxChapter) {
+            // The ceiling wins: a reader may not pull a chapter past max_chapter
+            // by also naming it in `chapter`.
+            visible = [];
+          } else if (chapter != null) {
             visible = all.filter((message) => message.chapter_index === chapter);
           } else if (maxChapter != null) {
             visible = all.filter((message) => message.chapter_index <= maxChapter);
@@ -3385,16 +3389,26 @@ export function createMargeServer(options: MargeServerOptions = {}) {
     }
 
     const groupId = url.searchParams.get('groupId') ?? 'local-circle';
-    const userId = url.searchParams.get('userId') ?? 'anonymous';
+    // A signed-in session always wins over the client-supplied query param, so a
+    // reader cannot claim to be the Circle host by editing the WebSocket URL.
+    const sessionUser = userFromRequest(req);
+    const userId = sessionUser?.id ?? url.searchParams.get('userId') ?? 'anonymous';
+    const isAuthenticated = Boolean(sessionUser);
 
     wss.handleUpgrade(req, socket, head, (ws) => {
-      wss.emit('connection', ws, req, groupId, userId);
+      wss.emit('connection', ws, req, groupId, userId, isAuthenticated);
     });
   });
 
   wss.on(
     'connection',
-    (ws: WebSocket, _req: http.IncomingMessage, groupId: string, userId: string) => {
+    (
+      ws: WebSocket,
+      _req: http.IncomingMessage,
+      groupId: string,
+      userId: string,
+      isAuthenticated: boolean
+    ) => {
       // Archived Circles and banned readers get one explanatory frame, then the door.
       const connectionGroup = repo.getGroup(groupId);
       if (connectionGroup?.archived_at != null) {
@@ -3481,7 +3495,11 @@ export function createMargeServer(options: MargeServerOptions = {}) {
             // open to every member. Non-host attempts are dropped, not echoed.
             if (control.action !== 'RAISE_HAND') {
               const stageGroup = repo.getGroup(groupId);
-              if (!stageGroup || userId !== stageGroup.host_user_id) return;
+              const senderIsHost =
+                stageGroup != null &&
+                userId === stageGroup.host_user_id &&
+                (!requireAuth || isAuthenticated);
+              if (!senderIsHost) return;
             }
             broadcastToGroup(groupId, ws, {
               type: 'STAGE_CONTROL',
