@@ -10,7 +10,13 @@ import { createHlcState, tickHlc } from '../core/hlc';
 import { buildVaultPairingUrl, encodeMatrix } from '../core/qrSvg';
 import type { Annotation } from '../core/types';
 import type { PassageLink, VaultConfig } from '../workers/rpcTypes';
-import { getClientUserId, getOwnUserIds, pullVaultOps, pushVaultOp } from '../workers/syncClient';
+import {
+  getClientUserId,
+  getOwnUserIds,
+  type MeResponse,
+  pullVaultOps,
+  pushVaultOp,
+} from '../workers/syncClient';
 import { storageClient } from '../workers/workerClient';
 import { BottomSheet } from './BottomSheet';
 import { downloadTextFile } from './downloadFile';
@@ -20,6 +26,8 @@ interface VaultSyncSheetProps {
   open: boolean;
   onClose: () => void;
   onSynced?: () => void;
+  me?: MeResponse | null;
+  onRequireAuth?: (reason?: string) => void;
 }
 
 type SerializedPersonalNote = Omit<Annotation, 'waveform_peaks'> & { waveform_peaks?: number[] };
@@ -36,7 +44,13 @@ interface VaultSnapshotPayload {
   updated_at: number;
 }
 
-export function VaultSyncSheet({ open, onClose, onSynced }: VaultSyncSheetProps) {
+export function VaultSyncSheet({
+  open,
+  onClose,
+  onSynced,
+  me,
+  onRequireAuth,
+}: VaultSyncSheetProps) {
   const [config, setConfig] = useState<VaultConfig | null>(null);
   const [status, setStatus] = useState<string | null>(null);
   const [syncing, setSyncing] = useState(false);
@@ -221,7 +235,24 @@ export function VaultSyncSheet({ open, onClose, onSynced }: VaultSyncSheetProps)
       subtitle="Passwordless end-to-end encrypted personal vault"
     >
       <div className="space-y-4">
-        {!config ? (
+        {!me?.user ? (
+          <div className="space-y-3 rounded-2xl border border-amber-200 bg-amber-50 p-4 text-sm leading-relaxed text-amber-950">
+            <p className="marge-serif text-lg font-semibold">Sync is a Free-account feature</p>
+            <p>
+              Sign in free to pair your phone and laptop through your own end-to-end encrypted
+              vault. Your reading progress and personal notes never leave your devices unencrypted.
+            </p>
+            <button
+              type="button"
+              onClick={() =>
+                onRequireAuth?.('Sign in free to sync your devices with a personal QR vault.')
+              }
+              className="min-h-[44px] w-full rounded-xl bg-stone-900 px-4 text-sm font-medium text-white cursor-pointer"
+            >
+              Sign in free to sync
+            </button>
+          </div>
+        ) : !config ? (
           <div className="space-y-3 rounded-2xl border border-stone-200 bg-white p-4">
             <p className="text-xs leading-relaxed text-stone-600">
               Pair your phone and laptop without accounts or passwords. Your reading progress and

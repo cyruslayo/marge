@@ -10,6 +10,7 @@ import {
   getGroupProgress,
   getGroupTelemetry,
   type GroupCheckpoint,
+  type GroupEntitlements,
   type GroupMode,
   listGroupCheckpoints,
   type ProgressSnapshot,
@@ -42,6 +43,14 @@ interface ChapterPulseSheetProps {
   chapterEndBlock: number;
   onZoomForContext: (blockIndex: number, exact?: string) => void;
   onOpenGroupSheet: () => void;
+  entitlements?: GroupEntitlements | null;
+  isGuest?: boolean;
+  onRequireAuth?: (reason?: string) => void;
+  onRequireUpgrade?: (
+    reason?: string,
+    groupId?: string | null,
+    tier?: 'book_club_pro' | 'author_pass'
+  ) => void;
 }
 
 type TabId = 'club' | 'editorial';
@@ -71,6 +80,10 @@ export function ChapterPulseSheet({
   chapterEndBlock,
   onZoomForContext,
   onOpenGroupSheet,
+  entitlements = null,
+  isGuest = false,
+  onRequireAuth,
+  onRequireUpgrade,
 }: ChapterPulseSheetProps) {
   const [tab, setTab] = useState<TabId>('club');
   const [hotspots, setHotspots] = useState<ChapterHotspot[]>([]);
@@ -88,6 +101,7 @@ export function ChapterPulseSheet({
   const draftInputRef = useRef<HTMLInputElement | null>(null);
 
   const docHash = doc?.cts_hash;
+  const editorialLocked = Boolean(entitlements && !entitlements.editorialAllowed);
 
   // Hotspots come from the local database only, so they load instantly and work offline.
   useEffect(() => {
@@ -276,6 +290,10 @@ export function ChapterPulseSheet({
             <button
               type="button"
               onClick={() => {
+                if (isGuest && onRequireAuth) {
+                  onRequireAuth('Sign in free to start or join a Reading Circle.');
+                  return;
+                }
                 onClose();
                 onOpenGroupSheet();
               }}
@@ -317,6 +335,34 @@ export function ChapterPulseSheet({
 
             {tab === 'club' ? (
               passageList
+            ) : editorialLocked ? (
+              <div className="space-y-3 rounded-2xl border p-4" style={CARD_STYLE}>
+                <h3 className="marge-serif text-base font-semibold">
+                  {entitlements?.isExpired
+                    ? 'The Author Pass for this Circle has ended'
+                    : 'Editorial Beta Studio is part of Author Pass'}
+                </h3>
+                <p className="text-xs leading-relaxed" style={MUTED_STYLE}>
+                  {entitlements?.isExpired
+                    ? 'Existing members can still read and discuss this Circle. Renew the Author Pass to open the Editorial tab again.'
+                    : 'Author Pass unlocks Author-hosted EPUB for up to 50 beta readers, reader progress, checkpoints, draft migration, and Author Commentary publishing.'}
+                </p>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onRequireUpgrade?.(
+                      entitlements?.isExpired
+                        ? 'Renew Author Pass to reopen the Editorial Beta Studio.'
+                        : 'Author Pass unlocks the Editorial Beta Studio for this Circle.',
+                      groupId,
+                      'author_pass'
+                    )
+                  }
+                  className="min-h-[44px] w-full rounded-xl bg-amber-700 px-4 text-sm font-medium text-white hover:bg-amber-800 cursor-pointer"
+                >
+                  {entitlements?.isExpired ? 'Renew Author Pass' : 'See Author Pass'}
+                </button>
+              </div>
             ) : (
               <div className="space-y-3">
                 <section className="space-y-2 rounded-2xl border p-3.5" style={CARD_STYLE}>

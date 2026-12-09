@@ -3,6 +3,23 @@ import type { Annotation } from '../core/types';
 export type GroupMode = 'byo_epub' | 'author_beta';
 export type PlanTier = 'free' | 'book_club_pro' | 'author_pass';
 
+export interface GroupEntitlements {
+  effectiveTier: 'free' | 'book_club_pro' | 'author_pass';
+  maxMembers: 3 | 50;
+  /** Null means unlimited. */
+  maxVoiceMemos: 5 | null;
+  liveStageAllowed: boolean;
+  editorialAllowed: boolean;
+  isExpired: boolean;
+}
+
+export interface BlockedJoinRequest {
+  id: string;
+  user_id: string;
+  display_name: string | null;
+  attempted_at: number;
+}
+
 export interface GroupMeta {
   id: string;
   title: string;
@@ -11,8 +28,11 @@ export interface GroupMeta {
   shingle_signature: number[];
   host_user_id: string;
   plan_tier: PlanTier;
+  plan_expires_at: number | null;
   author_epub_key: string | null;
   created_at: number;
+  entitlements: GroupEntitlements | null;
+  blocked_join_requests: BlockedJoinRequest[];
 }
 
 export interface CreateGroupRequest {
@@ -78,11 +98,15 @@ export interface WsMessage<T = unknown> {
     | 'HOST_FOCUS'
     | 'PRESENCE'
     | 'LASER_HIGHLIGHT'
-    | 'WEBRTC_SIGNAL';
+    | 'WEBRTC_SIGNAL'
+    | 'JOIN_BLOCKED'
+    | 'ERROR';
   groupId: string;
   userId: string;
   payload: T;
   timestamp: number;
+  /** Present on server ERROR frames (for example UPGRADE_REQUIRED). */
+  code?: string;
 }
 
 /** Stable per-device reader id. Previously lived in sessionStorage (one id per tab). */
@@ -144,9 +168,9 @@ export interface MeResponse {
 export const GUEST_ENTITLEMENTS: Entitlements = {
   tier: 'guest',
   pro_expires_at: null,
-  max_hosted_circles: 1,
-  max_circle_members: 5,
-  max_voice_memos_per_circle: 3,
+  max_hosted_circles: 0,
+  max_circle_members: 3,
+  max_voice_memos_per_circle: 0,
 };
 
 const AUTH_CACHE_KEY = 'marge:auth-session';
@@ -247,11 +271,30 @@ export function clearSavedGroupForDoc(ctsHash: string): void {
   }
 }
 
+export class ApiError extends Error {
+  status: number;
+  code?: string;
+  body: unknown;
+
+  constructor(message: string, status: number, code?: string, body?: unknown) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+    this.body = body;
+  }
+}
+
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init);
-  const data = (await res.json().catch(() => ({}))) as T & { error?: string };
+  const data = (await res.json().catch(() => ({}))) as T & { error?: string; code?: string };
   if (!res.ok) {
-    throw new Error(data.error || `Request failed (${res.status})`);
+    throw new ApiError(
+      data.error || `Request failed (${res.status})`,
+      res.status,
+      data.code,
+      data
+    );
   }
   return data;
 }
@@ -305,16 +348,16 @@ export function entitlementsForUser(user: AuthUser | null): Entitlements {
     return {
       tier: 'book_club_pro',
       pro_expires_at: user.pro_expires_at,
-      max_hosted_circles: 25,
+      max_hosted_circles: 50,
       max_circle_members: 50,
-      max_voice_memos_per_circle: 100,
+      max_voice_memos_per_circle: 1000,
     };
   }
   return {
     tier: 'free',
     pro_expires_at: user.pro_expires_at,
-    max_hosted_circles: 2,
-    max_circle_members: 8,
+    max_hosted_circles: 1,
+    max_circle_members: 3,
     max_voice_memos_per_circle: 5,
   };
 }
@@ -413,6 +456,44 @@ export async function createGroup(input: CreateGroupRequest): Promise<GroupMeta>
 
 export async function getGroup(groupId: string): Promise<GroupMeta> {
   return fetchJson<GroupMeta>(`/api/groups/${encodeURIComponent(groupId)}`);
+}
+
+export interface PaystackInitializeResult {
+  authorization_url: string | null;
+  reference: string;
+  devUpgraded: boolean;
+  plan_tier: PlanTier;
+}
+
+/** Starts a plan upgrade for a Circle. Dev mode upgrades immediately without a Paystack key. */
+export async function initializePaystack(input: {
+  tier: Exclude<PlanTier, 'free'>;
+  groupId: string;
+  email: string;
+  callbackUrl?: string;
+}): Promise<PaystackInitializeResult> {
+  return fetchJson<PaystackInitializeResult>('/api/paystack/initialize', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+    body: JSON.stringify(input),
+  });
+}
+
+/** Clears the host's demand-pull banner after they have seen the blocked join requests. */
+export async function dismissJoinAttempts(
+  groupId: string,
+  userId?: string
+): Promise<{ ok: boolean; dismissed: number }> {
+  return fetchJson<{ ok: boolean; dismissed: number }>(
+    `/api/groups/${encodeURIComponent(groupId)}/join-attempts/dismiss`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify(userId ? { user_id: userId } : {}),
+    }
+  );
 }
 
 export async function listGroupAnnotations(groupId: string): Promise<SyncedAnnotationWire[]> {
@@ -704,6 +785,8 @@ export interface GroupSummary {
   members: GroupSummaryMember[];
   online_user_ids: string[];
   new_annotation_count: number;
+  entitlements?: GroupEntitlements | null;
+  blocked_join_requests?: BlockedJoinRequest[];
 }
 
 export interface GroupMember {

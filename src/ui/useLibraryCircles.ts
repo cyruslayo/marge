@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { StoredDocumentWithProgress } from '../workers/rpcTypes';
 import {
+  type BlockedJoinRequest,
   defaultProfileColor,
   fetchGroupSummaries,
   getClientUserId,
@@ -39,6 +40,8 @@ export interface CircleSummary {
   /** Online readers other than this device. */
   othersOnline: number;
   newNotes: number;
+  /** Readers the host's seat cap turned away, so the shelf can show the upgrade nudge. */
+  blockedJoinRequests?: BlockedJoinRequest[];
 }
 
 export type CircleMap = Map<string, CircleSummary>;
@@ -57,6 +60,7 @@ function sampleCircle(): CircleSummary {
     members,
     othersOnline: 0,
     newNotes: 0,
+    blockedJoinRequests: [],
   };
 }
 
@@ -173,6 +177,7 @@ export function useLibraryCircles(documents: StoredDocumentWithProgress[]): Circ
       })),
       othersOnline: [...onlineIds].filter((userId) => !ownIds.has(userId)).length,
       newNotes: summary.new_annotation_count,
+      blockedJoinRequests: summary.blocked_join_requests ?? [],
     });
   }
   return circles;

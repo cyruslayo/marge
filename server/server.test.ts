@@ -79,7 +79,7 @@ function waitForPresence(
   );
 }
 
-async function createTestGroup(base: string, id: string): Promise<void> {
+async function createTestGroup(base: string, id: string, planTier = 'free'): Promise<void> {
   const res = await fetch(`${base}/api/groups`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -90,6 +90,7 @@ async function createTestGroup(base: string, id: string): Promise<void> {
       cts_hash: `hash-${id}`,
       shingle_signature: [1, 2, 3],
       host_user_id: 'host-test',
+      plan_tier: planTier,
     }),
   });
   expect(res.status).toBe(201);
@@ -872,9 +873,9 @@ describe('Marge Sync, Blob & Paystack Server', () => {
     expect(listRes.editions.some((e) => e.edition_title === 'Classics Seminar Track')).toBe(true);
   });
 
-  it('relays LASER_HIGHLIGHT and WEBRTC_SIGNAL WebSocket frames to room peers', async () => {
+  it('relays LASER_HIGHLIGHT and WEBRTC_SIGNAL WebSocket frames on a Pro Circle', async () => {
     const gid = 'live-stage-room';
-    await createTestGroup(baseUrl, gid);
+    await createTestGroup(baseUrl, gid, 'book_club_pro');
     const wsBase = baseUrl.replace(/^http/, 'ws');
 
     const alice = await connectSocket(wsBase, gid, 'alice');
@@ -1309,5 +1310,372 @@ describe('Marge passwordless accounts', () => {
     const body = (await res.json()) as AuthMeJson;
     expect(body.user).toBeNull();
     expect(body.entitlements.tier).toBe('guest');
+  });
+});
+
+interface GroupEntitlementsJson {
+  effectiveTier: 'free' | 'book_club_pro' | 'author_pass';
+  maxMembers: number;
+  maxVoiceMemos: number | null;
+  liveStageAllowed: boolean;
+  editorialAllowed: boolean;
+  isExpired: boolean;
+}
+
+interface GroupDetailJson {
+  id: string;
+  host_user_id: string;
+  plan_tier: string;
+  plan_expires_at: number | null;
+  entitlements: GroupEntitlementsJson;
+  blocked_join_requests: Array<{
+    id: string;
+    user_id: string;
+    display_name: string | null;
+    attempted_at: number;
+  }>;
+}
+
+describe('Sprint 1B three-tier entitlements', () => {
+  let tierTmpDir: string;
+  let tierBase: string;
+  let tierServer: ReturnType<typeof createMargeServer>;
+
+  beforeAll(async () => {
+    tierTmpDir = mkdtempSync(path.join(os.tmpdir(), 'marge-tier-test-'));
+    tierServer = createMargeServer({
+      dbPath: ':memory:',
+      blobsDir: path.join(tierTmpDir, 'blobs'),
+      port: 0,
+      requireAuth: true,
+    });
+    const port = await tierServer.start(0);
+    tierBase = `http://127.0.0.1:${port}`;
+  });
+
+  afterAll(async () => {
+    await tierServer.close();
+    rmSync(tierTmpDir, { recursive: true, force: true });
+  });
+
+  function createAccount(
+    email: string,
+    proExpiresAt: number | null = null
+  ): { id: string; token: string } {
+    const user = tierServer.repo.upsertUserByEmail({ email, pro_expires_at: proExpiresAt });
+    const token = `tier-token-${crypto.randomUUID()}`;
+    tierServer.repo.createSession(user.id, sha256Hex(token));
+    return { id: user.id, token };
+  }
+
+  function createGroup(overrides: Partial<Parameters<typeof tierServer.repo.createGroup>[0]> = {}) {
+    const id = overrides.id ?? `tier-${crypto.randomUUID().slice(0, 8)}`;
+    return tierServer.repo.createGroup({
+      id,
+      mode: 'byo_epub',
+      title: `Tier Group ${id}`,
+      cts_hash: `hash-${id}`,
+      shingle_signature: [1, 2, 3],
+      host_user_id: 'tier-host',
+      ...overrides,
+    });
+  }
+
+  function authHeaders(token: string): Record<string, string> {
+    return { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` };
+  }
+
+  async function createCircle(token: string, id: string): Promise<Response> {
+    return fetch(`${tierBase}/api/groups`, {
+      method: 'POST',
+      headers: authHeaders(token),
+      body: JSON.stringify({
+        id,
+        mode: 'byo_epub',
+        title: `Owned ${id}`,
+        cts_hash: `hash-${id}`,
+        shingle_signature: [4, 5, 6],
+        host_user_id: 'ignored-when-signed-in',
+      }),
+    });
+  }
+
+  function putMember(
+    groupId: string,
+    userId: string,
+    displayName: string | null = null
+  ): Promise<Response> {
+    return fetch(`${tierBase}/api/groups/${groupId}/members/me`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ user_id: userId, display_name: displayName }),
+    });
+  }
+
+  function postVoice(groupId: string, id: string, authorId = 'voice-reader'): Promise<Response> {
+    return fetch(`${tierBase}/api/groups/${groupId}/annotations`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id,
+        doc_hash: `hash-${groupId}`,
+        author_id: authorId,
+        type: 'voice',
+        body_text: JSON.stringify({ mimeType: 'audio/ogg', durationMs: 1000 }),
+        created_at: Date.now(),
+      }),
+    });
+  }
+
+  it('blocks a second Free Circle and records the host as the signed-in account', async () => {
+    const host = createAccount('free-circle-host@example.com');
+    const first = await createCircle(host.token, 'free-host-first');
+    expect(first.status).toBe(201);
+    const firstJson = (await first.json()) as { host_user_id: string };
+    expect(firstJson.host_user_id).toBe(host.id);
+
+    const second = await createCircle(host.token, 'free-host-second');
+    expect(second.status).toBe(403);
+    expect(await second.json()).toMatchObject({ code: 'FREE_CIRCLE_LIMIT' });
+
+    const pro = createAccount(
+      'pro-circle-host@example.com',
+      Date.now() + 24 * 60 * 60 * 1000
+    );
+    expect((await createCircle(pro.token, 'pro-host-first')).status).toBe(201);
+    expect((await createCircle(pro.token, 'pro-host-second')).status).toBe(201);
+  });
+
+  it('turns away Reader #4, logs the attempt, and broadcasts JOIN_BLOCKED to the host', async () => {
+    const host = createAccount('seat-host@example.com');
+    const group = createGroup({ id: 'seat-cap', host_user_id: host.id });
+
+    expect((await putMember(group.id, host.id, 'Host Hana')).status).toBe(200);
+    expect((await putMember(group.id, 'friend-one', 'Ada')).status).toBe(200);
+    expect((await putMember(group.id, 'friend-two', 'Bola')).status).toBe(200);
+
+    const wsBase = tierBase.replace(/^http/, 'ws');
+    const hostSocket = await connectSocket(wsBase, group.id, host.id);
+    try {
+      const fourth = await putMember(group.id, 'friend-four', 'Reader Four');
+      expect(fourth.status).toBe(403);
+      expect(await fourth.json()).toMatchObject({
+        code: 'CIRCLE_FULL',
+        member_count: 3,
+        max_members: 3,
+        host_name: 'Host Hana',
+      });
+
+      const frame = await waitUntil(
+        () => hostSocket.frames.find((f) => f.type === 'JOIN_BLOCKED'),
+        'JOIN_BLOCKED frame'
+      );
+      expect(frame.payload).toMatchObject({
+        displayName: 'Reader Four',
+        memberCount: 3,
+        maxMembers: 3,
+      });
+
+      const detailRes = await fetch(`${tierBase}/api/groups/${group.id}`);
+      const detail = (await detailRes.json()) as GroupDetailJson;
+      expect(detail.entitlements).toMatchObject({
+        effectiveTier: 'free',
+        maxMembers: 3,
+        maxVoiceMemos: 5,
+        liveStageAllowed: false,
+      });
+      expect(detail.blocked_join_requests).toHaveLength(1);
+      expect(detail.blocked_join_requests[0]).toMatchObject({
+        user_id: 'friend-four',
+        display_name: 'Reader Four',
+      });
+
+      const members = (await (
+        await fetch(`${tierBase}/api/groups/${group.id}/members`)
+      ).json()) as Array<{ user_id: string }>;
+      expect(members.map((m) => m.user_id)).not.toContain('friend-four');
+
+      const summary = (await (
+        await fetch(`${tierBase}/api/groups/summary?ids=${group.id}`)
+      ).json()) as Record<string, GroupDetailJson>;
+      expect(summary[group.id].entitlements.maxMembers).toBe(3);
+      expect(summary[group.id].blocked_join_requests).toHaveLength(1);
+
+      const dismiss = await fetch(
+        `${tierBase}/api/groups/${group.id}/join-attempts/dismiss`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ user_id: host.id }),
+        }
+      );
+      expect(dismiss.status).toBe(200);
+      expect(await dismiss.json()).toMatchObject({ ok: true, dismissed: 1 });
+
+      const dismissedDetail = (await (
+        await fetch(`${tierBase}/api/groups/${group.id}`)
+      ).json()) as GroupDetailJson;
+      expect(dismissedDetail.blocked_join_requests).toHaveLength(0);
+    } finally {
+      await closeSocket(hostSocket);
+    }
+  });
+
+  it('lets a Pro host fill 50 seats and passes unlimited voice memos to Free members', async () => {
+    const host = createAccount(
+      'pro-seats@example.com',
+      Date.now() + 24 * 60 * 60 * 1000
+    );
+    const group = createGroup({ id: 'pro-seats', host_user_id: host.id });
+
+    const detail = (await (
+      await fetch(`${tierBase}/api/groups/${group.id}`)
+    ).json()) as GroupDetailJson;
+    expect(detail.entitlements).toMatchObject({
+      effectiveTier: 'book_club_pro',
+      maxMembers: 50,
+      maxVoiceMemos: null,
+      liveStageAllowed: true,
+      editorialAllowed: false,
+    });
+
+    for (let i = 0; i < 50; i++) {
+      const res = await putMember(group.id, `pro-reader-${i}`, `Reader ${i + 1}`);
+      expect(res.status).toBe(200);
+    }
+    const members = (await (
+      await fetch(`${tierBase}/api/groups/${group.id}/members`)
+    ).json()) as Array<{ user_id: string }>;
+    expect(members).toHaveLength(50);
+
+    expect((await putMember(group.id, 'pro-reader-extra', 'Reader 51')).status).toBe(403);
+
+    for (let i = 1; i <= 6; i++) {
+      expect((await postVoice(group.id, `pro-voice-${i}`, 'pro-reader-0')).status).toBe(200);
+    }
+  });
+
+  it('blocks a sixth voice memo on a Free Circle but allows editing an existing memo', async () => {
+    const group = createGroup({ id: 'free-voice' });
+    for (let i = 1; i <= 5; i++) {
+      expect((await postVoice(group.id, `voice-${i}`)).status).toBe(200);
+    }
+
+    const sixth = await postVoice(group.id, 'voice-6');
+    expect(sixth.status).toBe(403);
+    expect(await sixth.json()).toMatchObject({ code: 'VOICE_MEMO_LIMIT', limit: 5 });
+
+    // Re-saving an existing memo is an edit, not a new memo.
+    expect((await postVoice(group.id, 'voice-5')).status).toBe(200);
+  });
+
+  it('ignores Live Stage frames on a Free Circle and tells the sender to upgrade', async () => {
+    const group = createGroup({ id: 'free-live-stage' });
+    const wsBase = tierBase.replace(/^http/, 'ws');
+    const alice = await connectSocket(wsBase, group.id, 'alice');
+    const bob = await connectSocket(wsBase, group.id, 'bob');
+    try {
+      await waitForPresence(bob, 'bob', ['alice', 'bob']);
+      alice.ws.send(
+        JSON.stringify({
+          type: 'LASER_HIGHLIGHT',
+          payload: { anchor: { block_index: 1, exact: 'Blocked' } },
+        })
+      );
+
+      const error = await waitUntil(
+        () => alice.frames.find((f) => f.type === 'ERROR'),
+        'ERROR UPGRADE_REQUIRED frame'
+      );
+      expect(error).toMatchObject({ type: 'ERROR', code: 'UPGRADE_REQUIRED' });
+
+      alice.ws.send(
+        JSON.stringify({
+          type: 'WEBRTC_SIGNAL',
+          payload: { signalType: 'offer', data: { sdp: 'blocked' } },
+        })
+      );
+      await waitUntil(
+        () => alice.frames.filter((f) => f.type === 'ERROR').length >= 2,
+        'second ERROR UPGRADE_REQUIRED frame'
+      );
+
+      await sleep(120);
+      expect(bob.frames.some((f) => f.type === 'LASER_HIGHLIGHT')).toBe(false);
+      expect(bob.frames.some((f) => f.type === 'WEBRTC_SIGNAL')).toBe(false);
+    } finally {
+      await closeSocket(alice);
+      await closeSocket(bob);
+    }
+  });
+
+  it('keeps an expired Author Pass readable for existing members while dropping paid features', async () => {
+    const past = Date.now() - 60_000;
+    const expired = createGroup({
+      id: 'expired-author-pass',
+      mode: 'author_beta',
+      host_user_id: 'author-expired',
+      author_epub_key: 'expired.epub',
+      plan_tier: 'author_pass',
+      plan_expires_at: past,
+    });
+    const detail = (await (
+      await fetch(`${tierBase}/api/groups/${expired.id}`)
+    ).json()) as GroupDetailJson;
+    expect(detail.entitlements).toMatchObject({
+      effectiveTier: 'free',
+      maxMembers: 3,
+      maxVoiceMemos: 5,
+      liveStageAllowed: false,
+      editorialAllowed: false,
+      isExpired: true,
+    });
+
+    expect((await putMember(expired.id, 'author-expired', 'Author')).status).toBe(200);
+    expect((await putMember(expired.id, 'beta-one', 'Beta One')).status).toBe(200);
+    expect((await putMember(expired.id, 'beta-two', 'Beta Two')).status).toBe(200);
+
+    // Existing members can still update their profile and read notes.
+    expect((await putMember(expired.id, 'beta-one', 'Beta One Updated')).status).toBe(200);
+    const annotation = await fetch(`${tierBase}/api/groups/${expired.id}/annotations`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: 'expired-note',
+        doc_hash: 'expired-hash',
+        author_id: 'beta-one',
+        type: 'comment',
+        body_text: 'Still readable',
+        created_at: Date.now(),
+      }),
+    });
+    expect(annotation.status).toBe(200);
+    const notes = (await (
+      await fetch(`${tierBase}/api/groups/${expired.id}/annotations`)
+    ).json()) as { annotations: Array<{ id: string }> };
+    expect(notes.annotations.map((n) => n.id)).toContain('expired-note');
+
+    // A new fourth member is still turned away.
+    expect((await putMember(expired.id, 'beta-three', 'Beta Three')).status).toBe(403);
+
+    const future = createGroup({
+      id: 'active-author-pass',
+      mode: 'author_beta',
+      host_user_id: 'author-active',
+      author_epub_key: 'active.epub',
+      plan_tier: 'author_pass',
+      plan_expires_at: Date.now() + 60_000,
+    });
+    const futureDetail = (await (
+      await fetch(`${tierBase}/api/groups/${future.id}`)
+    ).json()) as GroupDetailJson;
+    expect(futureDetail.entitlements).toMatchObject({
+      effectiveTier: 'author_pass',
+      maxMembers: 50,
+      maxVoiceMemos: null,
+      liveStageAllowed: true,
+      editorialAllowed: true,
+      isExpired: false,
+    });
   });
 });

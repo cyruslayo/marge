@@ -68,6 +68,7 @@ export interface GroupRecord {
   host_user_id: string;
   author_epub_key: string | null;
   plan_tier: PlanTier;
+  plan_expires_at: number | null;
   paystack_reference: string | null;
   host_public_jwk: string | null;
   created_at: number;
@@ -82,8 +83,36 @@ export interface CreateGroupInput {
   host_user_id: string;
   author_epub_key?: string | null;
   plan_tier?: PlanTier;
+  plan_expires_at?: number | null;
   host_public_jwk?: string | null;
   created_at?: number;
+}
+
+/** The access ladder a single Circle inherits from its host's plan. */
+export interface GroupEntitlementsRecord {
+  effectiveTier: 'free' | 'book_club_pro' | 'author_pass';
+  maxMembers: 3 | 50;
+  /** Null means unlimited. */
+  maxVoiceMemos: 5 | null;
+  liveStageAllowed: boolean;
+  editorialAllowed: boolean;
+  isExpired: boolean;
+}
+
+export interface JoinAttemptRecord {
+  id: string;
+  group_id: string;
+  requester_user_id: string;
+  display_name: string | null;
+  attempted_at: number;
+  dismissed: number;
+}
+
+export interface BlockedJoinRequest {
+  id: string;
+  user_id: string;
+  display_name: string | null;
+  attempted_at: number;
 }
 
 export interface SyncedAnnotationRecord {
@@ -189,7 +218,24 @@ export interface ServerRepository {
   createGroup(input: CreateGroupInput): GroupRecord;
   getGroup(id: string): GroupRecord | null;
   getGroupByPaystackReference(reference: string): GroupRecord | null;
-  updateGroupPlan(id: string, planTier: PlanTier, paystackReference?: string | null): GroupRecord | null;
+  countGroupsHostedBy(hostUserId: string, now?: number): number;
+  updateGroupPlan(
+    id: string,
+    planTier: PlanTier,
+    paystackReference?: string | null,
+    planExpiresAt?: number | null
+  ): GroupRecord | null;
+  resolveGroupEntitlements(groupId: string, now?: number): GroupEntitlementsRecord | null;
+  recordJoinAttempt(
+    groupId: string,
+    requesterUserId: string,
+    displayName?: string | null,
+    now?: number
+  ): JoinAttemptRecord;
+  listJoinAttempts(groupId: string, includeDismissed?: boolean): JoinAttemptRecord[];
+  dismissJoinAttempts(groupId: string, attemptIds?: string[]): number;
+  countVoiceMemos(groupId: string): number;
+  hasAnnotation(id: string): boolean;
   upsertAnnotation(
     groupId: string,
     docHash: string,
@@ -243,6 +289,7 @@ export interface ServerRepository {
   publishEdition(input: Omit<PublishedEditionRecord, 'created_at'>): PublishedEditionRecord;
   listEditions(): PublishedEditionRecord[];
   upsertUserByEmail(input: UpsertUserInput): UserRecord;
+  setUserProExpiresAt(userId: string, expiresAt: number | null): UserRecord | null;
   getUserByEmail(email: string): UserRecord | null;
   getUserById(id: string): UserRecord | null;
   getUserByGoogleSub(googleSub: string): UserRecord | null;
@@ -273,6 +320,7 @@ CREATE TABLE IF NOT EXISTS groups (
   host_user_id TEXT NOT NULL,
   author_epub_key TEXT,
   plan_tier TEXT NOT NULL DEFAULT 'free',
+  plan_expires_at INTEGER,
   paystack_reference TEXT,
   host_public_jwk TEXT,
   created_at INTEGER NOT NULL
@@ -412,6 +460,19 @@ CREATE TABLE IF NOT EXISTS user_aliases (
   user_id TEXT NOT NULL,
   created_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS circle_join_attempts (
+  id TEXT PRIMARY KEY,
+  group_id TEXT NOT NULL,
+  requester_user_id TEXT NOT NULL,
+  display_name TEXT,
+  attempted_at INTEGER NOT NULL,
+  dismissed INTEGER NOT NULL DEFAULT 0,
+  UNIQUE(group_id, requester_user_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_join_attempts_group
+  ON circle_join_attempts(group_id, dismissed, attempted_at);
 `;
 
 function mapGroupRow(row: Record<string, unknown>): GroupRecord {
@@ -435,6 +496,7 @@ function mapGroupRow(row: Record<string, unknown>): GroupRecord {
     host_user_id: String(row.host_user_id),
     author_epub_key: row.author_epub_key != null ? String(row.author_epub_key) : null,
     plan_tier: (row.plan_tier as PlanTier) ?? 'free',
+    plan_expires_at: numOrNull(row.plan_expires_at),
     paystack_reference: row.paystack_reference != null ? String(row.paystack_reference) : null,
     host_public_jwk: row.host_public_jwk != null ? String(row.host_public_jwk) : null,
     created_at: Number(row.created_at),
@@ -496,6 +558,9 @@ export function createServerRepository(
   if (!groupCols.some((c) => c.name === 'host_public_jwk')) {
     db.exec('ALTER TABLE groups ADD COLUMN host_public_jwk TEXT');
   }
+  if (!groupCols.some((c) => c.name === 'plan_expires_at')) {
+    db.exec('ALTER TABLE groups ADD COLUMN plan_expires_at INTEGER');
+  }
 
   // Migration: progress_pct was added after the first release. CREATE TABLE above
   // already includes it for new DBs; this covers existing DBs.
@@ -523,16 +588,47 @@ export function createServerRepository(
   const stmtInsertGroup = db.prepare(`
     INSERT INTO groups (
       id, mode, title, cts_hash, shingle_signature, host_user_id,
-      author_epub_key, plan_tier, paystack_reference, host_public_jwk, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      author_epub_key, plan_tier, plan_expires_at, paystack_reference,
+      host_public_jwk, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const stmtGetGroup = db.prepare('SELECT * FROM groups WHERE id = ?');
   const stmtGetGroupByRef = db.prepare('SELECT * FROM groups WHERE paystack_reference = ?');
+  const stmtCountHostedGroups = db.prepare(
+    `SELECT COUNT(*) AS total FROM groups
+     WHERE host_user_id = ?
+       AND (plan_expires_at IS NULL OR plan_expires_at > ?)`
+  );
   const stmtUpdatePlan = db.prepare(`
     UPDATE groups
     SET plan_tier = ?,
+        plan_expires_at = COALESCE(?, plan_expires_at),
         paystack_reference = COALESCE(?, paystack_reference)
     WHERE id = ?
+  `);
+  const stmtRecordJoinAttempt = db.prepare(`
+    INSERT INTO circle_join_attempts (
+      id, group_id, requester_user_id, display_name, attempted_at, dismissed
+    ) VALUES (?, ?, ?, ?, ?, 0)
+    ON CONFLICT(group_id, requester_user_id) DO UPDATE SET
+      display_name = COALESCE(excluded.display_name, circle_join_attempts.display_name),
+      attempted_at = excluded.attempted_at,
+      dismissed = 0
+  `);
+  const stmtGetJoinAttempt = db.prepare(
+    'SELECT * FROM circle_join_attempts WHERE group_id = ? AND requester_user_id = ?'
+  );
+  const stmtListJoinAttempts = db.prepare(`
+    SELECT * FROM circle_join_attempts
+    WHERE group_id = ? AND dismissed = 0
+    ORDER BY attempted_at DESC, id ASC
+  `);
+  const stmtDismissAllJoinAttempts = db.prepare(
+    'UPDATE circle_join_attempts SET dismissed = 1 WHERE group_id = ? AND dismissed = 0'
+  );
+  const stmtDismissJoinAttempt = db.prepare(`
+    UPDATE circle_join_attempts SET dismissed = 1
+    WHERE group_id = ? AND id = ? AND dismissed = 0
   `);
   const stmtGetAnnotationById = db.prepare(
     'SELECT id, group_id, doc_hash, author_id, payload_json, created_at, seq, hlc, updated_at FROM synced_annotations WHERE id = ?'
@@ -613,6 +709,17 @@ export function createServerRepository(
     'SELECT user_id, high_water_block, total_blocks, progress_pct FROM reading_progress_snapshots WHERE group_id = ?'
   );
 
+  function mapJoinAttemptRow(row: Record<string, unknown>): JoinAttemptRecord {
+    return {
+      id: String(row.id),
+      group_id: String(row.group_id),
+      requester_user_id: String(row.requester_user_id),
+      display_name: strOrNull(row.display_name),
+      attempted_at: Number(row.attempted_at),
+      dismissed: Number(row.dismissed ?? 0),
+    };
+  }
+
   function mapMemberRow(row: Record<string, unknown>): MemberRecord {
     return {
       group_id: String(row.group_id),
@@ -643,6 +750,7 @@ export function createServerRepository(
         input.host_user_id,
         epubKey,
         planTier,
+        input.plan_expires_at ?? null,
         null,
         input.host_public_jwk ?? null,
         createdAt
@@ -660,9 +768,114 @@ export function createServerRepository(
       return row ? mapGroupRow(row) : null;
     },
 
-    updateGroupPlan(id, planTier, paystackReference = null) {
-      stmtUpdatePlan.run(planTier, paystackReference, id);
+    countGroupsHostedBy(hostUserId, now = Date.now()) {
+      const row = stmtCountHostedGroups.get(hostUserId, now) as
+        | { total?: number }
+        | undefined;
+      return Number(row?.total ?? 0);
+    },
+
+    updateGroupPlan(id, planTier, paystackReference = null, planExpiresAt = null) {
+      stmtUpdatePlan.run(planTier, planExpiresAt, paystackReference, id);
       return this.getGroup(id);
+    },
+
+    resolveGroupEntitlements(groupId, now = Date.now()) {
+      const group = this.getGroup(groupId);
+      if (!group) return null;
+      const host = this.getUserById(group.host_user_id);
+      const authorActive =
+        group.plan_tier === 'author_pass' &&
+        (group.plan_expires_at == null || group.plan_expires_at > now);
+      const hostProActive = host?.pro_expires_at != null && host.pro_expires_at > now;
+      // Legacy Circle-level Pro rows stay active only while the host has no expired timestamp.
+      const groupBookClubActive =
+        group.plan_tier === 'book_club_pro' &&
+        (group.plan_expires_at == null || group.plan_expires_at > now) &&
+        (!host || host.pro_expires_at == null || host.pro_expires_at > now);
+      const expiredAuthorPass =
+        group.plan_tier === 'author_pass' &&
+        group.plan_expires_at != null &&
+        group.plan_expires_at <= now;
+      const expiredGroupPro =
+        group.plan_tier === 'book_club_pro' &&
+        group.plan_expires_at != null &&
+        group.plan_expires_at <= now;
+      const expiredHostPro = host?.pro_expires_at != null && host.pro_expires_at <= now;
+
+      const effectiveTier: GroupEntitlementsRecord['effectiveTier'] = authorActive
+        ? 'author_pass'
+        : hostProActive || groupBookClubActive
+          ? 'book_club_pro'
+          : 'free';
+
+      return {
+        effectiveTier,
+        maxMembers: effectiveTier === 'free' ? 3 : 50,
+        maxVoiceMemos: effectiveTier === 'free' ? 5 : null,
+        liveStageAllowed: effectiveTier !== 'free',
+        editorialAllowed: effectiveTier === 'author_pass',
+        isExpired: expiredAuthorPass || expiredGroupPro || expiredHostPro,
+      };
+    },
+
+    recordJoinAttempt(groupId, requesterUserId, displayName = null, now = Date.now()) {
+      const existing = stmtGetJoinAttempt.get(groupId, requesterUserId) as
+        | Record<string, unknown>
+        | undefined;
+      const id = existing ? String(existing.id) : crypto.randomUUID();
+      stmtRecordJoinAttempt.run(id, groupId, requesterUserId, displayName, now);
+      const row = stmtGetJoinAttempt.get(groupId, requesterUserId) as Record<string, unknown>;
+      return mapJoinAttemptRow(row);
+    },
+
+    listJoinAttempts(groupId, includeDismissed = false) {
+      if (includeDismissed) {
+        return (
+          db
+            .prepare(
+              'SELECT * FROM circle_join_attempts WHERE group_id = ? ORDER BY attempted_at DESC, id ASC'
+            )
+            .all(groupId) as Record<string, unknown>[]
+        ).map(mapJoinAttemptRow);
+      }
+      return (stmtListJoinAttempts.all(groupId) as Record<string, unknown>[]).map(
+        mapJoinAttemptRow
+      );
+    },
+
+    dismissJoinAttempts(groupId, attemptIds = []) {
+      if (attemptIds.length === 0) {
+        const info = stmtDismissAllJoinAttempts.run(groupId);
+        return Number(info.changes ?? 0);
+      }
+      let dismissed = 0;
+      for (const id of attemptIds) {
+        const info = stmtDismissJoinAttempt.run(groupId, id);
+        dismissed += Number(info.changes ?? 0);
+      }
+      return dismissed;
+    },
+
+    countVoiceMemos(groupId) {
+      const rows = stmtListAnnotations.all(groupId) as Record<string, unknown>[];
+      let count = 0;
+      for (const row of rows) {
+        try {
+          const parsed = JSON.parse(String(row.payload_json)) as {
+            type?: unknown;
+            deleted_at?: unknown;
+          };
+          if (parsed.type === 'voice' && !parsed.deleted_at) count++;
+        } catch {
+          // Ignore malformed payloads; they are not usable memos.
+        }
+      }
+      return count;
+    },
+
+    hasAnnotation(id) {
+      return Boolean(stmtGetAnnotationById.get(id));
     },
 
     upsertAnnotation(
@@ -1121,6 +1334,11 @@ export function createServerRepository(
       return mapUserRow(
         db.prepare('SELECT * FROM users WHERE email = ?').get(email) as Record<string, unknown>
       );
+    },
+
+    setUserProExpiresAt(userId, expiresAt) {
+      db.prepare('UPDATE users SET pro_expires_at = ? WHERE id = ?').run(expiresAt, userId);
+      return this.getUserById(userId);
     },
 
     getUserByEmail(email) {

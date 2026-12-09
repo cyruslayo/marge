@@ -38,6 +38,8 @@ export interface MargeServerOptions {
   resendApiKey?: string;
   /** Verified sender for OTP emails. Falls back to RESEND_FROM. */
   resendFrom?: string;
+  /** Hosting a new Circle requires a signed-in session. Defaults to false for API compatibility. */
+  requireAuth?: boolean;
 }
 
 export type EntitlementTier = 'guest' | 'free' | 'book_club_pro';
@@ -144,9 +146,12 @@ function otpEmailHtml(code: string): string {
 }
 
 const PAYSTACK_PRICING_KOBO: Record<Exclude<PlanTier, 'free'>, number> = {
-  book_club_pro: 250000, // ₦2,500/mo
+  book_club_pro: 200000, // ₦2,000/mo
   author_pass: 1500000, // ₦15,000/manuscript
 };
+
+const BOOK_CLUB_PRO_PERIOD_MS = 30 * 24 * 60 * 60 * 1000;
+const AUTHOR_PASS_PERIOD_MS = 90 * 24 * 60 * 60 * 1000;
 
 function sanitizeBlobKey(rawKey: string): string {
   const base = path.basename(decodeURIComponent(rawKey));
@@ -288,6 +293,44 @@ export function createMargeServer(options: MargeServerOptions = {}) {
   const repo: ServerRepository = createServerRepository(options.dbPath);
   const blobsDir = options.blobsDir ?? path.resolve(process.cwd(), 'server/blobs');
   mkdirSync(blobsDir, { recursive: true });
+  const requireAuth = options.requireAuth ?? false;
+
+  /** The public access facts every group response carries. */
+  function groupAccessFields(groupId: string) {
+    return {
+      entitlements: repo.resolveGroupEntitlements(groupId),
+      blocked_join_requests: repo.listJoinAttempts(groupId).map((attempt) => ({
+        id: attempt.id,
+        user_id: attempt.requester_user_id,
+        display_name: attempt.display_name,
+        attempted_at: attempt.attempted_at,
+      })),
+    };
+  }
+
+  function hostDisplayName(groupId: string): string {
+    const group = repo.getGroup(groupId);
+    if (!group) return 'the host';
+    const hostUser = repo.getUserById(group.host_user_id);
+    if (hostUser?.display_name) return hostUser.display_name;
+    const hostMember = repo.listMembers(groupId).find((m) => m.user_id === group.host_user_id);
+    return hostMember?.display_name?.trim() || 'the host';
+  }
+
+  function applyPaidPlan(groupId: string, tier: Exclude<PlanTier, 'free'>, reference?: string | null) {
+    const now = Date.now();
+    const group = repo.getGroup(groupId);
+    if (!group) return null;
+    const planExpiresAt =
+      tier === 'author_pass'
+        ? now + AUTHOR_PASS_PERIOD_MS
+        : now + BOOK_CLUB_PRO_PERIOD_MS;
+    const updated = repo.updateGroupPlan(groupId, tier, reference ?? null, planExpiresAt);
+    if (tier === 'book_club_pro') {
+      repo.setUserProExpiresAt(group.host_user_id, now + BOOK_CLUB_PRO_PERIOD_MS);
+    }
+    return updated;
+  }
 
   const rooms = new Map<string, Set<{ ws: WebSocket; userId: string }>>();
 
@@ -648,6 +691,29 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           return;
         }
 
+        const sessionUser = userFromRequest(req);
+        if (requireAuth && !sessionUser) {
+          sendJson(res, 401, {
+            error: 'Sign in free to host a Reading Circle',
+            code: 'AUTH_REQUIRED',
+          });
+          return;
+        }
+
+        const hostUserId = sessionUser?.id ?? body.host_user_id;
+        if (sessionUser) {
+          const isPro =
+            sessionUser.pro_expires_at != null && sessionUser.pro_expires_at > Date.now();
+          // Free accounts get one active hosted Circle. Pro and Author Pass hosts are unlimited.
+          if (!isPro && repo.countGroupsHostedBy(sessionUser.id) >= 1) {
+            sendJson(res, 403, {
+              error: 'Free accounts can host one active Circle. Upgrade for unlimited Circles.',
+              code: 'FREE_CIRCLE_LIMIT',
+            });
+            return;
+          }
+        }
+
         const id = body.id?.trim() || crypto.randomUUID().slice(0, 8);
         const group = repo.createGroup({
           id,
@@ -655,13 +721,13 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           title: body.title,
           cts_hash: body.cts_hash,
           shingle_signature: body.shingle_signature,
-          host_user_id: body.host_user_id,
+          host_user_id: hostUserId,
           author_epub_key: body.mode === 'byo_epub' ? null : body.author_epub_key,
           plan_tier: body.plan_tier ?? 'free',
           host_public_jwk: typeof body.host_public_jwk === 'string' ? body.host_public_jwk : null,
         });
 
-        sendJson(res, 201, group);
+        sendJson(res, 201, { ...group, ...groupAccessFields(group.id) });
         return;
       }
 
@@ -715,7 +781,11 @@ export function createMargeServer(options: MargeServerOptions = {}) {
             sinceByGroup.get(groupId) ?? 0,
             excludeAuthors
           );
-          summary[groupId] = { ...stats, online_user_ids: onlineUserIds(groupId) };
+          summary[groupId] = {
+            ...stats,
+            online_user_ids: onlineUserIds(groupId),
+            ...groupAccessFields(groupId),
+          };
         }
         sendJson(res, 200, summary);
         return;
@@ -742,6 +812,39 @@ export function createMargeServer(options: MargeServerOptions = {}) {
         }
         if (!repo.getGroup(groupId)) {
           sendJson(res, 404, { error: 'Group not found' });
+          return;
+        }
+        const entitlements = repo.resolveGroupEntitlements(groupId);
+        const members = repo.listMembers(groupId);
+        const alreadyMember = members.some((m) => m.user_id === body.user_id);
+        if (
+          entitlements &&
+          !alreadyMember &&
+          members.length >= entitlements.maxMembers
+        ) {
+          const attempt = repo.recordJoinAttempt(
+            groupId,
+            body.user_id,
+            body.display_name ?? null
+          );
+          const displayName = attempt.display_name?.trim() || 'A reader';
+          broadcastToGroup(groupId, null, {
+            type: 'JOIN_BLOCKED',
+            groupId,
+            payload: {
+              displayName,
+              memberCount: members.length,
+              maxMembers: entitlements.maxMembers,
+            },
+            timestamp: Date.now(),
+          });
+          sendJson(res, 403, {
+            error: 'This Circle is full',
+            code: 'CIRCLE_FULL',
+            member_count: members.length,
+            max_members: entitlements.maxMembers,
+            host_name: hostDisplayName(groupId),
+          });
           return;
         }
         const member = repo.upsertMember(groupId, body.user_id, {
@@ -776,6 +879,35 @@ export function createMargeServer(options: MargeServerOptions = {}) {
         return;
       }
 
+      // POST /api/groups/:id/join-attempts/dismiss
+      const joinDismissMatch = pathname.match(/^\/api\/groups\/([^/]+)\/join-attempts\/dismiss$/);
+      if (method === 'POST' && joinDismissMatch) {
+        const groupId = decodeURIComponent(joinDismissMatch[1]);
+        const group = repo.getGroup(groupId);
+        if (!group) {
+          sendJson(res, 404, { error: 'Group not found' });
+          return;
+        }
+        const raw = await readRawBody(req);
+        const body = JSON.parse(raw.toString('utf8') || '{}') as {
+          user_id?: unknown;
+          attempt_ids?: unknown;
+        };
+        const sessionUser = userFromRequest(req);
+        const requesterId =
+          sessionUser?.id ?? (typeof body.user_id === 'string' ? body.user_id : null);
+        if (requesterId && requesterId !== group.host_user_id) {
+          sendJson(res, 403, { error: 'Only the Circle host can dismiss join requests' });
+          return;
+        }
+        const attemptIds = Array.isArray(body.attempt_ids)
+          ? body.attempt_ids.filter((id): id is string => typeof id === 'string')
+          : [];
+        const dismissed = repo.dismissJoinAttempts(groupId, attemptIds);
+        sendJson(res, 200, { ok: true, dismissed });
+        return;
+      }
+
       // GET /api/groups/:id
       const groupMatch = pathname.match(/^\/api\/groups\/([^/]+)$/);
       if (method === 'GET' && groupMatch) {
@@ -793,8 +925,10 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           shingle_signature: group.shingle_signature,
           host_user_id: group.host_user_id,
           plan_tier: group.plan_tier,
+          plan_expires_at: group.plan_expires_at,
           author_epub_key: group.author_epub_key,
           created_at: group.created_at,
+          ...groupAccessFields(group.id),
         });
         return;
       }
@@ -838,6 +972,22 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           if (!payload.id || !payload.doc_hash || !payload.author_id) {
             sendJson(res, 400, { error: 'Annotation payload missing id, doc_hash, or author_id' });
             return;
+          }
+          const annotationType = (payload as { type?: unknown }).type;
+          if (annotationType === 'voice' && !repo.hasAnnotation(payload.id)) {
+            const entitlements = repo.resolveGroupEntitlements(groupId);
+            if (
+              entitlements &&
+              entitlements.maxVoiceMemos !== null &&
+              repo.countVoiceMemos(groupId) >= entitlements.maxVoiceMemos
+            ) {
+              sendJson(res, 403, {
+                error: 'This Free Circle has used all of its voice memos',
+                code: 'VOICE_MEMO_LIMIT',
+                limit: entitlements.maxVoiceMemos,
+              });
+              return;
+            }
           }
           const saved = repo.upsertAnnotation(
             groupId,
@@ -1281,7 +1431,7 @@ export function createMargeServer(options: MargeServerOptions = {}) {
 
         if (!secretKey) {
           const devRef = `dev_ref_${crypto.randomUUID()}`;
-          repo.updateGroupPlan(body.groupId, body.tier, devRef);
+          applyPaidPlan(body.groupId, body.tier, devRef);
           sendJson(res, 200, {
             authorization_url: null,
             reference: devRef,
@@ -1378,7 +1528,7 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           groupId &&
           (tier === 'book_club_pro' || tier === 'author_pass')
         ) {
-          repo.updateGroupPlan(groupId, tier, reference);
+          applyPaidPlan(groupId, tier, reference);
         }
 
         const updatedGroup = groupId ? repo.getGroup(groupId) : null;
@@ -1428,7 +1578,7 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           const tier = event.data?.metadata?.tier;
           const ref = event.data?.reference ?? null;
           if (groupId && (tier === 'book_club_pro' || tier === 'author_pass')) {
-            repo.updateGroupPlan(groupId, tier, ref);
+            applyPaidPlan(groupId, tier, ref);
           }
         }
 
@@ -1474,7 +1624,13 @@ export function createMargeServer(options: MargeServerOptions = {}) {
       room.add(client);
 
       if (repo.getGroup(groupId)) {
-        repo.upsertMember(groupId, userId);
+        // A socket may announce presence, but it must not take a seat past the Circle's cap.
+        const entitlements = repo.resolveGroupEntitlements(groupId);
+        const members = repo.listMembers(groupId);
+        const alreadyMember = members.some((m) => m.user_id === userId);
+        if (!entitlements || alreadyMember || members.length < entitlements.maxMembers) {
+          repo.upsertMember(groupId, userId);
+        }
       }
       broadcastToGroup(groupId, null, {
         type: 'PRESENCE',
@@ -1490,12 +1646,22 @@ export function createMargeServer(options: MargeServerOptions = {}) {
             type?: string;
             payload?: unknown;
           };
+          const isLiveStageFrame =
+            msg.type === 'LASER_HIGHLIGHT' || msg.type === 'WEBRTC_SIGNAL';
+          if (isLiveStageFrame) {
+            const entitlements = repo.resolveGroupEntitlements(groupId);
+            if (entitlements && !entitlements.liveStageAllowed) {
+              if (ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ type: 'ERROR', code: 'UPGRADE_REQUIRED' }));
+              }
+              return;
+            }
+          }
           if (
             msg.type === 'ANNOTATION_UPSERT' ||
             msg.type === 'PROGRESS_UPDATE' ||
             msg.type === 'HOST_FOCUS' ||
-            msg.type === 'LASER_HIGHLIGHT' ||
-            msg.type === 'WEBRTC_SIGNAL'
+            isLiveStageFrame
           ) {
             broadcastToGroup(groupId, ws, {
               type: msg.type,
@@ -1561,7 +1727,7 @@ const isEntrypoint =
   import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 
 if (isEntrypoint) {
-  const instance = createMargeServer();
+  const instance = createMargeServer({ requireAuth: true });
   instance.start().then((port) => {
     console.log(`[marge-server] listening on http://localhost:${port}`);
   });

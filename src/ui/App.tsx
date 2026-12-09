@@ -12,6 +12,7 @@ import {
 import { onBookDeleted, storageClient } from '../workers/workerClient';
 import { AuthSheet } from './AuthSheet';
 import { LibraryShelf } from './LibraryShelf';
+import { UpgradeSheet } from './UpgradeSheet';
 import type { PendingJump } from './ReaderView';
 
 const AllNotes = lazy(() => import('./AllNotes').then((m) => ({ default: m.AllNotes })));
@@ -52,6 +53,12 @@ export default function App() {
   const [me, setMe] = useState<MeResponse | null>(() => getCachedMe());
   const [authOpen, setAuthOpen] = useState(false);
   const [authReason, setAuthReason] = useState<string | null>(null);
+  const [upgradeOpen, setUpgradeOpen] = useState(false);
+  const [upgradeReason, setUpgradeReason] = useState<string | null>(null);
+  const [upgradeGroupId, setUpgradeGroupId] = useState<string | null>(null);
+  const [upgradeTier, setUpgradeTier] = useState<'book_club_pro' | 'author_pass'>(
+    'book_club_pro'
+  );
 
   useEffect(() => {
     if (import.meta.env.MODE === 'test') return;
@@ -71,6 +78,29 @@ export default function App() {
   const openAccount = useCallback((reason?: string) => {
     setAuthReason(reason ?? null);
     setAuthOpen(true);
+  }, []);
+
+  const openUpgrade = useCallback(
+    (
+      reason?: string,
+      groupId?: string | null,
+      tier: 'book_club_pro' | 'author_pass' = 'book_club_pro'
+    ) => {
+      setUpgradeReason(reason ?? null);
+      setUpgradeGroupId(groupId ?? null);
+      setUpgradeTier(tier);
+      setUpgradeOpen(true);
+    },
+    []
+  );
+
+  const refreshMe = useCallback(async () => {
+    try {
+      const next = await getMe();
+      setMe(next);
+    } catch {
+      // Keep the cached plan when the server is unreachable.
+    }
   }, []);
 
   /** A guest creating a brand-new circle is asked to sign in; existing circles stay open. */
@@ -379,6 +409,40 @@ export default function App() {
     </div>
   ) : null;
 
+  const accessSheets = (
+    <>
+      <AuthSheet
+        open={authOpen}
+        onClose={() => {
+          setAuthOpen(false);
+          setAuthReason(null);
+        }}
+        me={me}
+        reason={authReason}
+        onSignedIn={(next) => {
+          setMe(next);
+          setAuthReason(null);
+        }}
+        onSignedOut={() => setMe(null)}
+      />
+      <UpgradeSheet
+        open={upgradeOpen}
+        onClose={() => setUpgradeOpen(false)}
+        me={me}
+        groupId={upgradeGroupId}
+        reason={upgradeReason}
+        tier={upgradeTier}
+        onNeedSignIn={(reason) => {
+          setUpgradeOpen(false);
+          openAccount(reason);
+        }}
+        onUpgraded={() => {
+          void refreshMe();
+        }}
+      />
+    </>
+  );
+
   if (activeBook) {
     return (
       <>
@@ -394,8 +458,13 @@ export default function App() {
             onBack={closeBook}
             pendingJump={pendingJump}
             onPendingJumpHandled={() => setPendingJump(null)}
+            me={me}
+            isGuest={!me?.user}
+            onRequireAuth={openAccount}
+            onRequireUpgrade={openUpgrade}
           />
         </Suspense>
+        {accessSheets}
         {swToast}
       </>
     );
@@ -413,6 +482,7 @@ export default function App() {
               onOpenInBook={openNoteInBook}
             />
           </Suspense>
+          {accessSheets}
           {swToast}
         </>
       );
@@ -427,8 +497,11 @@ export default function App() {
               userId={userId}
               onBack={closeNotes}
               onOpenInBook={(blockIndex) => openNoteInBook(doc, blockIndex)}
+              isGuest={!me?.user}
+              onRequireAuth={openAccount}
             />
           </Suspense>
+          {accessSheets}
           {swToast}
         </>
       );
@@ -452,23 +525,11 @@ export default function App() {
         bannerMessage={bannerMessage}
         onDismissBanner={() => setBannerMessage(null)}
         me={me}
-        onOpenAccount={() => openAccount()}
+        onOpenAccount={openAccount}
+        onRequireUpgrade={openUpgrade}
       />
 
-      <AuthSheet
-        open={authOpen}
-        onClose={() => {
-          setAuthOpen(false);
-          setAuthReason(null);
-        }}
-        me={me}
-        reason={authReason}
-        onSignedIn={(next) => {
-          setMe(next);
-          setAuthReason(null);
-        }}
-        onSignedOut={() => setMe(null)}
-      />
+      {accessSheets}
 
       {storageMode === 'opfs' && Boolean(joinGroupId || shareDoc) && (
         <Suspense fallback={null}>
@@ -494,6 +555,9 @@ export default function App() {
             targetDoc={shareDoc}
             activeGroupId={shareDoc ? getSavedGroupForDoc(shareDoc.cts_hash) : null}
             joinGroupId={joinGroupId}
+            me={me}
+            onRequireAuth={openAccount}
+            onRequireUpgrade={openUpgrade}
             onDocumentsChanged={refreshDocuments}
             onJoinedBook={(doc, gid) => {
               setJoinGroupId(null);

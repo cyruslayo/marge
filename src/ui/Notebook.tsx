@@ -43,6 +43,8 @@ interface NotebookProps {
   onBack: () => void;
   /** Opens the book at the block the note is on. */
   onOpenInBook: (blockIndex: number) => void;
+  isGuest?: boolean;
+  onRequireAuth?: (reason?: string) => void;
 }
 
 /** The reader's own colours, so the undo toast matches the reader when it is shown here. */
@@ -54,7 +56,14 @@ const NOTEBOOK_VARS = {
 } as CSSProperties;
 
 /** One book's notes: who wrote them, grouped by chapter, shielded by the reader's place. */
-export function Notebook({ doc, userId, onBack, onOpenInBook }: NotebookProps) {
+export function Notebook({
+  doc,
+  userId,
+  onBack,
+  onOpenInBook,
+  isGuest = false,
+  onRequireAuth,
+}: NotebookProps) {
   const viewerIds = useMemo(() => [userId, ...getOwnUserIds()], [userId]);
   const groupId = getSavedGroupForDoc(doc.cts_hash) ?? DEFAULT_GROUP_ID;
   const isSynced = groupId !== DEFAULT_GROUP_ID;
@@ -456,7 +465,13 @@ export function Notebook({ doc, userId, onBack, onOpenInBook }: NotebookProps) {
             </button>
             <button
               type="button"
-              onClick={() => void handlePublishTrack()}
+              onClick={() => {
+                if (isGuest) {
+                  onRequireAuth?.('Sign in free to publish .marge commentary tracks.');
+                  return;
+                }
+                void handlePublishTrack();
+              }}
               disabled={visible.length === 0}
               className="min-h-[40px] rounded-xl border border-stone-200 bg-white px-3 text-xs font-semibold text-stone-700 hover:bg-stone-100 disabled:opacity-50 cursor-pointer"
             >

@@ -85,7 +85,12 @@ interface LibraryShelfProps {
   onDismissBanner?: () => void;
   /** Signed-in account, when the app has one. Guests see a Sign in button. */
   me?: MeResponse | null;
-  onOpenAccount?: () => void;
+  onOpenAccount?: (reason?: string) => void;
+  onRequireUpgrade?: (
+    reason?: string,
+    groupId?: string | null,
+    tier?: 'book_club_pro' | 'author_pass'
+  ) => void;
 }
 
 function accountPlanLabel(me?: MeResponse | null): string {
@@ -109,6 +114,7 @@ export function LibraryShelf({
   onDismissBanner,
   me,
   onOpenAccount,
+  onRequireUpgrade,
 }: LibraryShelfProps) {
   const [ingesting, setIngesting] = useState(false);
   const [dragActive, setDragActive] = useState(false);
@@ -150,6 +156,21 @@ export function LibraryShelf({
     onChanged: onDocumentsChanged,
   });
   const { sort, filter, view } = prefs;
+
+  const personalBookCount = documents.filter((doc) => !doc.sample_id).length;
+  const guestBookLimitReached = !me?.user && personalBookCount >= 2;
+
+  const blockedJoinRequest = useMemo(() => {
+    const seen = new Set<string>();
+    for (const circle of circles.values()) {
+      for (const request of circle.blockedJoinRequests ?? []) {
+        if (seen.has(request.id)) continue;
+        seen.add(request.id);
+        return { request, groupId: circle.groupId };
+      }
+    }
+    return null;
+  }, [circles]);
 
   useEffect(() => {
     saveLibraryPrefs(prefs);
@@ -250,8 +271,18 @@ export function LibraryShelf({
   const canImport = storageMode === 'opfs';
   const temporary = storageMode === 'memory';
   const importDisabled = ingesting || !canImport;
+
+  /** Guests can keep two personal books plus the Sample Book. */
+  function guestImportAllowed(): boolean {
+    if (!guestBookLimitReached) return true;
+    onOpenAccount?.('Sign in free to add unlimited books.');
+    return false;
+  }
+
   const openPicker = () => {
-    if (canImport) fileInputRef.current?.click();
+    if (!canImport) return;
+    if (!guestImportAllowed()) return;
+    fileInputRef.current?.click();
   };
 
   async function openSample() {
@@ -396,6 +427,7 @@ export function LibraryShelf({
       setError('Please select a valid .epub or .marge file.');
       return;
     }
+    if (!guestImportAllowed()) return;
     const arrayBuf = await file.arrayBuffer();
     const bytes = new Uint8Array(arrayBuf);
     await ingestAndOpen(bytes);
@@ -463,7 +495,7 @@ export function LibraryShelf({
             </button>
             <button
               type="button"
-              onClick={onOpenAccount}
+              onClick={() => onOpenAccount?.()}
               aria-label={me?.user ? `Account: ${me.user.email}` : 'Sign in'}
               className="flex min-h-[44px] items-center gap-1.5 rounded-xl px-1.5 text-stone-700 transition-colors hover:bg-stone-200/50 cursor-pointer"
             >
@@ -547,6 +579,30 @@ export function LibraryShelf({
               </>
             )}
           </nav>
+        )}
+
+        {blockedJoinRequest && (
+          <section className="flex flex-col gap-3 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3.5 text-sm text-amber-950 sm:flex-row sm:items-center sm:justify-between">
+            <p className="leading-relaxed">
+              <strong>
+                {blockedJoinRequest.request.display_name?.trim() || 'A reader'}
+              </strong>{' '}
+              tried to join your Circle — unlock up to 50 seats for ₦2,000/mo
+            </p>
+            <button
+              type="button"
+              onClick={() =>
+                onRequireUpgrade?.(
+                  'A reader tried to join your Circle. Unlock up to 50 seats with Book Club Pro.',
+                  blockedJoinRequest.groupId,
+                  'book_club_pro'
+                )
+              }
+              className="min-h-[40px] shrink-0 rounded-xl bg-amber-700 px-4 text-xs font-semibold text-white hover:bg-amber-800 active:scale-95 cursor-pointer"
+            >
+              Upgrade
+            </button>
+          </section>
         )}
 
         {!loading && shelfDocs.length > 0 && (
@@ -1082,6 +1138,8 @@ export function LibraryShelf({
             open
             onClose={() => setVaultOpen(false)}
             onSynced={() => void onDocumentsChanged()}
+            me={me}
+            onRequireAuth={onOpenAccount}
           />
         </Suspense>
       )}

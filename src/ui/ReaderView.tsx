@@ -14,6 +14,7 @@ import {
   type GroupCheckpoint,
   type LaserHighlightPayload,
   listGroupCheckpoints,
+  type MeResponse,
   type WebRtcSignalPayload,
 } from '../workers/syncClient';
 import { ActionDock } from './ActionDock';
@@ -77,6 +78,15 @@ interface ReaderViewProps {
   onBack: () => void;
   pendingJump?: PendingJump | null;
   onPendingJumpHandled?: () => void;
+  me?: MeResponse | null;
+  /** Explicit guest signal; kept separate so component tests without auth stay unlocked. */
+  isGuest?: boolean;
+  onRequireAuth?: (reason?: string) => void;
+  onRequireUpgrade?: (
+    reason?: string,
+    groupId?: string | null,
+    tier?: 'book_club_pro' | 'author_pass'
+  ) => void;
 }
 
 /** How long the pulse on a jumped-to block lasts. */
@@ -93,6 +103,10 @@ export function ReaderView({
   onBack,
   pendingJump = null,
   onPendingJumpHandled,
+  me,
+  isGuest = false,
+  onRequireAuth,
+  onRequireUpgrade,
 }: ReaderViewProps) {
   const [userId] = useState(() => getClientUserId());
   const activeGroupId = groupId || DEFAULT_GROUP_ID;
@@ -292,8 +306,17 @@ export function ReaderView({
     onHostFocus: shieldGuard.receiveHostFocus,
     onLaserHighlight: (p) => laserHandlerRef.current?.(p),
     onWebRtcSignal: (from, p) => webrtcHandlerRef.current?.(from, p),
+    onUpgradeRequired: () =>
+      onRequireUpgrade?.(
+        'Live Stage is included with Book Club Pro. Upgrade to unlock Laser and Live Voice.',
+        activeGroupId,
+        'book_club_pro'
+      ),
     progressPctRef,
   });
+
+  const groupEntitlements = groupMeta?.entitlements ?? null;
+  const liveStageAllowed = groupEntitlements?.liveStageAllowed ?? false;
 
   const liveStage = useLiveStage({
     doc,
@@ -390,6 +413,10 @@ export function ReaderView({
   const handleReply = useCallback(
     async (parent: VisibleAnnotation, bodyText: string) => {
       if (!doc) return;
+      if (isGuest) {
+        onRequireAuth?.('Sign in free to reply in a Circle.');
+        return;
+      }
       const now = Date.now();
       const { next, hlc } = tickHlc(hlcRef.current, now);
       hlcRef.current = next;
@@ -421,11 +448,15 @@ export function ReaderView({
       bumpAnnotations();
       void syncOutgoingAnnotation(reply);
     },
-    [doc, activeGroupId, userId, bumpAnnotations, syncOutgoingAnnotation]
+    [doc, activeGroupId, userId, bumpAnnotations, syncOutgoingAnnotation, isGuest, onRequireAuth]
   );
 
   const handleToggleReaction = useCallback(
     async (ann: VisibleAnnotation, emoji: string) => {
+      if (isGuest) {
+        onRequireAuth?.('Sign in free to react to notes in a Circle.');
+        return;
+      }
       const now = Date.now();
       const { next, hlc } = tickHlc(hlcRef.current, now);
       hlcRef.current = next;
@@ -441,7 +472,7 @@ export function ReaderView({
         void syncOutgoingAnnotation(updated);
       }
     },
-    [userId, bumpAnnotations, syncOutgoingAnnotation]
+    [userId, bumpAnnotations, syncOutgoingAnnotation, isGuest, onRequireAuth]
   );
 
   const isSealed = useCallback(
@@ -651,6 +682,9 @@ export function ReaderView({
             targetDoc={docMeta}
             activeGroupId={activeGroupId}
             onGroupCreated={(group) => onGroupChanged?.(group.id)}
+            me={me}
+            onRequireAuth={onRequireAuth}
+            onRequireUpgrade={onRequireUpgrade}
           />
         </Suspense>
       )}
@@ -673,6 +707,10 @@ export function ReaderView({
               shieldGuard.requestLocalFocus(blockIndex, exact, broadcastHostFocus);
             }}
             onOpenGroupSheet={() => setActiveSheet('group')}
+            entitlements={groupEntitlements}
+            isGuest={isGuest}
+            onRequireAuth={onRequireAuth}
+            onRequireUpgrade={onRequireUpgrade}
           />
         </Suspense>
       )}
@@ -703,12 +741,29 @@ export function ReaderView({
           onLaser={
             isSyncedGroup
               ? () => {
+                  if (isGuest) {
+                    cancelSelection();
+                    onRequireAuth?.('Sign in free to use Live Stage.');
+                    return;
+                  }
+                  if (!liveStageAllowed) {
+                    cancelSelection();
+                    onRequireUpgrade?.(
+                      'Live Stage is included with Book Club Pro. Upgrade to unlock Laser and Live Voice.',
+                      activeGroupId,
+                      'book_club_pro'
+                    );
+                    return;
+                  }
                   const name = getProfile()?.display_name;
                   liveStage.sendLaser(selection.anchor, name);
                   cancelSelection();
                 }
               : undefined
           }
+          isGuest={isGuest}
+          isSyncedGroup={isSyncedGroup}
+          onRequireAuth={onRequireAuth}
         />
       )}
 
@@ -785,6 +840,18 @@ export function ReaderView({
         voiceActive={liveStage.voiceActive}
         voicePeerCount={liveStage.voicePeerCount}
         voiceError={liveStage.voiceError}
+        liveStageAllowed={liveStageAllowed}
+        onRequireLiveStage={() => {
+          if (isGuest) {
+            onRequireAuth?.('Sign in free to use Live Stage.');
+            return;
+          }
+          onRequireUpgrade?.(
+            'Live Stage is included with Book Club Pro. Upgrade to unlock Laser and Live Voice.',
+            activeGroupId,
+            'book_club_pro'
+          );
+        }}
         onToggleLiveVoice={isSyncedGroup ? () => void liveStage.toggleLiveVoice() : undefined}
       />
 
