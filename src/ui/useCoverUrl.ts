@@ -12,6 +12,24 @@ function cacheKey(ctsHash: string, coverAssetId: string): string {
   return `${ctsHash}\u0000${coverAssetId}`;
 }
 
+/** Reader-chosen covers live under the book's asset folder, named `cover-*.png|jpg|webp`. */
+const CUSTOM_COVER_ID = /^cover-[A-Za-z0-9._-]+\.(png|jpe?g|webp)$/i;
+
+function customCoverSource(
+  ctsHash: string,
+  coverAssetId: string
+): { opfs_path: string; mime_type: string } | null {
+  if (!CUSTOM_COVER_ID.test(coverAssetId)) return null;
+  const extension = coverAssetId.toLowerCase().split('.').pop();
+  const mime_type =
+    extension === 'png'
+      ? 'image/png'
+      : extension === 'webp'
+        ? 'image/webp'
+        : 'image/jpeg';
+  return { opfs_path: `/assets/${ctsHash}/${coverAssetId}`, mime_type };
+}
+
 /** Failures resolve to null and are not cached, so a later render retries. */
 export function loadCoverUrl(ctsHash: string, coverAssetId: string): Promise<string | null> {
   const key = cacheKey(ctsHash, coverAssetId);
@@ -23,10 +41,17 @@ export function loadCoverUrl(ctsHash: string, coverAssetId: string): Promise<str
   const request = (async () => {
     try {
       // ingestEpub writes the compiled document (with its asset table) to this path.
-      const doc = await mediaClient.readCanonicalDocument(`/docs/${ctsHash}.cts.json`);
-      const meta = doc.assets?.[coverAssetId];
-      if (!meta) return null;
-      const { buffer, mime_type } = await mediaClient.readAssetBlob(meta.opfs_path, meta.mime_type);
+      let meta: { opfs_path: string; mime_type: string } | null = null;
+      try {
+        const doc = await mediaClient.readCanonicalDocument(`/docs/${ctsHash}.cts.json`);
+        meta = doc.assets?.[coverAssetId] ?? null;
+      } catch {
+        // A custom cover may still be readable even if the compiled document is not.
+        meta = null;
+      }
+      const source = meta ?? customCoverSource(ctsHash, coverAssetId);
+      if (!source) return null;
+      const { buffer, mime_type } = await mediaClient.readAssetBlob(source.opfs_path, source.mime_type);
       const url = URL.createObjectURL(new Blob([buffer], { type: mime_type }));
       urlCache.set(key, url);
       return url;

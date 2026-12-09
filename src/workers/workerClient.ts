@@ -171,6 +171,8 @@ export function createStorageClient(
     listDeletedDocuments: () => storageRpc.call('listDeletedDocuments', undefined),
     upsertDocumentMeta: (input: StorageRpcMap['upsertDocumentMeta']['params']) =>
       storageRpc.call('upsertDocumentMeta', input),
+    updateDocumentTitle: (input: StorageRpcMap['updateDocumentTitle']['params']) =>
+      storageRpc.call('updateDocumentTitle', input),
     updateReadingStats: (input: StorageRpcMap['updateReadingStats']['params']) =>
       storageRpc.call('updateReadingStats', input),
     recordReadingActivity: (input: StorageRpcMap['recordReadingActivity']['params']) =>
@@ -260,6 +262,14 @@ export function createStorageClient(
       storageRpc.call('toggleBookmark', input),
     deleteBookmark: (input: StorageRpcMap['deleteBookmark']['params']) =>
       storageRpc.call('deleteBookmark', input),
+    listShelves: () => storageRpc.call('listShelves', undefined),
+    createShelf: (input: StorageRpcMap['createShelf']['params']) =>
+      storageRpc.call('createShelf', input),
+    deleteShelf: (input: StorageRpcMap['deleteShelf']['params']) =>
+      storageRpc.call('deleteShelf', input),
+    setBookShelves: (input: StorageRpcMap['setBookShelves']['params']) =>
+      storageRpc.call('setBookShelves', input),
+    listBookShelfMap: () => storageRpc.call('listBookShelfMap', undefined),
   };
 }
 
@@ -290,6 +300,13 @@ function createMediaClient() {
       mediaRpc.call('deleteAudioBlob', { audio_opfs_path }),
     readAssetBlob: (opfs_path: string, mime_type: string) =>
       mediaRpc.call('readAssetBlob', { opfs_path, mime_type }),
+    writeCoverImage: (cts_hash: string, bytes: Uint8Array, mime_type: string) => {
+      const transferable =
+        bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+          ? [bytes.buffer as ArrayBuffer]
+          : [];
+      return mediaRpc.call('writeCoverImage', { cts_hash, bytes, mime_type }, transferable);
+    },
     evictOldAudio: (maxBytes?: number) =>
       mediaRpc.call('evictOldAudio', { maxBytes }),
     deleteDocumentFiles: (input: MediaRpcMap['deleteDocumentFiles']['params']) =>

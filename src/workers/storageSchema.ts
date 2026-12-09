@@ -21,6 +21,7 @@ import type {
   RecordReadingActivityInput,
   SaveAnnotationInput,
   SearchHit,
+  Shelf,
   StoredDeviceIdentity,
   StoredDocumentWithProgress,
   StoredReadingPosition,
@@ -115,6 +116,24 @@ CREATE INDEX IF NOT EXISTS idx_bookmarks_doc
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_bookmarks_doc_block
   ON bookmarks(cts_hash, block_index);
+
+-- Reader-made collections. A shelf can hold any number of books, and a book any number
+-- of shelves. Names are unique so the chip strip never shows a duplicate.
+CREATE TABLE IF NOT EXISTS shelves (
+  id TEXT PRIMARY KEY,
+  name TEXT UNIQUE NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS book_shelves (
+  shelf_id TEXT NOT NULL,
+  cts_hash TEXT NOT NULL,
+  added_at INTEGER NOT NULL,
+  PRIMARY KEY (shelf_id, cts_hash)
+);
+
+CREATE INDEX IF NOT EXISTS idx_book_shelves_cts
+  ON book_shelves(cts_hash);
 
 CREATE TABLE IF NOT EXISTS local_resolved_anchors (
   annotation_id TEXT PRIMARY KEY,
@@ -257,7 +276,7 @@ CREATE TABLE IF NOT EXISTS vault_config (
 );
 `;
 
-export const CURRENT_SCHEMA_VERSION = 5;
+export const CURRENT_SCHEMA_VERSION = 6;
 
 export interface MigrationDbLike {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -433,6 +452,11 @@ export function buildPurgeDocumentSqls(ctsHash: string): SqlQuery[] {
     },
     {
       sql: `DELETE FROM bookmarks WHERE cts_hash = ? AND ${stillDeleted}`,
+      params: [ctsHash, ctsHash],
+    },
+    {
+      // Shelf membership belongs to the book, so it leaves with the book.
+      sql: `DELETE FROM book_shelves WHERE cts_hash = ? AND ${stillDeleted}`,
       params: [ctsHash, ctsHash],
     },
     {
@@ -1728,4 +1752,88 @@ export function mapRowToReadingStats(
     booksFinished: Number(row.books_finished ?? 0),
     todaySeconds: Number(row.today_seconds ?? 0),
   };
+}
+
+// --- Custom shelves / collections ---
+
+export const SQL_LIST_SHELVES = `
+  SELECT id, name, created_at
+  FROM shelves
+  ORDER BY created_at ASC, name COLLATE NOCASE ASC
+`;
+
+export const SQL_LIST_BOOK_SHELVES = `
+  SELECT shelf_id, cts_hash
+  FROM book_shelves
+  ORDER BY added_at ASC, shelf_id ASC
+`;
+
+export function mapRowToShelf(row: Record<string, unknown>): Shelf {
+  return {
+    id: String(row.id),
+    name: String(row.name ?? ''),
+    created_at: Number(row.created_at ?? 0),
+  };
+}
+
+/** The chip strip and the picker both need the same book-id to shelf-id mapping. */
+export function mapRowsToBookShelfMap(
+  rows: Array<Record<string, unknown>>
+): Record<string, string[]> {
+  const map: Record<string, string[]> = {};
+  for (const row of rows) {
+    const ctsHash = String(row.cts_hash);
+    const shelfId = String(row.shelf_id);
+    if (!ctsHash || !shelfId) continue;
+    const list = map[ctsHash] ?? [];
+    if (!list.includes(shelfId)) list.push(shelfId);
+    map[ctsHash] = list;
+  }
+  return map;
+}
+
+export function buildFindShelfByNameSql(name: string): SqlQuery {
+  return {
+    sql: 'SELECT id, name, created_at FROM shelves WHERE name = ? LIMIT 1',
+    params: [name],
+  };
+}
+
+export function buildCreateShelfSql(shelf: Shelf): SqlQuery {
+  return {
+    sql: 'INSERT INTO shelves (id, name, created_at) VALUES (?, ?, ?)',
+    params: [shelf.id, shelf.name, shelf.created_at],
+  };
+}
+
+/** Removing a shelf also removes its membership rows, but never the books themselves. */
+export function buildDeleteShelfSqls(id: string): SqlQuery[] {
+  return [
+    { sql: 'DELETE FROM book_shelves WHERE shelf_id = ?', params: [id] },
+    { sql: 'DELETE FROM shelves WHERE id = ?', params: [id] },
+  ];
+}
+
+export function buildClearBookShelvesSql(ctsHash: string): SqlQuery {
+  return { sql: 'DELETE FROM book_shelves WHERE cts_hash = ?', params: [ctsHash] };
+}
+
+export function buildInsertBookShelfSql(
+  shelfId: string,
+  ctsHash: string,
+  now = Date.now()
+): SqlQuery {
+  return {
+    sql: `
+      INSERT INTO book_shelves (shelf_id, cts_hash, added_at)
+      VALUES (?, ?, ?)
+      ON CONFLICT(shelf_id, cts_hash) DO NOTHING
+    `,
+    params: [shelfId, ctsHash, now],
+  };
+}
+
+/** The metadata editor renames the shelf card without touching its EPUB facts. */
+export function buildUpdateDocumentTitleSql(ctsHash: string, title: string): SqlQuery {
+  return { sql: 'UPDATE documents SET title = ? WHERE cts_hash = ?', params: [title, ctsHash] };
 }

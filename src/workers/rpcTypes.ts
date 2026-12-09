@@ -289,6 +289,13 @@ export interface Bookmark {
   created_at: number;
 }
 
+/** A reader-made collection shown as a chip on the library shelf. */
+export interface Shelf {
+  id: string;
+  name: string;
+  created_at: number;
+}
+
 export interface ToggleBookmarkInput {
   cts_hash: string;
   block_index: number;
@@ -336,6 +343,10 @@ export interface StorageRpcMap {
   };
   upsertDocumentMeta: {
     params: DocumentMetaFieldsInput;
+    result: { ok: true };
+  };
+  updateDocumentTitle: {
+    params: { cts_hash: string; title: string };
     result: { ok: true };
   };
   updateReadingStats: {
@@ -536,6 +547,26 @@ export interface StorageRpcMap {
     params: { id: string };
     result: { ok: true };
   };
+  listShelves: {
+    params: undefined;
+    result: Shelf[];
+  };
+  createShelf: {
+    params: { name: string };
+    result: Shelf;
+  };
+  deleteShelf: {
+    params: { id: string };
+    result: { ok: true };
+  };
+  setBookShelves: {
+    params: { cts_hash: string; shelf_ids: string[] };
+    result: { ok: true };
+  };
+  listBookShelfMap: {
+    params: undefined;
+    result: Record<string, string[]>;
+  };
 }
 
 export interface IngestEpubResult {
@@ -586,6 +617,11 @@ export interface MediaRpcMap {
   readAssetBlob: {
     params: { opfs_path: string; mime_type: string };
     result: { buffer: ArrayBuffer; mime_type: string };
+  };
+  /** Writes a reader-chosen cover image under the book's asset folder. */
+  writeCoverImage: {
+    params: { cts_hash: string; bytes: Uint8Array; mime_type: string };
+    result: { asset_id: string; opfs_path: string; mime_type: string };
   };
   evictOldAudio: {
     params: { maxBytes?: number };

@@ -274,6 +274,22 @@ async function handleRpc<M extends keyof MediaRpcMap>(
       return { result: { buffer, mime_type }, transfer: [buffer] };
     }
 
+    case 'writeCoverImage': {
+      const { cts_hash, bytes, mime_type } = params as MediaRpcMap['writeCoverImage']['params'];
+      if (!/^[A-Za-z0-9_-]+$/.test(cts_hash)) throw new Error('Invalid book id');
+      const extensions: Record<string, string> = {
+        'image/jpeg': 'jpg',
+        'image/png': 'png',
+        'image/webp': 'webp',
+      };
+      const extension = extensions[mime_type];
+      if (!extension) throw new Error('Covers must be a JPG, PNG, or WebP image.');
+      const asset_id = `cover-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${extension}`;
+      const opfs_path = `/assets/${cts_hash}/${asset_id}`;
+      await writeOpfsBytes(opfs_path, bytes);
+      return { result: { asset_id, opfs_path, mime_type }, transfer: [] };
+    }
+
     case 'evictOldAudio': {
       const { maxBytes = 150 * 1024 * 1024 } =
         (params as MediaRpcMap['evictOldAudio']['params']) ?? {};
