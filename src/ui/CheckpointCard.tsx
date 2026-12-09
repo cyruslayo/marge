@@ -51,7 +51,7 @@ export function CheckpointCard({
           style={{ color: 'var(--reader-muted, #78716C)' }}
           className="text-[11px] font-semibold uppercase tracking-wider"
         >
-          Author Checkpoint
+          Chapter Checkpoint
         </span>
         {submitted && (
           <span className="text-[11px] font-medium text-emerald-700">Saved</span>
@@ -92,7 +92,7 @@ export function CheckpointCard({
         type="text"
         value={note}
         onChange={(e) => setNote(e.target.value)}
-        placeholder="Optional 1-line note for the author…"
+        placeholder="Optional short reaction…"
         style={{
           backgroundColor: 'var(--reader-bg, #FAF8F5)',
           borderColor: 'var(--reader-border, #E7E5E4)',

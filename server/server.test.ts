@@ -2974,3 +2974,237 @@ describe('Sprint 3A complete Circle management', () => {
     ).toBe(200);
   });
 });
+
+describe('Sprint 3B reading milestones & club chapter polls', () => {
+  let msTmpDir: string;
+  let msBase: string;
+  let msServer: ReturnType<typeof createMargeServer>;
+
+  beforeAll(async () => {
+    msTmpDir = mkdtempSync(path.join(os.tmpdir(), 'marge-sprint3b-'));
+    msServer = createMargeServer({
+      dbPath: ':memory:',
+      blobsDir: path.join(msTmpDir, 'blobs'),
+      port: 0,
+      requireAuth: true,
+      rateLimitPerMinute: 0,
+    });
+    msBase = `http://127.0.0.1:${await msServer.start(0)}`;
+  });
+
+  afterAll(async () => {
+    await msServer.close();
+    rmSync(msTmpDir, { recursive: true, force: true });
+  });
+
+  function account(email: string): { id: string; token: string } {
+    const user = msServer.repo.upsertUserByEmail({ email });
+    const token = `s3b-token-${crypto.randomUUID()}`;
+    msServer.repo.createSession(user.id, sha256Hex(token));
+    return { id: user.id, token };
+  }
+
+  function bearer(token: string): Record<string, string> {
+    return { Authorization: `Bearer ${token}` };
+  }
+
+  function groupFor(hostUserId: string, title = 'Yejide & Akin') {
+    const id = `s3b-${crypto.randomUUID().slice(0, 8)}`;
+    return msServer.repo.createGroup({
+      id,
+      mode: 'byo_epub',
+      title,
+      cts_hash: `hash-${id}`,
+      shingle_signature: [1, 2, 3],
+      host_user_id: hostUserId,
+    });
+  }
+
+  function postMilestone(groupId: string, body: unknown, token?: string): Promise<Response> {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (token) headers.Authorization = `Bearer ${token}`;
+    return fetch(`${msBase}/api/groups/${groupId}/milestones`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+    });
+  }
+
+  interface MilestoneJson {
+    id: string;
+    group_id: string;
+    title: string;
+    target_chapter_index: number;
+    target_block_index: number | null;
+    due_at: number;
+    created_at: number;
+  }
+
+  it('creates, lists and deletes host reading goals with host-only enforcement', async () => {
+    const host = account('s3b-host@example.com');
+    const member = account('s3b-member@example.com');
+    const group = groupFor(host.id);
+    const dueAt = Date.now() + 3 * 24 * 60 * 60 * 1000;
+
+    expect(
+      (await postMilestone(group.id, { title: 'Week 1', target_chapter_index: 3, due_at: dueAt }))
+        .status
+    ).toBe(401);
+
+    const nonHost = await postMilestone(
+      group.id,
+      { title: 'Week 1', target_chapter_index: 3, due_at: dueAt },
+      member.token
+    );
+    expect(nonHost.status).toBe(403);
+    expect(await nonHost.json()).toMatchObject({ code: 'HOST_ONLY' });
+
+    expect(
+      (await postMilestone(group.id, { title: '', target_chapter_index: 3, due_at: dueAt }, host.token))
+        .status
+    ).toBe(400);
+    expect(
+      (
+        await postMilestone(
+          group.id,
+          { title: 'Week 1', target_chapter_index: -1, due_at: dueAt },
+          host.token
+        )
+      ).status
+    ).toBe(400);
+    expect(
+      (
+        await postMilestone(
+          group.id,
+          { title: 'Week 1', target_chapter_index: 3, due_at: 0 },
+          host.token
+        )
+      ).status
+    ).toBe(400);
+
+    const created = await postMilestone(
+      group.id,
+      { title: 'Week 1: Chapters 1–4', target_chapter_index: 3, due_at: dueAt },
+      host.token
+    );
+    expect(created.status).toBe(201);
+    const milestone = (await created.json()) as MilestoneJson;
+    expect(milestone).toMatchObject({
+      group_id: group.id,
+      title: 'Week 1: Chapters 1–4',
+      target_chapter_index: 3,
+      target_block_index: null,
+    });
+
+    const listed = (await (
+      await fetch(`${msBase}/api/groups/${group.id}/milestones`)
+    ).json()) as { milestones: MilestoneJson[] };
+    expect(listed.milestones).toHaveLength(1);
+    expect(listed.milestones[0].id).toBe(milestone.id);
+
+    const blockedDelete = await fetch(
+      `${msBase}/api/groups/${group.id}/milestones/${milestone.id}`,
+      { method: 'DELETE', headers: bearer(member.token) }
+    );
+    expect(blockedDelete.status).toBe(403);
+
+    const deleted = await fetch(
+      `${msBase}/api/groups/${group.id}/milestones/${milestone.id}`,
+      { method: 'DELETE', headers: bearer(host.token) }
+    );
+    expect(deleted.status).toBe(200);
+    expect(await deleted.json()).toMatchObject({ ok: true, deleted: true });
+
+    const after = (await (
+      await fetch(`${msBase}/api/groups/${group.id}/milestones`)
+    ).json()) as { milestones: MilestoneJson[] };
+    expect(after.milestones).toHaveLength(0);
+  });
+
+  it('notifies circle members when the host adds a reading goal', async () => {
+    const host = account('s3b-notify-host@example.com');
+    const reader = account('s3b-notify-reader@example.com');
+    const group = groupFor(host.id, 'The Book of Phoenix');
+    msServer.repo.upsertMember(group.id, reader.id, { display_name: 'Reader' });
+
+    const res = await postMilestone(
+      group.id,
+      {
+        title: 'Week 1: Chapters 1–4',
+        target_chapter_index: 3,
+        due_at: Date.now() + 5 * 24 * 60 * 60 * 1000,
+      },
+      host.token
+    );
+    expect(res.status).toBe(201);
+
+    const note = await waitUntil(
+      () =>
+        msServer.repo
+          .listNotifications(reader.id)
+          .notifications.find((item) => item.kind === 'milestone'),
+      'milestone notification'
+    );
+    expect(note).toMatchObject({
+      user_id: reader.id,
+      kind: 'milestone',
+      title: `New reading goal in ${group.title}: Week 1: Chapters 1–4`,
+      group_id: group.id,
+    });
+    expect(note.url).toContain(`/#read/${encodeURIComponent(group.cts_hash)}`);
+    expect(
+      msServer.repo
+        .listNotifications(host.id)
+        .notifications.some((item) => item.kind === 'milestone')
+    ).toBe(false);
+  });
+
+  it('lets a byo_epub book club create chapter polls and tally responses', async () => {
+    const host = account('s3b-poll-host@example.com');
+    const reader = account('s3b-poll-reader@example.com');
+    const group = groupFor(host.id, 'Yejide & Akin');
+
+    const created = await fetch(`${msBase}/api/groups/${group.id}/checkpoints`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...bearer(host.token) },
+      body: JSON.stringify({
+        chapter_index: 2,
+        prompt_text: 'Did you side with Yejide or Akin?',
+        options: ['Loved it', 'Shocked', 'Need to discuss'],
+      }),
+    });
+    expect(created.status).toBe(201);
+    const poll = (await created.json()) as { id: string; options: string[] };
+    expect(poll.options).toEqual(['Loved it', 'Shocked', 'Need to discuss']);
+
+    const responded = await fetch(
+      `${msBase}/api/groups/${group.id}/checkpoints/${poll.id}/respond`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ user_id: reader.id, choice: 'Shocked', note_text: 'That twist!' }),
+      }
+    );
+    expect(responded.status).toBe(200);
+
+    const listed = (await (
+      await fetch(`${msBase}/api/groups/${group.id}/checkpoints`)
+    ).json()) as {
+      checkpoints: Array<{
+        id: string;
+        chapter_index: number;
+        prompt_text: string;
+        total_responses: number;
+        tallies: Record<string, number>;
+      }>;
+    };
+    expect(listed.checkpoints).toHaveLength(1);
+    expect(listed.checkpoints[0]).toMatchObject({
+      id: poll.id,
+      chapter_index: 2,
+      prompt_text: 'Did you side with Yejide or Akin?',
+      total_responses: 1,
+      tallies: { Shocked: 1 },
+    });
+  });
+});

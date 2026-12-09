@@ -197,6 +197,27 @@ export interface CheckpointRecord {
   total_responses: number;
 }
 
+/** A host-set reading goal for a Circle, such as "Week 1: Chapters 1–4". */
+export interface GroupMilestoneRecord {
+  id: string;
+  group_id: string;
+  title: string;
+  target_chapter_index: number;
+  target_block_index: number | null;
+  due_at: number;
+  created_at: number;
+}
+
+export interface CreateMilestoneInput {
+  id?: string;
+  group_id: string;
+  title: string;
+  target_chapter_index: number;
+  target_block_index?: number | null;
+  due_at: number;
+  created_at?: number;
+}
+
 export interface VaultOpRecord {
   vault_id: string;
   seq: number;
@@ -292,6 +313,7 @@ export type NotificationKind =
   | 'annotation'
   | 'live_stage'
   | 'revision'
+  | 'milestone'
   | (string & {});
 
 export interface NotificationRecord {
@@ -409,6 +431,9 @@ export interface ServerRepository {
   }): CheckpointRecord;
   listCheckpoints(groupId: string): CheckpointRecord[];
   respondCheckpoint(checkpointId: string, userId: string, choice: string, noteText?: string | null): void;
+  listMilestones(groupId: string): GroupMilestoneRecord[];
+  createMilestone(input: CreateMilestoneInput): GroupMilestoneRecord;
+  deleteMilestone(groupId: string, milestoneId: string): boolean;
   pushVaultOp(vaultId: string, opId: string, hlc: string, ciphertextJson: string): VaultOpRecord;
   listVaultOpsSince(vaultId: string, sinceSeq: number): { rows: VaultOpRecord[]; latest_seq: number };
   publishEdition(
@@ -582,6 +607,19 @@ CREATE TABLE IF NOT EXISTS checkpoint_responses (
   created_at INTEGER NOT NULL,
   PRIMARY KEY (checkpoint_id, user_id)
 );
+
+CREATE TABLE IF NOT EXISTS group_milestones (
+  id TEXT PRIMARY KEY,
+  group_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  target_chapter_index INTEGER NOT NULL,
+  target_block_index INTEGER,
+  due_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_group_milestones_group
+  ON group_milestones(group_id, due_at);
 
 CREATE TABLE IF NOT EXISTS vault_ops (
   vault_id TEXT NOT NULL,
@@ -1702,6 +1740,59 @@ export function createServerRepository(
            note_text = excluded.note_text,
            created_at = excluded.created_at`
       ).run(checkpointId, userId, choice, noteText, Date.now());
+    },
+
+    listMilestones(groupId) {
+      const rows = db
+        .prepare(
+          `SELECT * FROM group_milestones
+           WHERE group_id = ?
+           ORDER BY due_at ASC, created_at ASC, id ASC`
+        )
+        .all(groupId) as Record<string, unknown>[];
+      return rows.map((row) => ({
+        id: String(row.id),
+        group_id: String(row.group_id),
+        title: String(row.title),
+        target_chapter_index: Number(row.target_chapter_index),
+        target_block_index: numOrNull(row.target_block_index),
+        due_at: Number(row.due_at),
+        created_at: Number(row.created_at),
+      }));
+    },
+
+    createMilestone(input) {
+      const id = input.id?.trim() || crypto.randomUUID().slice(0, 8);
+      const createdAt = input.created_at ?? Date.now();
+      db.prepare(
+        `INSERT INTO group_milestones (
+          id, group_id, title, target_chapter_index, target_block_index, due_at, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        id,
+        input.group_id,
+        input.title,
+        input.target_chapter_index,
+        input.target_block_index ?? null,
+        input.due_at,
+        createdAt
+      );
+      return {
+        id,
+        group_id: input.group_id,
+        title: input.title,
+        target_chapter_index: input.target_chapter_index,
+        target_block_index: input.target_block_index ?? null,
+        due_at: input.due_at,
+        created_at: createdAt,
+      };
+    },
+
+    deleteMilestone(groupId, milestoneId) {
+      const info = db
+        .prepare('DELETE FROM group_milestones WHERE group_id = ? AND id = ?')
+        .run(groupId, milestoneId);
+      return Number(info.changes ?? 0) > 0;
     },
 
     pushVaultOp(vaultId, opId, hlc, ciphertextJson) {

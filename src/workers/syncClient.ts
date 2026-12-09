@@ -827,7 +827,7 @@ export async function listGroupCheckpoints(groupId: string): Promise<GroupCheckp
   const res = await fetchJson<{ checkpoints: GroupCheckpoint[] }>(
     `/api/groups/${encodeURIComponent(groupId)}/checkpoints`
   );
-  return res.checkpoints;
+  return Array.isArray(res.checkpoints) ? res.checkpoints : [];
 }
 
 export async function createGroupCheckpoint(
@@ -856,6 +856,57 @@ export async function respondGroupCheckpoint(
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(input),
     }
+  );
+}
+
+/** A host-set reading goal, mirrored from the server's `group_milestones` table. */
+export interface GroupMilestone {
+  id: string;
+  group_id: string;
+  title: string;
+  /** Zero-based index of the chapter the Circle should finish. */
+  target_chapter_index: number;
+  target_block_index: number | null;
+  due_at: number;
+  created_at: number;
+}
+
+export interface CreateGroupMilestoneInput {
+  title: string;
+  target_chapter_index: number;
+  target_block_index?: number | null;
+  due_at: number;
+}
+
+export async function listGroupMilestones(groupId: string): Promise<GroupMilestone[]> {
+  const res = await fetchJson<{ milestones: GroupMilestone[] }>(
+    `/api/groups/${encodeURIComponent(groupId)}/milestones`
+  );
+  return Array.isArray(res.milestones) ? res.milestones : [];
+}
+
+export async function createGroupMilestone(
+  groupId: string,
+  input: CreateGroupMilestoneInput
+): Promise<GroupMilestone> {
+  return fetchJson<GroupMilestone>(
+    `/api/groups/${encodeURIComponent(groupId)}/milestones`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify(input),
+    }
+  );
+}
+
+export async function deleteGroupMilestone(
+  groupId: string,
+  milestoneId: string
+): Promise<{ ok: boolean; deleted: boolean }> {
+  return fetchJson<{ ok: boolean; deleted: boolean }>(
+    `/api/groups/${encodeURIComponent(groupId)}/milestones/${encodeURIComponent(milestoneId)}`,
+    { method: 'DELETE', credentials: 'include' }
   );
 }
 

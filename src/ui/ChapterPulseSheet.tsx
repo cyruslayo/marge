@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { computeMilestoneStatus } from '../core/pacing';
 import { migrateAnnotationsToDraft, type RevisionMigrationSummary } from '../core/revisionMigrator';
 import { signPayload } from '../core/signing';
 import { computeBetaImpact, diffWords } from '../core/wordDiff';
@@ -6,13 +7,17 @@ import type { CanonicalDocument } from '../core/types';
 import type { ChapterHotspot } from '../workers/rpcTypes';
 import {
   createGroupCheckpoint,
+  createGroupMilestone,
   createGroupRevision,
+  deleteGroupMilestone,
   getGroupProgress,
   getGroupTelemetry,
   type GroupCheckpoint,
   type GroupEntitlements,
+  type GroupMilestone,
   type GroupMode,
   listGroupCheckpoints,
+  listGroupMilestones,
   type ProgressSnapshot,
   type SocketStatus,
   type TelemetryAggBlock,
@@ -45,6 +50,8 @@ interface ChapterPulseSheetProps {
   onOpenGroupSheet: () => void;
   entitlements?: GroupEntitlements | null;
   isGuest?: boolean;
+  /** True only for the Circle host, who can set goals and chapter polls. */
+  isHost?: boolean;
   onRequireAuth?: (reason?: string) => void;
   onRequireUpgrade?: (
     reason?: string,
@@ -56,6 +63,38 @@ interface ChapterPulseSheetProps {
 type TabId = 'club' | 'editorial';
 
 const HOTSPOT_LIMIT = 6;
+const DAY_MS = 24 * 60 * 60 * 1000;
+/** Sensible first poll for a chapter nobody has discussed yet. */
+const DEFAULT_POLL_OPTIONS = ['Loved it', 'Shocked', 'Need to discuss'];
+
+function defaultGoalDate(): string {
+  const date = new Date(Date.now() + 7 * DAY_MS);
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${date.getFullYear()}-${month}-${day}`;
+}
+
+/** A `<input type="date">` value is a local calendar day; the goal is due at its end. */
+function dueAtFromDateInput(value: string): number | null {
+  if (!value) return null;
+  const ms = new Date(`${value}T23:59:59`).getTime();
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function formatDueDate(ms: number): string {
+  return new Date(ms).toLocaleDateString(undefined, {
+    weekday: 'short',
+    month: 'short',
+    day: 'numeric',
+  });
+}
+
+const STATE_TONE: Record<string, string> = {
+  completed: 'text-emerald-700',
+  on_pace: 'text-amber-800',
+  behind: 'text-rose-700',
+  overdue: 'text-rose-800',
+};
 
 // Theme-aware surfaces, the same variables TocSheet and TypographySheet use, so cards read in Night too.
 const CARD_STYLE = {
@@ -82,6 +121,7 @@ export function ChapterPulseSheet({
   onOpenGroupSheet,
   entitlements = null,
   isGuest = false,
+  isHost = false,
   onRequireAuth,
   onRequireUpgrade,
 }: ChapterPulseSheetProps) {
@@ -96,6 +136,13 @@ export function ChapterPulseSheet({
   const [telemetryOptOut, setTelemetryOptOutState] = useState(() => isTelemetryOptedOut());
   const [checkpoints, setCheckpoints] = useState<GroupCheckpoint[]>([]);
   const [cpPrompt, setCpPrompt] = useState('');
+  const [cpOptions, setCpOptions] = useState('');
+  const [milestones, setMilestones] = useState<GroupMilestone[]>([]);
+  const [milestoneError, setMilestoneError] = useState<string | null>(null);
+  const [goalTitle, setGoalTitle] = useState('');
+  const [goalChapter, setGoalChapter] = useState(chapterIndex);
+  const [goalDue, setGoalDue] = useState(defaultGoalDate);
+  const [goalSaving, setGoalSaving] = useState(false);
   const [migrationSummary, setMigrationSummary] = useState<RevisionMigrationSummary | null>(null);
   const [draft2Doc, setDraft2Doc] = useState<CanonicalDocument | null>(null);
   const draftInputRef = useRef<HTMLInputElement | null>(null);
@@ -134,6 +181,37 @@ export function ChapterPulseSheet({
     };
   }, [open, isSyncedGroup, docHash, groupId, chapterStartBlock, chapterEndBlock]);
 
+  // Goals and chapter polls belong to every synced Circle, not just author_beta.
+  useEffect(() => {
+    if (!open || !isSyncedGroup) return;
+    let active = true;
+    setMilestoneError(null);
+    void listGroupMilestones(groupId)
+      .then((rows) => {
+        if (active) setMilestones(rows);
+      })
+      .catch((err: unknown) => {
+        if (active) {
+          setMilestoneError(
+            err instanceof Error ? err.message : 'Reading goals are unavailable'
+          );
+        }
+      });
+    void listGroupCheckpoints(groupId)
+      .then((rows) => {
+        if (active) setCheckpoints(rows);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [open, isSyncedGroup, groupId]);
+
+  // The chapter selector follows the chapter the reader opened the sheet from.
+  useEffect(() => {
+    if (open) setGoalChapter(chapterIndex);
+  }, [open, chapterIndex]);
+
   // Progress is the only part that needs the server.
   useEffect(() => {
     if (!open || !isSyncedGroup || tab !== 'editorial') return;
@@ -154,11 +232,6 @@ export function ChapterPulseSheet({
       void getGroupTelemetry(groupId)
         .then((rows) => {
           if (active) setTelemetryBlocks(rows.slice(0, 5));
-        })
-        .catch(() => {});
-      void listGroupCheckpoints(groupId)
-        .then((rows) => {
-          if (active) setCheckpoints(rows);
         })
         .catch(() => {});
     }
@@ -183,11 +256,58 @@ export function ChapterPulseSheet({
     e.preventDefault();
     const prompt = cpPrompt.trim();
     if (!prompt) return;
-    const payload = { chapter_index: chapterIndex, prompt_text: prompt };
+    const options = cpOptions
+      .split(',')
+      .map((option) => option.trim())
+      .filter(Boolean);
+    const payload = {
+      chapter_index: chapterIndex,
+      prompt_text: prompt,
+      options: options.length > 0 ? options : DEFAULT_POLL_OPTIONS,
+    };
     const sig = await signHostBody(payload);
     const created = await createGroupCheckpoint(groupId, payload, sig);
     setCheckpoints((prev) => [...prev, created]);
     setCpPrompt('');
+    setCpOptions('');
+  }
+
+  async function handleCreateMilestone(e: React.FormEvent) {
+    e.preventDefault();
+    const title = goalTitle.trim();
+    const dueAt = dueAtFromDateInput(goalDue);
+    if (!title || dueAt == null || goalSaving) return;
+    setGoalSaving(true);
+    setMilestoneError(null);
+    try {
+      const created = await createGroupMilestone(groupId, {
+        title,
+        target_chapter_index: goalChapter,
+        due_at: dueAt,
+      });
+      setMilestones((prev) =>
+        [...prev, created].sort((a, b) => a.due_at - b.due_at || a.created_at - b.created_at)
+      );
+      setGoalTitle('');
+    } catch (err) {
+      setMilestoneError(
+        err instanceof Error ? err.message : 'Could not add this reading goal'
+      );
+    } finally {
+      setGoalSaving(false);
+    }
+  }
+
+  async function handleDeleteMilestone(milestoneId: string) {
+    setMilestoneError(null);
+    try {
+      await deleteGroupMilestone(groupId, milestoneId);
+      setMilestones((prev) => prev.filter((milestone) => milestone.id !== milestoneId));
+    } catch (err) {
+      setMilestoneError(
+        err instanceof Error ? err.message : 'Could not remove this reading goal'
+      );
+    }
   }
 
   async function handleDraftUpload(file: File) {
@@ -222,6 +342,23 @@ export function ChapterPulseSheet({
     () => buildProgressRows(snapshots, anonymize),
     [snapshots, anonymize]
   );
+  const chapterOptions = useMemo(() => {
+    if (doc?.chapters && doc.chapters.length > 0) {
+      return doc.chapters.map((chapter) => ({
+        index: chapter.chapter_index,
+        title: chapter.title || `Chapter ${chapter.chapter_index + 1}`,
+      }));
+    }
+    const maxIndex = doc?.blocks.reduce(
+      (max, block) => Math.max(max, block.chapter_index),
+      chapterIndex
+    ) ?? chapterIndex;
+    return Array.from({ length: maxIndex + 1 }, (_, index) => ({
+      index,
+      title: `Chapter ${index + 1}`,
+    }));
+  }, [doc, chapterIndex]);
+  const goalDueAt = dueAtFromDateInput(goalDue);
 
   function handleDownloadReport() {
     const report = buildPulseReport({
@@ -334,7 +471,231 @@ export function ChapterPulseSheet({
             )}
 
             {tab === 'club' ? (
-              passageList
+              <div className="space-y-3">
+                <section className="space-y-2.5 rounded-2xl border p-3.5" style={CARD_STYLE}>
+                  <div className="flex items-center justify-between gap-2">
+                    <h3
+                      className="text-xs font-semibold uppercase tracking-wider"
+                      style={MUTED_STYLE}
+                    >
+                      Reading goal &amp; pacing
+                    </h3>
+                    {milestones.length > 0 && (
+                      <span className="text-[11px]" style={MUTED_STYLE}>
+                        {milestones.length} goal{milestones.length === 1 ? '' : 's'}
+                      </span>
+                    )}
+                  </div>
+
+                  {milestoneError && <p className="text-xs text-rose-800">{milestoneError}</p>}
+
+                  {milestones.length === 0 ? (
+                    <p className="text-xs" style={MUTED_STYLE}>
+                      {isHost
+                        ? 'No reading goal yet. Set one to keep the Circle on pace.'
+                        : 'The host has not set a reading goal yet.'}
+                    </p>
+                  ) : (
+                    <ul className="space-y-2">
+                      {milestones.map((milestone) => {
+                        const status = computeMilestoneStatus(
+                          milestone,
+                          chapterIndex,
+                          Date.now()
+                        );
+                        return (
+                          <li
+                            key={milestone.id}
+                            className="space-y-1.5 rounded-xl border p-2.5"
+                            style={{ borderColor: 'var(--reader-border)' }}
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="min-w-0">
+                                <p className="truncate text-sm font-medium">{milestone.title}</p>
+                                <p className="text-[11px]" style={MUTED_STYLE}>
+                                  Chapters 1–{milestone.target_chapter_index + 1}
+                                </p>
+                              </div>
+                              {isHost && (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleDeleteMilestone(milestone.id)}
+                                  aria-label={`Delete ${milestone.title}`}
+                                  className="min-h-[26px] rounded-lg border px-2 text-[11px] font-medium text-rose-700 cursor-pointer"
+                                  style={{ borderColor: 'var(--reader-border)' }}
+                                >
+                                  Delete
+                                </button>
+                              )}
+                            </div>
+                            <div className="flex items-center justify-between gap-2">
+                              <span
+                                className={`text-[11px] font-medium ${
+                                  STATE_TONE[status.state] ?? ''
+                                }`}
+                              >
+                                {status.dueLabel}
+                              </span>
+                              <span className="text-[11px]" style={MUTED_STYLE}>
+                                Due {formatDueDate(milestone.due_at)}
+                              </span>
+                            </div>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+
+                  {isHost && (
+                    <form
+                      onSubmit={(e) => void handleCreateMilestone(e)}
+                      className="space-y-1.5 border-t pt-2.5"
+                      style={{ borderColor: 'var(--reader-border)' }}
+                    >
+                      <p
+                        className="text-[11px] font-semibold uppercase tracking-wider"
+                        style={MUTED_STYLE}
+                      >
+                        Add reading goal
+                      </p>
+                      <input
+                        type="text"
+                        value={goalTitle}
+                        onChange={(e) => setGoalTitle(e.target.value)}
+                        placeholder="Week 1: Chapters 1–4"
+                        maxLength={120}
+                        className="min-h-[38px] w-full rounded-xl border px-3 text-xs"
+                        style={{ borderColor: 'var(--reader-border)' }}
+                      />
+                      <div className="flex gap-1.5">
+                        <select
+                          value={goalChapter}
+                          onChange={(e) => setGoalChapter(Number(e.target.value))}
+                          aria-label="Goal chapter"
+                          className="min-h-[38px] flex-1 rounded-xl border px-2 text-xs"
+                          style={{ borderColor: 'var(--reader-border)' }}
+                        >
+                          {chapterOptions.map((chapter) => (
+                            <option key={chapter.index} value={chapter.index}>
+                              Through Ch. {chapter.index + 1}
+                            </option>
+                          ))}
+                        </select>
+                        <input
+                          type="date"
+                          value={goalDue}
+                          onChange={(e) => setGoalDue(e.target.value)}
+                          aria-label="Goal due date"
+                          className="min-h-[38px] flex-1 rounded-xl border px-2 text-xs"
+                          style={{ borderColor: 'var(--reader-border)' }}
+                        />
+                      </div>
+                      <button
+                        type="submit"
+                        disabled={!goalTitle.trim() || goalDueAt == null || goalSaving}
+                        className="min-h-[38px] w-full rounded-xl bg-amber-700 px-3 text-xs font-semibold text-white disabled:opacity-40 cursor-pointer"
+                      >
+                        {goalSaving ? 'Adding…' : 'Add Reading Goal'}
+                      </button>
+                    </form>
+                  )}
+                </section>
+
+                <section className="space-y-2 rounded-2xl border p-3.5" style={CARD_STYLE}>
+                  <h3
+                    className="text-xs font-semibold uppercase tracking-wider"
+                    style={MUTED_STYLE}
+                  >
+                    Chapter Polls
+                  </h3>
+                  {isHost && (
+                    <form
+                      onSubmit={(e) => void handleCreateCheckpoint(e)}
+                      className="space-y-1.5"
+                    >
+                      <input
+                        type="text"
+                        value={cpPrompt}
+                        onChange={(e) => setCpPrompt(e.target.value)}
+                        placeholder={`Ask readers about Chapter ${chapterIndex + 1}…`}
+                        className="min-h-[38px] w-full rounded-xl border px-3 text-xs"
+                        style={{ borderColor: 'var(--reader-border)' }}
+                      />
+                      <input
+                        type="text"
+                        value={cpOptions}
+                        onChange={(e) => setCpOptions(e.target.value)}
+                        placeholder="Options, comma separated (Loved it, Shocked, Need to discuss)"
+                        className="min-h-[38px] w-full rounded-xl border px-3 text-xs"
+                        style={{ borderColor: 'var(--reader-border)' }}
+                      />
+                      <button
+                        type="submit"
+                        disabled={!cpPrompt.trim()}
+                        className="min-h-[38px] w-full rounded-xl bg-stone-900 px-3 text-xs font-medium text-white disabled:opacity-40 cursor-pointer"
+                      >
+                        Add poll at end of Chapter {chapterIndex + 1}
+                      </button>
+                    </form>
+                  )}
+                  {checkpoints.length === 0 ? (
+                    <p className="text-xs" style={MUTED_STYLE}>
+                      No chapter polls yet.
+                    </p>
+                  ) : (
+                    checkpoints.map((cp) => {
+                      const total = Math.max(1, cp.total_responses);
+                      return (
+                        <div
+                          key={cp.id}
+                          className="space-y-1.5 rounded-xl border p-2.5 text-xs"
+                          style={{ borderColor: 'var(--reader-border)' }}
+                        >
+                          <p className="font-medium">
+                            Ch. {cp.chapter_index + 1}: {cp.prompt_text}
+                          </p>
+                          <div className="space-y-1">
+                            {cp.options.map((option) => {
+                              const count = cp.tallies[option] ?? 0;
+                              const pct = Math.round((count / total) * 100);
+                              return (
+                                <div key={option} className="space-y-0.5">
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span>{option}</span>
+                                    <span className="font-mono text-[11px]" style={MUTED_STYLE}>
+                                      {count} · {pct}%
+                                    </span>
+                                  </div>
+                                  <div
+                                    className="h-1.5 w-full overflow-hidden rounded-full"
+                                    style={{ backgroundColor: 'var(--reader-border)' }}
+                                  >
+                                    <div
+                                      className="h-full rounded-full bg-amber-700"
+                                      style={{ width: `${pct}%` }}
+                                    />
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                          <p className="text-[11px]" style={MUTED_STYLE}>
+                            {cp.total_responses} response{cp.total_responses === 1 ? '' : 's'}
+                          </p>
+                        </div>
+                      );
+                    })
+                  )}
+                </section>
+
+                <h3
+                  className="px-1 text-xs font-semibold uppercase tracking-wider"
+                  style={MUTED_STYLE}
+                >
+                  Most-annotated passages
+                </h3>
+                {passageList}
+              </div>
             ) : editorialLocked ? (
               <div className="space-y-3 rounded-2xl border p-4" style={CARD_STYLE}>
                 <h3 className="marge-serif text-base font-semibold">
@@ -464,38 +825,6 @@ export function ChapterPulseSheet({
                           })}
                         </div>
                       )}
-                    </section>
-
-                    <section className="space-y-2 rounded-2xl border p-3.5" style={CARD_STYLE}>
-                      <h3 className="text-xs font-semibold uppercase tracking-wider" style={MUTED_STYLE}>
-                        Author checkpoints
-                      </h3>
-                      <form onSubmit={(e) => void handleCreateCheckpoint(e)} className="flex gap-1.5">
-                        <input
-                          type="text"
-                          value={cpPrompt}
-                          onChange={(e) => setCpPrompt(e.target.value)}
-                          placeholder="Ask beta readers at end of chapter…"
-                          className="min-h-[38px] flex-1 rounded-xl border px-3 text-xs"
-                          style={{ borderColor: 'var(--reader-border)' }}
-                        />
-                        <button
-                          type="submit"
-                          disabled={!cpPrompt.trim()}
-                          className="min-h-[38px] rounded-xl bg-stone-900 px-3 text-xs font-medium text-white disabled:opacity-40 cursor-pointer"
-                        >
-                          Add
-                        </button>
-                      </form>
-                      {checkpoints.map((cp) => (
-                        <div key={cp.id} className="rounded-xl border p-2.5 text-xs space-y-1" style={{ borderColor: 'var(--reader-border)' }}>
-                          <p className="font-medium">Ch. {cp.chapter_index + 1}: {cp.prompt_text}</p>
-                          <p className="text-[11px]" style={MUTED_STYLE}>
-                            {cp.total_responses} response(s)
-                            {Object.entries(cp.tallies).map(([k, v]) => ` · ${k}: ${v}`).join('')}
-                          </p>
-                        </div>
-                      ))}
                     </section>
 
                     <section className="space-y-2 rounded-2xl border p-3.5" style={CARD_STYLE}>

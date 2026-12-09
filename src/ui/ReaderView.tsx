@@ -357,7 +357,7 @@ export function ReaderView({
   const [checkpoints, setCheckpoints] = useState<GroupCheckpoint[]>([]);
   const [dismissedCheckpoints, setDismissedCheckpoints] = useState<Set<string>>(() => new Set());
   useEffect(() => {
-    if (!isSyncedGroup || groupMeta?.mode !== 'author_beta') {
+    if (!isSyncedGroup) {
       setCheckpoints([]);
       return;
     }
@@ -370,14 +370,18 @@ export function ReaderView({
     return () => {
       active = false;
     };
-  }, [isSyncedGroup, groupMeta?.mode, activeGroupId]);
+  }, [isSyncedGroup, activeGroupId]);
 
+  // Every synced Circle can host chapter polls, not only author_beta Circles.
   const activeCheckpoint =
-    groupMeta?.mode === 'author_beta'
+    isSyncedGroup
       ? checkpoints.find(
           (cp) => cp.chapter_index === activeChapterIndex && !dismissedCheckpoints.has(cp.id)
         ) ?? null
       : null;
+  const isHost =
+    groupMeta?.host_user_id != null &&
+    (groupMeta.host_user_id === userId || groupMeta.host_user_id === me?.user?.id);
 
   const bookTitle = doc?.title ?? docMeta.title;
   const isPaginated = prefs.readingMode === 'paginated';
@@ -914,6 +918,7 @@ export function ReaderView({
             onOpenGroupSheet={() => setActiveSheet('group')}
             entitlements={groupEntitlements}
             isGuest={isGuest}
+            isHost={isHost}
             onRequireAuth={onRequireAuth}
             onRequireUpgrade={onRequireUpgrade}
           />

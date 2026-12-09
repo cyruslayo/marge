@@ -1988,6 +1988,138 @@ export function createMargeServer(options: MargeServerOptions = {}) {
         }
       }
 
+      // GET/POST /api/groups/:id/milestones — reading goals and Circle pacing.
+      const milestoneMatch = pathname.match(/^\/api\/groups\/([^/]+)\/milestones$/);
+      if (milestoneMatch) {
+        const groupId = decodeURIComponent(milestoneMatch[1]);
+        const group = repo.getGroup(groupId);
+        if (!group) {
+          sendJson(res, 404, { error: 'Group not found' });
+          return;
+        }
+        if (method === 'GET') {
+          sendJson(res, 200, { milestones: repo.listMilestones(groupId) });
+          return;
+        }
+        if (method === 'POST') {
+          const sessionUser = userFromRequest(req);
+          if (requireAuth && !sessionUser) {
+            sendJson(res, 401, {
+              error: 'Sign in to manage reading goals',
+              code: 'AUTH_REQUIRED',
+            });
+            return;
+          }
+          if (sessionUser && sessionUser.id !== group.host_user_id) {
+            sendJson(res, 403, {
+              error: 'Only the Circle host can manage reading goals',
+              code: 'HOST_ONLY',
+            });
+            return;
+          }
+          const raw = await readRawBody(req);
+          const body = JSON.parse(raw.toString('utf8') || '{}') as {
+            id?: string;
+            title?: unknown;
+            target_chapter_index?: unknown;
+            target_block_index?: unknown;
+            due_at?: unknown;
+          };
+          const title = typeof body.title === 'string' ? body.title.trim() : '';
+          if (!title || title.length > 120) {
+            sendJson(res, 400, { error: 'title must be 1–120 characters' });
+            return;
+          }
+          if (
+            typeof body.target_chapter_index !== 'number' ||
+            !Number.isInteger(body.target_chapter_index) ||
+            body.target_chapter_index < 0
+          ) {
+            sendJson(res, 400, { error: 'target_chapter_index must be an integer of 0 or more' });
+            return;
+          }
+          if (
+            typeof body.due_at !== 'number' ||
+            !Number.isFinite(body.due_at) ||
+            body.due_at <= 0
+          ) {
+            sendJson(res, 400, { error: 'due_at must be a positive epoch timestamp' });
+            return;
+          }
+          if (
+            body.target_block_index != null &&
+            (typeof body.target_block_index !== 'number' ||
+              !Number.isInteger(body.target_block_index) ||
+              body.target_block_index < 0)
+          ) {
+            sendJson(res, 400, { error: 'target_block_index must be an integer of 0 or more' });
+            return;
+          }
+
+          const milestone = repo.createMilestone({
+            id: typeof body.id === 'string' ? body.id : undefined,
+            group_id: groupId,
+            title,
+            target_chapter_index: body.target_chapter_index,
+            target_block_index:
+              typeof body.target_block_index === 'number' ? body.target_block_index : null,
+            due_at: body.due_at,
+          });
+
+          // Every other reader in the Circle hears about the new goal. The host
+          // set it, so they do not need their own notification.
+          for (const member of repo.listMembers(groupId)) {
+            if (!member.user_id || member.user_id === group.host_user_id) continue;
+            if (sessionUser && member.user_id === sessionUser.id) continue;
+            dispatchNotification(member.user_id, {
+              kind: 'milestone',
+              title: `New reading goal in ${group.title}: ${milestone.title}`,
+              body: 'Open the Circle to see what to read next.',
+              url: `/#read/${encodeURIComponent(group.cts_hash)}`,
+              groupId,
+            });
+          }
+          sendJson(res, 201, milestone);
+          return;
+        }
+      }
+
+      // DELETE /api/groups/:id/milestones/:mid — host-only.
+      const milestoneDeleteMatch = pathname.match(
+        /^\/api\/groups\/([^/]+)\/milestones\/([^/]+)$/
+      );
+      if (method === 'DELETE' && milestoneDeleteMatch) {
+        const groupId = decodeURIComponent(milestoneDeleteMatch[1]);
+        const milestoneId = decodeURIComponent(milestoneDeleteMatch[2]);
+        const group = repo.getGroup(groupId);
+        if (!group) {
+          sendJson(res, 404, { error: 'Group not found' });
+          return;
+        }
+        const sessionUser = userFromRequest(req);
+        if (requireAuth && !sessionUser) {
+          sendJson(res, 401, {
+            error: 'Sign in to manage reading goals',
+            code: 'AUTH_REQUIRED',
+          });
+          return;
+        }
+        if (sessionUser && sessionUser.id !== group.host_user_id) {
+          sendJson(res, 403, {
+            error: 'Only the Circle host can manage reading goals',
+            code: 'HOST_ONLY',
+          });
+          return;
+        }
+        const deleted = repo.deleteMilestone(groupId, milestoneId);
+        if (!deleted) {
+          sendJson(res, 404, { error: 'Reading goal not found' });
+          return;
+        }
+        sendJson(res, 200, { ok: true, deleted: true });
+        return;
+      }
+
       // POST /api/groups/:id/checkpoints/:cid/respond
       const cpRespondMatch = pathname.match(
         /^\/api\/groups\/([^/]+)\/checkpoints\/([^/]+)\/respond$/
