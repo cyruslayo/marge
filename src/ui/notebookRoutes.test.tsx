@@ -98,10 +98,14 @@ const CANON = {
 let root: Root;
 let container: HTMLDivElement;
 
-async function settle() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-  });
+async function settle(ready?: () => boolean) {
+  const deadline = Date.now() + 3000;
+  for (;;) {
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    if (!ready || ready() || Date.now() > deadline) break;
+  }
 }
 
 beforeEach(() => {
@@ -132,7 +136,7 @@ describe('notebook routes', () => {
     await act(async () => {
       root.render(<App />);
     });
-    await settle();
+    await settle(() => Boolean(document.querySelector('article')));
 
     const article = document.querySelector('article')!;
     expect(article.textContent).toContain('Quote two');
@@ -151,7 +155,9 @@ describe('notebook routes', () => {
     await act(async () => {
       root.render(<App />);
     });
-    await settle();
+    await settle(
+      () => document.querySelector('h1')?.textContent === 'All notes' && Boolean(document.querySelector('section'))
+    );
 
     expect(document.querySelector('h1')?.textContent).toBe('All notes');
     const heading = document.querySelector('section')?.getAttribute('aria-label');

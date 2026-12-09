@@ -1,18 +1,25 @@
-import { type CSSProperties, useCallback, useEffect, useMemo, useState } from 'react';
+import { type CSSProperties, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { resolveEditionAnchor } from '../core/editionMatcher';
+import { exportMargeArchive, importMargeArchive } from '../core/margeArchive';
+import { generateSigningKeyPair, signPayload } from '../core/signing';
+import { jaccardSimilarity } from '../core/textNormalize';
 import type { CanonicalDocument } from '../core/types';
 import type { StoredDocumentWithProgress, VisibleAnnotation } from '../workers/rpcTypes';
 import {
   fetchGroupMembers,
   getOwnUserIds,
+  getProfile,
   getSavedGroupForDoc,
   type GroupMember,
+  publishEdition,
   rosterFromMembers,
   type Roster,
   setLastViewedNotesAt,
+  uploadBlob,
 } from '../workers/syncClient';
 import { mediaClient, storageClient } from '../workers/workerClient';
 import { BookCover } from './BookCover';
-import { downloadMarkdown } from './downloadFile';
+import { downloadBinaryFile, downloadMarkdown } from './downloadFile';
 import { NoteEntry } from './NoteEntry';
 import { NoteFilters } from './NoteFilters';
 import {
@@ -60,6 +67,8 @@ export function Notebook({ doc, userId, onBack, onOpenInBook }: NotebookProps) {
   const [filters, setFilters] = useState<NoteFilterState>(DEFAULT_NOTE_FILTERS);
   const [members, setMembers] = useState<GroupMember[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [archiveNotice, setArchiveNotice] = useState<string | null>(null);
+  const margeInputRef = useRef<HTMLInputElement | null>(null);
 
   const refresh = useCallback(async () => {
     try {
@@ -189,6 +198,157 @@ export function Notebook({ doc, userId, onBack, onOpenInBook }: NotebookProps) {
     );
   }
 
+  async function handlePublishTrack() {
+    try {
+      const audioBlobs: Record<string, Uint8Array> = {};
+      for (const note of visible) {
+        if (note.type === 'voice' && note.audio_opfs_path) {
+          try {
+            const { buffer } = await mediaClient.readAudioBlob(note.audio_opfs_path);
+            audioBlobs[note.id] = new Uint8Array(buffer);
+          } catch {
+            // Skip missing local audio blob
+          }
+        }
+      }
+      const profile = getProfile();
+      const creatorName = profile?.display_name || 'Marge Reader';
+      const editionTitle = `${doc.title} — ${creatorName}'s Commentary`;
+      let signature: string | undefined;
+      let publicJwk: JsonWebKey | undefined;
+      if (typeof storageClient.getDeviceIdentity === 'function') {
+        try {
+          let identity = await storageClient.getDeviceIdentity();
+          if (!identity) {
+            const pair = await generateSigningKeyPair();
+            identity = {
+              id: 'primary',
+              public_jwk: pair.publicJwk,
+              private_jwk: pair.privateJwk,
+              fingerprint: pair.fingerprint,
+              created_at: Date.now(),
+            };
+            await storageClient.saveDeviceIdentity(identity);
+          }
+          publicJwk = identity.public_jwk;
+          signature = await signPayload(identity.private_jwk, {
+            cts_hash: doc.cts_hash,
+            edition_title: editionTitle,
+            count: visible.length,
+          });
+        } catch {
+          // Proceed unsigned
+        }
+      }
+
+      const zipBytes = exportMargeArchive({
+        doc: {
+          cts_hash: doc.cts_hash,
+          title: doc.title,
+          author: doc.author ?? undefined,
+          shingle_signature: doc.shingle_signature,
+        },
+        annotations: visible,
+        audioBlobs,
+        editionMeta: {
+          creator_name: creatorName,
+          edition_title: editionTitle,
+          track_kind: 'commentary',
+          signature,
+          public_jwk: publicJwk,
+        },
+      });
+      const blobKey = `edition_${doc.cts_hash.slice(0, 10)}_${Date.now()}.marge`;
+      await uploadBlob(blobKey, zipBytes, 'application/zip');
+      await publishEdition({
+        cts_hash: doc.cts_hash,
+        title: doc.title,
+        shingle_signature: doc.shingle_signature,
+        creator_name: creatorName,
+        edition_title: editionTitle,
+        track_kind: 'commentary',
+        blob_key: blobKey,
+        annotation_count: visible.length,
+      });
+      setArchiveNotice(`Published “${editionTitle}” to Commentary Tracks.`);
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Failed to publish commentary track');
+    }
+  }
+
+  async function handleExportMarge() {
+    const audioBlobs: Record<string, Uint8Array> = {};
+    for (const note of visible) {
+      if (note.type === 'voice' && note.audio_opfs_path) {
+        try {
+          const { buffer } = await mediaClient.readAudioBlob(note.audio_opfs_path);
+          audioBlobs[note.id] = new Uint8Array(buffer);
+        } catch {
+          // Skip missing local audio blob
+        }
+      }
+    }
+    const zipBytes = exportMargeArchive({
+      doc: {
+        cts_hash: doc.cts_hash,
+        title: doc.title,
+        author: doc.author ?? undefined,
+        shingle_signature: doc.shingle_signature,
+      },
+      annotations: visible,
+      audioBlobs,
+    });
+    const slug = doc.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'book';
+    downloadBinaryFile(`${slug}.marge`, zipBytes, 'application/zip');
+    setArchiveNotice(`Exported ${visible.length} note(s) to ${slug}.marge`);
+  }
+
+  async function handleImportMarge(file: File) {
+    try {
+      const buf = new Uint8Array(await file.arrayBuffer());
+      const archive = importMargeArchive(buf);
+      const matches =
+        archive.manifest.cts_hash === doc.cts_hash ||
+        jaccardSimilarity(archive.manifest.shingle_signature, doc.shingle_signature) >= 0.85;
+      if (!matches) {
+        setLoadError(`“${archive.manifest.title}” does not match this book.`);
+        return;
+      }
+      const targetDoc =
+        canon ?? (await mediaClient.readCanonicalDocument(doc.opfs_cts_path));
+      let importedCount = 0;
+      for (const raw of archive.annotations) {
+        const resolved = resolveEditionAnchor(raw.anchor, targetDoc);
+        let audioOpfsPath = raw.audio_opfs_path;
+        const safeId = raw.id.replace(/[^a-zA-Z0-9_-]/g, '_');
+        const audioBytes = archive.audioBlobs[raw.id] ?? archive.audioBlobs[safeId];
+        if (raw.type === 'voice' && audioBytes) {
+          const copy = new Uint8Array(audioBytes.byteLength);
+          copy.set(audioBytes);
+          const written = await mediaClient.writeAudioBlob(raw.id, copy.buffer);
+          audioOpfsPath = written.audio_opfs_path;
+        }
+        await storageClient.saveAnnotation({
+          ...raw,
+          waveform_peaks: raw.waveform_peaks ? new Uint8Array(raw.waveform_peaks) : undefined,
+          audio_opfs_path: audioOpfsPath,
+          local_doc_hash: doc.cts_hash,
+          local_block_index: resolved.block_index,
+          local_start_offset: resolved.start_offset,
+          local_end_offset: resolved.end_offset,
+          resolution_status: resolved.status,
+          sync_status: 'local',
+        });
+        importedCount++;
+      }
+      await refresh();
+      setArchiveNotice(`Imported ${importedCount} note(s) from ${file.name}`);
+      setLoadError(null);
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Failed to import .marge archive');
+    }
+  }
+
   return (
     <main style={NOTEBOOK_VARS} className="min-h-dvh bg-[#FAF8F4] text-stone-900 safe-top safe-bottom">
       <div className="mx-auto max-w-2xl space-y-5 px-4 pb-24 pt-4">
@@ -271,19 +431,58 @@ export function Notebook({ doc, userId, onBack, onOpenInBook }: NotebookProps) {
           chapters={chapterChoices}
         />
 
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <p className="text-xs text-stone-500" aria-live="polite">
             {ready ? `${visible.length} of ${notes.length} notes` : 'Loading notes…'}
           </p>
-          <button
-            type="button"
-            onClick={exportMarkdown}
-            disabled={visible.length === 0}
-            className="min-h-[40px] rounded-xl border border-stone-200 bg-white px-3 text-xs font-semibold text-stone-700 hover:bg-stone-100 disabled:opacity-50 cursor-pointer"
-          >
-            Export Markdown
-          </button>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <input
+              ref={margeInputRef}
+              type="file"
+              accept=".marge,application/zip"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) void handleImportMarge(file);
+                e.target.value = '';
+              }}
+            />
+            <button
+              type="button"
+              onClick={() => margeInputRef.current?.click()}
+              className="min-h-[40px] rounded-xl border border-stone-200 bg-white px-3 text-xs font-semibold text-stone-700 hover:bg-stone-100 cursor-pointer"
+            >
+              Import .marge
+            </button>
+            <button
+              type="button"
+              onClick={() => void handlePublishTrack()}
+              disabled={visible.length === 0}
+              className="min-h-[40px] rounded-xl border border-stone-200 bg-white px-3 text-xs font-semibold text-stone-700 hover:bg-stone-100 disabled:opacity-50 cursor-pointer"
+            >
+              Publish Track
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleExportMarge()}
+              disabled={visible.length === 0}
+              className="min-h-[40px] rounded-xl border border-stone-200 bg-white px-3 text-xs font-semibold text-stone-700 hover:bg-stone-100 disabled:opacity-50 cursor-pointer"
+            >
+              Export .marge
+            </button>
+            <button
+              type="button"
+              onClick={exportMarkdown}
+              disabled={visible.length === 0}
+              className="min-h-[40px] rounded-xl border border-stone-200 bg-white px-3 text-xs font-semibold text-stone-700 hover:bg-stone-100 disabled:opacity-50 cursor-pointer"
+            >
+              Export Markdown
+            </button>
+          </div>
         </div>
+        {archiveNotice && (
+          <p className="text-xs text-emerald-800 bg-emerald-50 rounded-xl px-3 py-2">{archiveNotice}</p>
+        )}
 
         {ready && notes.length === 0 && (
           <div className="rounded-2xl border border-dashed border-stone-300 p-6 text-center text-sm text-stone-600">

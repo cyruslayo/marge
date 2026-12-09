@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import type {
   StorageMode,
   StorageReason,
@@ -9,6 +9,7 @@ import {
   getOwnUserIds,
   getProfile,
   getSavedGroupForDoc,
+  type MeResponse,
   type ReaderProfile,
 } from '../workers/syncClient';
 import { mediaClient, storageClient } from '../workers/workerClient';
@@ -17,7 +18,7 @@ import { BookCover } from './BookCover';
 import { BookListRow } from './BookListRow';
 import { BookMenu } from './BookMenu';
 import { BottomSheet } from './BottomSheet';
-import { ProfileEditor } from './GroupSheet';
+import { ProfileEditor } from './ProfileEditor';
 import {
   formatProgressLabel,
   isFinished,
@@ -39,8 +40,22 @@ import { FILTER_OPTIONS, LibraryToolbar, SelectionBar } from './LibraryToolbar';
 import { loadSampleBook } from './sampleBook';
 import { CircleIndicator } from './CircleIndicator';
 import { useLibraryCircles } from './useLibraryCircles';
+import { resolveEditionAnchor } from '../core/editionMatcher';
+import { importMargeArchive } from '../core/margeArchive';
+import { jaccardSimilarity } from '../core/textNormalize';
 import { StorageBanner } from './StorageBanner';
 import { UndoToast } from './UndoToast';
+
+const CommonplaceSheet = lazy(() =>
+  import('./CommonplaceSheet').then((m) => ({ default: m.CommonplaceSheet }))
+);
+const EditionsSheet = lazy(() =>
+  import('./EditionsSheet').then((m) => ({ default: m.EditionsSheet }))
+);
+const SearchSheet = lazy(() => import('./SearchSheet').then((m) => ({ default: m.SearchSheet })));
+const VaultSyncSheet = lazy(() =>
+  import('./VaultSyncSheet').then((m) => ({ default: m.VaultSyncSheet }))
+);
 import { useBookDelete, useFinishPendingBookDeletions } from './useBookDelete';
 import { useMetaBackfill } from './useMetaBackfill';
 
@@ -61,12 +76,21 @@ interface LibraryShelfProps {
   onRetryStorage: () => void;
   loading: boolean;
   onOpenBook: (doc: StoredDocumentWithProgress) => void;
+  onOpenBookAtBlock?: (doc: StoredDocumentWithProgress, blockIndex: number) => void;
   onShareBook: (doc: StoredDocumentWithProgress) => void;
   /** Opens one book's notebook (by hash), or all notes (null). */
   onOpenNotes?: (ctsHash: string | null) => void;
   onDocumentsChanged: () => Promise<StoredDocumentWithProgress[]>;
   bannerMessage?: string | null;
   onDismissBanner?: () => void;
+  /** Signed-in account, when the app has one. Guests see a Sign in button. */
+  me?: MeResponse | null;
+  onOpenAccount?: () => void;
+}
+
+function accountPlanLabel(me?: MeResponse | null): string {
+  if (!me?.user) return 'Sign in';
+  return me.entitlements.tier === 'book_club_pro' ? 'Book Club Pro' : 'Free plan';
 }
 
 export function LibraryShelf({
@@ -77,15 +101,22 @@ export function LibraryShelf({
   onRetryStorage,
   loading,
   onOpenBook,
+  onOpenBookAtBlock,
   onShareBook,
   onOpenNotes,
   onDocumentsChanged,
   bannerMessage,
   onDismissBanner,
+  me,
+  onOpenAccount,
 }: LibraryShelfProps) {
   const [ingesting, setIngesting] = useState(false);
   const [dragActive, setDragActive] = useState(false);
   const [infoOpen, setInfoOpen] = useState(false);
+  const [ftsSearchOpen, setFtsSearchOpen] = useState(false);
+  const [vaultOpen, setVaultOpen] = useState(false);
+  const [editionsOpen, setEditionsOpen] = useState(false);
+  const [commonplaceOpen, setCommonplaceOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [readerId] = useState(() => getClientUserId());
   const [profile, setProfileState] = useState<ReaderProfile | null>(() => getProfile());
@@ -260,6 +291,21 @@ export function LibraryShelf({
         language: ingested.language ?? null,
         cover_asset_id: ingested.cover_asset_id ?? null,
       });
+      if (typeof storageClient.indexDocumentBlocks === 'function') {
+        void mediaClient
+          .readCanonicalDocument(ingested.opfs_cts_path)
+          .then((canon) =>
+            storageClient.indexDocumentBlocks({
+              cts_hash: ingested.cts_hash,
+              blocks: canon.blocks.map((b) => ({
+                block_index: b.block_index,
+                chapter_index: b.chapter_index,
+                text: b.text,
+              })),
+            })
+          )
+          .catch(() => {});
+      }
 
       const updatedDocs = await onDocumentsChanged();
       const opened =
@@ -288,10 +334,66 @@ export function LibraryShelf({
     }
   }
 
+  async function importMargeFile(file: File) {
+    setIngesting(true);
+    setError(null);
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const archive = importMargeArchive(bytes);
+      const matched =
+        documents.find((d) => d.cts_hash === archive.manifest.cts_hash) ??
+        documents.find(
+          (d) => jaccardSimilarity(d.shingle_signature, archive.manifest.shingle_signature) >= 0.85
+        );
+      if (!matched) {
+        setError(`Import “${archive.manifest.title}” as an EPUB first before importing its .marge notes.`);
+        return;
+      }
+      const targetDoc = await mediaClient.readCanonicalDocument(matched.opfs_cts_path);
+      let importedCount = 0;
+      for (const raw of archive.annotations) {
+        const resolved = resolveEditionAnchor(raw.anchor, targetDoc);
+        let audioOpfsPath = raw.audio_opfs_path;
+        const safeId = raw.id.replace(/[^a-zA-Z0-9_-]/g, '_');
+        const audioBytes = archive.audioBlobs[raw.id] ?? archive.audioBlobs[safeId];
+        if (raw.type === 'voice' && audioBytes) {
+          const copy = new Uint8Array(audioBytes.byteLength);
+          copy.set(audioBytes);
+          const written = await mediaClient.writeAudioBlob(raw.id, copy.buffer);
+          audioOpfsPath = written.audio_opfs_path;
+        }
+        await storageClient.saveAnnotation({
+          ...raw,
+          waveform_peaks: raw.waveform_peaks ? new Uint8Array(raw.waveform_peaks) : undefined,
+          audio_opfs_path: audioOpfsPath,
+          local_doc_hash: matched.cts_hash,
+          local_block_index: resolved.block_index,
+          local_start_offset: resolved.start_offset,
+          local_end_offset: resolved.end_offset,
+          resolution_status: resolved.status,
+          sync_status: 'local',
+        });
+        importedCount++;
+      }
+      setError(null);
+      onOpenBook(matched);
+      void importedCount;
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to import .marge archive');
+    } finally {
+      setIngesting(false);
+    }
+  }
+
   async function handleFile(file: File) {
     if (!canImport) return;
-    if (!file.name.toLowerCase().endsWith('.epub')) {
-      setError('Please select a valid .epub file.');
+    const lower = file.name.toLowerCase();
+    if (lower.endsWith('.marge')) {
+      await importMargeFile(file);
+      return;
+    }
+    if (!lower.endsWith('.epub')) {
+      setError('Please select a valid .epub or .marge file.');
       return;
     }
     const arrayBuf = await file.arrayBuffer();
@@ -313,7 +415,7 @@ export function LibraryShelf({
       <input
         ref={fileInputRef}
         type="file"
-        accept=".epub,application/epub+zip"
+        accept=".epub,.marge,application/epub+zip,application/zip"
         className="hidden"
         disabled={!canImport}
         onChange={(e) => {
@@ -336,13 +438,18 @@ export function LibraryShelf({
           </div>
 
           <div className="flex items-center gap-1.5">
-            {onOpenNotes && (
+            {documents.length > 0 && (
               <button
                 type="button"
-                onClick={() => onOpenNotes(null)}
+                onClick={() => setFtsSearchOpen(true)}
+                aria-label="Full-text search"
                 className="flex min-h-[44px] items-center gap-1.5 rounded-xl px-3 text-sm font-medium text-stone-700 hover:bg-stone-200/50 cursor-pointer"
               >
-                <span>All notes</span>
+                <svg viewBox="0 0 20 20" className="h-4 w-4 stroke-current" fill="none" strokeWidth="1.8">
+                  <circle cx="9" cy="9" r="5.5" />
+                  <path d="M13.2 13.2L17 17" strokeLinecap="round" />
+                </svg>
+                <span className="hidden sm:inline">Find</span>
               </button>
             )}
             <button
@@ -353,6 +460,35 @@ export function LibraryShelf({
             >
               <span>+</span>
               <span>{ingesting ? 'Importing...' : 'Import'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={onOpenAccount}
+              aria-label={me?.user ? `Account: ${me.user.email}` : 'Sign in'}
+              className="flex min-h-[44px] items-center gap-1.5 rounded-xl px-1.5 text-stone-700 transition-colors hover:bg-stone-200/50 cursor-pointer"
+            >
+              <span
+                className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold text-white"
+                style={{ backgroundColor: me?.user?.color ?? '#78716c' }}
+                aria-hidden="true"
+              >
+                {me?.user ? (
+                  (me.user.display_name ?? me.user.email).slice(0, 1).toUpperCase()
+                ) : (
+                  <svg viewBox="0 0 20 20" className="h-4 w-4 stroke-current" fill="none" strokeWidth="1.8">
+                    <circle cx="10" cy="7" r="3.2" />
+                    <path d="M4.2 16.5c.8-2.8 3-4.2 5.8-4.2s5 1.4 5.8 4.2" strokeLinecap="round" />
+                  </svg>
+                )}
+              </span>
+              <span className="hidden flex-col items-start leading-tight sm:flex">
+                <span className="max-w-[10rem] truncate text-xs font-medium text-stone-800">
+                  {me?.user ? me.user.email : 'Sign in'}
+                </span>
+                <span className="text-[10px] font-medium uppercase tracking-wide text-amber-800">
+                  {accountPlanLabel(me)}
+                </span>
+              </span>
             </button>
             <button
               type="button"
@@ -370,11 +506,49 @@ export function LibraryShelf({
       </header>
 
       <main
-        className={`mx-auto max-w-3xl space-y-7 px-4 pt-6 sm:px-6 ${
+        className={`mx-auto max-w-3xl space-y-6 px-4 pt-5 sm:px-6 ${
           // The selection bar sits above the tab bar and needs room to scroll past.
           selecting ? 'pb-40 sm:pb-28' : 'pb-24 sm:pb-12'
         }`}
       >
+        {(documents.length > 0 || onOpenNotes) && (
+          <nav
+            aria-label="Library sections"
+            className="flex flex-wrap items-center gap-1.5 rounded-2xl border border-stone-200/80 bg-white/75 p-1"
+          >
+            <span className="flex min-h-[36px] items-center rounded-xl bg-stone-900 px-3 text-xs font-medium text-white">
+              Shelf
+            </span>
+            {onOpenNotes && (
+              <button
+                type="button"
+                onClick={() => onOpenNotes(null)}
+                className="flex min-h-[36px] items-center rounded-xl px-3 text-xs font-medium text-stone-700 hover:bg-stone-100 cursor-pointer"
+              >
+                All notes
+              </button>
+            )}
+            {documents.length > 0 && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setCommonplaceOpen(true)}
+                  className="flex min-h-[36px] items-center rounded-xl px-3 text-xs font-medium text-stone-700 hover:bg-stone-100 cursor-pointer"
+                >
+                  Graph
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setEditionsOpen(true)}
+                  className="flex min-h-[36px] items-center rounded-xl px-3 text-xs font-medium text-stone-700 hover:bg-stone-100 cursor-pointer"
+                >
+                  Tracks
+                </button>
+              </>
+            )}
+          </nav>
+        )}
+
         {!loading && shelfDocs.length > 0 && (
           <div className="space-y-3">
             <LibraryToolbar
@@ -664,6 +838,39 @@ export function LibraryShelf({
 
           <button
             type="button"
+            onClick={() => {
+              setInfoOpen(false);
+              setEditionsOpen(true);
+            }}
+            className="flex min-h-[44px] w-full items-center justify-center rounded-xl border border-stone-300 bg-white px-4 text-sm font-medium text-stone-800 hover:bg-stone-50 cursor-pointer"
+          >
+            Commentary Tracks (Living Editions)
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setInfoOpen(false);
+              setCommonplaceOpen(true);
+            }}
+            className="flex min-h-[44px] w-full items-center justify-center rounded-xl border border-stone-300 bg-white px-4 text-sm font-medium text-stone-800 hover:bg-stone-50 cursor-pointer"
+          >
+            Commonplace Graph
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setInfoOpen(false);
+              setVaultOpen(true);
+            }}
+            className="flex min-h-[44px] w-full items-center justify-center rounded-xl border border-stone-300 bg-white px-4 text-sm font-medium text-stone-800 hover:bg-stone-50 cursor-pointer"
+          >
+            Sync My Devices (QR Vault)
+          </button>
+
+          <button
+            type="button"
             disabled={importDisabled}
             onClick={openPicker}
             className="flex min-h-[52px] flex-col items-center justify-center gap-0.5 rounded-xl text-[11px] font-medium text-stone-700 active:scale-[0.97] active:bg-stone-200/60 disabled:opacity-50 cursor-pointer"
@@ -720,6 +927,34 @@ export function LibraryShelf({
         subtitle="Local-first reader"
       >
         <div className="space-y-4 pb-2">
+          <button
+            type="button"
+            onClick={() => {
+              if (!onOpenAccount) return;
+              setInfoOpen(false);
+              onOpenAccount();
+            }}
+            className="flex min-h-[44px] w-full items-center justify-between gap-3 rounded-2xl border border-stone-200 bg-white p-4 text-left transition-colors hover:bg-stone-50 cursor-pointer"
+          >
+            <span className="min-w-0">
+              <span className="block text-sm font-medium text-stone-800">
+                {me?.user ? 'Marge account' : 'Sign in to Marge'}
+              </span>
+              <span className="block truncate text-xs text-stone-500">
+                {me?.user?.email ?? 'Email or Google, no password'}
+              </span>
+            </span>
+            <span
+              className={`shrink-0 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${
+                me?.entitlements.tier === 'book_club_pro'
+                  ? 'border-amber-200 bg-amber-50 text-amber-900'
+                  : 'border-stone-200 bg-stone-50 text-stone-700'
+              }`}
+            >
+              {accountPlanLabel(me)}
+            </span>
+          </button>
+
           <div className="rounded-2xl border border-stone-200 bg-white p-4 space-y-2">
             <div className="flex items-center justify-between gap-2">
               <span className="text-sm font-medium text-stone-800">Device Storage</span>
@@ -784,6 +1019,39 @@ export function LibraryShelf({
 
           <button
             type="button"
+            onClick={() => {
+              setInfoOpen(false);
+              setEditionsOpen(true);
+            }}
+            className="flex min-h-[44px] w-full items-center justify-center rounded-xl border border-stone-300 bg-white px-4 text-sm font-medium text-stone-800 hover:bg-stone-50 cursor-pointer"
+          >
+            Commentary Tracks (Living Editions)
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setInfoOpen(false);
+              setCommonplaceOpen(true);
+            }}
+            className="flex min-h-[44px] w-full items-center justify-center rounded-xl border border-stone-300 bg-white px-4 text-sm font-medium text-stone-800 hover:bg-stone-50 cursor-pointer"
+          >
+            Commonplace Graph
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setInfoOpen(false);
+              setVaultOpen(true);
+            }}
+            className="flex min-h-[44px] w-full items-center justify-center rounded-xl border border-stone-300 bg-white px-4 text-sm font-medium text-stone-800 hover:bg-stone-50 cursor-pointer"
+          >
+            Sync My Devices (QR Vault)
+          </button>
+
+          <button
+            type="button"
             disabled={importDisabled}
             onClick={() => void openSample()}
             className="flex min-h-[44px] w-full items-center justify-center rounded-xl bg-stone-900 px-4 text-sm font-medium text-white transition-transform duration-100 ease-out hover:bg-stone-800 active:scale-[0.98] disabled:opacity-50 cursor-pointer"
@@ -792,6 +1060,58 @@ export function LibraryShelf({
           </button>
         </div>
       </BottomSheet>
+
+      {ftsSearchOpen && (
+        <Suspense fallback={null}>
+          <SearchSheet
+            open
+            onClose={() => setFtsSearchOpen(false)}
+            onJumpToBlock={(ctsHash, blockIndex) => {
+              const target = documents.find((d) => d.cts_hash === ctsHash);
+              if (!target) return;
+              if (onOpenBookAtBlock) onOpenBookAtBlock(target, blockIndex);
+              else onOpenBook(target);
+            }}
+          />
+        </Suspense>
+      )}
+
+      {vaultOpen && (
+        <Suspense fallback={null}>
+          <VaultSyncSheet
+            open
+            onClose={() => setVaultOpen(false)}
+            onSynced={() => void onDocumentsChanged()}
+          />
+        </Suspense>
+      )}
+
+      {editionsOpen && (
+        <Suspense fallback={null}>
+          <EditionsSheet
+            open
+            onClose={() => setEditionsOpen(false)}
+            documents={documents}
+            onAttached={(target) => onOpenBook(target)}
+          />
+        </Suspense>
+      )}
+
+      {commonplaceOpen && (
+        <Suspense fallback={null}>
+          <CommonplaceSheet
+            open
+            onClose={() => setCommonplaceOpen(false)}
+            documents={documents}
+            onJumpToBlock={(ctsHash, blockIndex) => {
+              const target = documents.find((d) => d.cts_hash === ctsHash);
+              if (!target) return;
+              if (onOpenBookAtBlock) onOpenBookAtBlock(target, blockIndex);
+              else onOpenBook(target);
+            }}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

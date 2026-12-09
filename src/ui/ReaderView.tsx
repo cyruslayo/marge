@@ -1,18 +1,37 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { CTS_SCHEMA_VERSION } from '../core/types';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createHlcState, tickHlc } from '../core/hlc';
+import { type Annotation, CTS_SCHEMA_VERSION } from '../core/types';
+import { storageClient } from '../workers/workerClient';
 import type {
   StorageMode,
   StoredDocumentWithProgress,
   VisibleAnnotation,
 } from '../workers/rpcTypes';
-import { getClientUserId, getOwnUserIds } from '../workers/syncClient';
+import {
+  getClientUserId,
+  getOwnUserIds,
+  getProfile,
+  type GroupCheckpoint,
+  type LaserHighlightPayload,
+  listGroupCheckpoints,
+  type WebRtcSignalPayload,
+} from '../workers/syncClient';
 import { ActionDock } from './ActionDock';
-import { ChapterPulseSheet } from './ChapterPulseSheet';
-import { GroupSheet } from './GroupSheet';
+import { CheckpointCard } from './CheckpointCard';
 import { HostJumpToast } from './HostJumpToast';
 import { ImageLightbox } from './ImageLightbox';
 import { RosterContext, ThreadActionsContext } from './InlineThread';
 import { NoteSheet } from './NoteSheet';
+import { CommentaryBar } from './CommentaryBar';
+
+const ChapterPulseSheet = lazy(() =>
+  import('./ChapterPulseSheet').then((m) => ({ default: m.ChapterPulseSheet }))
+);
+const GroupSheet = lazy(() => import('./GroupSheet').then((m) => ({ default: m.GroupSheet })));
+const SearchSheet = lazy(() => import('./SearchSheet').then((m) => ({ default: m.SearchSheet })));
+import { useCommentaryMode } from './useCommentaryMode';
+import { useLiveStage } from './useLiveStage';
+import { useReadingTelemetry } from './useReadingTelemetry';
 import {
   type ActiveThreadState,
   type ChapterNavTarget,
@@ -63,7 +82,7 @@ interface ReaderViewProps {
 /** How long the pulse on a jumped-to block lasts. */
 const PULSE_MS = 2400;
 
-type ActiveSheet = 'none' | 'toc' | 'typography' | 'group' | 'pulse';
+type ActiveSheet = 'none' | 'toc' | 'typography' | 'group' | 'pulse' | 'search';
 const HINT_DISMISSED_KEY = 'marge:reader-hint-dismissed';
 
 export function ReaderView({
@@ -227,13 +246,43 @@ export function ReaderView({
     focus: focusAndPulseBlock,
   });
 
+  const commentary = useCommentaryMode(annotationsByBlock);
+  const [unsealedToast, setUnsealedToast] = useState<VisibleAnnotation | null>(null);
+  const prevHighWaterRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!doc) return;
+    const prev = prevHighWaterRef.current;
+    prevHighWaterRef.current = highWaterBlock;
+    if (prev === null || highWaterBlock <= prev) return;
+    if (typeof storageClient.getNewlyUnsealedPredictions !== 'function') return;
+    void storageClient
+      .getNewlyUnsealedPredictions({
+        local_doc_hash: doc.cts_hash,
+        group_id: activeGroupId,
+        prev_high_water: prev,
+        next_high_water: highWaterBlock,
+        current_user_id: userId,
+      })
+      .then((list) => {
+        if (list.length > 0) setUnsealedToast(list[0]);
+      })
+      .catch(() => {});
+  }, [doc, activeGroupId, highWaterBlock, userId]);
+
+  const laserHandlerRef = useRef<((p: LaserHighlightPayload) => void) | null>(null);
+  const webrtcHandlerRef = useRef<((from: string, p: WebRtcSignalPayload) => void) | null>(null);
+
   const {
+    groupMeta,
     connectionStatus,
     roster,
     isSyncedGroup,
+    hasE2eeKey,
     syncOutgoingAnnotation,
     syncOutgoingDeletion,
     broadcastHostFocus,
+    sendWs,
   } = useGroupSync({
     doc,
     groupId: activeGroupId,
@@ -241,8 +290,52 @@ export function ReaderView({
     highWaterBlock,
     onAnnotationsUpdated: bumpAnnotations,
     onHostFocus: shieldGuard.receiveHostFocus,
+    onLaserHighlight: (p) => laserHandlerRef.current?.(p),
+    onWebRtcSignal: (from, p) => webrtcHandlerRef.current?.(from, p),
     progressPctRef,
   });
+
+  const liveStage = useLiveStage({
+    doc,
+    userId,
+    isSyncedGroup,
+    sendWs,
+    onPulseBlock: pulseBlock,
+  });
+  laserHandlerRef.current = liveStage.handleLaserInbound;
+  webrtcHandlerRef.current = (from, p) => void liveStage.handleWebRtcSignal(from, p);
+
+  useReadingTelemetry({
+    ctsHash: doc?.cts_hash,
+    groupId: activeGroupId,
+    groupMode: groupMeta?.mode,
+    activeBlockIndex: position?.blockIndex ?? highWaterBlock,
+  });
+
+  const [checkpoints, setCheckpoints] = useState<GroupCheckpoint[]>([]);
+  const [dismissedCheckpoints, setDismissedCheckpoints] = useState<Set<string>>(() => new Set());
+  useEffect(() => {
+    if (!isSyncedGroup || groupMeta?.mode !== 'author_beta') {
+      setCheckpoints([]);
+      return;
+    }
+    let active = true;
+    void listGroupCheckpoints(activeGroupId)
+      .then((list) => {
+        if (active) setCheckpoints(list);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [isSyncedGroup, groupMeta?.mode, activeGroupId]);
+
+  const activeCheckpoint =
+    groupMeta?.mode === 'author_beta'
+      ? checkpoints.find(
+          (cp) => cp.chapter_index === activeChapterIndex && !dismissedCheckpoints.has(cp.id)
+        ) ?? null
+      : null;
 
   const bookTitle = doc?.title ?? docMeta.title;
   const isPaginated = prefs.readingMode === 'paginated';
@@ -292,6 +385,75 @@ export function ReaderView({
     [userId]
   );
 
+  const hlcRef = useRef(createHlcState(userId));
+
+  const handleReply = useCallback(
+    async (parent: VisibleAnnotation, bodyText: string) => {
+      if (!doc) return;
+      const now = Date.now();
+      const { next, hlc } = tickHlc(hlcRef.current, now);
+      hlcRef.current = next;
+      const reply: Annotation = {
+        id: globalThis.crypto.randomUUID(),
+        doc_hash: doc.cts_hash,
+        group_id: activeGroupId,
+        author_id: userId,
+        type: 'comment',
+        anchor: parent.anchor,
+        body_text: bodyText,
+        created_at: now,
+        updated_at: now,
+        hlc,
+        parent_id: parent.id,
+      };
+      await storageClient.saveAnnotation({
+        ...reply,
+        sync_status: 'local',
+        local_doc_hash: doc.cts_hash,
+        local_block_index: parent.local_block_index,
+        local_start_offset: parent.local_start_offset,
+        local_end_offset: parent.local_end_offset,
+        resolution_status: parent.resolution_status,
+      });
+      setActiveThread((prev) =>
+        prev ? { ...prev, annotationIds: [...prev.annotationIds, reply.id] } : prev
+      );
+      bumpAnnotations();
+      void syncOutgoingAnnotation(reply);
+    },
+    [doc, activeGroupId, userId, bumpAnnotations, syncOutgoingAnnotation]
+  );
+
+  const handleToggleReaction = useCallback(
+    async (ann: VisibleAnnotation, emoji: string) => {
+      const now = Date.now();
+      const { next, hlc } = tickHlc(hlcRef.current, now);
+      hlcRef.current = next;
+      const updated = await storageClient.toggleReaction({
+        annotation_id: ann.id,
+        user_id: userId,
+        emoji,
+        hlc,
+        updated_at: now,
+      });
+      bumpAnnotations();
+      if (updated) {
+        void syncOutgoingAnnotation(updated);
+      }
+    },
+    [userId, bumpAnnotations, syncOutgoingAnnotation]
+  );
+
+  const isSealed = useCallback(
+    (ann: VisibleAnnotation) => {
+      if (ann.unlock_at_block == null) return false;
+      if (debriefMode) return false;
+      if (isOwnAnnotation(ann, userId, getOwnUserIds())) return false;
+      return highWaterBlock < ann.unlock_at_block;
+    },
+    [debriefMode, userId, highWaterBlock]
+  );
+
   const threadActions = useMemo(
     () => ({
       canDelete,
@@ -300,8 +462,21 @@ export function ReaderView({
         if (isPaginated && !hasSidePanelRoom) setActiveThread(null);
         void removeAnnotations([ann]);
       },
+      onReply: handleReply,
+      onToggleReaction: handleToggleReaction,
+      currentUserId: userId,
+      isSealed,
     }),
-    [canDelete, isPaginated, hasSidePanelRoom, removeAnnotations]
+    [
+      canDelete,
+      isPaginated,
+      hasSidePanelRoom,
+      removeAnnotations,
+      handleReply,
+      handleToggleReaction,
+      userId,
+      isSealed,
+    ]
   );
 
   /** A tap on the reader's own plain highlight offers a small menu, not an empty thread. */
@@ -387,6 +562,9 @@ export function ReaderView({
         onOpenTypography={() => setActiveSheet('typography')}
         onOpenGroup={() => setActiveSheet('group')}
         onOpenPulse={() => setActiveSheet('pulse')}
+        onOpenSearch={() => setActiveSheet('search')}
+        commentaryEnabled={commentary.enabled}
+        onToggleCommentary={() => commentary.setEnabled((v) => !v)}
         onToggleSpoilerShield={() => setDebriefMode((prev) => !prev)}
         onScrubPage={nav.handleScrubPage}
         onReturnToPreviousSpot={nav.returnToPreviousSpot}
@@ -463,31 +641,41 @@ export function ReaderView({
         onUpdatePrefs={updatePrefs}
       />
 
-      <GroupSheet
-        open={activeSheet === 'group'}
-        onClose={() => setActiveSheet('none')}
-        userId={userId}
-        documents={[docMeta]}
-        targetDoc={docMeta}
-        activeGroupId={activeGroupId}
-        onGroupCreated={(group) => onGroupChanged?.(group.id)}
-      />
+      {activeSheet === 'group' && (
+        <Suspense fallback={null}>
+          <GroupSheet
+            open
+            onClose={() => setActiveSheet('none')}
+            userId={userId}
+            documents={[docMeta]}
+            targetDoc={docMeta}
+            activeGroupId={activeGroupId}
+            onGroupCreated={(group) => onGroupChanged?.(group.id)}
+          />
+        </Suspense>
+      )}
 
-      <ChapterPulseSheet
-        open={activeSheet === 'pulse'}
-        onClose={() => setActiveSheet('none')}
-        doc={doc}
-        groupId={activeGroupId}
-        connectionStatus={connectionStatus}
-        isSyncedGroup={isSyncedGroup}
-        chapterTitle={currentChapter?.title ?? bookTitle}
-        chapterStartBlock={chapterStartBlock}
-        chapterEndBlock={chapterEndBlock}
-        onZoomForContext={(blockIndex, exact) => {
-          shieldGuard.requestLocalFocus(blockIndex, exact, broadcastHostFocus);
-        }}
-        onOpenGroupSheet={() => setActiveSheet('group')}
-      />
+      {activeSheet === 'pulse' && (
+        <Suspense fallback={null}>
+          <ChapterPulseSheet
+            open
+            onClose={() => setActiveSheet('none')}
+            doc={doc}
+            groupId={activeGroupId}
+            groupMode={groupMeta?.mode}
+            chapterIndex={activeChapterIndex}
+            connectionStatus={connectionStatus}
+            isSyncedGroup={isSyncedGroup}
+            chapterTitle={currentChapter?.title ?? bookTitle}
+            chapterStartBlock={chapterStartBlock}
+            chapterEndBlock={chapterEndBlock}
+            onZoomForContext={(blockIndex, exact) => {
+              shieldGuard.requestLocalFocus(blockIndex, exact, broadcastHostFocus);
+            }}
+            onOpenGroupSheet={() => setActiveSheet('group')}
+          />
+        </Suspense>
+      )}
 
       {selection && (
         <ActionDock
@@ -496,6 +684,8 @@ export function ReaderView({
           selection={selection}
           groupId={activeGroupId}
           authorId={userId}
+          chapters={doc?.chapters ?? []}
+          hasE2eeKey={hasE2eeKey}
           onSaved={(saved) => {
             clearActiveSwipeHighlight();
             setSelection(null);
@@ -509,6 +699,15 @@ export function ReaderView({
               cancelSelection();
               void removeAnnotations(highlights);
             })
+          }
+          onLaser={
+            isSyncedGroup
+              ? () => {
+                  const name = getProfile()?.display_name;
+                  liveStage.sendLaser(selection.anchor, name);
+                  cancelSelection();
+                }
+              : undefined
           }
         />
       )}
@@ -553,6 +752,111 @@ export function ReaderView({
         onJump={() => shieldGuard.confirmLocalJump(broadcastHostFocus)}
         onStay={shieldGuard.stayLocal}
       />
+
+      {activeCheckpoint && (
+        <div className="fixed bottom-16 left-1/2 z-30 w-[calc(100%-2rem)] max-w-lg -translate-x-1/2">
+          <CheckpointCard
+            groupId={activeGroupId}
+            userId={userId}
+            checkpoint={activeCheckpoint}
+            onResponded={() =>
+              setDismissedCheckpoints((prev) => new Set(prev).add(activeCheckpoint.id))
+            }
+          />
+        </div>
+      )}
+
+      <CommentaryBar
+        enabled={commentary.enabled}
+        playing={commentary.playing}
+        speed={commentary.speed}
+        currentIndex={commentary.currentIndex}
+        totalCount={commentary.queue.length}
+        currentItem={commentary.currentItem}
+        roster={roster}
+        onTogglePlay={commentary.togglePlay}
+        onNext={commentary.nextTrack}
+        onCycleSpeed={commentary.cycleSpeed}
+        onJumpToPassage={(blockIdx) => {
+          const target = doc?.blocks.find((b) => b.block_index === blockIdx);
+          if (target) pulseBlock(target.chapter_index, blockIdx);
+        }}
+        onClose={() => commentary.setEnabled(false)}
+        voiceActive={liveStage.voiceActive}
+        voicePeerCount={liveStage.voicePeerCount}
+        voiceError={liveStage.voiceError}
+        onToggleLiveVoice={isSyncedGroup ? () => void liveStage.toggleLiveVoice() : undefined}
+      />
+
+      {liveStage.activeLaser && (
+        <div
+          style={{
+            backgroundColor: 'var(--reader-surface, #FFFFFF)',
+            borderColor: '#be123c',
+            color: 'var(--reader-text, #1C1917)',
+          }}
+          className="fixed top-16 left-1/2 z-40 w-[calc(100%-2rem)] max-w-md -translate-x-1/2 rounded-2xl border px-3.5 py-2 text-xs shadow-lg"
+        >
+          <span className="font-semibold text-rose-700">
+            {liveStage.activeLaser.authorName || 'Circle reader'} pointed:
+          </span>{' '}
+          <span className="italic">&ldquo;{liveStage.activeLaser.exact}&rdquo;</span>
+        </div>
+      )}
+
+      {unsealedToast && (
+        <div
+          style={{
+            backgroundColor: 'var(--reader-surface, #FFFFFF)',
+            borderColor: 'var(--reader-accent, #B45309)',
+            color: 'var(--reader-text, #1C1917)',
+          }}
+          className="fixed bottom-20 left-1/2 z-40 flex w-[calc(100%-2rem)] max-w-md -translate-x-1/2 items-center justify-between gap-2 rounded-2xl border px-3.5 py-2.5 shadow-lg"
+        >
+          <div className="min-w-0 flex-1 text-xs">
+            <p className="font-semibold">Unsealed prediction</p>
+            <p className="truncate opacity-80">{unsealedToast.body_text ?? unsealedToast.anchor.exact}</p>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              const target = doc?.blocks.find((b) => b.block_index === unsealedToast.local_block_index);
+              if (target) pulseBlock(target.chapter_index, target.block_index);
+              setUnsealedToast(null);
+            }}
+            style={{ backgroundColor: 'var(--reader-accent, #B45309)', color: '#FFFFFF' }}
+            className="min-h-[34px] shrink-0 rounded-xl px-3 text-xs font-medium cursor-pointer"
+          >
+            Read
+          </button>
+          <button
+            type="button"
+            onClick={() => setUnsealedToast(null)}
+            aria-label="Dismiss unsealed prediction"
+            className="min-h-[34px] min-w-[34px] shrink-0 rounded-xl text-xs opacity-70 cursor-pointer"
+          >
+            ✕
+          </button>
+        </div>
+      )}
+
+      {activeSheet === 'search' && (
+        <Suspense fallback={null}>
+          <SearchSheet
+            open
+            onClose={() => setActiveSheet('none')}
+            ctsHash={doc?.cts_hash}
+            title={`Search “${bookTitle}”`}
+            onJumpToBlock={(_hash, blockIndex) => {
+              const targetBlock = doc?.blocks.find((b) => b.block_index === blockIndex);
+              if (targetBlock) {
+                nav.jumpToLocation(targetBlock.chapter_index, blockIndex);
+                setPulsedBlockIndex(blockIndex);
+              }
+            }}
+          />
+        </Suspense>
+      )}
     </div>
     </ThreadActionsContext.Provider>
     </RosterContext.Provider>

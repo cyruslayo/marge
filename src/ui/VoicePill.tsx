@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { VisibleAnnotation } from '../workers/rpcTypes';
-import { mediaClient } from '../workers/workerClient';
+import { transcribeWithLocalWhisper } from '../workers/whisperClient';
+import { mediaClient, storageClient } from '../workers/workerClient';
 import { DEFAULT_GROUP_ID, sniffAudioMimeType } from './readerHelpers';
 import { cacheVoiceBlob, voiceBlobSource } from './voiceCache';
 
@@ -56,6 +57,72 @@ export function VoicePill({ annotation }: VoicePillProps) {
   const [error, setError] = useState<string | null>(null);
   // The local copy: from the annotation, or fetched on demand and then kept here.
   const [opfsPath, setOpfsPath] = useState<string | undefined>(annotation.audio_opfs_path);
+  const [transcriptOpen, setTranscriptOpen] = useState(false);
+  const [editingTranscript, setEditingTranscript] = useState(false);
+  const [transcriptDraft, setTranscriptDraft] = useState(annotation.transcript_text ?? '');
+  const [savedTranscript, setSavedTranscript] = useState(annotation.transcript_text ?? '');
+  const [whisperProgress, setWhisperProgress] = useState<number | null>(null);
+
+  useEffect(() => {
+    setSavedTranscript(annotation.transcript_text ?? '');
+    setTranscriptDraft(annotation.transcript_text ?? '');
+  }, [annotation.transcript_text]);
+
+  async function runLocalWhisper() {
+    setError(null);
+    setWhisperProgress(0);
+    try {
+      let path = opfsPath;
+      if (!path && canDownload) {
+        path = await cacheVoiceBlob(
+          annotation.id,
+          voiceBlobSource(annotation.id, annotation.audio_remote_url)
+        );
+        setOpfsPath(path);
+      }
+      if (!path) throw new Error('Audio file not cached locally');
+      const { buffer } = await mediaClient.readAudioBlob(path);
+      const text = await transcribeWithLocalWhisper(buffer, (pct) => setWhisperProgress(pct));
+      if (text) {
+        setSavedTranscript(text);
+        setTranscriptDraft(text);
+        setTranscriptOpen(true);
+        await storageClient
+          .saveAnnotation({
+            ...annotation,
+            sync_status: 'local',
+            transcript_text: text,
+            updated_at: Date.now(),
+          })
+          .catch(() => {});
+      }
+    } catch (err) {
+      const offline = typeof navigator !== 'undefined' && !navigator.onLine;
+      if (offline) {
+        setError(
+          'You are offline and the ~40 MB on-device Whisper model has not been cached yet. Connect once to download it.'
+        );
+      } else {
+        setError(err instanceof Error ? err.message : 'On-device transcription failed');
+      }
+    } finally {
+      setWhisperProgress(null);
+    }
+  }
+
+  async function saveTranscript() {
+    const trimmed = transcriptDraft.trim();
+    setSavedTranscript(trimmed);
+    setEditingTranscript(false);
+    await storageClient
+      .saveAnnotation({
+        ...annotation,
+        sync_status: 'local',
+        transcript_text: trimmed || undefined,
+        updated_at: Date.now(),
+      })
+      .catch(() => {});
+  }
   const canDownload =
     !opfsPath &&
     Boolean(annotation.audio_remote_url || annotation.group_id !== DEFAULT_GROUP_ID);
@@ -214,10 +281,8 @@ export function VoicePill({ annotation }: VoicePillProps) {
   const activeBars = Math.round(progress * bars.length);
 
   return (
-    <div
-      data-interactive="true"
-      className="marge-field flex items-center gap-2.5 rounded-xl border px-3 py-2"
-    >
+    <div data-interactive="true" className="space-y-1.5">
+      <div className="marge-field flex items-center gap-2.5 rounded-xl border px-3 py-2">
       <button
         type="button"
         onClick={togglePlay}
@@ -286,6 +351,72 @@ export function VoicePill({ annotation }: VoicePillProps) {
       )}
 
       {error && <span className="text-[11px] text-rose-600">{error}</span>}
+      </div>
+
+      {(savedTranscript || editingTranscript) ? (
+        <div className="px-1 text-xs">
+          {editingTranscript ? (
+            <div className="flex items-center gap-1.5">
+              <input
+                type="text"
+                value={transcriptDraft}
+                onChange={(e) => setTranscriptDraft(e.target.value)}
+                placeholder="Type transcript…"
+                className="min-h-[32px] flex-1 rounded-lg border marge-field px-2 text-xs"
+              />
+              <button
+                type="button"
+                onClick={() => void saveTranscript()}
+                className="min-h-[32px] rounded-lg px-2.5 text-xs font-medium marge-primary cursor-pointer"
+              >
+                Save
+              </button>
+            </div>
+          ) : (
+            <div>
+              <button
+                type="button"
+                onClick={() => setTranscriptOpen((o) => !o)}
+                className="text-[11px] font-medium marge-muted hover:underline cursor-pointer"
+              >
+                {transcriptOpen ? 'Hide transcript' : 'Show transcript'}
+              </button>
+              {transcriptOpen && (
+                <div className="mt-1 flex items-start justify-between gap-2 rounded-lg border marge-field p-2 text-xs leading-relaxed">
+                  <p className="select-text">{savedTranscript}</p>
+                  <button
+                    type="button"
+                    onClick={() => setEditingTranscript(true)}
+                    className="shrink-0 text-[11px] marge-muted hover:underline cursor-pointer"
+                  >
+                    Edit
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      ) : (
+        <div className="flex flex-wrap items-center gap-3 px-1">
+          <button
+            type="button"
+            onClick={() => setEditingTranscript(true)}
+            className="text-[11px] marge-muted hover:underline cursor-pointer"
+          >
+            + Add transcript
+          </button>
+          <button
+            type="button"
+            disabled={whisperProgress !== null}
+            onClick={() => void runLocalWhisper()}
+            className="text-[11px] font-medium text-amber-800 hover:underline disabled:opacity-50 cursor-pointer"
+          >
+            {whisperProgress !== null
+              ? `Whisper (${whisperProgress}%)…`
+              : 'Transcribe on device (Whisper)'}
+          </button>
+        </div>
+      )}
     </div>
   );
 }

@@ -14,18 +14,35 @@ export async function backfillDocumentMeta(refresh: () => Promise<unknown>): Pro
 
   let written = 0;
   for (const doc of await storageClient.listDocuments()) {
-    if (!missing.has(doc.cts_hash)) continue;
+    const needsMeta = missing.has(doc.cts_hash);
+    const needsFts =
+      typeof storageClient.isDocumentIndexed === 'function'
+        ? !(await storageClient.isDocumentIndexed({ cts_hash: doc.cts_hash }).catch(() => true))
+        : false;
+    if (!needsMeta && !needsFts) continue;
     try {
       const canonical = await mediaClient.readCanonicalDocument(doc.opfs_cts_path);
-      await storageClient.upsertDocumentMeta({
-        cts_hash: doc.cts_hash,
-        author: canonical.author ?? null,
-        // '' rather than null: a book with no EPUB facts at all would otherwise be
-        // re-read on every load (all-null rows count as missing).
-        language: canonical.language ?? '',
-        cover_asset_id: canonical.cover_asset_id ?? null,
-      });
-      written += 1;
+      if (needsMeta) {
+        await storageClient.upsertDocumentMeta({
+          cts_hash: doc.cts_hash,
+          author: canonical.author ?? null,
+          // '' rather than null: a book with no EPUB facts at all would otherwise be
+          // re-read on every load (all-null rows count as missing).
+          language: canonical.language ?? '',
+          cover_asset_id: canonical.cover_asset_id ?? null,
+        });
+        written += 1;
+      }
+      if (needsFts && typeof storageClient.indexDocumentBlocks === 'function') {
+        await storageClient.indexDocumentBlocks({
+          cts_hash: doc.cts_hash,
+          blocks: canonical.blocks.map((b) => ({
+            block_index: b.block_index,
+            chapter_index: b.chapter_index,
+            text: b.text,
+          })),
+        });
+      }
     } catch (err) {
       console.warn(`Failed to backfill metadata for ${doc.cts_hash}:`, err);
     }

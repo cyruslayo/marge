@@ -1,4 +1,5 @@
 /// <reference types="vite/client" />
+import { createMultiTabStorageProxy } from './multiTabRpc';
 import {
   BEFORE_STORAGE_RELEASE,
   type MediaRpcMap,
@@ -116,12 +117,27 @@ export class WorkerRpcClient<
 }
 
 export function createStorageClient(
-  storageRpc = new WorkerRpcClient<StorageRpcMap>(
-    () =>
+  storageRpc = new WorkerRpcClient<StorageRpcMap>(() => {
+    const spawnDedicated = () =>
+      // OPFS createSyncAccessHandle() is only available in Dedicated Workers, not SharedWorkers.
       new Worker(new URL('./storage.worker.ts', import.meta.url), {
         type: 'module',
-      }) as unknown as WorkerLike
-  )
+      }) as unknown as WorkerLike;
+
+    if (
+      typeof navigator !== 'undefined' &&
+      'locks' in navigator &&
+      typeof BroadcastChannel !== 'undefined' &&
+      import.meta.env.MODE !== 'test'
+    ) {
+      return createMultiTabStorageProxy({
+        createWorker: spawnDedicated,
+        locks: navigator.locks,
+        createChannel: (name) => new BroadcastChannel(name),
+      });
+    }
+    return spawnDedicated();
+  })
 ) {
   const listeners = new Set<(status: StorageStatus) => void>();
   let lastStatus: StorageStatus | null = null;
@@ -188,6 +204,53 @@ export function createStorageClient(
       storageRpc.call('markAudioCached', input),
     getChapterHotspots: (input: StorageRpcMap['getChapterHotspots']['params']) =>
       storageRpc.call('getChapterHotspots', input),
+    enqueueOutbox: (input: StorageRpcMap['enqueueOutbox']['params']) =>
+      storageRpc.call('enqueueOutbox', input),
+    listDueOutbox: (input: StorageRpcMap['listDueOutbox']['params']) =>
+      storageRpc.call('listDueOutbox', input),
+    ackOutbox: (input: StorageRpcMap['ackOutbox']['params']) =>
+      storageRpc.call('ackOutbox', input),
+    failOutbox: (input: StorageRpcMap['failOutbox']['params']) =>
+      storageRpc.call('failOutbox', input),
+    getSyncCursor: (input: StorageRpcMap['getSyncCursor']['params']) =>
+      storageRpc.call('getSyncCursor', input),
+    setSyncCursor: (input: StorageRpcMap['setSyncCursor']['params']) =>
+      storageRpc.call('setSyncCursor', input),
+    indexDocumentBlocks: (input: StorageRpcMap['indexDocumentBlocks']['params']) =>
+      storageRpc.call('indexDocumentBlocks', input),
+    isDocumentIndexed: (input: StorageRpcMap['isDocumentIndexed']['params']) =>
+      storageRpc.call('isDocumentIndexed', input),
+    searchLibrary: (input: StorageRpcMap['searchLibrary']['params']) =>
+      storageRpc.call('searchLibrary', input),
+    toggleReaction: (input: StorageRpcMap['toggleReaction']['params']) =>
+      storageRpc.call('toggleReaction', input),
+    getNewlyUnsealedPredictions: (
+      input: StorageRpcMap['getNewlyUnsealedPredictions']['params']
+    ) => storageRpc.call('getNewlyUnsealedPredictions', input),
+    upsertTelemetry: (input: StorageRpcMap['upsertTelemetry']['params']) =>
+      storageRpc.call('upsertTelemetry', input),
+    listTelemetry: (input: StorageRpcMap['listTelemetry']['params']) =>
+      storageRpc.call('listTelemetry', input),
+    saveGroupKey: (input: StorageRpcMap['saveGroupKey']['params']) =>
+      storageRpc.call('saveGroupKey', input),
+    getGroupKey: (input: StorageRpcMap['getGroupKey']['params']) =>
+      storageRpc.call('getGroupKey', input),
+    mergeReactionOps: (input: StorageRpcMap['mergeReactionOps']['params']) =>
+      storageRpc.call('mergeReactionOps', input),
+    getDeviceIdentity: () => storageRpc.call('getDeviceIdentity', undefined),
+    saveDeviceIdentity: (input: StorageRpcMap['saveDeviceIdentity']['params']) =>
+      storageRpc.call('saveDeviceIdentity', input),
+    createPassageLink: (input: StorageRpcMap['createPassageLink']['params']) =>
+      storageRpc.call('createPassageLink', input),
+    listPassageLinks: (input: StorageRpcMap['listPassageLinks']['params']) =>
+      storageRpc.call('listPassageLinks', input),
+    deletePassageLink: (input: StorageRpcMap['deletePassageLink']['params']) =>
+      storageRpc.call('deletePassageLink', input),
+    getVaultConfig: () => storageRpc.call('getVaultConfig', undefined),
+    saveVaultConfig: (input: StorageRpcMap['saveVaultConfig']['params']) =>
+      storageRpc.call('saveVaultConfig', input),
+    setVaultCursor: (input: StorageRpcMap['setVaultCursor']['params']) =>
+      storageRpc.call('setVaultCursor', input),
   };
 }
 

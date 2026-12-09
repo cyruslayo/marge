@@ -4,7 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
-import { createMargeServer } from './index';
+import { generateSigningKeyPair, signPayload } from '../src/core/signing';
+import { createMargeServer, type GoogleIdentity } from './index';
 
 interface TestFrame {
   type: string;
@@ -638,5 +639,675 @@ describe('Marge Sync, Blob & Paystack Server', () => {
     expect(frame.payload.online).toEqual(['alice']);
 
     await closeSocket(alice1);
+  });
+
+  it('supports delta sync via ?since_seq=N and rejects stale HLC updates', async () => {
+    const gid = 'delta-hlc';
+    await createTestGroup(baseUrl, gid);
+    const jsonHeaders = { 'Content-Type': 'application/json' };
+
+    const post1 = await fetch(`${baseUrl}/api/groups/${gid}/annotations`, {
+      method: 'POST',
+      headers: jsonHeaders,
+      body: JSON.stringify({
+        id: 'ann-d1',
+        doc_hash: 'doc-d',
+        author_id: 'alice',
+        body_text: 'v1',
+        hlc: '001700000000000-0001-alice',
+        created_at: 1000,
+      }),
+    });
+    expect(post1.status).toBe(200);
+    const p1Json = (await post1.json()) as { seq: number };
+    expect(p1Json.seq).toBe(1);
+
+    const post2 = await fetch(`${baseUrl}/api/groups/${gid}/annotations`, {
+      method: 'POST',
+      headers: jsonHeaders,
+      body: JSON.stringify({
+        id: 'ann-d2',
+        doc_hash: 'doc-d',
+        author_id: 'bob',
+        body_text: 'second',
+        hlc: '001700000000010-0000-bob',
+        created_at: 1010,
+      }),
+    });
+    const p2Json = (await post2.json()) as { seq: number };
+    expect(p2Json.seq).toBe(2);
+
+    // Delta pull since seq=1 returns only ann-d2
+    const deltaRes = await fetch(`${baseUrl}/api/groups/${gid}/annotations?since_seq=1`);
+    expect(deltaRes.status).toBe(200);
+    const deltaJson = (await deltaRes.json()) as {
+      annotations: Array<{ id: string }>;
+      latest_seq: number;
+    };
+    expect(deltaJson.latest_seq).toBe(2);
+    expect(deltaJson.annotations.map((a) => a.id)).toEqual(['ann-d2']);
+
+    // Stale HLC for ann-d1 must not overwrite newer HLC
+    await fetch(`${baseUrl}/api/groups/${gid}/annotations`, {
+      method: 'POST',
+      headers: jsonHeaders,
+      body: JSON.stringify({
+        id: 'ann-d1',
+        doc_hash: 'doc-d',
+        author_id: 'alice',
+        body_text: 'stale-v0',
+        hlc: '001600000000000-0000-alice',
+        created_at: 900,
+      }),
+    });
+    const allRes = await fetch(`${baseUrl}/api/groups/${gid}/annotations`);
+    const allJson = (await allRes.json()) as { annotations: Array<{ id: string; body_text: string }> };
+    expect(allJson.annotations.find((a) => a.id === 'ann-d1')?.body_text).toBe('v1');
+  });
+
+  it('enables WAL journal mode on file-backed SQLite databases', async () => {
+    const diskDbPath = path.join(tmpDir, 'wal-check.db');
+    const diskSrv = createMargeServer({
+      dbPath: diskDbPath,
+      blobsDir: path.join(tmpDir, 'blobs-wal'),
+      port: 0,
+    });
+    await diskSrv.start(0);
+    try {
+      const { DatabaseSync } = await import('node:sqlite');
+      const checkDb = new DatabaseSync(diskDbPath);
+      const row = checkDb.prepare('PRAGMA journal_mode').get() as { journal_mode: string };
+      expect(row.journal_mode.toLowerCase()).toBe('wal');
+      checkDb.close();
+    } finally {
+      await diskSrv.close();
+    }
+  });
+
+  it('returns graceful fallback from POST /api/transcribe when OPENAI_API_KEY is unset', async () => {
+    const res = await fetch(`${baseUrl}/api/transcribe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'audio/webm' },
+      body: new Uint8Array([1, 2, 3, 4]),
+    });
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as { transcript: string | null; provider: string };
+    expect(json).toEqual({ transcript: null, provider: 'none' });
+  });
+
+  it('supports author_beta revisions, telemetry aggregation, and chapter checkpoints', async () => {
+    const gid = 'beta-studio-2';
+    const jsonHeaders = { 'Content-Type': 'application/json' };
+    await fetch(`${baseUrl}/api/groups`, {
+      method: 'POST',
+      headers: jsonHeaders,
+      body: JSON.stringify({
+        id: gid,
+        mode: 'author_beta',
+        title: 'Beta Novel',
+        cts_hash: 'draft-1-hash',
+        shingle_signature: [1, 2, 3],
+        host_user_id: 'author-1',
+        author_epub_key: 'draft1.epub',
+      }),
+    });
+
+    // Revisions
+    const revRes = await fetch(`${baseUrl}/api/groups/${gid}/revisions`, {
+      method: 'POST',
+      headers: jsonHeaders,
+      body: JSON.stringify({
+        cts_hash: 'draft-2-hash',
+        shingle_signature: [1, 2, 4],
+        author_epub_key: 'draft2.epub',
+        label: 'Draft 2',
+      }),
+    });
+    expect(revRes.status).toBe(201);
+    const revJson = (await revRes.json()) as { revision_number: number; label: string };
+    expect(revJson.revision_number).toBe(1);
+    expect(revJson.label).toBe('Draft 2');
+
+    const revsList = (await (await fetch(`${baseUrl}/api/groups/${gid}/revisions`)).json()) as {
+      revisions: Array<{ revision_number: number }>;
+    };
+    expect(revsList.revisions).toHaveLength(1);
+
+    // Telemetry
+    const telPost = await fetch(`${baseUrl}/api/groups/${gid}/telemetry`, {
+      method: 'POST',
+      headers: jsonHeaders,
+      body: JSON.stringify({
+        entries: [{ block_index: 4, dwell_ms: 12000, reread_count: 2 }],
+      }),
+    });
+    expect(telPost.status).toBe(200);
+    const telGet = (await (await fetch(`${baseUrl}/api/groups/${gid}/telemetry`)).json()) as {
+      blocks: Array<{ block_index: number; total_dwell_ms: number; total_rereads: number }>;
+    };
+    expect(telGet.blocks[0]).toMatchObject({
+      block_index: 4,
+      total_dwell_ms: 12000,
+      total_rereads: 2,
+    });
+
+    // Checkpoints
+    const cpPost = await fetch(`${baseUrl}/api/groups/${gid}/checkpoints`, {
+      method: 'POST',
+      headers: jsonHeaders,
+      body: JSON.stringify({
+        id: 'cp-ch1',
+        chapter_index: 0,
+        prompt_text: 'Did the opening hook work?',
+      }),
+    });
+    expect(cpPost.status).toBe(201);
+
+    const respPost = await fetch(`${baseUrl}/api/groups/${gid}/checkpoints/cp-ch1/respond`, {
+      method: 'POST',
+      headers: jsonHeaders,
+      body: JSON.stringify({ user_id: 'reader-a', choice: 'Landed well' }),
+    });
+    expect(respPost.status).toBe(200);
+
+    const cpList = (await (await fetch(`${baseUrl}/api/groups/${gid}/checkpoints`)).json()) as {
+      checkpoints: Array<{ id: string; total_responses: number; tallies: Record<string, number> }>;
+    };
+    expect(cpList.checkpoints[0]).toMatchObject({
+      id: 'cp-ch1',
+      total_responses: 1,
+      tallies: { 'Landed well': 1 },
+    });
+  });
+
+  it('stores and delta-pulls encrypted personal vault ops', async () => {
+    const vid = 'vault-xyz';
+    const post = await fetch(`${baseUrl}/api/vaults/${vid}/ops`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        op_id: 'prog:dev1',
+        hlc: '001700000000000-0000-dev1',
+        ciphertext_json: JSON.stringify({ v: 1, iv: 'abc', ct: 'xyz' }),
+      }),
+    });
+    expect(post.status).toBe(200);
+    const postJson = (await post.json()) as { ok: boolean; seq: number };
+    expect(postJson.seq).toBe(1);
+
+    const pull0 = (await (await fetch(`${baseUrl}/api/vaults/${vid}/ops?since_seq=0`)).json()) as {
+      ops: Array<{ op_id: string }>;
+      latest_seq: number;
+    };
+    expect(pull0.latest_seq).toBe(1);
+    expect(pull0.ops.map((o) => o.op_id)).toEqual(['prog:dev1']);
+
+    const pull1 = (await (await fetch(`${baseUrl}/api/vaults/${vid}/ops?since_seq=1`)).json()) as {
+      ops: Array<{ op_id: string }>;
+      latest_seq: number;
+    };
+    expect(pull1.ops).toHaveLength(0);
+  });
+
+  it('publishes and lists Living Edition commentary tracks', async () => {
+    const post = await fetch(`${baseUrl}/api/editions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        cts_hash: 'odyssey-hash',
+        title: 'The Odyssey',
+        shingle_signature: [10, 20, 30],
+        creator_name: 'Dr. Ada',
+        edition_title: 'Classics Seminar Track',
+        track_kind: 'study_guide',
+        blob_key: 'edition_odyssey.marge',
+        annotation_count: 14,
+      }),
+    });
+    expect(post.status).toBe(201);
+
+    const listRes = (await (await fetch(`${baseUrl}/api/editions`)).json()) as {
+      editions: Array<{ edition_title: string; creator_name: string; annotation_count: number }>;
+    };
+    expect(listRes.editions.some((e) => e.edition_title === 'Classics Seminar Track')).toBe(true);
+  });
+
+  it('relays LASER_HIGHLIGHT and WEBRTC_SIGNAL WebSocket frames to room peers', async () => {
+    const gid = 'live-stage-room';
+    await createTestGroup(baseUrl, gid);
+    const wsBase = baseUrl.replace(/^http/, 'ws');
+
+    const alice = await connectSocket(wsBase, gid, 'alice');
+    const bob = await connectSocket(wsBase, gid, 'bob');
+    await waitForPresence(bob, 'bob', ['alice', 'bob']);
+
+    alice.ws.send(
+      JSON.stringify({
+        type: 'LASER_HIGHLIGHT',
+        payload: { anchor: { block_index: 2, exact: 'Look here' }, authorName: 'Alice' },
+      })
+    );
+
+    const frame = await waitUntil(
+      () => bob.frames.find((f) => f.type === 'LASER_HIGHLIGHT'),
+      'LASER_HIGHLIGHT frame'
+    );
+    expect(frame.type).toBe('LASER_HIGHLIGHT');
+    expect(frame.userId).toBe('alice');
+
+    await closeSocket(alice);
+    await closeSocket(bob);
+  });
+
+  it('rejects oversized JSON payloads with 413 Payload Too Large', async () => {
+    const hugeTitle = 'x'.repeat(600 * 1024);
+    const res = await fetch(`${baseUrl}/api/groups`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'byo_epub',
+        title: hugeTitle,
+        cts_hash: 'huge-hash',
+        shingle_signature: [1, 2, 3],
+        host_user_id: 'host-1',
+      }),
+    });
+    expect(res.status).toBe(413);
+  });
+
+  it('enforces per-IP sliding-window rate limits with 429 Too Many Requests', async () => {
+    const rlDir = mkdtempSync(path.join(os.tmpdir(), 'marge-rl-'));
+    const rlServer = createMargeServer({
+      dbPath: ':memory:',
+      blobsDir: rlDir,
+      port: 0,
+      rateLimitPerMinute: 3,
+    });
+    await rlServer.start();
+    try {
+      const addr = rlServer.server.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      const rlBase = `http://127.0.0.1:${port}`;
+
+      expect((await fetch(`${rlBase}/api/health`)).status).toBe(200);
+      expect((await fetch(`${rlBase}/api/health`)).status).toBe(200);
+      expect((await fetch(`${rlBase}/api/health`)).status).toBe(200);
+      const fourth = await fetch(`${rlBase}/api/health`);
+      expect(fourth.status).toBe(429);
+      expect(fourth.headers.get('retry-after')).toBe('60');
+    } finally {
+      await rlServer.close();
+      rmSync(rlDir, { recursive: true, force: true });
+    }
+  });
+
+  it('verifies ECDSA P-256 host signature on checkpoint mutations when host_public_jwk is set', async () => {
+    const identity = await generateSigningKeyPair();
+    const gid = 'signed-host-room';
+    const createRes = await fetch(`${baseUrl}/api/groups`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: gid,
+        mode: 'byo_epub',
+        title: 'Signed Circle',
+        cts_hash: 'signed-hash',
+        shingle_signature: [1, 2, 3],
+        host_user_id: 'host-signed',
+        host_public_jwk: JSON.stringify(identity.publicJwk),
+      }),
+    });
+    expect(createRes.status).toBe(201);
+
+    const cpPayload = { chapter_index: 1, prompt_text: 'How did chapter 1 land?' };
+
+    const missingSig = await fetch(`${baseUrl}/api/groups/${gid}/checkpoints`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(cpPayload),
+    });
+    expect(missingSig.status).toBe(401);
+
+    const badSig = await fetch(`${baseUrl}/api/groups/${gid}/checkpoints`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-marge-sig': 'invalid-sig' },
+      body: JSON.stringify(cpPayload),
+    });
+    expect(badSig.status).toBe(403);
+
+    const validSig = await signPayload(identity.privateJwk, cpPayload);
+    const okRes = await fetch(`${baseUrl}/api/groups/${gid}/checkpoints`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-marge-sig': validSig },
+      body: JSON.stringify(cpPayload),
+    });
+    expect(okRes.status).toBe(201);
+  });
+});
+
+interface AuthUserJson {
+  id: string;
+  email: string;
+  google_sub: string | null;
+  display_name: string | null;
+  color: string | null;
+  pro_expires_at: number | null;
+  created_at: number;
+}
+
+interface AuthMeJson {
+  user: AuthUserJson | null;
+  entitlements: {
+    tier: 'guest' | 'free' | 'book_club_pro';
+    pro_expires_at: number | null;
+    max_hosted_circles: number;
+    max_circle_members: number;
+    max_voice_memos_per_circle: number;
+  };
+}
+
+interface OtpRequestJson {
+  ok: boolean;
+  devCode?: string;
+}
+
+interface AuthSessionJson {
+  user: AuthUserJson;
+  token: string;
+}
+
+function sha256Hex(value: string): string {
+  return crypto.createHash('sha256').update(value, 'utf8').digest('hex');
+}
+
+describe('Marge passwordless accounts', () => {
+  let authTmpDir: string;
+  let authBase: string;
+  let authServer: ReturnType<typeof createMargeServer>;
+
+  const googleIdentities: Record<string, GoogleIdentity> = {
+    'google-good-token': {
+      sub: 'google-sub-1',
+      email: 'grace@example.com',
+      name: 'Grace Hopper',
+      aud: 'test-client-id',
+    },
+    'google-wrong-audience': {
+      sub: 'google-sub-2',
+      email: 'wrong-audience@example.com',
+      name: 'Wrong Audience',
+      aud: 'someone-elses-client',
+    },
+  };
+
+  beforeAll(async () => {
+    authTmpDir = mkdtempSync(path.join(os.tmpdir(), 'marge-auth-test-'));
+    authServer = createMargeServer({
+      dbPath: ':memory:',
+      blobsDir: path.join(authTmpDir, 'blobs'),
+      port: 0,
+      googleClientId: 'test-client-id',
+      googleTokenVerifier: async (idToken) => googleIdentities[idToken] ?? null,
+    });
+    const port = await authServer.start(0);
+    authBase = `http://127.0.0.1:${port}`;
+  });
+
+  afterAll(async () => {
+    await authServer.close();
+    rmSync(authTmpDir, { recursive: true, force: true });
+  });
+
+  function postJson(pathname: string, body: unknown, token?: string): Promise<Response> {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (token) headers.Authorization = `Bearer ${token}`;
+    return fetch(`${authBase}${pathname}`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+    });
+  }
+
+  async function requestCode(email: string): Promise<OtpRequestJson> {
+    const res = await postJson('/api/auth/otp/request', { email });
+    expect(res.status).toBe(200);
+    return (await res.json()) as OtpRequestJson;
+  }
+
+  function verifyCode(body: unknown): Promise<Response> {
+    return postJson('/api/auth/otp/verify', body);
+  }
+
+  it('requests an OTP, verifies it, and exposes the session via bearer and cookie', async () => {
+    const requested = await requestCode(' Ada@Example.com ');
+    expect(requested.ok).toBe(true);
+    expect(requested.devCode).toMatch(/^\d{6}$/);
+
+    const verifyRes = await verifyCode({
+      email: 'ADA@EXAMPLE.COM',
+      code: requested.devCode,
+      guestUserId: 'guest-otp-1',
+      displayName: 'Ada',
+      color: '#B45309',
+    });
+    expect(verifyRes.status).toBe(200);
+    const cookieHeader = verifyRes.headers.get('set-cookie') ?? '';
+    expect(cookieHeader).toContain('marge_session=');
+    expect(cookieHeader).toContain('HttpOnly');
+    expect(cookieHeader).toContain('SameSite=Lax');
+    expect(cookieHeader).toContain('Path=/');
+
+    const verified = (await verifyRes.json()) as AuthSessionJson;
+    expect(verified.user.email).toBe('ada@example.com');
+    expect(verified.user.display_name).toBe('Ada');
+    expect(verified.user.color).toBe('#B45309');
+    expect(verified.user.google_sub).toBeNull();
+    expect(typeof verified.token).toBe('string');
+    expect(verified.token.length).toBeGreaterThan(20);
+
+    const meRes = await fetch(`${authBase}/api/auth/me`, {
+      headers: { Authorization: `Bearer ${verified.token}` },
+    });
+    expect(meRes.status).toBe(200);
+    const me = (await meRes.json()) as AuthMeJson;
+    expect(me.user).toMatchObject({ id: verified.user.id, email: 'ada@example.com' });
+    expect(me.entitlements.tier).toBe('free');
+    expect(me.entitlements.pro_expires_at).toBeNull();
+    expect(me.entitlements.max_hosted_circles).toBeGreaterThan(0);
+    expect(me.entitlements.max_circle_members).toBeGreaterThan(0);
+    expect(me.entitlements.max_voice_memos_per_circle).toBeGreaterThan(0);
+
+    // The same token also works from the HttpOnly cookie.
+    const cookieMe = await fetch(`${authBase}/api/auth/me`, {
+      headers: { Cookie: `marge_session=${verified.token}` },
+    });
+    expect(((await cookieMe.json()) as AuthMeJson).user?.email).toBe('ada@example.com');
+
+    const logoutRes = await postJson('/api/auth/logout', {}, verified.token);
+    expect(logoutRes.status).toBe(200);
+    expect(logoutRes.headers.get('set-cookie') ?? '').toContain('marge_session=;');
+
+    const afterLogout = await fetch(`${authBase}/api/auth/me`, {
+      headers: { Authorization: `Bearer ${verified.token}` },
+    });
+    const afterJson = (await afterLogout.json()) as AuthMeJson;
+    expect(afterJson.user).toBeNull();
+    expect(afterJson.entitlements.tier).toBe('guest');
+  });
+
+  it('returns guest entitlements when signed out', async () => {
+    const res = await fetch(`${authBase}/api/auth/me`);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as AuthMeJson;
+    expect(body.user).toBeNull();
+    expect(body.entitlements).toMatchObject({
+      tier: 'guest',
+      pro_expires_at: null,
+      max_hosted_circles: 1,
+      max_circle_members: 5,
+      max_voice_memos_per_circle: 3,
+    });
+  });
+
+  it('rejects invalid emails and missing or malformed codes', async () => {
+    expect((await postJson('/api/auth/otp/request', { email: 'not-an-email' })).status).toBe(400);
+    expect((await postJson('/api/auth/otp/request', {})).status).toBe(400);
+
+    const missing = await verifyCode({ email: 'nobody@example.com', code: '123456' });
+    expect(missing.status).toBe(400);
+    expect(((await missing.json()) as { error: string }).error).toMatch(/No sign-in code/i);
+
+    const malformed = await verifyCode({ email: 'nobody@example.com', code: '12ab' });
+    expect(malformed.status).toBe(400);
+  });
+
+  it('rejects wrong codes and locks the address after five failed attempts', async () => {
+    const email = 'lockout@example.com';
+    const requested = await requestCode(email);
+    const wrong = requested.devCode === '000000' ? '111111' : '000000';
+
+    for (let attempt = 1; attempt <= 4; attempt++) {
+      const res = await verifyCode({ email, code: wrong });
+      expect(res.status).toBe(400);
+      const body = (await res.json()) as { error: string; attempts_left?: number };
+      expect(body.error).toMatch(/Incorrect code/i);
+      expect(body.attempts_left).toBe(5 - attempt);
+    }
+
+    // The fifth wrong attempt exhausts the budget and locks the code.
+    expect((await verifyCode({ email, code: wrong })).status).toBe(429);
+    // Even the correct code no longer works until a new one is requested.
+    expect((await verifyCode({ email, code: requested.devCode })).status).toBe(429);
+
+    const fresh = await requestCode(email);
+    expect(fresh.devCode).toBeDefined();
+    const ok = await verifyCode({ email, code: fresh.devCode });
+    expect(ok.status).toBe(200);
+  });
+
+  it('rejects an expired OTP', async () => {
+    authServer.repo.createOtp('expired@example.com', '123456', { ttlMs: -1000 });
+    const res = await verifyCode({ email: 'expired@example.com', code: '123456' });
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: string }).error).toMatch(/expired/i);
+  });
+
+  it('throttles OTP requests to five per email every fifteen minutes', async () => {
+    const email = 'throttle@example.com';
+    for (let i = 0; i < 5; i++) {
+      expect((await postJson('/api/auth/otp/request', { email })).status).toBe(200);
+    }
+    const sixth = await postJson('/api/auth/otp/request', { email });
+    expect(sixth.status).toBe(429);
+    expect(((await sixth.json()) as { error: string }).error).toMatch(/too many/i);
+
+    // A different address is unaffected.
+    expect((await postJson('/api/auth/otp/request', { email: 'other-throttle@example.com' })).status).toBe(
+      200
+    );
+  });
+
+  it('verifies Google ID tokens, checks the audience, and reuses the account', async () => {
+    const good = await postJson('/api/auth/google', {
+      idToken: 'google-good-token',
+      guestUserId: 'guest-google-1',
+    });
+    expect(good.status).toBe(200);
+    const goodJson = (await good.json()) as AuthSessionJson;
+    expect(goodJson.user).toMatchObject({
+      email: 'grace@example.com',
+      google_sub: 'google-sub-1',
+      display_name: 'Grace Hopper',
+    });
+    expect(typeof goodJson.token).toBe('string');
+
+    expect((await postJson('/api/auth/google', { idToken: 'not-a-token' })).status).toBe(401);
+    expect((await postJson('/api/auth/google', { idToken: 'google-wrong-audience' })).status).toBe(
+      401
+    );
+    expect((await postJson('/api/auth/google', {})).status).toBe(400);
+
+    const again = await postJson('/api/auth/google', { idToken: 'google-good-token' });
+    expect(again.status).toBe(200);
+    expect(((await again.json()) as AuthSessionJson).user.id).toBe(goodJson.user.id);
+  });
+
+  it('migrates a guest host and member rows to the signed-in user', async () => {
+    const guestUserId = 'guest-migrate-1';
+    const groupId = 'guest-owned-circle';
+
+    const createRes = await postJson('/api/groups', {
+      id: groupId,
+      mode: 'byo_epub',
+      title: 'Guest Circle',
+      cts_hash: 'hash-guest-circle',
+      shingle_signature: [1, 2, 3],
+      host_user_id: guestUserId,
+    });
+    expect(createRes.status).toBe(201);
+
+    const memberRes = await fetch(`${authBase}/api/groups/${groupId}/members/me`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        user_id: guestUserId,
+        display_name: 'Guest Reader',
+        color: '#047857',
+      }),
+    });
+    expect(memberRes.status).toBe(200);
+
+    const requested = await requestCode('migrate@example.com');
+    const verifyRes = await verifyCode({
+      email: 'migrate@example.com',
+      code: requested.devCode,
+      guestUserId,
+    });
+    expect(verifyRes.status).toBe(200);
+    const { user } = (await verifyRes.json()) as AuthSessionJson;
+
+    const groupAfter = (await (
+      await fetch(`${authBase}/api/groups/${groupId}`)
+    ).json()) as { host_user_id: string };
+    expect(groupAfter.host_user_id).toBe(user.id);
+
+    const members = (await (
+      await fetch(`${authBase}/api/groups/${groupId}/members`)
+    ).json()) as Array<{ user_id: string; display_name: string | null }>;
+    expect(members.map((m) => m.user_id)).toContain(user.id);
+    expect(members.map((m) => m.user_id)).not.toContain(guestUserId);
+    expect(members.find((m) => m.user_id === user.id)?.display_name).toBe('Guest Reader');
+  });
+
+  it('reports active Book Club Pro entitlements', async () => {
+    const proExpiry = Date.now() + 24 * 60 * 60 * 1000;
+    const user = authServer.repo.upsertUserByEmail({
+      email: 'pro@example.com',
+      pro_expires_at: proExpiry,
+    });
+    const token = 'pro-session-token';
+    authServer.repo.createSession(user.id, sha256Hex(token));
+
+    const res = await fetch(`${authBase}/api/auth/me`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const body = (await res.json()) as AuthMeJson;
+    expect(body.user?.id).toBe(user.id);
+    expect(body.entitlements.tier).toBe('book_club_pro');
+    expect(body.entitlements.pro_expires_at).toBe(proExpiry);
+    expect(body.entitlements.max_hosted_circles).toBeGreaterThan(2);
+  });
+
+  it('treats an expired session cookie as signed out', async () => {
+    const user = authServer.repo.upsertUserByEmail({ email: 'expired-session@example.com' });
+    const token = 'expired-session-token';
+    authServer.repo.createSession(user.id, sha256Hex(token), { ttlMs: -1000 });
+
+    const res = await fetch(`${authBase}/api/auth/me`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const body = (await res.json()) as AuthMeJson;
+    expect(body.user).toBeNull();
+    expect(body.entitlements.tier).toBe('guest');
   });
 });

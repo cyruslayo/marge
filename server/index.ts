@@ -6,17 +6,141 @@ import { pathToFileURL } from 'node:url';
 import { WebSocket, WebSocketServer } from 'ws';
 import {
   createServerRepository,
+  SESSION_TTL_MS,
   type GroupMode,
   type PlanTier,
   type ServerRepository,
+  type UserRecord,
 } from './db';
+
+export interface GoogleIdentity {
+  sub: string;
+  email: string;
+  name?: string | null;
+  picture?: string | null;
+  aud?: string | null;
+}
 
 export interface MargeServerOptions {
   dbPath?: string;
   blobsDir?: string;
   port?: number;
   paystackSecretKey?: string;
+  openaiApiKey?: string;
   r2BucketUrl?: string;
+  /** Per-IP sliding-window limit per minute on /api/* routes (0 disables). Default 300. */
+  rateLimitPerMinute?: number;
+  /** Google OAuth web client id. Falls back to GOOGLE_CLIENT_ID. */
+  googleClientId?: string;
+  /** Injectable Google verifier for unit tests. Defaults to Google's tokeninfo endpoint. */
+  googleTokenVerifier?: (idToken: string) => Promise<GoogleIdentity | null>;
+  /** Resend API key. Falls back to RESEND_API_KEY. */
+  resendApiKey?: string;
+  /** Verified sender for OTP emails. Falls back to RESEND_FROM. */
+  resendFrom?: string;
+}
+
+export type EntitlementTier = 'guest' | 'free' | 'book_club_pro';
+
+export interface Entitlements {
+  tier: EntitlementTier;
+  pro_expires_at: number | null;
+  max_hosted_circles: number;
+  max_circle_members: number;
+  max_voice_memos_per_circle: number;
+}
+
+export const GUEST_ENTITLEMENTS: Entitlements = {
+  tier: 'guest',
+  pro_expires_at: null,
+  max_hosted_circles: 1,
+  max_circle_members: 5,
+  max_voice_memos_per_circle: 3,
+};
+
+const FREE_ENTITLEMENTS: Omit<Entitlements, 'pro_expires_at'> = {
+  tier: 'free',
+  max_hosted_circles: 2,
+  max_circle_members: 8,
+  max_voice_memos_per_circle: 5,
+};
+
+const PRO_ENTITLEMENTS: Omit<Entitlements, 'pro_expires_at'> = {
+  tier: 'book_club_pro',
+  max_hosted_circles: 25,
+  max_circle_members: 50,
+  max_voice_memos_per_circle: 100,
+};
+
+function entitlementsFor(user: UserRecord | null, now = Date.now()): Entitlements {
+  if (!user) return { ...GUEST_ENTITLEMENTS };
+  const pro = user.pro_expires_at != null && user.pro_expires_at > now;
+  if (pro) return { ...PRO_ENTITLEMENTS, pro_expires_at: user.pro_expires_at };
+  return { ...FREE_ENTITLEMENTS, pro_expires_at: user.pro_expires_at ?? null };
+}
+
+const SESSION_COOKIE = 'marge_session';
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const OTP_REQUEST_WINDOW_MS = 15 * 60 * 1000;
+const OTP_REQUEST_MAX = 5;
+
+function normalizeEmail(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const email = raw.trim().toLowerCase();
+  if (!email || email.length > 254 || !EMAIL_PATTERN.test(email)) return null;
+  return email;
+}
+
+function isProduction(): boolean {
+  return process.env.NODE_ENV === 'production';
+}
+
+function parseCookies(header: string | undefined): Record<string, string> {
+  const cookies: Record<string, string> = {};
+  if (!header) return cookies;
+  for (const part of header.split(';')) {
+    const index = part.indexOf('=');
+    if (index <= 0) continue;
+    const key = part.slice(0, index).trim();
+    const value = part.slice(index + 1).trim();
+    if (!key) continue;
+    try {
+      cookies[key] = decodeURIComponent(value);
+    } catch {
+      cookies[key] = value;
+    }
+  }
+  return cookies;
+}
+
+function hashSessionToken(token: string): string {
+  return crypto.createHash('sha256').update(token, 'utf8').digest('hex');
+}
+
+async function defaultGoogleVerifier(idToken: string): Promise<GoogleIdentity | null> {
+  const res = await fetch(
+    `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(idToken)}`
+  );
+  if (!res.ok) return null;
+  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  if (typeof data.sub !== 'string' || !data.sub) return null;
+  if (typeof data.email !== 'string' || !data.email) return null;
+  if (data.email_verified === false || data.email_verified === 'false') return null;
+  return {
+    sub: data.sub,
+    email: data.email,
+    name: typeof data.name === 'string' ? data.name : null,
+    picture: typeof data.picture === 'string' ? data.picture : null,
+    aud: typeof data.aud === 'string' ? data.aud : null,
+  };
+}
+
+function otpEmailHtml(code: string): string {
+  return `<div style="font-family:system-ui,sans-serif;color:#1c1917;line-height:1.5">
+    <p>Your Marge sign-in code:</p>
+    <p style="font-size:28px;letter-spacing:0.3em;font-weight:700">${code}</p>
+    <p style="color:#78716c;font-size:13px">This code expires in 10 minutes. If you did not request it, ignore this email.</p>
+  </div>`;
 }
 
 const PAYSTACK_PRICING_KOBO: Record<Exclude<PlanTier, 'free'>, number> = {
@@ -33,15 +157,94 @@ function sanitizeBlobKey(rawKey: string): string {
   return safe;
 }
 
-function readRawBody(req: http.IncomingMessage): Promise<Buffer> {
+const DEFAULT_JSON_MAX_BYTES = 512 * 1024;
+const LARGE_BODY_MAX_BYTES = 25 * 1024 * 1024;
+
+class HttpError extends Error {
+  statusCode: number;
+  constructor(statusCode: number, message: string) {
+    super(message);
+    this.statusCode = statusCode;
+  }
+}
+
+function readRawBody(
+  req: http.IncomingMessage,
+  maxBytes = DEFAULT_JSON_MAX_BYTES
+): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
     req.on('data', (chunk: Buffer | string) => {
-      chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+      if (settled) return;
+      const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
+      total += buf.byteLength;
+      if (total > maxBytes) {
+        settled = true;
+        req.resume();
+        reject(new HttpError(413, 'Payload too large'));
+        return;
+      }
+      chunks.push(buf);
     });
-    req.on('end', () => resolve(Buffer.concat(chunks)));
-    req.on('error', reject);
+    req.on('end', () => {
+      if (!settled) {
+        settled = true;
+        resolve(Buffer.concat(chunks));
+      }
+    });
+    req.on('error', (err) => {
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    });
   });
+}
+
+function canonicalStringify(value: unknown): string {
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((v) => canonicalStringify(v)).join(',')}]`;
+  }
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record)
+    .filter((k) => record[k] !== undefined)
+    .sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalStringify(record[k])}`).join(',')}}`;
+}
+
+async function verifyHostSignature(
+  hostPublicJwkJson: string,
+  payload: unknown,
+  signatureHeader: string
+): Promise<boolean> {
+  try {
+    const jwk = JSON.parse(hostPublicJwkJson) as JsonWebKey;
+    const key = await crypto.webcrypto.subtle.importKey(
+      'jwk',
+      jwk,
+      { name: 'ECDSA', namedCurve: 'P-256' },
+      false,
+      ['verify']
+    );
+    const padded =
+      signatureHeader.replace(/-/g, '+').replace(/_/g, '/') +
+      '==='.slice((signatureHeader.length + 3) % 4);
+    const sigBytes = Buffer.from(padded, 'base64');
+    const data = Buffer.from(canonicalStringify(payload), 'utf8');
+    return await crypto.webcrypto.subtle.verify(
+      { name: 'ECDSA', hash: 'SHA-256' },
+      key,
+      sigBytes,
+      data
+    );
+  } catch {
+    return false;
+  }
 }
 
 function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
@@ -50,7 +253,7 @@ function sendJson(res: http.ServerResponse, status: number, body: unknown): void
     'Content-Type': 'application/json; charset=utf-8',
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Methods': 'GET, POST, PUT, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, x-paystack-signature',
+    'Access-Control-Allow-Headers': 'Content-Type, x-paystack-signature, x-marge-sig',
   });
   res.end(json);
 }
@@ -106,13 +309,118 @@ export function createMargeServer(options: MargeServerOptions = {}) {
     return Array.from(new Set(Array.from(clients, (c) => c.userId))).sort();
   }
 
+  const rateLimitPerMinute = options.rateLimitPerMinute ?? 300;
+  const rateBuckets = new Map<string, number[]>();
+
+  function isRateLimited(ip: string): boolean {
+    if (rateLimitPerMinute <= 0) return false;
+    const now = Date.now();
+    const cutoff = now - 60_000;
+    const existing = rateBuckets.get(ip) ?? [];
+    const fresh = existing.filter((t) => t > cutoff);
+    if (fresh.length >= rateLimitPerMinute) {
+      rateBuckets.set(ip, fresh);
+      return true;
+    }
+    fresh.push(now);
+    rateBuckets.set(ip, fresh);
+    if (rateBuckets.size > 1000) {
+      for (const [k, times] of rateBuckets) {
+        if (times.every((t) => t <= cutoff)) rateBuckets.delete(k);
+      }
+    }
+    return false;
+  }
+
+  // Per-email OTP request throttling: 5 codes per 15 minutes.
+  const otpRequestBuckets = new Map<string, number[]>();
+
+  function isOtpRequestLimited(email: string): boolean {
+    const now = Date.now();
+    const cutoff = now - OTP_REQUEST_WINDOW_MS;
+    const fresh = (otpRequestBuckets.get(email) ?? []).filter((t) => t > cutoff);
+    if (fresh.length >= OTP_REQUEST_MAX) {
+      otpRequestBuckets.set(email, fresh);
+      return true;
+    }
+    fresh.push(now);
+    otpRequestBuckets.set(email, fresh);
+    return false;
+  }
+
+  /** Session token from the HttpOnly cookie, or a Bearer token for tests/API clients. */
+  function sessionTokenFrom(req: http.IncomingMessage): string | null {
+    const cookie = parseCookies(req.headers.cookie)[SESSION_COOKIE];
+    if (cookie) return cookie;
+    const auth = req.headers.authorization;
+    if (typeof auth === 'string' && auth.toLowerCase().startsWith('bearer ')) {
+      const token = auth.slice(7).trim();
+      if (token) return token;
+    }
+    return null;
+  }
+
+  function userFromRequest(req: http.IncomingMessage): UserRecord | null {
+    const token = sessionTokenFrom(req);
+    if (!token) return null;
+    const session = repo.getSession(hashSessionToken(token));
+    if (!session) return null;
+    return repo.getUserById(session.user_id);
+  }
+
+  function sessionCookie(token: string): string {
+    const maxAge = Math.floor(SESSION_TTL_MS / 1000);
+    return `${SESSION_COOKIE}=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAge}${
+      isProduction() ? '; Secure' : ''
+    }`;
+  }
+
+  function clearedSessionCookie(): string {
+    return `${SESSION_COOKIE}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${
+      isProduction() ? '; Secure' : ''
+    }`;
+  }
+
+  function issueSession(userId: string): { token: string; cookie: string } {
+    const token = crypto.randomBytes(32).toString('base64url');
+    repo.createSession(userId, hashSessionToken(token));
+    return { token, cookie: sessionCookie(token) };
+  }
+
+  async function sendOtpEmail(email: string, code: string): Promise<void> {
+    const apiKey = options.resendApiKey ?? process.env.RESEND_API_KEY;
+    if (!apiKey) {
+      console.log(`[marge-auth] OTP for ${email}: ${code}`);
+      return;
+    }
+    const from = options.resendFrom ?? process.env.RESEND_FROM ?? 'Marge <onboarding@resend.dev>';
+    const res = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        from,
+        to: [email],
+        subject: 'Your Marge sign-in code',
+        text: `Your Marge sign-in code is ${code}. It expires in 10 minutes.`,
+        html: otpEmailHtml(code),
+      }),
+    });
+    if (!res.ok) {
+      console.error('[marge-auth] Resend rejected the OTP email', res.status);
+      throw new HttpError(502, 'Could not send the sign-in email');
+    }
+  }
+
   const server = http.createServer(async (req, res) => {
     const method = req.method ?? 'GET';
     if (method === 'OPTIONS') {
       res.writeHead(204, {
         'Access-Control-Allow-Origin': '*',
         'Access-Control-Allow-Methods': 'GET, POST, PUT, OPTIONS',
-        'Access-Control-Allow-Headers': 'Content-Type, x-paystack-signature',
+        'Access-Control-Allow-Headers': 'Content-Type, x-paystack-signature, x-marge-sig',
       });
       res.end();
       return;
@@ -121,9 +429,190 @@ export function createMargeServer(options: MargeServerOptions = {}) {
     const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
     const pathname = url.pathname;
 
+    if (pathname.startsWith('/api/') && isRateLimited(req.socket.remoteAddress ?? 'unknown')) {
+      res.setHeader('Retry-After', '60');
+      sendJson(res, 429, { error: 'Too many requests' });
+      return;
+    }
+
     try {
       // Health check
       if (method === 'GET' && pathname === '/api/health') {
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      // POST /api/auth/otp/request
+      if (method === 'POST' && pathname === '/api/auth/otp/request') {
+        const raw = await readRawBody(req);
+        const body = JSON.parse(raw.toString('utf8') || '{}') as { email?: unknown };
+        const email = normalizeEmail(body.email);
+        if (!email) {
+          sendJson(res, 400, { error: 'Enter a valid email address' });
+          return;
+        }
+        if (isOtpRequestLimited(email)) {
+          sendJson(res, 429, {
+            error: 'Too many sign-in codes requested. Try again in a few minutes.',
+          });
+          return;
+        }
+
+        const code = String(crypto.randomInt(0, 1_000_000)).padStart(6, '0');
+        repo.createOtp(email, code);
+        await sendOtpEmail(email, code);
+
+        sendJson(res, 200, {
+          ok: true,
+          ...(isProduction() ? {} : { devCode: code }),
+        });
+        return;
+      }
+
+      // POST /api/auth/otp/verify
+      if (method === 'POST' && pathname === '/api/auth/otp/verify') {
+        const raw = await readRawBody(req);
+        const body = JSON.parse(raw.toString('utf8') || '{}') as {
+          email?: unknown;
+          code?: unknown;
+          guestUserId?: unknown;
+          displayName?: unknown;
+          color?: unknown;
+        };
+        const email = normalizeEmail(body.email);
+        if (!email) {
+          sendJson(res, 400, { error: 'Enter a valid email address' });
+          return;
+        }
+        if (typeof body.code !== 'string' || !/^\d{6}$/.test(body.code.trim())) {
+          sendJson(res, 400, { error: 'Enter the 6-digit code from your email' });
+          return;
+        }
+        if (
+          body.guestUserId != null &&
+          (typeof body.guestUserId !== 'string' || !body.guestUserId.trim())
+        ) {
+          sendJson(res, 400, { error: 'guestUserId must be a non-empty string' });
+          return;
+        }
+        const displayName =
+          typeof body.displayName === 'string' && body.displayName.trim()
+            ? body.displayName.trim()
+            : null;
+        const color = typeof body.color === 'string' ? body.color : null;
+        const fieldError = validateMemberFields({
+          display_name: displayName,
+          color,
+        });
+        if (fieldError) {
+          sendJson(res, 400, { error: fieldError });
+          return;
+        }
+
+        const result = repo.verifyOtp(email, body.code.trim());
+        if (!result.ok) {
+          if (result.reason === 'locked') {
+            sendJson(res, 429, {
+              error: 'Too many incorrect attempts. Request a new code.',
+            });
+          } else if (result.reason === 'expired') {
+            sendJson(res, 400, { error: 'That code expired. Request a new one.' });
+          } else if (result.reason === 'not_found') {
+            sendJson(res, 400, { error: 'No sign-in code found. Request a new one.' });
+          } else {
+            sendJson(res, 400, {
+              error: 'Incorrect code',
+              attempts_left: result.attempts_left,
+            });
+          }
+          return;
+        }
+
+        const user = repo.upsertUserByEmail({
+          email,
+          display_name: displayName,
+          color,
+        });
+        if (typeof body.guestUserId === 'string' && body.guestUserId.trim()) {
+          repo.linkGuestUser(body.guestUserId.trim(), user.id);
+        }
+        const session = issueSession(user.id);
+        res.setHeader('Set-Cookie', session.cookie);
+        sendJson(res, 200, { user, token: session.token });
+        return;
+      }
+
+      // POST /api/auth/google
+      if (method === 'POST' && pathname === '/api/auth/google') {
+        const raw = await readRawBody(req);
+        const body = JSON.parse(raw.toString('utf8') || '{}') as {
+          idToken?: unknown;
+          guestUserId?: unknown;
+        };
+        if (typeof body.idToken !== 'string' || !body.idToken.trim()) {
+          sendJson(res, 400, { error: 'Missing Google idToken' });
+          return;
+        }
+        if (
+          body.guestUserId != null &&
+          (typeof body.guestUserId !== 'string' || !body.guestUserId.trim())
+        ) {
+          sendJson(res, 400, { error: 'guestUserId must be a non-empty string' });
+          return;
+        }
+
+        const verifier = options.googleTokenVerifier ?? defaultGoogleVerifier;
+        let identity: GoogleIdentity | null = null;
+        try {
+          identity = await verifier(body.idToken.trim());
+        } catch {
+          identity = null;
+        }
+        if (!identity || !identity.sub) {
+          sendJson(res, 401, { error: 'Invalid Google sign-in token' });
+          return;
+        }
+        const clientId = options.googleClientId ?? process.env.GOOGLE_CLIENT_ID;
+        if (clientId && identity.aud !== clientId) {
+          sendJson(res, 401, { error: 'Google token was issued for another app' });
+          return;
+        }
+        const email = normalizeEmail(identity.email);
+        if (!email) {
+          sendJson(res, 401, { error: 'Google account has no usable email' });
+          return;
+        }
+
+        const existingGoogle = repo.getUserByGoogleSub(identity.sub);
+        const user = repo.upsertUserByEmail({
+          email: existingGoogle?.email ?? email,
+          google_sub: identity.sub,
+          display_name:
+            typeof identity.name === 'string' && identity.name.trim()
+              ? identity.name.trim()
+              : null,
+        });
+        if (typeof body.guestUserId === 'string' && body.guestUserId.trim()) {
+          repo.linkGuestUser(body.guestUserId.trim(), user.id);
+        }
+        const session = issueSession(user.id);
+        res.setHeader('Set-Cookie', session.cookie);
+        sendJson(res, 200, { user, token: session.token });
+        return;
+      }
+
+      // GET /api/auth/me
+      if (method === 'GET' && pathname === '/api/auth/me') {
+        const user = userFromRequest(req);
+        sendJson(res, 200, { user, entitlements: entitlementsFor(user) });
+        return;
+      }
+
+      // POST /api/auth/logout
+      if (method === 'POST' && pathname === '/api/auth/logout') {
+        const token = sessionTokenFrom(req);
+        if (token) repo.deleteSession(hashSessionToken(token));
+        res.setHeader('Set-Cookie', clearedSessionCookie());
         sendJson(res, 200, { ok: true });
         return;
       }
@@ -140,6 +629,7 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           host_user_id?: string;
           author_epub_key?: string | null;
           plan_tier?: PlanTier;
+          host_public_jwk?: string | null;
         };
 
         if (
@@ -168,6 +658,7 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           host_user_id: body.host_user_id,
           author_epub_key: body.mode === 'byo_epub' ? null : body.author_epub_key,
           plan_tier: body.plan_tier ?? 'free',
+          host_public_jwk: typeof body.host_public_jwk === 'string' ? body.host_public_jwk : null,
         });
 
         sendJson(res, 201, group);
@@ -313,9 +804,25 @@ export function createMargeServer(options: MargeServerOptions = {}) {
       if (annMatch) {
         const groupId = decodeURIComponent(annMatch[1]);
         if (method === 'GET') {
+          const sinceParam = url.searchParams.get('since_seq');
+          if (sinceParam !== null) {
+            const sinceSeq = Number(sinceParam);
+            if (!Number.isFinite(sinceSeq) || sinceSeq < 0) {
+              sendJson(res, 400, { error: 'since_seq must be a non-negative number' });
+              return;
+            }
+            const { rows, latest_seq } = repo.listAnnotationsSince(groupId, sinceSeq);
+            const annotations = rows.map((r) => ({
+              ...(JSON.parse(r.payload_json) as Record<string, unknown>),
+              seq: r.seq,
+            }));
+            sendJson(res, 200, { annotations, latest_seq });
+            return;
+          }
           const rows = repo.listAnnotations(groupId);
           const annotations = rows.map((r) => JSON.parse(r.payload_json) as Record<string, unknown>);
-          sendJson(res, 200, { annotations });
+          const latestSeq = rows.reduce((max, r) => Math.max(max, r.seq), 0);
+          sendJson(res, 200, { annotations, latest_seq: latestSeq });
           return;
         }
         if (method === 'POST') {
@@ -325,6 +832,8 @@ export function createMargeServer(options: MargeServerOptions = {}) {
             doc_hash?: string;
             author_id?: string;
             created_at?: number;
+            hlc?: string;
+            updated_at?: number;
           };
           if (!payload.id || !payload.doc_hash || !payload.author_id) {
             sendJson(res, 400, { error: 'Annotation payload missing id, doc_hash, or author_id' });
@@ -336,9 +845,11 @@ export function createMargeServer(options: MargeServerOptions = {}) {
             payload.author_id,
             payload.id,
             payload,
-            payload.created_at ?? Date.now()
+            payload.created_at ?? Date.now(),
+            typeof payload.hlc === 'string' ? payload.hlc : null,
+            typeof payload.updated_at === 'number' ? payload.updated_at : null
           );
-          sendJson(res, 200, { ok: true, id: saved.id });
+          sendJson(res, 200, { ok: true, id: saved.id, seq: saved.seq });
           return;
         }
       }
@@ -409,6 +920,270 @@ export function createMargeServer(options: MargeServerOptions = {}) {
         }
       }
 
+      // GET/POST /api/groups/:id/revisions
+      const revMatch = pathname.match(/^\/api\/groups\/([^/]+)\/revisions$/);
+      if (revMatch) {
+        const groupId = decodeURIComponent(revMatch[1]);
+        const group = repo.getGroup(groupId);
+        if (!group) {
+          sendJson(res, 404, { error: 'Group not found' });
+          return;
+        }
+        if (method === 'GET') {
+          sendJson(res, 200, { revisions: repo.listRevisions(groupId) });
+          return;
+        }
+        if (method === 'POST') {
+          const raw = await readRawBody(req);
+          const body = JSON.parse(raw.toString('utf8') || '{}') as {
+            cts_hash?: string;
+            shingle_signature?: number[];
+            author_epub_key?: string;
+            label?: string | null;
+          };
+          if (group.host_public_jwk) {
+            const sig = req.headers['x-marge-sig'];
+            if (typeof sig !== 'string' || !sig) {
+              sendJson(res, 401, { error: 'Missing host signature' });
+              return;
+            }
+            if (!(await verifyHostSignature(group.host_public_jwk, body, sig))) {
+              sendJson(res, 403, { error: 'Invalid host signature' });
+              return;
+            }
+          }
+          if (!body.cts_hash || !Array.isArray(body.shingle_signature) || !body.author_epub_key) {
+            sendJson(res, 400, { error: 'Missing cts_hash, shingle_signature, or author_epub_key' });
+            return;
+          }
+          const created = repo.createRevision({
+            group_id: groupId,
+            cts_hash: body.cts_hash,
+            shingle_signature: body.shingle_signature,
+            author_epub_key: body.author_epub_key,
+            label: body.label ?? null,
+          });
+          sendJson(res, 201, created);
+          return;
+        }
+      }
+
+      // GET/POST /api/groups/:id/telemetry
+      const telMatch = pathname.match(/^\/api\/groups\/([^/]+)\/telemetry$/);
+      if (telMatch) {
+        const groupId = decodeURIComponent(telMatch[1]);
+        if (!repo.getGroup(groupId)) {
+          sendJson(res, 404, { error: 'Group not found' });
+          return;
+        }
+        if (method === 'GET') {
+          sendJson(res, 200, { blocks: repo.listTelemetry(groupId) });
+          return;
+        }
+        if (method === 'POST') {
+          const raw = await readRawBody(req);
+          const body = JSON.parse(raw.toString('utf8') || '{}') as {
+            entries?: Array<{ block_index: number; dwell_ms: number; reread_count: number }>;
+          };
+          if (!Array.isArray(body.entries)) {
+            sendJson(res, 400, { error: 'Missing telemetry entries' });
+            return;
+          }
+          repo.upsertTelemetry(groupId, body.entries);
+          sendJson(res, 200, { ok: true });
+          return;
+        }
+      }
+
+      // POST /api/groups/:id/checkpoints/:cid/respond
+      const cpRespondMatch = pathname.match(
+        /^\/api\/groups\/([^/]+)\/checkpoints\/([^/]+)\/respond$/
+      );
+      if (method === 'POST' && cpRespondMatch) {
+        const groupId = decodeURIComponent(cpRespondMatch[1]);
+        const cid = decodeURIComponent(cpRespondMatch[2]);
+        if (!repo.getGroup(groupId)) {
+          sendJson(res, 404, { error: 'Group not found' });
+          return;
+        }
+        const raw = await readRawBody(req);
+        const body = JSON.parse(raw.toString('utf8') || '{}') as {
+          user_id?: string;
+          choice?: string;
+          note_text?: string | null;
+        };
+        if (!body.user_id || !body.choice) {
+          sendJson(res, 400, { error: 'Missing user_id or choice' });
+          return;
+        }
+        repo.respondCheckpoint(cid, body.user_id, body.choice, body.note_text ?? null);
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      // GET/POST /api/groups/:id/checkpoints
+      const cpMatch = pathname.match(/^\/api\/groups\/([^/]+)\/checkpoints$/);
+      if (cpMatch) {
+        const groupId = decodeURIComponent(cpMatch[1]);
+        const group = repo.getGroup(groupId);
+        if (!group) {
+          sendJson(res, 404, { error: 'Group not found' });
+          return;
+        }
+        if (method === 'GET') {
+          sendJson(res, 200, { checkpoints: repo.listCheckpoints(groupId) });
+          return;
+        }
+        if (method === 'POST') {
+          const raw = await readRawBody(req);
+          const body = JSON.parse(raw.toString('utf8') || '{}') as {
+            id?: string;
+            chapter_index?: number;
+            prompt_text?: string;
+            options?: string[];
+          };
+          if (group.host_public_jwk) {
+            const sig = req.headers['x-marge-sig'];
+            if (typeof sig !== 'string' || !sig) {
+              sendJson(res, 401, { error: 'Missing host signature' });
+              return;
+            }
+            if (!(await verifyHostSignature(group.host_public_jwk, body, sig))) {
+              sendJson(res, 403, { error: 'Invalid host signature' });
+              return;
+            }
+          }
+          if (typeof body.chapter_index !== 'number' || !body.prompt_text) {
+            sendJson(res, 400, { error: 'Missing chapter_index or prompt_text' });
+            return;
+          }
+          const created = repo.createCheckpoint({
+            id: body.id?.trim() || crypto.randomUUID().slice(0, 8),
+            group_id: groupId,
+            chapter_index: body.chapter_index,
+            prompt_text: body.prompt_text.trim(),
+            options:
+              Array.isArray(body.options) && body.options.length > 0
+                ? body.options
+                : ['Landed well', 'Confusing', 'Felt rushed'],
+          });
+          sendJson(res, 201, created);
+          return;
+        }
+      }
+
+      // GET/POST /api/editions
+      if (pathname === '/api/editions') {
+        if (method === 'GET') {
+          sendJson(res, 200, { editions: repo.listEditions() });
+          return;
+        }
+        if (method === 'POST') {
+          const raw = await readRawBody(req);
+          const body = JSON.parse(raw.toString('utf8') || '{}') as {
+            id?: string;
+            cts_hash?: string;
+            title?: string;
+            shingle_signature?: number[];
+            creator_name?: string;
+            edition_title?: string;
+            description?: string | null;
+            track_kind?: 'commentary' | 'study_guide' | 'club_archive';
+            blob_key?: string;
+            annotation_count?: number;
+          };
+          if (
+            !body.cts_hash ||
+            !body.title ||
+            !Array.isArray(body.shingle_signature) ||
+            !body.creator_name ||
+            !body.edition_title ||
+            !body.blob_key
+          ) {
+            sendJson(res, 400, { error: 'Missing required edition fields' });
+            return;
+          }
+          const created = repo.publishEdition({
+            id: body.id?.trim() || crypto.randomUUID().slice(0, 10),
+            cts_hash: body.cts_hash,
+            title: body.title,
+            shingle_signature: body.shingle_signature,
+            creator_name: body.creator_name,
+            edition_title: body.edition_title,
+            description: body.description ?? null,
+            track_kind: body.track_kind ?? 'commentary',
+            blob_key: body.blob_key,
+            annotation_count: Number(body.annotation_count ?? 0),
+          });
+          sendJson(res, 201, created);
+          return;
+        }
+      }
+
+      // GET/POST /api/vaults/:vaultId/ops
+      const vaultMatch = pathname.match(/^\/api\/vaults\/([^/]+)\/ops$/);
+      if (vaultMatch) {
+        const vaultId = decodeURIComponent(vaultMatch[1]);
+        if (method === 'GET') {
+          const sinceSeq = Number(url.searchParams.get('since_seq') ?? '0');
+          const { rows, latest_seq } = repo.listVaultOpsSince(
+            vaultId,
+            Number.isFinite(sinceSeq) && sinceSeq >= 0 ? sinceSeq : 0
+          );
+          sendJson(res, 200, { ops: rows, latest_seq });
+          return;
+        }
+        if (method === 'POST') {
+          const raw = await readRawBody(req);
+          const body = JSON.parse(raw.toString('utf8') || '{}') as {
+            op_id?: string;
+            hlc?: string;
+            ciphertext_json?: string;
+          };
+          if (!body.op_id || !body.hlc || !body.ciphertext_json) {
+            sendJson(res, 400, { error: 'Missing op_id, hlc, or ciphertext_json' });
+            return;
+          }
+          const saved = repo.pushVaultOp(vaultId, body.op_id, body.hlc, body.ciphertext_json);
+          sendJson(res, 200, { ok: true, seq: saved.seq });
+          return;
+        }
+      }
+
+      // POST /api/transcribe
+      if (method === 'POST' && pathname === '/api/transcribe') {
+        const openaiKey = options.openaiApiKey ?? process.env.OPENAI_API_KEY;
+        const audioBuf = await readRawBody(req, LARGE_BODY_MAX_BYTES);
+        if (!openaiKey || audioBuf.byteLength === 0) {
+          sendJson(res, 200, { transcript: null, provider: 'none' });
+          return;
+        }
+        try {
+          const contentType = String(req.headers['content-type'] ?? 'audio/webm');
+          const ext = contentType.includes('ogg') || contentType.includes('opus') ? 'ogg' : 'webm';
+          const form = new FormData();
+          form.append('model', 'whisper-1');
+          form.append('file', new Blob([new Uint8Array(audioBuf)], { type: contentType }), `memo.${ext}`);
+          const resp = await fetch('https://api.openai.com/v1/audio/transcriptions', {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${openaiKey}` },
+            body: form,
+          });
+          if (!resp.ok) {
+            sendJson(res, 200, { transcript: null, provider: 'none' });
+            return;
+          }
+          const data = (await resp.json()) as { text?: string };
+          sendJson(res, 200, {
+            transcript: typeof data.text === 'string' ? data.text.trim() : null,
+            provider: 'openai',
+          });
+        } catch {
+          sendJson(res, 200, { transcript: null, provider: 'none' });
+        }
+        return;
+      }
+
       // PUT/GET /api/blobs/:key
       const blobMatch = pathname.match(/^\/api\/blobs\/([^/]+)$/);
       if (blobMatch) {
@@ -418,7 +1193,7 @@ export function createMargeServer(options: MargeServerOptions = {}) {
         if (r2Url) {
           const targetUrl = `${r2Url.replace(/\/$/, '')}/${encodeURIComponent(key)}`;
           if (method === 'PUT') {
-            const buf = await readRawBody(req);
+            const buf = await readRawBody(req, LARGE_BODY_MAX_BYTES);
             const r2Res = await fetch(targetUrl, {
               method: 'PUT',
               headers: { 'Content-Type': req.headers['content-type'] ?? 'application/octet-stream' },
@@ -450,7 +1225,7 @@ export function createMargeServer(options: MargeServerOptions = {}) {
 
         const blobPath = path.join(blobsDir, key);
         if (method === 'PUT') {
-          const buf = await readRawBody(req);
+          const buf = await readRawBody(req, LARGE_BODY_MAX_BYTES);
           writeFileSync(blobPath, buf);
           sendJson(res, 200, { ok: true, key, bytes: buf.byteLength, url: `/api/blobs/${key}` });
           return;
@@ -663,7 +1438,8 @@ export function createMargeServer(options: MargeServerOptions = {}) {
 
       sendJson(res, 404, { error: 'Not found' });
     } catch (err) {
-      sendJson(res, 500, {
+      const statusCode = err instanceof HttpError ? err.statusCode : 500;
+      sendJson(res, statusCode, {
         error: err instanceof Error ? err.message : 'Internal server error',
       });
     }
@@ -717,7 +1493,9 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           if (
             msg.type === 'ANNOTATION_UPSERT' ||
             msg.type === 'PROGRESS_UPDATE' ||
-            msg.type === 'HOST_FOCUS'
+            msg.type === 'HOST_FOCUS' ||
+            msg.type === 'LASER_HIGHLIGHT' ||
+            msg.type === 'WEBRTC_SIGNAL'
           ) {
             broadcastToGroup(groupId, ws, {
               type: msg.type,

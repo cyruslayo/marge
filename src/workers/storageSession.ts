@@ -4,7 +4,7 @@
  */
 import type { Database, SAHPoolUtil, Sqlite3Static } from '@sqlite.org/sqlite-wasm';
 import type { StorageReason, StorageStatus } from './rpcTypes';
-import { SCHEMA_MIGRATION_SQL } from './storageSchema';
+import { runSchemaMigrations } from './storageSchema';
 
 /** Waits between attempts while another worker still holds the files. */
 export const LOCK_RETRY_DELAYS_MS = [100, 200, 300, 400];
@@ -86,7 +86,7 @@ export function createStorageSession(
     let opened: Database | null = null;
     try {
       opened = new active.OpfsSAHPoolDb('/marge.sqlite3');
-      opened.exec(SCHEMA_MIGRATION_SQL);
+      runSchemaMigrations(opened);
       return opened;
     } catch (err) {
       opened?.close();
@@ -116,7 +116,7 @@ export function createStorageSession(
     } catch (err) {
       console.warn('Saved storage is unavailable, using a temporary database:', err);
       db = new sqlite3.oo1.DB(':memory:', 'c');
-      db.exec(SCHEMA_MIGRATION_SQL);
+      runSchemaMigrations(db);
       status = { storageMode: 'memory', storageReason: reasonFor(err) };
     }
     return status;

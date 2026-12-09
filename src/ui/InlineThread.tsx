@@ -1,4 +1,5 @@
-import { createContext, useContext, useEffect, useRef } from 'react';
+import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { verifyPayload } from '../core/signing';
 import type { VisibleAnnotation } from '../workers/rpcTypes';
 import type { Roster } from '../workers/syncClient';
 import { scrollBehavior } from './motion';
@@ -12,11 +13,17 @@ interface InlineThreadProps {
   bare?: boolean;
 }
 
-/** Lets the reader delete their own entries wherever a thread is shown. */
+/** Lets the reader delete, reply to, or react to entries wherever a thread is shown. */
 export const ThreadActionsContext = createContext<{
   canDelete: (annotation: VisibleAnnotation) => boolean;
   onDelete: (annotation: VisibleAnnotation) => void;
+  onReply?: (parent: VisibleAnnotation, bodyText: string) => Promise<void>;
+  onToggleReaction?: (annotation: VisibleAnnotation, emoji: string) => Promise<void>;
+  currentUserId?: string;
+  isSealed?: (annotation: VisibleAnnotation) => boolean;
 } | null>(null);
+
+const QUICK_REACTIONS = ['👍', '❤️', '🤔', '🔥'] as const;
 
 /** Display names and colours of circle members, so roster authors render with their own colour. */
 export const RosterContext = createContext<Roster>({});
@@ -28,10 +35,81 @@ const KIND_LABEL: Record<VisibleAnnotation['type'], string> = {
   scribble: 'scribble',
 };
 
+function VerifiedBadge({ annotation }: { annotation: VisibleAnnotation }) {
+  const [status, setStatus] = useState<'none' | 'valid' | 'invalid'>('none');
+
+  useEffect(() => {
+    if (!annotation.signature || !annotation.signer_public_jwk) {
+      setStatus('none');
+      return;
+    }
+    let active = true;
+    void verifyPayload(
+      annotation.signer_public_jwk,
+      {
+        id: annotation.id,
+        doc_hash: annotation.doc_hash,
+        author_id: annotation.author_id,
+        type: annotation.type,
+        anchor: annotation.anchor,
+        body_text: annotation.body_text ?? null,
+        created_at: annotation.created_at,
+      },
+      annotation.signature
+    ).then((ok) => {
+      if (active) setStatus(ok ? 'valid' : 'invalid');
+    });
+    return () => {
+      active = false;
+    };
+  }, [annotation]);
+
+  if (status === 'none') return null;
+  return status === 'valid' ? (
+    <span
+      title="Cryptographically signed by author device"
+      className="inline-flex items-center rounded-full bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700"
+    >
+      ✓ Verified
+    </span>
+  ) : (
+    <span
+      title="Signature mismatch"
+      className="inline-flex items-center rounded-full bg-rose-50 px-1.5 py-0.5 text-[10px] font-medium text-rose-700"
+    >
+      ⚠ Invalid sig
+    </span>
+  );
+}
+
 export function InlineThread({ annotations, onClose, bare = false }: InlineThreadProps) {
   const asideRef = useRef<HTMLElement | null>(null);
   const actions = useContext(ThreadActionsContext);
   const roster = useContext(RosterContext);
+  const [replyTargetId, setReplyTargetId] = useState<string | null>(null);
+  const [replyText, setReplyText] = useState('');
+  const [sendingReply, setSendingReply] = useState(false);
+
+  const { roots, repliesByParent } = useMemo(() => {
+    const idSet = new Set(annotations.map((a) => a.id));
+    const rootList: VisibleAnnotation[] = [];
+    const replyMap = new Map<string, VisibleAnnotation[]>();
+    for (const ann of annotations) {
+      if (ann.parent_id && idSet.has(ann.parent_id)) {
+        const list = replyMap.get(ann.parent_id) ?? [];
+        list.push(ann);
+        replyMap.set(ann.parent_id, list);
+      } else {
+        rootList.push(ann);
+      }
+    }
+    for (const list of replyMap.values()) {
+      list.sort((a, b) =>
+        a.hlc && b.hlc ? a.hlc.localeCompare(b.hlc) : a.created_at - b.created_at
+      );
+    }
+    return { roots: rootList, repliesByParent: replyMap };
+  }, [annotations]);
 
   useEffect(() => {
     const el = asideRef.current;
@@ -40,6 +118,208 @@ export function InlineThread({ annotations, onClose, bare = false }: InlineThrea
   }, [annotations, bare]);
 
   if (annotations.length === 0) return null;
+
+  async function submitReply(parent: VisibleAnnotation) {
+    const text = replyText.trim();
+    if (!text || !actions?.onReply || sendingReply) return;
+    setSendingReply(true);
+    try {
+      await actions.onReply(parent, text);
+      setReplyText('');
+      setReplyTargetId(null);
+    } finally {
+      setSendingReply(false);
+    }
+  }
+
+  function renderEntry(ann: VisibleAnnotation, isReply: boolean) {
+    const author = getAuthorMeta(ann.author_id, roster);
+    const sealed = actions?.isSealed?.(ann) ?? false;
+    const replies = isReply ? [] : (repliesByParent.get(ann.id) ?? []);
+    const reactions = ann.reactions ?? {};
+
+    return (
+      <div
+        key={ann.id}
+        className={isReply ? 'ml-3 border-l-2 pl-3 space-y-1.5' : 'space-y-1.5'}
+        style={isReply ? { borderColor: 'var(--reader-border, #E7E5E4)' } : undefined}
+      >
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <span
+              style={author.badgeStyle}
+              className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium ${author.badgeStyle ? '' : author.badgeBg}`}
+            >
+              {author.name}
+            </span>
+            <VerifiedBadge annotation={ann} />
+            <span
+              style={{ color: 'var(--reader-muted, #A8A29E)' }}
+              className="text-[11px] capitalize"
+            >
+              {ann.unlock_at_block != null ? 'prediction' : isReply ? 'reply' : ann.type}
+            </span>
+          </div>
+          <span
+            style={{ color: 'var(--reader-muted, #A8A29E)' }}
+            className="text-[11px]"
+          >
+            {new Date(ann.created_at).toLocaleTimeString([], {
+              hour: '2-digit',
+              minute: '2-digit',
+            })}
+          </span>
+        </div>
+
+        {!isReply && (
+          <p
+            style={{
+              borderColor: 'var(--reader-border, #E7E5E4)',
+              color: 'var(--reader-muted, #78716C)',
+            }}
+            className="border-l-2 pl-2.5 text-xs italic"
+          >
+            &ldquo;{ann.anchor.exact}&rdquo;
+          </p>
+        )}
+
+        {sealed ? (
+          <div
+            style={{
+              borderColor: 'var(--reader-border, #E7E5E4)',
+              color: 'var(--reader-muted, #78716C)',
+            }}
+            className="rounded-xl border border-dashed px-3 py-2 text-xs"
+          >
+            <span className="font-medium">
+              Sealed time-capsule until {ann.unlock_chapter_title || `block ${ann.unlock_at_block}`}
+            </span>
+            <span className="block text-[11px] opacity-80">
+              Keep reading to unseal this prediction.
+            </span>
+          </div>
+        ) : (
+          <>
+            {ann.type === 'comment' && ann.body_text && (
+              <p className="text-sm leading-relaxed select-text">{ann.body_text}</p>
+            )}
+
+            {ann.type === 'highlight' && (
+              <p style={{ color: 'var(--reader-muted, #78716C)' }} className="text-xs">
+                Highlighted passage.
+              </p>
+            )}
+
+            {ann.type === 'voice' && <VoicePill annotation={ann} />}
+
+            {/* Drawing was removed; older records stay readable as a label. */}
+            {ann.type === 'scribble' && (
+              <p style={{ color: 'var(--reader-muted, #78716C)' }} className="text-xs">
+                Scribble from an earlier version (no longer shown).
+              </p>
+            )}
+          </>
+        )}
+
+        {!sealed && (actions?.onToggleReaction || actions?.onReply || actions?.canDelete(ann)) && (
+          <div className="flex flex-wrap items-center justify-between gap-1.5 pt-0.5">
+            <div className="flex flex-wrap items-center gap-1">
+              {actions?.onToggleReaction &&
+                QUICK_REACTIONS.map((emoji) => {
+                  const users = reactions[emoji] ?? [];
+                  const active = actions.currentUserId ? users.includes(actions.currentUserId) : false;
+                  return (
+                    <button
+                      key={emoji}
+                      type="button"
+                      onClick={() => void actions.onToggleReaction?.(ann, emoji)}
+                      style={{
+                        borderColor: active
+                          ? 'var(--reader-accent, #B45309)'
+                          : 'var(--reader-border, #E7E5E4)',
+                      }}
+                      className={`inline-flex min-h-[28px] items-center gap-1 rounded-full border px-2 text-[11px] cursor-pointer transition-transform active:scale-95 ${
+                        active ? 'font-semibold' : 'opacity-75 hover:opacity-100'
+                      }`}
+                    >
+                      <span>{emoji}</span>
+                      {users.length > 0 && <span>{users.length}</span>}
+                    </button>
+                  );
+                })}
+            </div>
+            <div className="flex items-center gap-1">
+              {!isReply && actions?.onReply && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setReplyTargetId((prev) => (prev === ann.id ? null : ann.id));
+                    setReplyText('');
+                  }}
+                  style={{ color: 'var(--reader-muted, #78716C)' }}
+                  className="min-h-[36px] rounded-xl px-2.5 text-xs font-medium hover:opacity-80 cursor-pointer"
+                >
+                  Reply
+                </button>
+              )}
+              {actions?.canDelete(ann) && (
+                <button
+                  type="button"
+                  onClick={() => actions.onDelete(ann)}
+                  aria-label={`Delete ${KIND_LABEL[ann.type]}`}
+                  style={{ color: 'var(--reader-muted, #78716C)' }}
+                  className="min-h-[36px] rounded-xl px-2.5 text-xs font-medium transition-transform duration-100 ease-out hover:opacity-80 active:scale-95 cursor-pointer"
+                >
+                  Delete
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {replyTargetId === ann.id && actions?.onReply && (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void submitReply(ann);
+            }}
+            className="flex items-center gap-1.5 pt-1"
+          >
+            <input
+              type="text"
+              value={replyText}
+              onChange={(e) => setReplyText(e.target.value)}
+              placeholder="Write a reply…"
+              aria-label="Reply text"
+              style={{
+                backgroundColor: 'var(--reader-bg, #FAF8F5)',
+                borderColor: 'var(--reader-border, #E7E5E4)',
+                color: 'var(--reader-text, #1C1917)',
+              }}
+              className="min-h-[36px] flex-1 rounded-xl border px-3 text-xs"
+            />
+            <button
+              type="submit"
+              disabled={!replyText.trim() || sendingReply}
+              style={{
+                backgroundColor: 'var(--reader-accent, #B45309)',
+                color: '#FFFFFF',
+              }}
+              className="min-h-[36px] rounded-xl px-3 text-xs font-medium disabled:opacity-40 cursor-pointer"
+            >
+              Send
+            </button>
+          </form>
+        )}
+
+        {replies.length > 0 && (
+          <div className="space-y-2.5 pt-1">
+            {replies.map((reply) => renderEntry(reply, true))}
+          </div>
+        )}
+      </div>
+    );
+  }
 
   return (
     <aside
@@ -79,82 +359,7 @@ export function InlineThread({ annotations, onClose, bare = false }: InlineThrea
       </div>
 
       <div className="space-y-3">
-        {annotations.map((ann) => {
-          const author = getAuthorMeta(ann.author_id, roster);
-          return (
-            <div key={ann.id} className="space-y-1.5">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <span
-                    style={author.badgeStyle}
-                    className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium ${author.badgeStyle ? '' : author.badgeBg}`}
-                  >
-                    {author.name}
-                  </span>
-                  <span
-                    style={{ color: 'var(--reader-muted, #A8A29E)' }}
-                    className="text-[11px] capitalize"
-                  >
-                    {ann.type}
-                  </span>
-                </div>
-                <span
-                  style={{ color: 'var(--reader-muted, #A8A29E)' }}
-                  className="text-[11px]"
-                >
-                  {new Date(ann.created_at).toLocaleTimeString([], {
-                    hour: '2-digit',
-                    minute: '2-digit',
-                  })}
-                </span>
-              </div>
-
-              <p
-                style={{
-                  borderColor: 'var(--reader-border, #E7E5E4)',
-                  color: 'var(--reader-muted, #78716C)',
-                }}
-                className="border-l-2 pl-2.5 text-xs italic"
-              >
-                &ldquo;{ann.anchor.exact}&rdquo;
-              </p>
-
-              {ann.type === 'comment' && ann.body_text && (
-                <p className="text-sm leading-relaxed select-text">{ann.body_text}</p>
-              )}
-
-              {ann.type === 'highlight' && (
-                <p style={{ color: 'var(--reader-muted, #78716C)' }} className="text-xs">
-                  Highlighted passage.
-                </p>
-              )}
-
-              {ann.type === 'voice' && <VoicePill annotation={ann} />}
-
-              {/* Drawing was removed; older records stay readable as a label. */}
-              {ann.type === 'scribble' && (
-                <p style={{ color: 'var(--reader-muted, #78716C)' }} className="text-xs">
-                  Scribble from an earlier version (no longer shown).
-                </p>
-              )}
-
-              {actions?.canDelete(ann) && (
-                <div className="flex justify-end">
-                  <button
-                    type="button"
-                    onClick={() => actions.onDelete(ann)}
-                    aria-label={`Delete ${KIND_LABEL[ann.type]}`}
-                    style={{ color: 'var(--reader-muted, #78716C)' }}
-                    className="min-h-[44px] min-w-[44px] rounded-xl px-3 text-xs font-medium transition-transform duration-100 ease-out hover:opacity-80 active:scale-95 cursor-pointer"
-                  >
-                    Delete
-                  </button>
-                </div>
-              )}
-
-            </div>
-          );
-        })}
+        {roots.map((ann) => renderEntry(ann, false))}
       </div>
     </aside>
   );

@@ -1,16 +1,23 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import { extractVaultFromUrl } from '../core/qrSvg';
 import type { StorageStatus, StoredDocumentWithProgress } from '../workers/rpcTypes';
 import {
+  getCachedMe,
   getClientUserId,
+  getMe,
   getSavedGroupForDoc,
   setSavedGroupForDoc,
+  type MeResponse,
 } from '../workers/syncClient';
 import { onBookDeleted, storageClient } from '../workers/workerClient';
-import { AllNotes } from './AllNotes';
-import { GroupSheet } from './GroupSheet';
+import { AuthSheet } from './AuthSheet';
 import { LibraryShelf } from './LibraryShelf';
-import { Notebook } from './Notebook';
-import { type PendingJump, ReaderView } from './ReaderView';
+import type { PendingJump } from './ReaderView';
+
+const AllNotes = lazy(() => import('./AllNotes').then((m) => ({ default: m.AllNotes })));
+const GroupSheet = lazy(() => import('./GroupSheet').then((m) => ({ default: m.GroupSheet })));
+const Notebook = lazy(() => import('./Notebook').then((m) => ({ default: m.Notebook })));
+const ReaderView = lazy(() => import('./ReaderView').then((m) => ({ default: m.ReaderView })));
 
 interface HistoryState {
   view?: 'shelf' | 'reader' | 'notes' | 'allnotes';
@@ -40,6 +47,54 @@ export default function App() {
   // A notebook entry asked the reader to jump to this block once the book is open.
   const [pendingJump, setPendingJump] = useState<PendingJump | null>(null);
   const [bannerMessage, setBannerMessage] = useState<string | null>(null);
+  const [swUpdateApply, setSwUpdateApply] = useState<(() => void) | null>(null);
+  // Cached at boot so a signed-in reader keeps their plan while the server is unreachable.
+  const [me, setMe] = useState<MeResponse | null>(() => getCachedMe());
+  const [authOpen, setAuthOpen] = useState(false);
+  const [authReason, setAuthReason] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (import.meta.env.MODE === 'test') return;
+    let active = true;
+    void getMe()
+      .then((next) => {
+        if (active) setMe(next);
+      })
+      .catch(() => {
+        // Offline: the cached account is good enough to stay unlocked.
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const openAccount = useCallback((reason?: string) => {
+    setAuthReason(reason ?? null);
+    setAuthOpen(true);
+  }, []);
+
+  /** A guest creating a brand-new circle is asked to sign in; existing circles stay open. */
+  const requestShare = useCallback(
+    (doc: StoredDocumentWithProgress) => {
+      if (!me?.user && !getSavedGroupForDoc(doc.cts_hash)) {
+        openAccount('Sign in free to create a Reading Circle');
+        return;
+      }
+      setShareDoc(doc);
+    },
+    [me, openAccount]
+  );
+
+  useEffect(() => {
+    const onSwUpdate = (e: Event) => {
+      const detail = (e as CustomEvent<{ applyUpdate?: () => void }>).detail;
+      if (typeof detail?.applyUpdate === 'function') {
+        setSwUpdateApply(() => detail.applyUpdate);
+      }
+    };
+    window.addEventListener('marge:sw-update', onSwUpdate);
+    return () => window.removeEventListener('marge:sw-update', onSwUpdate);
+  }, []);
   const [initError, setInitError] = useState<string | null>(null);
 
   const documentsRef = useRef<StoredDocumentWithProgress[]>([]);
@@ -199,6 +254,18 @@ export default function App() {
     async function boot() {
       try {
         const status = await storageClient.init();
+        if (typeof window !== 'undefined' && typeof storageClient.saveVaultConfig === 'function') {
+          const paired = extractVaultFromUrl(window.location.search, window.location.hash);
+          if (paired) {
+            await storageClient.saveVaultConfig({
+              vault_id: paired.vaultId,
+              key_b64: paired.keyB64,
+              last_seq: 0,
+            });
+            window.history.replaceState(window.history.state, '', window.location.pathname);
+            setBannerMessage('Paired with your personal sync vault.');
+          }
+        }
         const docs = await storageClient.listDocuments();
         if (active) {
           storageRef.current = status;
@@ -288,43 +355,82 @@ export default function App() {
     );
   }
 
+  const swToast = swUpdateApply ? (
+    <div
+      role="status"
+      className="fixed bottom-4 right-4 z-[60] flex items-center gap-2 rounded-2xl border border-stone-200 bg-stone-900 px-3.5 py-2 text-xs text-white shadow-lg"
+    >
+      <span>Update ready</span>
+      <button
+        type="button"
+        onClick={() => swUpdateApply()}
+        className="rounded-lg bg-white px-2.5 py-1 text-[11px] font-semibold text-stone-900 hover:bg-stone-100 cursor-pointer"
+      >
+        Reload
+      </button>
+      <button
+        type="button"
+        onClick={() => setSwUpdateApply(null)}
+        aria-label="Dismiss update"
+        className="px-1 text-stone-400 hover:text-white cursor-pointer"
+      >
+        ×
+      </button>
+    </div>
+  ) : null;
+
   if (activeBook) {
     return (
-      <ReaderView
-        docMeta={activeBook}
-        storageMode={storageMode ?? 'memory'}
-        groupId={activeGroupId}
-        onGroupChanged={(gid) => {
-          setSavedGroupForDoc(activeBook.cts_hash, gid);
-          setActiveGroupId(gid);
-        }}
-        onBack={closeBook}
-        pendingJump={pendingJump}
-        onPendingJumpHandled={() => setPendingJump(null)}
-      />
+      <>
+        <Suspense fallback={null}>
+          <ReaderView
+            docMeta={activeBook}
+            storageMode={storageMode ?? 'memory'}
+            groupId={activeGroupId}
+            onGroupChanged={(gid) => {
+              setSavedGroupForDoc(activeBook.cts_hash, gid);
+              setActiveGroupId(gid);
+            }}
+            onBack={closeBook}
+            pendingJump={pendingJump}
+            onPendingJumpHandled={() => setPendingJump(null)}
+          />
+        </Suspense>
+        {swToast}
+      </>
     );
   }
 
   if (notesView) {
     if (notesView.kind === 'all') {
       return (
-        <AllNotes
-          documents={documents}
-          userId={userId}
-          onBack={closeNotes}
-          onOpenInBook={openNoteInBook}
-        />
+        <>
+          <Suspense fallback={null}>
+            <AllNotes
+              documents={documents}
+              userId={userId}
+              onBack={closeNotes}
+              onOpenInBook={openNoteInBook}
+            />
+          </Suspense>
+          {swToast}
+        </>
       );
     }
     const doc = documents.find((d) => d.cts_hash === notesView.ctsHash);
     if (doc) {
       return (
-        <Notebook
-          doc={doc}
-          userId={userId}
-          onBack={closeNotes}
-          onOpenInBook={(blockIndex) => openNoteInBook(doc, blockIndex)}
-        />
+        <>
+          <Suspense fallback={null}>
+            <Notebook
+              doc={doc}
+              userId={userId}
+              onBack={closeNotes}
+              onOpenInBook={(blockIndex) => openNoteInBook(doc, blockIndex)}
+            />
+          </Suspense>
+          {swToast}
+        </>
       );
     }
   }
@@ -339,41 +445,64 @@ export default function App() {
         onRetryStorage={() => void retryStorage()}
         loading={loading}
         onOpenBook={(doc) => openBook(doc)}
+        onOpenBookAtBlock={openNoteInBook}
         onOpenNotes={openNotes}
-        onShareBook={(doc) => setShareDoc(doc)}
+        onShareBook={requestShare}
         onDocumentsChanged={refreshDocuments}
         bannerMessage={bannerMessage}
         onDismissBanner={() => setBannerMessage(null)}
+        me={me}
+        onOpenAccount={() => openAccount()}
       />
 
-      <GroupSheet
-        // Joining imports a book, so an invite waits until it can be saved.
-        open={storageMode === 'opfs' && Boolean(joinGroupId || shareDoc)}
+      <AuthSheet
+        open={authOpen}
         onClose={() => {
-          setShareDoc(null);
-          if (joinGroupId) {
-            setJoinGroupId(null);
-            const params = new URLSearchParams(window.location.search);
-            params.delete('join');
-            const nextSearch = params.toString();
-            window.history.replaceState(
-              window.history.state,
-              '',
-              `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`
-            );
-          }
+          setAuthOpen(false);
+          setAuthReason(null);
         }}
-        userId={userId}
-        documents={documents}
-        targetDoc={shareDoc}
-        activeGroupId={shareDoc ? getSavedGroupForDoc(shareDoc.cts_hash) : null}
-        joinGroupId={joinGroupId}
-        onDocumentsChanged={refreshDocuments}
-        onJoinedBook={(doc, gid) => {
-          setJoinGroupId(null);
-          openBook(doc, gid);
+        me={me}
+        reason={authReason}
+        onSignedIn={(next) => {
+          setMe(next);
+          setAuthReason(null);
         }}
+        onSignedOut={() => setMe(null)}
       />
+
+      {storageMode === 'opfs' && Boolean(joinGroupId || shareDoc) && (
+        <Suspense fallback={null}>
+          <GroupSheet
+            // Joining imports a book, so an invite waits until it can be saved.
+            open
+            onClose={() => {
+              setShareDoc(null);
+              if (joinGroupId) {
+                setJoinGroupId(null);
+                const params = new URLSearchParams(window.location.search);
+                params.delete('join');
+                const nextSearch = params.toString();
+                window.history.replaceState(
+                  window.history.state,
+                  '',
+                  `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`
+                );
+              }
+            }}
+            userId={userId}
+            documents={documents}
+            targetDoc={shareDoc}
+            activeGroupId={shareDoc ? getSavedGroupForDoc(shareDoc.cts_hash) : null}
+            joinGroupId={joinGroupId}
+            onDocumentsChanged={refreshDocuments}
+            onJoinedBook={(doc, gid) => {
+              setJoinGroupId(null);
+              openBook(doc, gid);
+            }}
+          />
+        </Suspense>
+      )}
+      {swToast}
     </>
   );
 }

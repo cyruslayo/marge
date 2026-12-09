@@ -26,6 +26,9 @@ interface ReaderChromeProps {
   onDismissReturnLocation?: () => void;
   onOpenGroup?: () => void;
   onOpenPulse?: () => void;
+  onOpenSearch?: () => void;
+  commentaryEnabled?: boolean;
+  onToggleCommentary?: () => void;
   syncStatus?: 'offline' | 'connecting' | 'connected';
   hasActiveGroup?: boolean;
 }
@@ -54,6 +57,9 @@ export function ReaderChrome({
   onDismissReturnLocation,
   onOpenGroup,
   onOpenPulse,
+  onOpenSearch,
+  commentaryEnabled = false,
+  onToggleCommentary,
   syncStatus = 'offline',
   hasActiveGroup = false,
 }: ReaderChromeProps) {
@@ -136,29 +142,67 @@ export function ReaderChrome({
             )}
           </div>
 
-          {onOpenGroup ? (
-            <button
-              type="button"
-              onClick={onOpenGroup}
-              aria-label="Group & share settings"
-              className="flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center gap-1.5 rounded-xl px-2 text-xs font-medium transition-transform duration-100 ease-out hover:opacity-80 active:scale-95 cursor-pointer"
-            >
-              <span
-                className={`h-2 w-2 rounded-full ${
-                  syncStatus === 'connected'
-                    ? 'bg-emerald-500'
-                    : syncStatus === 'connecting'
-                      ? 'bg-amber-500'
-                      : hasActiveGroup
-                        ? 'bg-stone-400'
-                        : 'bg-stone-300'
-                }`}
-              />
-              <span className="hidden sm:inline">{hasActiveGroup ? 'Circle' : 'Share'}</span>
-            </button>
-          ) : (
-            <div className="min-w-[44px] sm:min-w-[68px] shrink-0" aria-hidden="true" />
-          )}
+          <div className="flex items-center gap-1 shrink-0">
+            {onToggleCommentary && (
+              <button
+                type="button"
+                onClick={onToggleCommentary}
+                aria-pressed={commentaryEnabled}
+                aria-label="Director's Commentary mode"
+                style={
+                  commentaryEnabled
+                    ? {
+                        backgroundColor: 'var(--reader-highlight)',
+                        color: 'var(--reader-accent)',
+                      }
+                    : undefined
+                }
+                className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl px-2 text-xs font-medium transition-transform duration-100 ease-out hover:opacity-80 active:scale-95 cursor-pointer"
+              >
+                <svg viewBox="0 0 20 20" className="h-4.5 w-4.5 stroke-current" fill="none" strokeWidth="1.7">
+                  <path d="M4 11V9a6 6 0 0 1 12 0v2" strokeLinecap="round" />
+                  <rect x="3" y="11" width="3" height="5" rx="1.2" />
+                  <rect x="14" y="11" width="3" height="5" rx="1.2" />
+                </svg>
+              </button>
+            )}
+            {onOpenSearch && (
+              <button
+                type="button"
+                onClick={onOpenSearch}
+                aria-label="Search in book"
+                className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl px-2 text-xs font-medium transition-transform duration-100 ease-out hover:opacity-80 active:scale-95 cursor-pointer"
+              >
+                <svg viewBox="0 0 20 20" className="h-4.5 w-4.5 stroke-current" fill="none" strokeWidth="1.8">
+                  <circle cx="9" cy="9" r="5.5" />
+                  <path d="M13.2 13.2L17 17" strokeLinecap="round" />
+                </svg>
+              </button>
+            )}
+            {onOpenGroup ? (
+              <button
+                type="button"
+                onClick={onOpenGroup}
+                aria-label="Group & share settings"
+                className="flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center gap-1.5 rounded-xl px-2 text-xs font-medium transition-transform duration-100 ease-out hover:opacity-80 active:scale-95 cursor-pointer"
+              >
+                <span
+                  className={`h-2 w-2 rounded-full ${
+                    syncStatus === 'connected'
+                      ? 'bg-emerald-500'
+                      : syncStatus === 'connecting'
+                        ? 'bg-amber-500'
+                        : hasActiveGroup
+                          ? 'bg-stone-400'
+                          : 'bg-stone-300'
+                  }`}
+                />
+                <span className="hidden sm:inline">{hasActiveGroup ? 'Circle' : 'Share'}</span>
+              </button>
+            ) : (
+              <div className="min-w-[44px] sm:min-w-[68px] shrink-0" aria-hidden="true" />
+            )}
+          </div>
         </div>
       </header>
 

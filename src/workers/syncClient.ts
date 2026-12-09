@@ -23,12 +23,17 @@ export interface CreateGroupRequest {
   shingle_signature: number[];
   host_user_id: string;
   author_epub_key?: string | null;
+  host_public_jwk?: string | null;
 }
 
 export interface SyncedAnnotationWire extends Omit<Annotation, 'waveform_peaks'> {
   waveform_peaks?: number[] | Uint8Array;
   /** Present when the author deleted it; the content is left out. */
   deleted_at?: number;
+  /** Monotonic server sequence number for delta sync. */
+  seq?: number;
+  /** Encrypted envelope when E2EE is active. */
+  e2ee?: { v: 1; iv: string; ct: string };
 }
 
 export interface ProgressSnapshot {
@@ -50,13 +55,30 @@ export interface HostFocusPayload {
   exact?: string;
 }
 
+export interface LaserHighlightPayload {
+  anchor: import('../core/types').SyncedAnnotationAnchor;
+  authorName?: string;
+}
+
+export interface WebRtcSignalPayload {
+  targetUserId?: string;
+  signalType: 'join' | 'offer' | 'answer' | 'ice';
+  data: unknown;
+}
+
 /** Sent to the whole room on connect and disconnect. */
 export interface PresencePayload {
   online: string[];
 }
 
 export interface WsMessage<T = unknown> {
-  type: 'ANNOTATION_UPSERT' | 'PROGRESS_UPDATE' | 'HOST_FOCUS' | 'PRESENCE';
+  type:
+    | 'ANNOTATION_UPSERT'
+    | 'PROGRESS_UPDATE'
+    | 'HOST_FOCUS'
+    | 'PRESENCE'
+    | 'LASER_HIGHLIGHT'
+    | 'WEBRTC_SIGNAL';
   groupId: string;
   userId: string;
   payload: T;
@@ -91,6 +113,43 @@ export interface ReaderProfile {
 
 /** Display names and colours for every member of a circle, keyed by user id. */
 export type Roster = Record<string, { display_name: string; color: string }>;
+
+/** A signed-in Marge account. Mirrors the server's UserRecord. */
+export interface AuthUser {
+  id: string;
+  email: string;
+  google_sub: string | null;
+  display_name: string | null;
+  color: string | null;
+  pro_expires_at: number | null;
+  created_at: number;
+}
+
+export type AuthTier = 'guest' | 'free' | 'book_club_pro';
+
+export interface Entitlements {
+  tier: AuthTier;
+  pro_expires_at: number | null;
+  max_hosted_circles: number;
+  max_circle_members: number;
+  max_voice_memos_per_circle: number;
+}
+
+export interface MeResponse {
+  user: AuthUser | null;
+  entitlements: Entitlements;
+}
+
+/** What a signed-out reader can do. Kept in step with the server's guest limits. */
+export const GUEST_ENTITLEMENTS: Entitlements = {
+  tier: 'guest',
+  pro_expires_at: null,
+  max_hosted_circles: 1,
+  max_circle_members: 5,
+  max_voice_memos_per_circle: 3,
+};
+
+const AUTH_CACHE_KEY = 'marge:auth-session';
 
 /** Every reader id this device has used; the id is stable per device but may change after storage resets. */
 export function getOwnUserIds(): string[] {
@@ -197,6 +256,153 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
   return data;
 }
 
+/** The last server answer, so a signed-in reader keeps their plan while offline. */
+export function getCachedMe(): MeResponse | null {
+  try {
+    const raw = window.localStorage.getItem(AUTH_CACHE_KEY);
+    if (!raw) return null;
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return null;
+    const record = parsed as Partial<MeResponse>;
+    const entitlements = record.entitlements;
+    if (
+      !entitlements ||
+      typeof entitlements !== 'object' ||
+      (entitlements.tier !== 'guest' &&
+        entitlements.tier !== 'free' &&
+        entitlements.tier !== 'book_club_pro')
+    ) {
+      return null;
+    }
+    const user = record.user ?? null;
+    return { user, entitlements: entitlements as Entitlements };
+  } catch {
+    return null;
+  }
+}
+
+function cacheMe(me: MeResponse): void {
+  try {
+    window.localStorage.setItem(AUTH_CACHE_KEY, JSON.stringify(me));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function clearCachedMe(): void {
+  try {
+    window.localStorage.removeItem(AUTH_CACHE_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+/** Mirrors the server's tier rules when a fresh /me answer is unavailable. */
+export function entitlementsForUser(user: AuthUser | null): Entitlements {
+  if (!user) return { ...GUEST_ENTITLEMENTS };
+  const pro = user.pro_expires_at != null && user.pro_expires_at > Date.now();
+  if (pro) {
+    return {
+      tier: 'book_club_pro',
+      pro_expires_at: user.pro_expires_at,
+      max_hosted_circles: 25,
+      max_circle_members: 50,
+      max_voice_memos_per_circle: 100,
+    };
+  }
+  return {
+    tier: 'free',
+    pro_expires_at: user.pro_expires_at,
+    max_hosted_circles: 2,
+    max_circle_members: 8,
+    max_voice_memos_per_circle: 5,
+  };
+}
+
+/** Refreshes the account and caches it. Throws when the server cannot be reached. */
+export async function getMe(): Promise<MeResponse> {
+  const me = await fetchJson<MeResponse>('/api/auth/me', { credentials: 'include' });
+  cacheMe(me);
+  return me;
+}
+
+export async function requestEmailOtp(
+  email: string
+): Promise<{ ok: boolean; devCode?: string }> {
+  return fetchJson<{ ok: boolean; devCode?: string }>('/api/auth/otp/request', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+    body: JSON.stringify({ email }),
+  });
+}
+
+export interface EmailOtpVerifyInput {
+  email: string;
+  code: string;
+  guestUserId?: string;
+  displayName?: string;
+  color?: string;
+}
+
+export interface AuthSessionResponse {
+  user: AuthUser;
+  token: string;
+}
+
+/** Makes sure the local cache has the fresh user and entitlements after a sign-in. */
+async function refreshAuthCache(user: AuthUser): Promise<void> {
+  try {
+    await getMe();
+  } catch {
+    cacheMe({ user, entitlements: entitlementsForUser(user) });
+  }
+}
+
+export async function verifyEmailOtp(
+  input: EmailOtpVerifyInput
+): Promise<AuthSessionResponse> {
+  const session = await fetchJson<AuthSessionResponse>('/api/auth/otp/verify', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+    body: JSON.stringify({
+      email: input.email,
+      code: input.code,
+      guestUserId: input.guestUserId,
+      displayName: input.displayName,
+      color: input.color,
+    }),
+  });
+  await refreshAuthCache(session.user);
+  return session;
+}
+
+export async function signInWithGoogle(
+  idToken: string,
+  guestUserId?: string
+): Promise<AuthSessionResponse> {
+  const session = await fetchJson<AuthSessionResponse>('/api/auth/google', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+    body: JSON.stringify({ idToken, guestUserId }),
+  });
+  await refreshAuthCache(session.user);
+  return session;
+}
+
+/** Clears the server session when reachable, and always forgets it locally. */
+export async function logout(): Promise<void> {
+  try {
+    await fetchJson('/api/auth/logout', { method: 'POST', credentials: 'include' });
+  } catch {
+    // Signing out offline still forgets the cached account below.
+  } finally {
+    clearCachedMe();
+  }
+}
+
 export async function createGroup(input: CreateGroupRequest): Promise<GroupMeta> {
   return fetchJson<GroupMeta>('/api/groups', {
     method: 'POST',
@@ -216,11 +422,24 @@ export async function listGroupAnnotations(groupId: string): Promise<SyncedAnnot
   return res.annotations;
 }
 
+export async function listGroupAnnotationsDelta(
+  groupId: string,
+  sinceSeq: number
+): Promise<{ annotations: SyncedAnnotationWire[]; latest_seq: number }> {
+  const res = await fetchJson<{ annotations: SyncedAnnotationWire[]; latest_seq?: number }>(
+    `/api/groups/${encodeURIComponent(groupId)}/annotations?since_seq=${encodeURIComponent(String(sinceSeq))}`
+  );
+  return {
+    annotations: res.annotations,
+    latest_seq: typeof res.latest_seq === 'number' ? res.latest_seq : sinceSeq,
+  };
+}
+
 export async function pushGroupAnnotation(
   groupId: string,
   annotation: SyncedAnnotationWire
-): Promise<{ ok: boolean; id: string }> {
-  return fetchJson<{ ok: boolean; id: string }>(
+): Promise<{ ok: boolean; id: string; seq?: number }> {
+  return fetchJson<{ ok: boolean; id: string; seq?: number }>(
     `/api/groups/${encodeURIComponent(groupId)}/annotations`,
     {
       method: 'POST',
@@ -257,6 +476,194 @@ export async function downloadBlob(urlOrKey: string): Promise<ArrayBuffer> {
     throw new Error(`Failed to fetch blob (${res.status})`);
   }
   return res.arrayBuffer();
+}
+
+export async function transcribeAudio(
+  data: ArrayBuffer | Uint8Array,
+  contentType = 'audio/webm'
+): Promise<{ transcript: string | null; provider: 'openai' | 'none' }> {
+  const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return fetchJson<{ transcript: string | null; provider: 'openai' | 'none' }>('/api/transcribe', {
+    method: 'POST',
+    headers: { 'Content-Type': contentType },
+    body: copy.buffer,
+  });
+}
+
+export interface GroupRevision {
+  id: number;
+  group_id: string;
+  revision_number: number;
+  cts_hash: string;
+  shingle_signature: number[];
+  author_epub_key: string;
+  label: string | null;
+  created_at: number;
+}
+
+export async function listGroupRevisions(groupId: string): Promise<GroupRevision[]> {
+  const res = await fetchJson<{ revisions: GroupRevision[] }>(
+    `/api/groups/${encodeURIComponent(groupId)}/revisions`
+  );
+  return res.revisions;
+}
+
+export async function createGroupRevision(
+  groupId: string,
+  input: { cts_hash: string; shingle_signature: number[]; author_epub_key: string; label?: string },
+  signature?: string | null
+): Promise<GroupRevision> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (signature) headers['x-marge-sig'] = signature;
+  return fetchJson<GroupRevision>(`/api/groups/${encodeURIComponent(groupId)}/revisions`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(input),
+  });
+}
+
+export interface TelemetryAggBlock {
+  group_id: string;
+  block_index: number;
+  total_dwell_ms: number;
+  total_rereads: number;
+  sample_count: number;
+}
+
+export async function pushGroupTelemetry(
+  groupId: string,
+  entries: Array<{ block_index: number; dwell_ms: number; reread_count: number }>
+): Promise<void> {
+  await fetchJson(`/api/groups/${encodeURIComponent(groupId)}/telemetry`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ entries }),
+  });
+}
+
+export async function getGroupTelemetry(groupId: string): Promise<TelemetryAggBlock[]> {
+  const res = await fetchJson<{ blocks: TelemetryAggBlock[] }>(
+    `/api/groups/${encodeURIComponent(groupId)}/telemetry`
+  );
+  return res.blocks;
+}
+
+export interface GroupCheckpoint {
+  id: string;
+  group_id: string;
+  chapter_index: number;
+  prompt_text: string;
+  options: string[];
+  created_at: number;
+  tallies: Record<string, number>;
+  total_responses: number;
+}
+
+export async function listGroupCheckpoints(groupId: string): Promise<GroupCheckpoint[]> {
+  const res = await fetchJson<{ checkpoints: GroupCheckpoint[] }>(
+    `/api/groups/${encodeURIComponent(groupId)}/checkpoints`
+  );
+  return res.checkpoints;
+}
+
+export async function createGroupCheckpoint(
+  groupId: string,
+  input: { chapter_index: number; prompt_text: string; options?: string[] },
+  signature?: string | null
+): Promise<GroupCheckpoint> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (signature) headers['x-marge-sig'] = signature;
+  return fetchJson<GroupCheckpoint>(`/api/groups/${encodeURIComponent(groupId)}/checkpoints`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(input),
+  });
+}
+
+export async function respondGroupCheckpoint(
+  groupId: string,
+  checkpointId: string,
+  input: { user_id: string; choice: string; note_text?: string }
+): Promise<void> {
+  await fetchJson(
+    `/api/groups/${encodeURIComponent(groupId)}/checkpoints/${encodeURIComponent(checkpointId)}/respond`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(input),
+    }
+  );
+}
+
+export interface VaultOpWire {
+  vault_id: string;
+  seq: number;
+  op_id: string;
+  hlc: string;
+  ciphertext_json: string;
+  created_at: number;
+}
+
+export async function pullVaultOps(
+  vaultId: string,
+  sinceSeq: number
+): Promise<{ ops: VaultOpWire[]; latest_seq: number }> {
+  return fetchJson<{ ops: VaultOpWire[]; latest_seq: number }>(
+    `/api/vaults/${encodeURIComponent(vaultId)}/ops?since_seq=${encodeURIComponent(String(sinceSeq))}`
+  );
+}
+
+export async function pushVaultOp(
+  vaultId: string,
+  input: { op_id: string; hlc: string; ciphertext_json: string }
+): Promise<{ ok: boolean; seq: number }> {
+  return fetchJson<{ ok: boolean; seq: number }>(
+    `/api/vaults/${encodeURIComponent(vaultId)}/ops`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(input),
+    }
+  );
+}
+
+export interface PublishedEdition {
+  id: string;
+  cts_hash: string;
+  title: string;
+  shingle_signature: number[];
+  creator_name: string;
+  edition_title: string;
+  description: string | null;
+  track_kind: 'commentary' | 'study_guide' | 'club_archive';
+  blob_key: string;
+  annotation_count: number;
+  created_at: number;
+}
+
+export async function listPublishedEditions(): Promise<PublishedEdition[]> {
+  const res = await fetchJson<{ editions: PublishedEdition[] }>('/api/editions');
+  return res.editions;
+}
+
+export async function publishEdition(input: {
+  cts_hash: string;
+  title: string;
+  shingle_signature: number[];
+  creator_name: string;
+  edition_title: string;
+  description?: string;
+  track_kind: 'commentary' | 'study_guide' | 'club_archive';
+  blob_key: string;
+  annotation_count: number;
+}): Promise<PublishedEdition> {
+  return fetchJson<PublishedEdition>('/api/editions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(input),
+  });
 }
 
 export interface ProgressExtras {

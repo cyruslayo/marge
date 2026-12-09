@@ -45,8 +45,25 @@ import {
   mapRowToVoicePrefetch,
   SCHEMA_MIGRATION_SQL,
   SQL_LIST_DOCUMENTS,
+  buildAckOutboxSql,
+  buildDeleteNoteFtsSql,
+  buildEnqueueOutboxSql,
+  buildFailOutboxSql,
+  buildGetSyncCursorSql,
+  buildInsertBlockFtsSql,
+  buildInsertNoteFtsSql,
+  buildListDueOutboxSql,
+  buildMarkAnnotationSyncedSql,
+  buildNewlyUnsealedPredictionsSql,
+  buildSafeFtsQuery,
+  buildSearchBlocksFtsSql,
+  buildSearchNotesFtsSql,
+  buildSetSyncCursorSql,
+  CURRENT_SCHEMA_VERSION,
+  runSchemaMigrations,
   type SqlQuery,
 } from './storageSchema';
+import { drainGroupOutbox } from './outboxDrainer';
 import { purgeHiddenAnnotations } from './annotationSweep';
 import { createStorageSession, LOCK_RETRY_DELAYS_MS } from './storageSession';
 import {
@@ -1457,5 +1474,294 @@ describe('Notebook queries share the Spoiler Shield per book', () => {
       buildBookNotebookSql({ local_doc_hash: 'doc_b', viewer_ids: ['me'] })
     ).map((r) => r.id);
     expect(ids).toEqual(['b-me', 'b-friend-start']);
+  });
+});
+
+describe('Phase 1 Local-First Core (Migrations, Outbox, Cursors, FTS5)', () => {
+  it('upgrades a v1 annotations table via runSchemaMigrations to user_version = 2', () => {
+    const db = new DatabaseSync(':memory:');
+    // Simulate a legacy v1 database without the new columns
+    db.exec(`
+      CREATE TABLE annotations (
+        id TEXT PRIMARY KEY,
+        doc_hash TEXT NOT NULL,
+        group_id TEXT NOT NULL,
+        author_id TEXT NOT NULL,
+        type TEXT,
+        source_cts_hash TEXT NOT NULL,
+        block_index INTEGER NOT NULL,
+        start_offset INTEGER NOT NULL,
+        end_offset INTEGER NOT NULL,
+        relative_progress REAL NOT NULL,
+        exact TEXT NOT NULL,
+        prefix TEXT NOT NULL,
+        suffix TEXT NOT NULL,
+        body_text TEXT,
+        audio_opfs_path TEXT,
+        audio_remote_url TEXT,
+        waveform_peaks BLOB,
+        sync_status TEXT NOT NULL DEFAULT 'local',
+        created_at INTEGER NOT NULL
+      );
+      PRAGMA user_version = 1;
+    `);
+
+    runSchemaMigrations({
+      exec(arg: unknown) {
+        if (typeof arg === 'string') {
+          db.exec(arg);
+          return db;
+        }
+        const opts = arg as { sql: string; bind?: unknown[]; returnValue?: string };
+        const stmt = db.prepare(opts.sql);
+        const params = (opts.bind ?? []) as never[];
+        if (opts.returnValue === 'resultRows') {
+          return stmt.all(...params);
+        }
+        stmt.run(...params);
+        return db;
+      },
+    });
+
+    const versionRow = db.prepare('PRAGMA user_version').get() as { user_version: number };
+    expect(versionRow.user_version).toBe(CURRENT_SCHEMA_VERSION);
+
+    const cols = db.prepare('PRAGMA table_info(annotations)').all() as Array<{ name: string }>;
+    const colNames = cols.map((c) => c.name);
+    expect(colNames).toContain('parent_id');
+    expect(colNames).toContain('hlc');
+    expect(colNames).toContain('reactions_json');
+    expect(colNames).toContain('transcript_text');
+    expect(colNames).toContain('unlock_at_block');
+  });
+
+  it('enqueues, drains, and backs off failed outbox entries', async () => {
+    const db = new DatabaseSync(':memory:');
+    db.exec(SCHEMA_MIGRATION_SQL);
+
+    const docQ = buildUpsertDocumentSql({
+      cts_hash: 'doc-ob',
+      title: 'Outbox Book',
+      opfs_cts_path: '/docs/doc-ob.cts.json',
+      total_blocks: 5,
+      shingle_signature: [1, 2],
+    });
+    execQuery(db, docQ);
+
+    const annQ = buildSaveAnnotationSql({
+      id: 'ann-ob-1',
+      doc_hash: 'doc-ob',
+      group_id: 'grp-ob',
+      author_id: 'me',
+      type: 'comment',
+      anchor: {
+        source_cts_hash: 'doc-ob',
+        block_index: 1,
+        start_offset: 0,
+        end_offset: 5,
+        relative_progress: 0.2,
+        exact: 'hello',
+        prefix: '',
+        suffix: '',
+      },
+      body_text: 'offline note',
+      created_at: 1000,
+    });
+    execQuery(db, annQ);
+
+    execQuery(
+      db,
+      buildEnqueueOutboxSql(
+        {
+          id: 'upsert:ann-ob-1',
+          group_id: 'grp-ob',
+          annotation_id: 'ann-ob-1',
+          op_type: 'upsert',
+          payload_json: JSON.stringify({ id: 'ann-ob-1', doc_hash: 'doc-ob', author_id: 'me' }),
+        },
+        'upsert:ann-ob-1',
+        1000
+      )
+    );
+
+    const storageAdapter = {
+      async listDueOutbox(input: { group_id: string; now?: number }) {
+        return allQuery(db, buildListDueOutboxSql(input.group_id, input.now ?? 1000)).map((r) => ({
+          id: String(r.id),
+          group_id: String(r.group_id),
+          annotation_id: String(r.annotation_id),
+          op_type: r.op_type as 'upsert' | 'delete',
+          payload_json: String(r.payload_json),
+          attempts: Number(r.attempts),
+          next_retry_at: Number(r.next_retry_at),
+          created_at: Number(r.created_at),
+        }));
+      },
+      async ackOutbox(input: { id: string; annotation_id: string }) {
+        execQuery(db, buildAckOutboxSql(input.id));
+        execQuery(db, buildMarkAnnotationSyncedSql(input.annotation_id));
+        return { ok: true as const };
+      },
+      async failOutbox(input: { id: string; next_retry_at: number }) {
+        execQuery(db, buildFailOutboxSql(input.id, input.next_retry_at));
+        return { ok: true as const };
+      },
+    };
+
+    // First attempt fails -> backed off
+    const failRes = await drainGroupOutbox({
+      groupId: 'grp-ob',
+      storage: storageAdapter,
+      media: { readAudioBlob: async () => ({ buffer: new ArrayBuffer(0) }) },
+      pushAnnotation: async () => {
+        throw new Error('offline');
+      },
+      uploadBlob: async () => ({ ok: true, key: 'k', url: 'u' }),
+      now: () => 2000,
+    });
+    expect(failRes).toEqual({ sent: 0, failed: 1 });
+    // Not due immediately at t=2500
+    expect(await storageAdapter.listDueOutbox({ group_id: 'grp-ob', now: 2500 })).toHaveLength(0);
+    // Due at t=3000 -> succeeds and marks synced
+    const okRes = await drainGroupOutbox({
+      groupId: 'grp-ob',
+      storage: storageAdapter,
+      media: { readAudioBlob: async () => ({ buffer: new ArrayBuffer(0) }) },
+      pushAnnotation: async () => ({ ok: true, id: 'ann-ob-1' }),
+      uploadBlob: async () => ({ ok: true, key: 'k', url: 'u' }),
+      now: () => 3000,
+    });
+    expect(okRes).toEqual({ sent: 1, failed: 0 });
+    const row = db.prepare('SELECT sync_status FROM annotations WHERE id = ?').get('ann-ob-1') as {
+      sync_status: string;
+    };
+    expect(row.sync_status).toBe('synced');
+  });
+
+  it('persists monotonic sync cursors and indexes/searches FTS5 blocks and notes', () => {
+    const db = new DatabaseSync(':memory:');
+    db.exec(SCHEMA_MIGRATION_SQL);
+
+    execQuery(db, buildSetSyncCursorSql('grp-1', 5, 100));
+    execQuery(db, buildSetSyncCursorSql('grp-1', 3, 200));
+    const cursorRow = allQuery(db, buildGetSyncCursorSql('grp-1'))[0] as { last_seq: number };
+    expect(cursorRow.last_seq).toBe(5);
+
+    execQuery(
+      db,
+      buildUpsertDocumentSql({
+        cts_hash: 'fts-doc',
+        title: 'Moby Dick',
+        opfs_cts_path: '/docs/fts.cts.json',
+        total_blocks: 3,
+        shingle_signature: [1],
+      })
+    );
+    execQuery(db, buildInsertBlockFtsSql('fts-doc', 0, 0, 'Call me Ishmael.'));
+    execQuery(db, buildInsertBlockFtsSql('fts-doc', 1, 0, 'Some years ago never mind how long precisely.'));
+
+    const ann = {
+      id: 'fts-note-1',
+      doc_hash: 'fts-doc',
+      group_id: 'local',
+      author_id: 'me',
+      type: 'comment' as const,
+      anchor: {
+        source_cts_hash: 'fts-doc',
+        block_index: 0,
+        start_offset: 0,
+        end_offset: 7,
+        relative_progress: 0,
+        exact: 'Call me',
+        prefix: '',
+        suffix: '',
+      },
+      body_text: 'Iconic opening sentence about Ishmael',
+      created_at: 1000,
+    };
+    execQuery(db, buildSaveAnnotationSql(ann));
+    execQuery(db, buildUpsertResolvedAnchorSql(ann));
+    execQuery(db, buildInsertNoteFtsSql(ann.id, 'fts-doc', ann.body_text));
+
+    const ftsQuery = buildSafeFtsQuery('Ishmael');
+    const blockHits = allQuery(db, buildSearchBlocksFtsSql(ftsQuery, undefined, 10));
+    expect(blockHits).toHaveLength(1);
+    expect(String(blockHits[0].snippet)).toContain('<<Ishmael>>');
+
+    const noteHits = allQuery(db, buildSearchNotesFtsSql(ftsQuery, ['me'], undefined, 10));
+    expect(noteHits).toHaveLength(1);
+    expect(String(noteHits[0].annotation_id)).toBe('fts-note-1');
+
+    execQuery(db, buildDeleteNoteFtsSql(ann.id));
+    expect(allQuery(db, buildSearchNotesFtsSql(ftsQuery, ['me'], undefined, 10))).toHaveLength(0);
+  });
+
+  it('seals time-capsule predictions until reader high-water crosses unlock_at_block', () => {
+    const db = new DatabaseSync(':memory:');
+    db.exec(SCHEMA_MIGRATION_SQL);
+
+    execQuery(
+      db,
+      buildUpsertDocumentSql({
+        cts_hash: 'pred-doc',
+        title: 'Prediction Book',
+        opfs_cts_path: '/docs/pred.cts.json',
+        total_blocks: 30,
+        shingle_signature: [1],
+      })
+    );
+    execQuery(db, buildInitProgressSql('pred-doc'));
+
+    const prediction = {
+      id: 'pred-1',
+      doc_hash: 'pred-doc',
+      group_id: 'grp-pred',
+      author_id: 'friend',
+      type: 'comment' as const,
+      anchor: {
+        source_cts_hash: 'pred-doc',
+        block_index: 2,
+        start_offset: 0,
+        end_offset: 5,
+        relative_progress: 0.1,
+        exact: 'clue',
+        prefix: '',
+        suffix: '',
+      },
+      body_text: 'Butler did it',
+      created_at: 1000,
+      unlock_at_block: 15,
+      unlock_chapter_title: 'Chapter 5',
+    };
+    execQuery(db, buildSaveAnnotationSql(prediction));
+    execQuery(db, buildUpsertResolvedAnchorSql(prediction));
+
+    // At block 5 (even though block 2 is read past!), sealed until block 15
+    execQuery(db, buildUpdateProgressSql({ cts_hash: 'pred-doc', high_water_block: 5, high_water_offset: 10 }));
+    const before = allQuery(
+      db,
+      buildVisibleAnnotationsSql({
+        local_doc_hash: 'pred-doc',
+        group_id: 'grp-pred',
+        current_user_id: 'me',
+        start_block: 0,
+        end_block: 20,
+      })
+    );
+    expect(before).toHaveLength(0);
+
+    // Crossing block 15 unseals it and returns it in getNewlyUnsealedPredictions
+    execQuery(db, buildUpdateProgressSql({ cts_hash: 'pred-doc', high_water_block: 16, high_water_offset: 0 }));
+    const unsealed = allQuery(
+      db,
+      buildNewlyUnsealedPredictionsSql({
+        local_doc_hash: 'pred-doc',
+        group_id: 'grp-pred',
+        prev_high_water: 5,
+        next_high_water: 16,
+        current_user_id: 'me',
+      })
+    );
+    expect(unsealed.map((r) => r.id)).toEqual(['pred-1']);
   });
 });

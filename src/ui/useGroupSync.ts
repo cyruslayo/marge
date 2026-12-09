@@ -1,5 +1,14 @@
 import { type RefObject, useCallback, useEffect, useRef, useState } from 'react';
+import {
+  decryptBytes,
+  decryptJson,
+  encryptBytes,
+  encryptJson,
+  importGroupKey,
+  isEncryptedEnvelope,
+} from '../core/e2ee';
 import { resolveEditionAnchor } from '../core/editionMatcher';
+import { generateSigningKeyPair, signPayload } from '../core/signing';
 import type { Annotation, CanonicalDocument } from '../core/types';
 import {
   fetchGroupMembers,
@@ -9,7 +18,9 @@ import {
   type GroupMeta,
   GroupSyncSocket,
   type HostFocusPayload,
+  type LaserHighlightPayload,
   listGroupAnnotations,
+  listGroupAnnotationsDelta,
   type PresencePayload,
   pushGroupAnnotation,
   pushProgress,
@@ -20,7 +31,9 @@ import {
   type SocketStatus,
   type SyncedAnnotationWire,
   uploadBlob,
+  type WebRtcSignalPayload,
 } from '../workers/syncClient';
+import { drainGroupOutbox } from '../workers/outboxDrainer';
 import { mediaClient, storageClient } from '../workers/workerClient';
 import { DEFAULT_GROUP_ID } from './readerHelpers';
 import { cacheVoiceBlob } from './voiceCache';
@@ -32,6 +45,8 @@ interface UseGroupSyncOptions {
   highWaterBlock: number;
   onAnnotationsUpdated: () => void;
   onHostFocus: (payload: HostFocusPayload) => void;
+  onLaserHighlight?: (payload: LaserHighlightPayload) => void;
+  onWebRtcSignal?: (fromUserId: string, payload: WebRtcSignalPayload) => void;
   /** The reader's current percent, read when progress is sent. */
   progressPctRef?: RefObject<number | null>;
 }
@@ -73,7 +88,8 @@ export async function applyInboundAnnotation(
   doc: CanonicalDocument,
   groupId: string,
   ownIds: string[],
-  storage: Pick<typeof storageClient, 'saveAnnotation' | 'deleteAnnotation' | 'restoreAnnotation'>
+  storage: Pick<typeof storageClient, 'saveAnnotation' | 'deleteAnnotation' | 'restoreAnnotation'> &
+    Partial<Pick<typeof storageClient, 'mergeReactionOps'>>
 ): Promise<void> {
   if (wire.deleted_at) {
     await storage.deleteAnnotation(wire.id);
@@ -91,6 +107,15 @@ export async function applyInboundAnnotation(
     audio_remote_url: wire.audio_remote_url,
     waveform_peaks: toWaveformUint8(wire.waveform_peaks),
     created_at: wire.created_at,
+    parent_id: wire.parent_id,
+    updated_at: wire.updated_at,
+    hlc: wire.hlc,
+    reactions: wire.reactions,
+    transcript_text: wire.transcript_text,
+    unlock_at_block: wire.unlock_at_block,
+    unlock_chapter_title: wire.unlock_chapter_title,
+    signature: wire.signature,
+    signer_public_jwk: wire.signer_public_jwk,
     sync_status: 'synced',
     local_doc_hash: doc.cts_hash,
     local_block_index: resolved.block_index,
@@ -98,6 +123,9 @@ export async function applyInboundAnnotation(
     local_end_offset: resolved.end_offset,
     resolution_status: resolved.status,
   });
+  if (Array.isArray(wire.reaction_ops) && wire.reaction_ops.length > 0 && storage.mergeReactionOps) {
+    await storage.mergeReactionOps({ ops: wire.reaction_ops });
+  }
   // Another reader may have undone a deletion. A deletion made here stands even if
   // the server never heard of it.
   if (!ownIds.includes(wire.author_id)) await storage.restoreAnnotation(wire.id);
@@ -111,15 +139,31 @@ export async function pullGroupAnnotations(
   groupId: string,
   doc: CanonicalDocument,
   ownIds: string[],
-  storage: Pick<typeof storageClient, 'saveAnnotation' | 'deleteAnnotation' | 'restoreAnnotation'>,
-  isCancelled: () => boolean = () => false
+  storage: Pick<typeof storageClient, 'saveAnnotation' | 'deleteAnnotation' | 'restoreAnnotation'> &
+    Partial<Pick<typeof storageClient, 'getSyncCursor' | 'setSyncCursor'>>,
+  isCancelled: () => boolean = () => false,
+  decryptWire?: (wire: SyncedAnnotationWire) => Promise<SyncedAnnotationWire>
 ): Promise<number> {
-  const remote = await listGroupAnnotations(groupId);
+  let remote: SyncedAnnotationWire[];
+  let nextSeq: number | null = null;
+  if (typeof storage.getSyncCursor === 'function') {
+    const sinceSeq = await storage.getSyncCursor({ group_id: groupId }).catch(() => 0);
+    const delta = await listGroupAnnotationsDelta(groupId, sinceSeq);
+    remote = delta.annotations;
+    nextSeq = delta.latest_seq;
+  } else {
+    remote = await listGroupAnnotations(groupId);
+  }
+
   let applied = 0;
-  for (const wire of remote) {
+  for (const rawWire of remote) {
     if (isCancelled()) break;
+    const wire = decryptWire ? await decryptWire(rawWire) : rawWire;
     await applyInboundAnnotation(wire, doc, groupId, ownIds, storage);
     applied++;
+  }
+  if (!isCancelled() && nextSeq !== null && typeof storage.setSyncCursor === 'function') {
+    await storage.setSyncCursor({ group_id: groupId, last_seq: nextSeq }).catch(() => {});
   }
   return applied;
 }
@@ -131,12 +175,16 @@ export function useGroupSync({
   highWaterBlock,
   onAnnotationsUpdated,
   onHostFocus,
+  onLaserHighlight,
+  onWebRtcSignal,
   progressPctRef,
 }: UseGroupSyncOptions) {
   const [groupMeta, setGroupMeta] = useState<GroupMeta | null>(null);
   const [connectionStatus, setConnectionStatus] = useState<SocketStatus>('offline');
   const [roster, setRoster] = useState<Roster>({});
   const [onlineUserIds, setOnlineUserIds] = useState<string[]>([]);
+  const [hasE2eeKey, setHasE2eeKey] = useState(false);
+  const cryptoKeyRef = useRef<CryptoKey | null>(null);
   // Every user id in the circle's member list, named or not, so an unnamed member is not "unknown".
   const membersSeenRef = useRef<Set<string>>(new Set());
   const rosterThrottleRef = useRef<{ at: number; timer: number | null }>({ at: 0, timer: null });
@@ -153,6 +201,10 @@ export function useGroupSync({
   onAnnotationsUpdatedRef.current = onAnnotationsUpdated;
   const onHostFocusRef = useRef(onHostFocus);
   onHostFocusRef.current = onHostFocus;
+  const onLaserRef = useRef(onLaserHighlight);
+  onLaserRef.current = onLaserHighlight;
+  const onWebRtcRef = useRef(onWebRtcSignal);
+  onWebRtcRef.current = onWebRtcSignal;
 
   const isSyncedGroup = Boolean(groupId && groupId !== DEFAULT_GROUP_ID);
 
@@ -168,7 +220,12 @@ export function useGroupSync({
       let cachedAny = false;
       for (const item of items) {
         try {
-          await cacheVoiceBlob(item.annotation_id, item.audio_remote_url);
+          const key = cryptoKeyRef.current;
+          await cacheVoiceBlob(
+            item.annotation_id,
+            item.audio_remote_url,
+            key ? (buf) => decryptBytes(key, buf) : undefined
+          );
           cachedAny = true;
         } catch {
           // Skip unavailable audio blob
@@ -183,9 +240,17 @@ export function useGroupSync({
   }, [groupId, isSyncedGroup]);
 
   const commitInboundAnnotation = useCallback(
-    async (wire: SyncedAnnotationWire) => {
+    async (rawWire: SyncedAnnotationWire) => {
       const currentDoc = docRef.current;
       if (!currentDoc) return;
+      let wire = rawWire;
+      if (wire.e2ee && isEncryptedEnvelope(wire.e2ee) && cryptoKeyRef.current) {
+        try {
+          wire = await decryptJson<SyncedAnnotationWire>(cryptoKeyRef.current, wire.e2ee);
+        } catch {
+          return;
+        }
+      }
       await applyInboundAnnotation(
         wire,
         currentDoc,
@@ -272,6 +337,50 @@ export function useGroupSync({
     return () => setLastViewedNotesAt(groupId, Date.now());
   }, [groupId, isSyncedGroup]);
 
+  const drainOutbox = useCallback(async () => {
+    if (!isSyncedGroup) return;
+    const key = cryptoKeyRef.current;
+    await drainGroupOutbox({
+      groupId,
+      storage: storageClient,
+      media: mediaClient,
+      pushAnnotation: pushGroupAnnotation,
+      uploadBlob,
+      broadcast: (wire) => socketRef.current?.send('ANNOTATION_UPSERT', wire),
+      encryptWire: key
+        ? async (wire) => {
+            const envelope = await encryptJson(key, wire);
+            return {
+              id: wire.id,
+              doc_hash: wire.doc_hash,
+              group_id: wire.group_id,
+              author_id: wire.author_id,
+              type: wire.type,
+              anchor: {
+                ...wire.anchor,
+                exact: '',
+                prefix: '',
+                suffix: '',
+              },
+              created_at: wire.created_at,
+              ...(wire.deleted_at ? { deleted_at: wire.deleted_at } : {}),
+              e2ee: envelope,
+            };
+          }
+        : undefined,
+      encryptBlob: key ? (buf) => encryptBytes(key, buf) : undefined,
+    }).catch(() => {});
+  }, [groupId, isSyncedGroup]);
+
+  useEffect(() => {
+    if (!isSyncedGroup || typeof window === 'undefined') return;
+    const handleOnline = () => {
+      void drainOutbox();
+    };
+    window.addEventListener('online', handleOnline);
+    return () => window.removeEventListener('online', handleOnline);
+  }, [isSyncedGroup, drainOutbox]);
+
   useEffect(() => {
     if (!doc || !isSyncedGroup) {
       setGroupMeta(null);
@@ -281,23 +390,52 @@ export function useGroupSync({
 
     let cancelled = false;
 
-    void refreshGroupMeta();
+    const loadKey =
+      typeof storageClient.getGroupKey === 'function'
+        ? storageClient
+            .getGroupKey({ group_id: groupId })
+            .then(async (b64) => {
+              if (cancelled) return;
+              if (b64) {
+                cryptoKeyRef.current = await importGroupKey(b64);
+                setHasE2eeKey(true);
+              } else {
+                cryptoKeyRef.current = null;
+                setHasE2eeKey(false);
+              }
+            })
+            .catch(() => {
+              cryptoKeyRef.current = null;
+              setHasE2eeKey(false);
+            })
+        : Promise.resolve();
 
-    void pullGroupAnnotations(
-      groupId,
-      doc,
-      [userId, ...getOwnUserIds()],
-      storageClient,
-      () => cancelled
-    )
-      .then(async () => {
-        if (cancelled) return;
-        onAnnotationsUpdatedRef.current();
-        await runVoicePrefetch();
-      })
-      .catch(() => {
-        // Offline / server unavailable; local cache remains active
-      });
+    void refreshGroupMeta();
+    void loadKey.then(() => {
+      if (cancelled) return;
+      void drainOutbox();
+      void pullGroupAnnotations(
+        groupId,
+        doc,
+        [userId, ...getOwnUserIds()],
+        storageClient,
+        () => cancelled,
+        cryptoKeyRef.current
+          ? async (rawWire) =>
+              rawWire.e2ee && isEncryptedEnvelope(rawWire.e2ee) && cryptoKeyRef.current
+                ? await decryptJson<SyncedAnnotationWire>(cryptoKeyRef.current, rawWire.e2ee)
+                : rawWire
+          : undefined
+      )
+        .then(async () => {
+          if (cancelled) return;
+          onAnnotationsUpdatedRef.current();
+          await runVoicePrefetch();
+        })
+        .catch(() => {
+          // Offline / server unavailable; local cache remains active
+        });
+    });
 
     const socket = new GroupSyncSocket(
       groupId,
@@ -325,11 +463,18 @@ export function useGroupSync({
           if (msg.userId !== userId && !membersSeenRef.current.has(msg.userId)) {
             requestRosterRefresh();
           }
+        } else if (msg.type === 'LASER_HIGHLIGHT') {
+          onLaserRef.current?.(msg.payload as LaserHighlightPayload);
+        } else if (msg.type === 'WEBRTC_SIGNAL') {
+          onWebRtcRef.current?.(msg.userId, msg.payload as WebRtcSignalPayload);
         }
       },
       (status) => {
         setConnectionStatus(status);
-        if (status === 'connected') void announceProfile();
+        if (status === 'connected') {
+          void announceProfile();
+          void drainOutbox();
+        }
       }
     );
     socketRef.current = socket;
@@ -350,6 +495,7 @@ export function useGroupSync({
     refreshRoster,
     requestRosterRefresh,
     announceProfile,
+    drainOutbox,
     commitInboundAnnotation,
     runVoicePrefetch,
   ]);
@@ -387,40 +533,107 @@ export function useGroupSync({
       if (!isSyncedGroup) return Promise.resolve();
       return inOrder(ann.id, async () => {
         const wire = toDeletionWire({ ...ann, group_id: groupId });
-        await pushGroupAnnotation(groupId, wire);
-        socketRef.current?.send('ANNOTATION_UPSERT', wire);
+        if (typeof storageClient.enqueueOutbox === 'function') {
+          await storageClient.enqueueOutbox({
+            id: `del:${ann.id}`,
+            group_id: groupId,
+            annotation_id: ann.id,
+            op_type: 'delete',
+            payload_json: JSON.stringify(wire),
+          });
+          await drainOutbox();
+        } else {
+          await pushGroupAnnotation(groupId, wire);
+          socketRef.current?.send('ANNOTATION_UPSERT', wire);
+        }
       });
     },
-    [groupId, isSyncedGroup, inOrder]
+    [groupId, isSyncedGroup, inOrder, drainOutbox]
   );
 
   const syncOutgoingAnnotation = useCallback(
     (ann: Annotation) => {
       if (!isSyncedGroup) return Promise.resolve();
       return inOrder(ann.id, async () => {
-        let remoteUrl = ann.audio_remote_url;
-        if (ann.type === 'voice' && ann.audio_opfs_path && !remoteUrl) {
-          const { buffer } = await mediaClient.readAudioBlob(ann.audio_opfs_path);
-          const blobKey = `voice_${ann.id}.opus`;
-          const uploaded = await uploadBlob(blobKey, buffer, 'audio/ogg');
-          remoteUrl = uploaded.url;
+        let signedAnn = ann;
+        if (!signedAnn.signature && typeof storageClient.getDeviceIdentity === 'function') {
+          try {
+            let identity = await storageClient.getDeviceIdentity();
+            if (!identity) {
+              const pair = await generateSigningKeyPair();
+              identity = {
+                id: 'primary',
+                public_jwk: pair.publicJwk,
+                private_jwk: pair.privateJwk,
+                fingerprint: pair.fingerprint,
+                created_at: Date.now(),
+              };
+              await storageClient.saveDeviceIdentity(identity);
+            }
+            const sig = await signPayload(identity.private_jwk, {
+              id: ann.id,
+              doc_hash: ann.doc_hash,
+              author_id: ann.author_id,
+              type: ann.type,
+              anchor: ann.anchor,
+              body_text: ann.body_text ?? null,
+              created_at: ann.created_at,
+            });
+            signedAnn = {
+              ...ann,
+              signature: sig,
+              signer_public_jwk: identity.public_jwk,
+            };
+          } catch {
+            // Proceed unsigned if WebCrypto unavailable
+          }
         }
         const wire = toWireAnnotation({
-          ...ann,
+          ...signedAnn,
           group_id: groupId,
-          audio_remote_url: remoteUrl,
         });
-        await pushGroupAnnotation(groupId, wire);
-        socketRef.current?.send('ANNOTATION_UPSERT', wire);
+        if (typeof storageClient.enqueueOutbox === 'function') {
+          await storageClient.enqueueOutbox({
+            id: `upsert:${ann.id}`,
+            group_id: groupId,
+            annotation_id: ann.id,
+            op_type: 'upsert',
+            payload_json: JSON.stringify(wire),
+          });
+          await drainOutbox();
+        } else {
+          let remoteUrl = ann.audio_remote_url;
+          if (ann.type === 'voice' && ann.audio_opfs_path && !remoteUrl) {
+            const { buffer } = await mediaClient.readAudioBlob(ann.audio_opfs_path);
+            const blobKey = `voice_${ann.id}.opus`;
+            const uploaded = await uploadBlob(blobKey, buffer, 'audio/ogg');
+            remoteUrl = uploaded.url;
+          }
+          const directWire = toWireAnnotation({
+            ...ann,
+            group_id: groupId,
+            audio_remote_url: remoteUrl,
+          });
+          await pushGroupAnnotation(groupId, directWire);
+          socketRef.current?.send('ANNOTATION_UPSERT', directWire);
+        }
       });
     },
-    [groupId, isSyncedGroup, inOrder]
+    [groupId, isSyncedGroup, inOrder, drainOutbox]
   );
 
   const broadcastHostFocus = useCallback(
     (payload: HostFocusPayload) => {
       if (!isSyncedGroup) return;
       socketRef.current?.send('HOST_FOCUS', payload);
+    },
+    [isSyncedGroup]
+  );
+
+  const sendWs = useCallback(
+    (type: 'LASER_HIGHLIGHT' | 'WEBRTC_SIGNAL', payload: unknown) => {
+      if (!isSyncedGroup) return false;
+      return socketRef.current?.send(type, payload) ?? false;
     },
     [isSyncedGroup]
   );
@@ -436,9 +649,11 @@ export function useGroupSync({
     onlineUserIds,
     othersOnlineUserIds,
     isSyncedGroup,
+    hasE2eeKey,
     refreshGroupMeta,
     syncOutgoingAnnotation,
     syncOutgoingDeletion,
     broadcastHostFocus,
+    sendWs,
   };
 }

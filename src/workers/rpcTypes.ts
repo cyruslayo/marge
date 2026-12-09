@@ -1,3 +1,4 @@
+import type { ReactionOp } from '../core/reactionCrdt';
 import type { Annotation, CanonicalDocument } from '../core/types';
 
 export type StorageMode = 'opfs' | 'memory';
@@ -180,6 +181,86 @@ export interface ChapterHotspot {
   annotation_count: number;
 }
 
+export interface OutboxEntry {
+  id: string;
+  group_id: string;
+  annotation_id: string;
+  op_type: 'upsert' | 'delete';
+  payload_json: string;
+  attempts: number;
+  next_retry_at: number;
+  created_at: number;
+}
+
+export interface EnqueueOutboxInput {
+  id?: string;
+  group_id: string;
+  annotation_id: string;
+  op_type: 'upsert' | 'delete';
+  payload_json: string;
+  created_at?: number;
+}
+
+export interface SearchHit {
+  kind: 'block' | 'note';
+  cts_hash: string;
+  doc_title: string;
+  block_index: number;
+  chapter_index?: number;
+  annotation_id?: string;
+  author_id?: string;
+  snippet: string;
+}
+
+export interface IndexBlockInput {
+  block_index: number;
+  chapter_index: number;
+  text: string;
+}
+
+export interface ToggleReactionInput {
+  annotation_id: string;
+  user_id: string;
+  emoji: string;
+  hlc: string;
+  updated_at: number;
+}
+
+export interface TelemetryEntry {
+  cts_hash: string;
+  block_index: number;
+  dwell_ms: number;
+  reread_count: number;
+  updated_at: number;
+}
+
+export interface StoredDeviceIdentity {
+  id: string;
+  public_jwk: JsonWebKey;
+  private_jwk: JsonWebKey;
+  fingerprint: string;
+  created_at: number;
+}
+
+export interface PassageLink {
+  id: string;
+  from_doc_hash: string;
+  from_block_index: number;
+  from_exact: string;
+  to_doc_hash: string;
+  to_block_index: number;
+  to_exact: string;
+  note?: string;
+  created_at: number;
+}
+
+export interface VaultConfig {
+  vault_id: string;
+  key_b64: string;
+  last_seq: number;
+  updated_at: number;
+}
+
 export interface StorageRpcMap {
   init: {
     params: undefined;
@@ -296,6 +377,108 @@ export interface StorageRpcMap {
   getChapterHotspots: {
     params: GetChapterHotspotsInput;
     result: ChapterHotspot[];
+  };
+  enqueueOutbox: {
+    params: EnqueueOutboxInput;
+    result: { id: string };
+  };
+  listDueOutbox: {
+    params: { group_id: string; now?: number };
+    result: OutboxEntry[];
+  };
+  ackOutbox: {
+    params: { id: string; annotation_id: string };
+    result: { ok: true };
+  };
+  failOutbox: {
+    params: { id: string; next_retry_at: number };
+    result: { ok: true };
+  };
+  getSyncCursor: {
+    params: { group_id: string };
+    result: number;
+  };
+  setSyncCursor: {
+    params: { group_id: string; last_seq: number };
+    result: { ok: true };
+  };
+  indexDocumentBlocks: {
+    params: { cts_hash: string; blocks: IndexBlockInput[] };
+    result: { indexed: number };
+  };
+  isDocumentIndexed: {
+    params: { cts_hash: string };
+    result: boolean;
+  };
+  searchLibrary: {
+    params: { query: string; cts_hash?: string; limit?: number; viewer_ids?: string[] };
+    result: SearchHit[];
+  };
+  toggleReaction: {
+    params: ToggleReactionInput;
+    result: VisibleAnnotation | null;
+  };
+  getNewlyUnsealedPredictions: {
+    params: {
+      local_doc_hash: string;
+      group_id: string;
+      prev_high_water: number;
+      next_high_water: number;
+      current_user_id: string;
+    };
+    result: VisibleAnnotation[];
+  };
+  upsertTelemetry: {
+    params: { cts_hash: string; entries: Array<{ block_index: number; dwell_ms: number; reread_count: number }> };
+    result: { ok: true };
+  };
+  listTelemetry: {
+    params: { cts_hash: string };
+    result: TelemetryEntry[];
+  };
+  saveGroupKey: {
+    params: { group_id: string; key_b64: string };
+    result: { ok: true };
+  };
+  getGroupKey: {
+    params: { group_id: string };
+    result: string | null;
+  };
+  mergeReactionOps: {
+    params: { ops: ReactionOp[] };
+    result: { updated: number };
+  };
+  getDeviceIdentity: {
+    params: undefined;
+    result: StoredDeviceIdentity | null;
+  };
+  saveDeviceIdentity: {
+    params: StoredDeviceIdentity;
+    result: { ok: true };
+  };
+  createPassageLink: {
+    params: Omit<PassageLink, 'id' | 'created_at'> & { id?: string; created_at?: number };
+    result: PassageLink;
+  };
+  listPassageLinks: {
+    params: { doc_hash?: string };
+    result: PassageLink[];
+  };
+  deletePassageLink: {
+    params: { id: string };
+    result: { ok: true };
+  };
+  getVaultConfig: {
+    params: undefined;
+    result: VaultConfig | null;
+  };
+  saveVaultConfig: {
+    params: { vault_id: string; key_b64: string; last_seq?: number };
+    result: VaultConfig;
+  };
+  setVaultCursor: {
+    params: { last_seq: number };
+    result: { ok: true };
   };
 }
 

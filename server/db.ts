@@ -1,9 +1,63 @@
+import crypto from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 export type GroupMode = 'byo_epub' | 'author_beta';
 export type PlanTier = 'free' | 'book_club_pro' | 'author_pass';
+
+/** Passwordless account row. Email is stored lower-cased and unique. */
+export interface UserRecord {
+  id: string;
+  email: string;
+  google_sub: string | null;
+  display_name: string | null;
+  color: string | null;
+  pro_expires_at: number | null;
+  created_at: number;
+}
+
+export interface UpsertUserInput {
+  email: string;
+  google_sub?: string | null;
+  display_name?: string | null;
+  color?: string | null;
+  pro_expires_at?: number | null;
+}
+
+export interface AuthOtpRecord {
+  id: string;
+  email: string;
+  attempts: number;
+  expires_at: number;
+  created_at: number;
+}
+
+export type OtpVerifyResult =
+  | { ok: true; email: string }
+  | {
+      ok: false;
+      reason: 'not_found' | 'expired' | 'locked' | 'invalid';
+      attempts_left: number;
+    };
+
+export interface AuthSessionRecord {
+  token_hash: string;
+  user_id: string;
+  expires_at: number;
+  created_at: number;
+}
+
+/** 10 minutes, per the Sprint 1A auth spec. */
+export const OTP_TTL_MS = 10 * 60 * 1000;
+export const OTP_MAX_ATTEMPTS = 5;
+/** 30 days, per the Sprint 1A auth spec. */
+export const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+/** OTP codes are stored as SHA-256 hex digests, never in plaintext. */
+export function hashOtpCode(code: string): string {
+  return crypto.createHash('sha256').update(code, 'utf8').digest('hex');
+}
 
 export interface GroupRecord {
   id: string;
@@ -15,6 +69,7 @@ export interface GroupRecord {
   author_epub_key: string | null;
   plan_tier: PlanTier;
   paystack_reference: string | null;
+  host_public_jwk: string | null;
   created_at: number;
 }
 
@@ -27,6 +82,7 @@ export interface CreateGroupInput {
   host_user_id: string;
   author_epub_key?: string | null;
   plan_tier?: PlanTier;
+  host_public_jwk?: string | null;
   created_at?: number;
 }
 
@@ -37,6 +93,9 @@ export interface SyncedAnnotationRecord {
   author_id: string;
   payload_json: string;
   created_at: number;
+  seq: number;
+  hlc: string | null;
+  updated_at: number | null;
 }
 
 export interface ProgressSnapshotRecord {
@@ -73,6 +132,59 @@ export interface GroupSummaryRecord {
   new_annotation_count: number;
 }
 
+export interface GroupRevisionRecord {
+  id: number;
+  group_id: string;
+  revision_number: number;
+  cts_hash: string;
+  shingle_signature: number[];
+  author_epub_key: string;
+  label: string | null;
+  created_at: number;
+}
+
+export interface TelemetryAggRecord {
+  group_id: string;
+  block_index: number;
+  total_dwell_ms: number;
+  total_rereads: number;
+  sample_count: number;
+}
+
+export interface CheckpointRecord {
+  id: string;
+  group_id: string;
+  chapter_index: number;
+  prompt_text: string;
+  options: string[];
+  created_at: number;
+  tallies: Record<string, number>;
+  total_responses: number;
+}
+
+export interface VaultOpRecord {
+  vault_id: string;
+  seq: number;
+  op_id: string;
+  hlc: string;
+  ciphertext_json: string;
+  created_at: number;
+}
+
+export interface PublishedEditionRecord {
+  id: string;
+  cts_hash: string;
+  title: string;
+  shingle_signature: number[];
+  creator_name: string;
+  edition_title: string;
+  description: string | null;
+  track_kind: 'commentary' | 'study_guide' | 'club_archive';
+  blob_key: string;
+  annotation_count: number;
+  created_at: number;
+}
+
 export interface ServerRepository {
   createGroup(input: CreateGroupInput): GroupRecord;
   getGroup(id: string): GroupRecord | null;
@@ -84,9 +196,15 @@ export interface ServerRepository {
     authorId: string,
     id: string,
     payload: unknown,
-    createdAt?: number
+    createdAt?: number,
+    hlc?: string | null,
+    updatedAt?: number | null
   ): SyncedAnnotationRecord;
   listAnnotations(groupId: string): SyncedAnnotationRecord[];
+  listAnnotationsSince(groupId: string, sinceSeq: number): {
+    rows: SyncedAnnotationRecord[];
+    latest_seq: number;
+  };
   upsertProgress(
     groupId: string,
     userId: string,
@@ -98,6 +216,50 @@ export interface ServerRepository {
   upsertMember(groupId: string, userId: string, input?: MemberUpsertInput): MemberRecord;
   listMembers(groupId: string): MemberRecord[];
   summarizeGroup(groupId: string, since: number, excludeAuthors?: string[]): GroupSummaryRecord;
+  createRevision(input: {
+    group_id: string;
+    cts_hash: string;
+    shingle_signature: number[];
+    author_epub_key: string;
+    label?: string | null;
+  }): GroupRevisionRecord;
+  listRevisions(groupId: string): GroupRevisionRecord[];
+  upsertTelemetry(
+    groupId: string,
+    entries: Array<{ block_index: number; dwell_ms: number; reread_count: number }>
+  ): void;
+  listTelemetry(groupId: string): TelemetryAggRecord[];
+  createCheckpoint(input: {
+    id: string;
+    group_id: string;
+    chapter_index: number;
+    prompt_text: string;
+    options: string[];
+  }): CheckpointRecord;
+  listCheckpoints(groupId: string): CheckpointRecord[];
+  respondCheckpoint(checkpointId: string, userId: string, choice: string, noteText?: string | null): void;
+  pushVaultOp(vaultId: string, opId: string, hlc: string, ciphertextJson: string): VaultOpRecord;
+  listVaultOpsSince(vaultId: string, sinceSeq: number): { rows: VaultOpRecord[]; latest_seq: number };
+  publishEdition(input: Omit<PublishedEditionRecord, 'created_at'>): PublishedEditionRecord;
+  listEditions(): PublishedEditionRecord[];
+  upsertUserByEmail(input: UpsertUserInput): UserRecord;
+  getUserByEmail(email: string): UserRecord | null;
+  getUserById(id: string): UserRecord | null;
+  getUserByGoogleSub(googleSub: string): UserRecord | null;
+  createOtp(
+    email: string,
+    code: string,
+    options?: { ttlMs?: number; now?: number }
+  ): AuthOtpRecord;
+  verifyOtp(email: string, code: string, now?: number): OtpVerifyResult;
+  createSession(
+    userId: string,
+    tokenHash: string,
+    options?: { ttlMs?: number; now?: number }
+  ): AuthSessionRecord;
+  getSession(tokenHash: string, now?: number): AuthSessionRecord | null;
+  deleteSession(tokenHash: string): void;
+  linkGuestUser(guestUserId: string, userId: string): void;
   close(): void;
 }
 
@@ -112,6 +274,7 @@ CREATE TABLE IF NOT EXISTS groups (
   author_epub_key TEXT,
   plan_tier TEXT NOT NULL DEFAULT 'free',
   paystack_reference TEXT,
+  host_public_jwk TEXT,
   created_at INTEGER NOT NULL
 );
 
@@ -121,7 +284,10 @@ CREATE TABLE IF NOT EXISTS synced_annotations (
   doc_hash TEXT NOT NULL,
   author_id TEXT NOT NULL,
   payload_json TEXT NOT NULL,
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  seq INTEGER NOT NULL DEFAULT 0,
+  hlc TEXT,
+  updated_at INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS idx_synced_annotations_group
@@ -145,6 +311,106 @@ CREATE TABLE IF NOT EXISTS group_members (
   joined_at INTEGER NOT NULL,
   last_seen_at INTEGER NOT NULL,
   PRIMARY KEY (group_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS group_revisions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  group_id TEXT NOT NULL,
+  revision_number INTEGER NOT NULL,
+  cts_hash TEXT NOT NULL,
+  shingle_signature TEXT NOT NULL,
+  author_epub_key TEXT NOT NULL,
+  label TEXT,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS reading_telemetry_agg (
+  group_id TEXT NOT NULL,
+  block_index INTEGER NOT NULL,
+  total_dwell_ms INTEGER NOT NULL DEFAULT 0,
+  total_rereads INTEGER NOT NULL DEFAULT 0,
+  sample_count INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (group_id, block_index)
+);
+
+CREATE TABLE IF NOT EXISTS group_checkpoints (
+  id TEXT PRIMARY KEY,
+  group_id TEXT NOT NULL,
+  chapter_index INTEGER NOT NULL,
+  prompt_text TEXT NOT NULL,
+  options_json TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS checkpoint_responses (
+  checkpoint_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  choice TEXT NOT NULL,
+  note_text TEXT,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (checkpoint_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS vault_ops (
+  vault_id TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  op_id TEXT NOT NULL,
+  hlc TEXT NOT NULL,
+  ciphertext_json TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (vault_id, op_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_vault_ops_seq ON vault_ops(vault_id, seq);
+
+CREATE TABLE IF NOT EXISTS published_editions (
+  id TEXT PRIMARY KEY,
+  cts_hash TEXT NOT NULL,
+  title TEXT NOT NULL,
+  shingle_signature TEXT NOT NULL,
+  creator_name TEXT NOT NULL,
+  edition_title TEXT NOT NULL,
+  description TEXT,
+  track_kind TEXT NOT NULL,
+  blob_key TEXT NOT NULL,
+  annotation_count INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS users (
+  id TEXT PRIMARY KEY,
+  email TEXT UNIQUE NOT NULL,
+  google_sub TEXT UNIQUE,
+  display_name TEXT,
+  color TEXT,
+  pro_expires_at INTEGER,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS auth_otps (
+  id TEXT PRIMARY KEY,
+  email TEXT NOT NULL,
+  code_hash TEXT NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  expires_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_auth_otps_email ON auth_otps(email, created_at);
+
+CREATE TABLE IF NOT EXISTS sessions (
+  token_hash TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  expires_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+
+CREATE TABLE IF NOT EXISTS user_aliases (
+  guest_user_id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  created_at INTEGER NOT NULL
 );
 `;
 
@@ -170,6 +436,7 @@ function mapGroupRow(row: Record<string, unknown>): GroupRecord {
     author_epub_key: row.author_epub_key != null ? String(row.author_epub_key) : null,
     plan_tier: (row.plan_tier as PlanTier) ?? 'free',
     paystack_reference: row.paystack_reference != null ? String(row.paystack_reference) : null,
+    host_public_jwk: row.host_public_jwk != null ? String(row.host_public_jwk) : null,
     created_at: Number(row.created_at),
   };
 }
@@ -180,6 +447,27 @@ function numOrNull(value: unknown): number | null {
 
 function strOrNull(value: unknown): string | null {
   return value == null ? null : String(value);
+}
+
+function mapUserRow(row: Record<string, unknown>): UserRecord {
+  return {
+    id: String(row.id),
+    email: String(row.email),
+    google_sub: strOrNull(row.google_sub),
+    display_name: strOrNull(row.display_name),
+    color: strOrNull(row.color),
+    pro_expires_at: numOrNull(row.pro_expires_at),
+    created_at: Number(row.created_at),
+  };
+}
+
+function mapSessionRow(row: Record<string, unknown>): AuthSessionRecord {
+  return {
+    token_hash: String(row.token_hash),
+    user_id: String(row.user_id),
+    expires_at: Number(row.expires_at),
+    created_at: Number(row.created_at),
+  };
 }
 
 /** True when a stored annotation payload carries a deleted_at tombstone. */
@@ -199,7 +487,15 @@ export function createServerRepository(
     mkdirSync(path.dirname(dbPath), { recursive: true });
   }
   const db = new DatabaseSync(dbPath);
+  if (dbPath !== ':memory:') {
+    db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;');
+  }
   db.exec(SERVER_SCHEMA_SQL);
+
+  const groupCols = db.prepare('PRAGMA table_info(groups)').all() as Array<{ name: string }>;
+  if (!groupCols.some((c) => c.name === 'host_public_jwk')) {
+    db.exec('ALTER TABLE groups ADD COLUMN host_public_jwk TEXT');
+  }
 
   // Migration: progress_pct was added after the first release. CREATE TABLE above
   // already includes it for new DBs; this covers existing DBs.
@@ -210,11 +506,25 @@ export function createServerRepository(
     db.exec('ALTER TABLE reading_progress_snapshots ADD COLUMN progress_pct REAL');
   }
 
+  const annCols = db.prepare('PRAGMA table_info(synced_annotations)').all() as Array<{
+    name: string;
+  }>;
+  if (!annCols.some((c) => c.name === 'seq')) {
+    db.exec('ALTER TABLE synced_annotations ADD COLUMN seq INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!annCols.some((c) => c.name === 'hlc')) {
+    db.exec('ALTER TABLE synced_annotations ADD COLUMN hlc TEXT');
+  }
+  if (!annCols.some((c) => c.name === 'updated_at')) {
+    db.exec('ALTER TABLE synced_annotations ADD COLUMN updated_at INTEGER');
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_synced_annotations_seq ON synced_annotations(group_id, seq)');
+
   const stmtInsertGroup = db.prepare(`
     INSERT INTO groups (
       id, mode, title, cts_hash, shingle_signature, host_user_id,
-      author_epub_key, plan_tier, paystack_reference, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      author_epub_key, plan_tier, paystack_reference, host_public_jwk, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const stmtGetGroup = db.prepare('SELECT * FROM groups WHERE id = ?');
   const stmtGetGroupByRef = db.prepare('SELECT * FROM groups WHERE paystack_reference = ?');
@@ -224,16 +534,28 @@ export function createServerRepository(
         paystack_reference = COALESCE(?, paystack_reference)
     WHERE id = ?
   `);
+  const stmtGetAnnotationById = db.prepare(
+    'SELECT id, group_id, doc_hash, author_id, payload_json, created_at, seq, hlc, updated_at FROM synced_annotations WHERE id = ?'
+  );
+  const stmtMaxGroupSeq = db.prepare(
+    'SELECT COALESCE(MAX(seq), 0) AS max_seq FROM synced_annotations WHERE group_id = ?'
+  );
   const stmtUpsertAnnotation = db.prepare(`
     INSERT OR REPLACE INTO synced_annotations (
-      id, group_id, doc_hash, author_id, payload_json, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?)
+      id, group_id, doc_hash, author_id, payload_json, created_at, seq, hlc, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const stmtListAnnotations = db.prepare(`
-    SELECT id, group_id, doc_hash, author_id, payload_json, created_at
+    SELECT id, group_id, doc_hash, author_id, payload_json, created_at, seq, hlc, updated_at
     FROM synced_annotations
     WHERE group_id = ?
     ORDER BY created_at ASC, id ASC
+  `);
+  const stmtListAnnotationsSinceSeq = db.prepare(`
+    SELECT id, group_id, doc_hash, author_id, payload_json, created_at, seq, hlc, updated_at
+    FROM synced_annotations
+    WHERE group_id = ? AND seq > ?
+    ORDER BY seq ASC, id ASC
   `);
   const stmtListAnnotationsSince = db.prepare(`
     SELECT author_id, payload_json
@@ -322,6 +644,7 @@ export function createServerRepository(
         epubKey,
         planTier,
         null,
+        input.host_public_jwk ?? null,
         createdAt
       );
       return this.getGroup(input.id)!;
@@ -342,9 +665,44 @@ export function createServerRepository(
       return this.getGroup(id);
     },
 
-    upsertAnnotation(groupId, docHash, authorId, id, payload, createdAt = Date.now()) {
+    upsertAnnotation(
+      groupId,
+      docHash,
+      authorId,
+      id,
+      payload,
+      createdAt = Date.now(),
+      hlc = null,
+      updatedAt = null
+    ) {
+      const existing = stmtGetAnnotationById.get(id) as Record<string, unknown> | undefined;
+      if (existing && existing.hlc && hlc && String(existing.hlc) > hlc) {
+        return {
+          id: String(existing.id),
+          group_id: String(existing.group_id),
+          doc_hash: String(existing.doc_hash),
+          author_id: String(existing.author_id),
+          payload_json: String(existing.payload_json),
+          created_at: Number(existing.created_at),
+          seq: Number(existing.seq ?? 0),
+          hlc: strOrNull(existing.hlc),
+          updated_at: numOrNull(existing.updated_at),
+        };
+      }
+      const maxRow = stmtMaxGroupSeq.get(groupId) as { max_seq?: number } | undefined;
+      const nextSeq = Number(maxRow?.max_seq ?? 0) + 1;
       const payloadJson = typeof payload === 'string' ? payload : JSON.stringify(payload);
-      stmtUpsertAnnotation.run(id, groupId, docHash, authorId, payloadJson, createdAt);
+      stmtUpsertAnnotation.run(
+        id,
+        groupId,
+        docHash,
+        authorId,
+        payloadJson,
+        createdAt,
+        nextSeq,
+        hlc,
+        updatedAt
+      );
       return {
         id,
         group_id: groupId,
@@ -352,6 +710,9 @@ export function createServerRepository(
         author_id: authorId,
         payload_json: payloadJson,
         created_at: createdAt,
+        seq: nextSeq,
+        hlc,
+        updated_at: updatedAt,
       };
     },
 
@@ -364,7 +725,29 @@ export function createServerRepository(
         author_id: String(row.author_id),
         payload_json: String(row.payload_json),
         created_at: Number(row.created_at),
+        seq: Number(row.seq ?? 0),
+        hlc: strOrNull(row.hlc),
+        updated_at: numOrNull(row.updated_at),
       }));
+    },
+
+    listAnnotationsSince(groupId, sinceSeq) {
+      const rows = stmtListAnnotationsSinceSeq.all(groupId, sinceSeq) as Record<string, unknown>[];
+      const maxRow = stmtMaxGroupSeq.get(groupId) as { max_seq?: number } | undefined;
+      return {
+        rows: rows.map((row) => ({
+          id: String(row.id),
+          group_id: String(row.group_id),
+          doc_hash: String(row.doc_hash),
+          author_id: String(row.author_id),
+          payload_json: String(row.payload_json),
+          created_at: Number(row.created_at),
+          seq: Number(row.seq ?? 0),
+          hlc: strOrNull(row.hlc),
+          updated_at: numOrNull(row.updated_at),
+        })),
+        latest_seq: Number(maxRow?.max_seq ?? 0),
+      };
     },
 
     upsertProgress(groupId, userId, highWaterBlock, totalBlocks, progressPct = null) {
@@ -466,6 +849,416 @@ export function createServerRepository(
         })),
         new_annotation_count: newAnnotationCount,
       };
+    },
+
+    createRevision(input) {
+      const maxRow = db
+        .prepare('SELECT COALESCE(MAX(revision_number), 0) AS max_rev FROM group_revisions WHERE group_id = ?')
+        .get(input.group_id) as { max_rev?: number } | undefined;
+      const revNum = Number(maxRow?.max_rev ?? 0) + 1;
+      const createdAt = Date.now();
+      const info = db
+        .prepare(
+          `INSERT INTO group_revisions (group_id, revision_number, cts_hash, shingle_signature, author_epub_key, label, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          input.group_id,
+          revNum,
+          input.cts_hash,
+          JSON.stringify(input.shingle_signature),
+          input.author_epub_key,
+          input.label ?? null,
+          createdAt
+        );
+      return {
+        id: Number(info.lastInsertRowid),
+        group_id: input.group_id,
+        revision_number: revNum,
+        cts_hash: input.cts_hash,
+        shingle_signature: input.shingle_signature,
+        author_epub_key: input.author_epub_key,
+        label: input.label ?? null,
+        created_at: createdAt,
+      };
+    },
+
+    listRevisions(groupId) {
+      const rows = db
+        .prepare('SELECT * FROM group_revisions WHERE group_id = ? ORDER BY revision_number ASC')
+        .all(groupId) as Record<string, unknown>[];
+      return rows.map((row) => ({
+        id: Number(row.id),
+        group_id: String(row.group_id),
+        revision_number: Number(row.revision_number),
+        cts_hash: String(row.cts_hash),
+        shingle_signature: JSON.parse(String(row.shingle_signature || '[]')) as number[],
+        author_epub_key: String(row.author_epub_key),
+        label: strOrNull(row.label),
+        created_at: Number(row.created_at),
+      }));
+    },
+
+    upsertTelemetry(groupId, entries) {
+      const stmt = db.prepare(`
+        INSERT INTO reading_telemetry_agg (group_id, block_index, total_dwell_ms, total_rereads, sample_count)
+        VALUES (?, ?, ?, ?, 1)
+        ON CONFLICT(group_id, block_index) DO UPDATE SET
+          total_dwell_ms = reading_telemetry_agg.total_dwell_ms + excluded.total_dwell_ms,
+          total_rereads = reading_telemetry_agg.total_rereads + excluded.total_rereads,
+          sample_count = reading_telemetry_agg.sample_count + 1
+      `);
+      for (const e of entries) {
+        stmt.run(groupId, e.block_index, Math.max(0, e.dwell_ms), Math.max(0, e.reread_count));
+      }
+    },
+
+    listTelemetry(groupId) {
+      const rows = db
+        .prepare(
+          'SELECT group_id, block_index, total_dwell_ms, total_rereads, sample_count FROM reading_telemetry_agg WHERE group_id = ? ORDER BY total_dwell_ms DESC, total_rereads DESC'
+        )
+        .all(groupId) as Record<string, unknown>[];
+      return rows.map((r) => ({
+        group_id: String(r.group_id),
+        block_index: Number(r.block_index),
+        total_dwell_ms: Number(r.total_dwell_ms),
+        total_rereads: Number(r.total_rereads),
+        sample_count: Number(r.sample_count),
+      }));
+    },
+
+    createCheckpoint(input) {
+      const createdAt = Date.now();
+      db.prepare(
+        `INSERT OR REPLACE INTO group_checkpoints (id, group_id, chapter_index, prompt_text, options_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      ).run(
+        input.id,
+        input.group_id,
+        input.chapter_index,
+        input.prompt_text,
+        JSON.stringify(input.options),
+        createdAt
+      );
+      return {
+        id: input.id,
+        group_id: input.group_id,
+        chapter_index: input.chapter_index,
+        prompt_text: input.prompt_text,
+        options: input.options,
+        created_at: createdAt,
+        tallies: {},
+        total_responses: 0,
+      };
+    },
+
+    listCheckpoints(groupId) {
+      const cps = db
+        .prepare('SELECT * FROM group_checkpoints WHERE group_id = ? ORDER BY chapter_index ASC, created_at ASC')
+        .all(groupId) as Record<string, unknown>[];
+      const respStmt = db.prepare(
+        'SELECT choice, COUNT(*) AS cnt FROM checkpoint_responses WHERE checkpoint_id = ? GROUP BY choice'
+      );
+      return cps.map((cp) => {
+        const tallies: Record<string, number> = {};
+        let total = 0;
+        for (const r of respStmt.all(String(cp.id)) as Array<{ choice: string; cnt: number }>) {
+          tallies[r.choice] = Number(r.cnt);
+          total += Number(r.cnt);
+        }
+        return {
+          id: String(cp.id),
+          group_id: String(cp.group_id),
+          chapter_index: Number(cp.chapter_index),
+          prompt_text: String(cp.prompt_text),
+          options: JSON.parse(String(cp.options_json || '[]')) as string[],
+          created_at: Number(cp.created_at),
+          tallies,
+          total_responses: total,
+        };
+      });
+    },
+
+    respondCheckpoint(checkpointId, userId, choice, noteText = null) {
+      db.prepare(
+        `INSERT INTO checkpoint_responses (checkpoint_id, user_id, choice, note_text, created_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(checkpoint_id, user_id) DO UPDATE SET
+           choice = excluded.choice,
+           note_text = excluded.note_text,
+           created_at = excluded.created_at`
+      ).run(checkpointId, userId, choice, noteText, Date.now());
+    },
+
+    pushVaultOp(vaultId, opId, hlc, ciphertextJson) {
+      const maxRow = db
+        .prepare('SELECT COALESCE(MAX(seq), 0) AS max_seq FROM vault_ops WHERE vault_id = ?')
+        .get(vaultId) as { max_seq?: number } | undefined;
+      const nextSeq = Number(maxRow?.max_seq ?? 0) + 1;
+      const createdAt = Date.now();
+      db.prepare(
+        `INSERT INTO vault_ops (vault_id, seq, op_id, hlc, ciphertext_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(vault_id, op_id) DO UPDATE SET
+           seq = excluded.seq,
+           hlc = CASE WHEN excluded.hlc > vault_ops.hlc THEN excluded.hlc ELSE vault_ops.hlc END,
+           ciphertext_json = CASE WHEN excluded.hlc > vault_ops.hlc THEN excluded.ciphertext_json ELSE vault_ops.ciphertext_json END`
+      ).run(vaultId, nextSeq, opId, hlc, ciphertextJson, createdAt);
+      return {
+        vault_id: vaultId,
+        seq: nextSeq,
+        op_id: opId,
+        hlc,
+        ciphertext_json: ciphertextJson,
+        created_at: createdAt,
+      };
+    },
+
+    listVaultOpsSince(vaultId, sinceSeq) {
+      const rows = db
+        .prepare(
+          'SELECT vault_id, seq, op_id, hlc, ciphertext_json, created_at FROM vault_ops WHERE vault_id = ? AND seq > ? ORDER BY seq ASC'
+        )
+        .all(vaultId, sinceSeq) as Record<string, unknown>[];
+      const maxRow = db
+        .prepare('SELECT COALESCE(MAX(seq), 0) AS max_seq FROM vault_ops WHERE vault_id = ?')
+        .get(vaultId) as { max_seq?: number } | undefined;
+      return {
+        rows: rows.map((r) => ({
+          vault_id: String(r.vault_id),
+          seq: Number(r.seq),
+          op_id: String(r.op_id),
+          hlc: String(r.hlc),
+          ciphertext_json: String(r.ciphertext_json),
+          created_at: Number(r.created_at),
+        })),
+        latest_seq: Number(maxRow?.max_seq ?? 0),
+      };
+    },
+
+    publishEdition(input) {
+      const createdAt = Date.now();
+      db.prepare(
+        `INSERT OR REPLACE INTO published_editions (
+          id, cts_hash, title, shingle_signature, creator_name, edition_title, description, track_kind, blob_key, annotation_count, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        input.id,
+        input.cts_hash,
+        input.title,
+        JSON.stringify(input.shingle_signature),
+        input.creator_name,
+        input.edition_title,
+        input.description ?? null,
+        input.track_kind,
+        input.blob_key,
+        input.annotation_count,
+        createdAt
+      );
+      return { ...input, created_at: createdAt };
+    },
+
+    listEditions() {
+      const rows = db
+        .prepare('SELECT * FROM published_editions ORDER BY created_at DESC')
+        .all() as Record<string, unknown>[];
+      return rows.map((r) => ({
+        id: String(r.id),
+        cts_hash: String(r.cts_hash),
+        title: String(r.title),
+        shingle_signature: JSON.parse(String(r.shingle_signature || '[]')) as number[],
+        creator_name: String(r.creator_name),
+        edition_title: String(r.edition_title),
+        description: strOrNull(r.description),
+        track_kind: String(r.track_kind) as PublishedEditionRecord['track_kind'],
+        blob_key: String(r.blob_key),
+        annotation_count: Number(r.annotation_count ?? 0),
+        created_at: Number(r.created_at),
+      }));
+    },
+
+    upsertUserByEmail(input) {
+      const email = input.email.trim().toLowerCase();
+      const now = Date.now();
+      const existing = db
+        .prepare('SELECT * FROM users WHERE email = ?')
+        .get(email) as Record<string, unknown> | undefined;
+
+      if (!existing) {
+        const id = crypto.randomUUID();
+        db.prepare(
+          `INSERT INTO users (id, email, google_sub, display_name, color, pro_expires_at, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          id,
+          email,
+          input.google_sub ?? null,
+          input.display_name ?? null,
+          input.color ?? null,
+          input.pro_expires_at ?? null,
+          now
+        );
+        return mapUserRow(
+          db.prepare('SELECT * FROM users WHERE id = ?').get(id) as Record<string, unknown>
+        );
+      }
+
+      db.prepare(
+        `UPDATE users
+         SET google_sub = COALESCE(?, google_sub),
+             display_name = COALESCE(?, display_name),
+             color = COALESCE(?, color),
+             pro_expires_at = COALESCE(?, pro_expires_at)
+         WHERE email = ?`
+      ).run(
+        input.google_sub ?? null,
+        input.display_name ?? null,
+        input.color ?? null,
+        input.pro_expires_at ?? null,
+        email
+      );
+      return mapUserRow(
+        db.prepare('SELECT * FROM users WHERE email = ?').get(email) as Record<string, unknown>
+      );
+    },
+
+    getUserByEmail(email) {
+      const row = db
+        .prepare('SELECT * FROM users WHERE email = ?')
+        .get(email.trim().toLowerCase()) as Record<string, unknown> | undefined;
+      return row ? mapUserRow(row) : null;
+    },
+
+    getUserById(id) {
+      const row = db.prepare('SELECT * FROM users WHERE id = ?').get(id) as
+        | Record<string, unknown>
+        | undefined;
+      return row ? mapUserRow(row) : null;
+    },
+
+    getUserByGoogleSub(googleSub) {
+      const row = db.prepare('SELECT * FROM users WHERE google_sub = ?').get(googleSub) as
+        | Record<string, unknown>
+        | undefined;
+      return row ? mapUserRow(row) : null;
+    },
+
+    createOtp(email, code, options = {}) {
+      const now = options.now ?? Date.now();
+      const id = crypto.randomUUID();
+      const expiresAt = now + (options.ttlMs ?? OTP_TTL_MS);
+      db.prepare(
+        `INSERT INTO auth_otps (id, email, code_hash, attempts, expires_at, created_at)
+         VALUES (?, ?, ?, 0, ?, ?)`
+      ).run(id, email, hashOtpCode(code), expiresAt, now);
+      // Drop stale codes for this address but keep the one just issued.
+      db.prepare('DELETE FROM auth_otps WHERE email = ? AND expires_at <= ? AND id <> ?').run(
+        email,
+        now,
+        id
+      );
+      return { id, email, attempts: 0, expires_at: expiresAt, created_at: now };
+    },
+
+    verifyOtp(email, code, now = Date.now()) {
+      const row = db
+        .prepare(
+          'SELECT * FROM auth_otps WHERE email = ? ORDER BY created_at DESC, rowid DESC LIMIT 1'
+        )
+        .get(email) as Record<string, unknown> | undefined;
+      if (!row) {
+        return { ok: false, reason: 'not_found', attempts_left: 0 };
+      }
+
+      const id = String(row.id);
+      const expiresAt = Number(row.expires_at);
+      const attempts = Number(row.attempts ?? 0);
+
+      if (expiresAt <= now) {
+        db.prepare('DELETE FROM auth_otps WHERE id = ?').run(id);
+        return { ok: false, reason: 'expired', attempts_left: 0 };
+      }
+      if (attempts >= OTP_MAX_ATTEMPTS) {
+        return { ok: false, reason: 'locked', attempts_left: 0 };
+      }
+
+      const expected = Buffer.from(String(row.code_hash), 'utf8');
+      const provided = Buffer.from(hashOtpCode(code), 'utf8');
+      const matches =
+        expected.length === provided.length && crypto.timingSafeEqual(expected, provided);
+
+      if (!matches) {
+        const nextAttempts = attempts + 1;
+        db.prepare('UPDATE auth_otps SET attempts = ? WHERE id = ?').run(nextAttempts, id);
+        const attemptsLeft = Math.max(0, OTP_MAX_ATTEMPTS - nextAttempts);
+        return {
+          ok: false,
+          reason: attemptsLeft === 0 ? 'locked' : 'invalid',
+          attempts_left: attemptsLeft,
+        };
+      }
+
+      // A code is single-use: clear every pending code for the address.
+      db.prepare('DELETE FROM auth_otps WHERE email = ?').run(email);
+      return { ok: true, email };
+    },
+
+    createSession(userId, tokenHash, options = {}) {
+      const now = options.now ?? Date.now();
+      const expiresAt = now + (options.ttlMs ?? SESSION_TTL_MS);
+      db.prepare(
+        `INSERT INTO sessions (token_hash, user_id, expires_at, created_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(token_hash) DO UPDATE SET
+           user_id = excluded.user_id,
+           expires_at = excluded.expires_at,
+           created_at = excluded.created_at`
+      ).run(tokenHash, userId, expiresAt, now);
+      return { token_hash: tokenHash, user_id: userId, expires_at: expiresAt, created_at: now };
+    },
+
+    getSession(tokenHash, now = Date.now()) {
+      const row = db
+        .prepare('SELECT * FROM sessions WHERE token_hash = ?')
+        .get(tokenHash) as Record<string, unknown> | undefined;
+      if (!row) return null;
+      const session = mapSessionRow(row);
+      if (session.expires_at <= now) {
+        db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(tokenHash);
+        return null;
+      }
+      return session;
+    },
+
+    deleteSession(tokenHash) {
+      db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(tokenHash);
+    },
+
+    linkGuestUser(guestUserId, userId) {
+      if (!guestUserId || !userId || guestUserId === userId) return;
+      const now = Date.now();
+      db.exec('BEGIN');
+      try {
+        db.prepare(
+          `INSERT INTO user_aliases (guest_user_id, user_id, created_at)
+           VALUES (?, ?, ?)
+           ON CONFLICT(guest_user_id) DO UPDATE SET user_id = excluded.user_id`
+        ).run(guestUserId, userId, now);
+        db.prepare('UPDATE groups SET host_user_id = ? WHERE host_user_id = ?').run(
+          userId,
+          guestUserId
+        );
+        // OR REPLACE handles a group that already has a row for the signed-in user.
+        db.prepare('UPDATE OR REPLACE group_members SET user_id = ? WHERE user_id = ?').run(
+          userId,
+          guestUserId
+        );
+        db.exec('COMMIT');
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
     },
 
     close() {

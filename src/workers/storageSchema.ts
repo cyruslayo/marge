@@ -2,6 +2,7 @@ import type {
   ChapterHotspot,
   DocumentMetaFieldsInput,
   DocumentMetaInput,
+  EnqueueOutboxInput,
   GetChapterHotspotsInput,
   GetUpcomingVoicePrefetchInput,
   CountHiddenAnnotationsInput,
@@ -11,11 +12,17 @@ import type {
   ListAllNotesInput,
   NotebookAnnotation,
   MarkAudioCachedInput,
+  OutboxEntry,
+  PassageLink,
   SaveAnnotationInput,
+  SearchHit,
+  StoredDeviceIdentity,
   StoredDocumentWithProgress,
   StoredReadingPosition,
+  TelemetryEntry,
   UpdateProgressInput,
   UpdateReadingStatsInput,
+  VaultConfig,
   VisibleAnnotation,
   VoicePrefetchItem,
 } from './rpcTypes';
@@ -71,7 +78,16 @@ CREATE TABLE IF NOT EXISTS annotations (
   audio_remote_url TEXT,
   waveform_peaks BLOB,
   sync_status TEXT NOT NULL DEFAULT 'local',
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  parent_id TEXT,
+  updated_at INTEGER,
+  hlc TEXT,
+  reactions_json TEXT,
+  transcript_text TEXT,
+  unlock_at_block INTEGER,
+  unlock_chapter_title TEXT,
+  signature TEXT,
+  signer_public_jwk TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_annotations_anchor
@@ -118,7 +134,145 @@ CREATE TABLE IF NOT EXISTS document_meta (
   finished_at INTEGER,
   last_opened_at INTEGER
 );
+
+CREATE TABLE IF NOT EXISTS sync_outbox (
+  id TEXT PRIMARY KEY,
+  group_id TEXT NOT NULL,
+  annotation_id TEXT NOT NULL,
+  op_type TEXT CHECK(op_type IN ('upsert', 'delete')) NOT NULL,
+  payload_json TEXT NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_retry_at INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_sync_outbox_due
+  ON sync_outbox(group_id, next_retry_at, created_at);
+
+CREATE TABLE IF NOT EXISTS sync_cursors (
+  group_id TEXT PRIMARY KEY,
+  last_seq INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS blocks_fts USING fts5(
+  cts_hash UNINDEXED,
+  block_index UNINDEXED,
+  chapter_index UNINDEXED,
+  text,
+  tokenize='unicode61 remove_diacritics 2'
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
+  annotation_id UNINDEXED,
+  local_doc_hash UNINDEXED,
+  text,
+  tokenize='unicode61 remove_diacritics 2'
+);
+
+CREATE TABLE IF NOT EXISTS reading_telemetry (
+  cts_hash TEXT NOT NULL,
+  block_index INTEGER NOT NULL,
+  dwell_ms INTEGER NOT NULL DEFAULT 0,
+  reread_count INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (cts_hash, block_index)
+);
+
+CREATE TABLE IF NOT EXISTS group_keys (
+  group_id TEXT PRIMARY KEY,
+  key_b64 TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS annotation_reactions (
+  annotation_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  emoji TEXT NOT NULL,
+  active INTEGER NOT NULL,
+  hlc TEXT NOT NULL,
+  PRIMARY KEY (annotation_id, user_id, emoji)
+);
+
+CREATE TABLE IF NOT EXISTS device_identity (
+  id TEXT PRIMARY KEY,
+  public_jwk TEXT NOT NULL,
+  private_jwk TEXT NOT NULL,
+  fingerprint TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS passage_links (
+  id TEXT PRIMARY KEY,
+  from_doc_hash TEXT NOT NULL,
+  from_block_index INTEGER NOT NULL,
+  from_exact TEXT NOT NULL,
+  to_doc_hash TEXT NOT NULL,
+  to_block_index INTEGER NOT NULL,
+  to_exact TEXT NOT NULL,
+  note TEXT,
+  created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_passage_links_from ON passage_links(from_doc_hash, from_block_index);
+CREATE INDEX IF NOT EXISTS idx_passage_links_to ON passage_links(to_doc_hash, to_block_index);
+
+CREATE TABLE IF NOT EXISTS vault_config (
+  id TEXT PRIMARY KEY,
+  vault_id TEXT NOT NULL,
+  key_b64 TEXT NOT NULL,
+  last_seq INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL
+);
 `;
+
+export const CURRENT_SCHEMA_VERSION = 3;
+
+export interface MigrationDbLike {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  exec(sqlOrOpts: any): any;
+}
+
+const V2_ANNOTATION_COLUMNS: Array<{ name: string; def: string }> = [
+  { name: 'parent_id', def: 'TEXT' },
+  { name: 'updated_at', def: 'INTEGER' },
+  { name: 'hlc', def: 'TEXT' },
+  { name: 'reactions_json', def: 'TEXT' },
+  { name: 'transcript_text', def: 'TEXT' },
+  { name: 'unlock_at_block', def: 'INTEGER' },
+  { name: 'unlock_chapter_title', def: 'TEXT' },
+];
+
+const V3_ANNOTATION_COLUMNS: Array<{ name: string; def: string }> = [
+  { name: 'signature', def: 'TEXT' },
+  { name: 'signer_public_jwk', def: 'TEXT' },
+];
+
+export function runSchemaMigrations(db: MigrationDbLike): void {
+  db.exec(SCHEMA_MIGRATION_SQL);
+
+  const versionRows = db.exec({
+    sql: 'PRAGMA user_version',
+    rowMode: 'object',
+    returnValue: 'resultRows',
+  }) as Array<{ user_version?: number }>;
+  const currentVersion = Number(versionRows[0]?.user_version ?? 0);
+
+  if (currentVersion < CURRENT_SCHEMA_VERSION) {
+    const cols = db.exec({
+      sql: 'PRAGMA table_info(annotations)',
+      rowMode: 'object',
+      returnValue: 'resultRows',
+    }) as Array<{ name?: string }>;
+    const existing = new Set(cols.map((c) => String(c.name ?? '')));
+    for (const col of [...V2_ANNOTATION_COLUMNS, ...V3_ANNOTATION_COLUMNS]) {
+      if (!existing.has(col.name)) {
+        db.exec(`ALTER TABLE annotations ADD COLUMN ${col.name} ${col.def}`);
+      }
+    }
+    db.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION}`);
+  }
+}
 
 /** Progress at or above this counts as finished. */
 export const FINISHED_PROGRESS_PCT = 99.5;
@@ -436,8 +590,10 @@ export function buildSaveAnnotationSql(input: SaveAnnotationInput): SqlQuery {
         source_cts_hash, block_index, start_offset, end_offset, relative_progress,
         exact, prefix, suffix,
         body_text, audio_opfs_path, audio_remote_url, waveform_peaks,
-        sync_status, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        sync_status, created_at,
+        parent_id, updated_at, hlc, reactions_json, transcript_text,
+        unlock_at_block, unlock_chapter_title, signature, signer_public_jwk
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `,
     params: [
       input.id,
@@ -459,6 +615,15 @@ export function buildSaveAnnotationSql(input: SaveAnnotationInput): SqlQuery {
       input.waveform_peaks ?? null,
       input.sync_status ?? 'local',
       input.created_at,
+      input.parent_id ?? null,
+      input.updated_at ?? null,
+      input.hlc ?? null,
+      input.reactions ? JSON.stringify(input.reactions) : null,
+      input.transcript_text ?? null,
+      input.unlock_at_block ?? null,
+      input.unlock_chapter_title ?? null,
+      input.signature ?? null,
+      input.signer_public_jwk ? JSON.stringify(input.signer_public_jwk) : null,
     ],
   };
 }
@@ -544,8 +709,14 @@ function viewerPlaceholders(viewerIds: string[]): { sql: string; params: SqlBind
  */
 export function buildShieldPredicate(viewerIds: string[], debrief: boolean): SqlQuery {
   const viewers = viewerPlaceholders(viewerIds);
+  const readPastOrUnlocked = `(
+    CASE
+      WHEN a.unlock_at_block IS NOT NULL THEN COALESCE(rp.high_water_block, 0) >= a.unlock_at_block
+      ELSE ${READ_PAST_SQL}
+    END
+  )`;
   return {
-    sql: `(a.author_id IN (${viewers.sql}) OR ? = 1 OR ${READ_PAST_SQL})`,
+    sql: `(a.author_id IN (${viewers.sql}) OR ? = 1 OR ${readPastOrUnlocked})`,
     params: [...viewers.params, debrief ? 1 : 0],
   };
 }
@@ -590,6 +761,15 @@ const VISIBLE_NOTE_COLUMNS = `
         a.waveform_peaks,
         a.sync_status,
         a.created_at,
+        a.parent_id,
+        a.updated_at,
+        a.hlc,
+        a.reactions_json,
+        a.transcript_text,
+        a.unlock_at_block,
+        a.unlock_chapter_title,
+        a.signature,
+        a.signer_public_jwk,
         lra.local_doc_hash,
         lra.local_block_index,
         lra.local_start_offset,
@@ -800,6 +980,16 @@ export function mapRowToVisibleAnnotation(row: Record<string, unknown>): Visible
     waveformPeaks = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
   }
 
+  let reactions: Record<string, string[]> | undefined;
+  if (typeof row.reactions_json === 'string' && row.reactions_json) {
+    try {
+      const parsed = JSON.parse(row.reactions_json) as Record<string, string[]>;
+      if (parsed && typeof parsed === 'object') reactions = parsed;
+    } catch {
+      reactions = undefined;
+    }
+  }
+
   return {
     id: String(row.id),
     doc_hash: String(row.doc_hash),
@@ -821,6 +1011,19 @@ export function mapRowToVisibleAnnotation(row: Record<string, unknown>): Visible
     audio_remote_url: row.audio_remote_url != null ? String(row.audio_remote_url) : undefined,
     waveform_peaks: waveformPeaks,
     created_at: Number(row.created_at),
+    ...(row.parent_id != null ? { parent_id: String(row.parent_id) } : {}),
+    ...(row.updated_at != null ? { updated_at: Number(row.updated_at) } : {}),
+    ...(row.hlc != null ? { hlc: String(row.hlc) } : {}),
+    ...(reactions ? { reactions } : {}),
+    ...(row.transcript_text != null ? { transcript_text: String(row.transcript_text) } : {}),
+    ...(row.unlock_at_block != null ? { unlock_at_block: Number(row.unlock_at_block) } : {}),
+    ...(row.unlock_chapter_title != null
+      ? { unlock_chapter_title: String(row.unlock_chapter_title) }
+      : {}),
+    ...(row.signature != null ? { signature: String(row.signature) } : {}),
+    ...(typeof row.signer_public_jwk === 'string' && row.signer_public_jwk
+      ? { signer_public_jwk: JSON.parse(row.signer_public_jwk) as JsonWebKey }
+      : {}),
     sync_status: String(row.sync_status ?? 'local'),
     local_doc_hash: String(row.local_doc_hash),
     local_block_index: Number(row.local_block_index),
@@ -843,5 +1046,495 @@ export function mapRowToHotspot(row: Record<string, unknown>): ChapterHotspot {
     local_block_index: Number(row.local_block_index),
     distinct_authors: Number(row.distinct_authors),
     annotation_count: Number(row.annotation_count),
+  };
+}
+
+// --- Outbox & Delta Sync ---
+
+export function buildEnqueueOutboxSql(
+  input: EnqueueOutboxInput,
+  id: string,
+  now = Date.now()
+): SqlQuery {
+  return {
+    sql: `
+      INSERT INTO sync_outbox (id, group_id, annotation_id, op_type, payload_json, attempts, next_retry_at, created_at)
+      VALUES (?, ?, ?, ?, ?, 0, 0, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        op_type = excluded.op_type,
+        payload_json = excluded.payload_json,
+        attempts = 0,
+        next_retry_at = 0
+    `,
+    params: [id, input.group_id, input.annotation_id, input.op_type, input.payload_json, input.created_at ?? now],
+  };
+}
+
+export function buildListDueOutboxSql(groupId: string, now = Date.now()): SqlQuery {
+  return {
+    sql: `
+      SELECT id, group_id, annotation_id, op_type, payload_json, attempts, next_retry_at, created_at
+      FROM sync_outbox
+      WHERE group_id = ? AND next_retry_at <= ?
+      ORDER BY created_at ASC, id ASC
+    `,
+    params: [groupId, now],
+  };
+}
+
+export function mapRowToOutboxEntry(row: Record<string, unknown>): OutboxEntry {
+  return {
+    id: String(row.id),
+    group_id: String(row.group_id),
+    annotation_id: String(row.annotation_id),
+    op_type: row.op_type === 'delete' ? 'delete' : 'upsert',
+    payload_json: String(row.payload_json),
+    attempts: Number(row.attempts ?? 0),
+    next_retry_at: Number(row.next_retry_at ?? 0),
+    created_at: Number(row.created_at ?? 0),
+  };
+}
+
+export function buildAckOutboxSql(id: string): SqlQuery {
+  return { sql: 'DELETE FROM sync_outbox WHERE id = ?', params: [id] };
+}
+
+export function buildMarkAnnotationSyncedSql(annotationId: string): SqlQuery {
+  return {
+    sql: `UPDATE annotations SET sync_status = 'synced' WHERE id = ?`,
+    params: [annotationId],
+  };
+}
+
+export function buildFailOutboxSql(id: string, nextRetryAt: number): SqlQuery {
+  return {
+    sql: `UPDATE sync_outbox SET attempts = attempts + 1, next_retry_at = ? WHERE id = ?`,
+    params: [nextRetryAt, id],
+  };
+}
+
+export function buildGetSyncCursorSql(groupId: string): SqlQuery {
+  return {
+    sql: 'SELECT last_seq FROM sync_cursors WHERE group_id = ?',
+    params: [groupId],
+  };
+}
+
+export function buildSetSyncCursorSql(groupId: string, lastSeq: number, now = Date.now()): SqlQuery {
+  return {
+    sql: `
+      INSERT INTO sync_cursors (group_id, last_seq, updated_at)
+      VALUES (?, ?, ?)
+      ON CONFLICT(group_id) DO UPDATE SET
+        last_seq = MAX(sync_cursors.last_seq, excluded.last_seq),
+        updated_at = excluded.updated_at
+    `,
+    params: [groupId, lastSeq, now],
+  };
+}
+
+// --- FTS5 Indexing & Search ---
+
+/** Quote user tokens for safe FTS5 MATCH queries (prevents syntax errors on punctuation). */
+export function buildSafeFtsQuery(rawQuery: string): string {
+  const tokens = rawQuery
+    .trim()
+    .split(/\s+/)
+    .map((t) => t.replace(/"/g, '').trim())
+    .filter(Boolean);
+  if (tokens.length === 0) return '';
+  return tokens.map((t) => `"${t}"*`).join(' ');
+}
+
+export function buildDeleteDocBlocksFtsSql(ctsHash: string): SqlQuery {
+  return { sql: 'DELETE FROM blocks_fts WHERE cts_hash = ?', params: [ctsHash] };
+}
+
+export function buildInsertBlockFtsSql(
+  ctsHash: string,
+  blockIndex: number,
+  chapterIndex: number,
+  text: string
+): SqlQuery {
+  return {
+    sql: 'INSERT INTO blocks_fts (cts_hash, block_index, chapter_index, text) VALUES (?, ?, ?, ?)',
+    params: [ctsHash, blockIndex, chapterIndex, text],
+  };
+}
+
+export function buildDeleteNoteFtsSql(annotationId: string): SqlQuery {
+  return { sql: 'DELETE FROM notes_fts WHERE annotation_id = ?', params: [annotationId] };
+}
+
+export function buildInsertNoteFtsSql(
+  annotationId: string,
+  localDocHash: string,
+  text: string
+): SqlQuery {
+  return {
+    sql: 'INSERT INTO notes_fts (annotation_id, local_doc_hash, text) VALUES (?, ?, ?)',
+    params: [annotationId, localDocHash, text],
+  };
+}
+
+export function buildSearchBlocksFtsSql(
+  ftsQuery: string,
+  ctsHash?: string,
+  limit = 20
+): SqlQuery {
+  const docFilter = ctsHash ? 'AND bf.cts_hash = ?' : '';
+  const params: SqlBindValue[] = [ftsQuery];
+  if (ctsHash) params.push(ctsHash);
+  params.push(limit);
+
+  return {
+    sql: `
+      SELECT
+        bf.cts_hash,
+        d.title AS doc_title,
+        bf.block_index,
+        bf.chapter_index,
+        snippet(blocks_fts, 3, '<<', '>>', '...', 18) AS snippet
+      FROM blocks_fts bf
+      INNER JOIN documents d ON d.cts_hash = bf.cts_hash
+      WHERE blocks_fts MATCH ?
+        ${docFilter}
+        AND NOT EXISTS (SELECT 1 FROM deleted_documents dd WHERE dd.cts_hash = bf.cts_hash)
+      ORDER BY rank
+      LIMIT ?
+    `,
+    params,
+  };
+}
+
+export function buildSearchNotesFtsSql(
+  ftsQuery: string,
+  viewerIds: string[],
+  ctsHash?: string,
+  limit = 20
+): SqlQuery {
+  const shield = buildShieldPredicate(viewerIds, false);
+  const docFilter = ctsHash ? 'AND nf.local_doc_hash = ?' : '';
+  const params: SqlBindValue[] = [ftsQuery];
+  if (ctsHash) params.push(ctsHash);
+  params.push(...shield.params, limit);
+
+  return {
+    sql: `
+      SELECT
+        nf.annotation_id,
+        nf.local_doc_hash AS cts_hash,
+        d.title AS doc_title,
+        lra.local_block_index AS block_index,
+        a.author_id,
+        snippet(notes_fts, 2, '<<', '>>', '...', 18) AS snippet
+      FROM notes_fts nf
+      INNER JOIN annotations a ON a.id = nf.annotation_id
+      INNER JOIN local_resolved_anchors lra ON lra.annotation_id = a.id
+      INNER JOIN documents d ON d.cts_hash = nf.local_doc_hash
+      LEFT JOIN reading_progress rp ON rp.cts_hash = lra.local_doc_hash
+      WHERE notes_fts MATCH ?
+        ${docFilter}
+        AND NOT EXISTS (SELECT 1 FROM deleted_annotations x WHERE x.annotation_id = a.id)
+        AND NOT EXISTS (SELECT 1 FROM deleted_documents dd WHERE dd.cts_hash = nf.local_doc_hash)
+        AND ${shield.sql}
+      ORDER BY rank
+      LIMIT ?
+    `,
+    params,
+  };
+}
+
+export function mapRowToBlockSearchHit(row: Record<string, unknown>): SearchHit {
+  return {
+    kind: 'block',
+    cts_hash: String(row.cts_hash),
+    doc_title: String(row.doc_title ?? ''),
+    block_index: Number(row.block_index),
+    chapter_index: Number(row.chapter_index),
+    snippet: String(row.snippet ?? ''),
+  };
+}
+
+export function mapRowToNoteSearchHit(row: Record<string, unknown>): SearchHit {
+  return {
+    kind: 'note',
+    cts_hash: String(row.cts_hash),
+    doc_title: String(row.doc_title ?? ''),
+    block_index: Number(row.block_index),
+    annotation_id: String(row.annotation_id),
+    author_id: String(row.author_id ?? ''),
+    snippet: String(row.snippet ?? ''),
+  };
+}
+
+// --- Reactions, Predictions, Telemetry, Group Keys ---
+
+export function buildUpdateAnnotationReactionsSql(
+  annotationId: string,
+  reactionsJson: string,
+  hlc: string,
+  updatedAt: number
+): SqlQuery {
+  return {
+    sql: `
+      UPDATE annotations
+      SET reactions_json = ?, hlc = ?, updated_at = ?, sync_status = 'local'
+      WHERE id = ?
+    `,
+    params: [reactionsJson, hlc, updatedAt, annotationId],
+  };
+}
+
+export function buildNewlyUnsealedPredictionsSql(input: {
+  local_doc_hash: string;
+  group_id: string;
+  prev_high_water: number;
+  next_high_water: number;
+  current_user_id: string;
+}): SqlQuery {
+  return {
+    sql: `
+      SELECT ${VISIBLE_NOTE_COLUMNS}
+      ${RESOLVED_NOTE_FROM}
+      WHERE lra.local_doc_hash = ?
+        AND a.group_id = ?
+        AND a.unlock_at_block IS NOT NULL
+        AND a.unlock_at_block > ?
+        AND a.unlock_at_block <= ?
+        AND ${NOT_TOMBSTONED_NOTE}
+        AND a.author_id != ?
+      ORDER BY a.unlock_at_block ASC, a.created_at ASC
+    `,
+    params: [
+      input.local_doc_hash,
+      input.group_id,
+      input.prev_high_water,
+      input.next_high_water,
+      input.current_user_id,
+    ],
+  };
+}
+
+export function buildUpsertTelemetrySql(
+  ctsHash: string,
+  blockIndex: number,
+  dwellMs: number,
+  rereadCount: number,
+  now = Date.now()
+): SqlQuery {
+  return {
+    sql: `
+      INSERT INTO reading_telemetry (cts_hash, block_index, dwell_ms, reread_count, updated_at)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(cts_hash, block_index) DO UPDATE SET
+        dwell_ms = reading_telemetry.dwell_ms + excluded.dwell_ms,
+        reread_count = reading_telemetry.reread_count + excluded.reread_count,
+        updated_at = excluded.updated_at
+    `,
+    params: [ctsHash, blockIndex, dwellMs, rereadCount, now],
+  };
+}
+
+export function buildListTelemetrySql(ctsHash: string): SqlQuery {
+  return {
+    sql: `
+      SELECT cts_hash, block_index, dwell_ms, reread_count, updated_at
+      FROM reading_telemetry
+      WHERE cts_hash = ?
+      ORDER BY block_index ASC
+    `,
+    params: [ctsHash],
+  };
+}
+
+export function mapRowToTelemetryEntry(row: Record<string, unknown>): TelemetryEntry {
+  return {
+    cts_hash: String(row.cts_hash),
+    block_index: Number(row.block_index),
+    dwell_ms: Number(row.dwell_ms ?? 0),
+    reread_count: Number(row.reread_count ?? 0),
+    updated_at: Number(row.updated_at ?? 0),
+  };
+}
+
+export function buildSaveGroupKeySql(groupId: string, keyB64: string, now = Date.now()): SqlQuery {
+  return {
+    sql: `
+      INSERT INTO group_keys (group_id, key_b64, created_at)
+      VALUES (?, ?, ?)
+      ON CONFLICT(group_id) DO UPDATE SET key_b64 = excluded.key_b64
+    `,
+    params: [groupId, keyB64, now],
+  };
+}
+
+export function buildGetGroupKeySql(groupId: string): SqlQuery {
+  return {
+    sql: 'SELECT key_b64 FROM group_keys WHERE group_id = ?',
+    params: [groupId],
+  };
+}
+
+// --- CRDT Reactions, Device Identity, Passage Links, Vault ---
+
+export function buildUpsertReactionOpSql(
+  annotationId: string,
+  userId: string,
+  emoji: string,
+  active: boolean,
+  hlc: string
+): SqlQuery {
+  return {
+    sql: `
+      INSERT INTO annotation_reactions (annotation_id, user_id, emoji, active, hlc)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(annotation_id, user_id, emoji) DO UPDATE SET
+        active = CASE WHEN excluded.hlc > annotation_reactions.hlc THEN excluded.active ELSE annotation_reactions.active END,
+        hlc = CASE WHEN excluded.hlc > annotation_reactions.hlc THEN excluded.hlc ELSE annotation_reactions.hlc END
+    `,
+    params: [annotationId, userId, emoji, active ? 1 : 0, hlc],
+  };
+}
+
+export function buildListAnnotationReactionOpsSql(annotationId: string): SqlQuery {
+  return {
+    sql: `
+      SELECT annotation_id, user_id, emoji, active, hlc
+      FROM annotation_reactions
+      WHERE annotation_id = ?
+    `,
+    params: [annotationId],
+  };
+}
+
+export function buildSaveDeviceIdentitySql(identity: StoredDeviceIdentity): SqlQuery {
+  return {
+    sql: `
+      INSERT INTO device_identity (id, public_jwk, private_jwk, fingerprint, created_at)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        public_jwk = excluded.public_jwk,
+        private_jwk = excluded.private_jwk,
+        fingerprint = excluded.fingerprint
+    `,
+    params: [
+      identity.id,
+      JSON.stringify(identity.public_jwk),
+      JSON.stringify(identity.private_jwk),
+      identity.fingerprint,
+      identity.created_at,
+    ],
+  };
+}
+
+export function buildGetDeviceIdentitySql(): SqlQuery {
+  return {
+    sql: 'SELECT id, public_jwk, private_jwk, fingerprint, created_at FROM device_identity LIMIT 1',
+    params: [],
+  };
+}
+
+export function mapRowToDeviceIdentity(row: Record<string, unknown>): StoredDeviceIdentity {
+  return {
+    id: String(row.id),
+    public_jwk: JSON.parse(String(row.public_jwk)) as JsonWebKey,
+    private_jwk: JSON.parse(String(row.private_jwk)) as JsonWebKey,
+    fingerprint: String(row.fingerprint),
+    created_at: Number(row.created_at),
+  };
+}
+
+export function buildCreatePassageLinkSql(link: PassageLink): SqlQuery {
+  return {
+    sql: `
+      INSERT OR REPLACE INTO passage_links (
+        id, from_doc_hash, from_block_index, from_exact, to_doc_hash, to_block_index, to_exact, note, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `,
+    params: [
+      link.id,
+      link.from_doc_hash,
+      link.from_block_index,
+      link.from_exact,
+      link.to_doc_hash,
+      link.to_block_index,
+      link.to_exact,
+      link.note ?? null,
+      link.created_at,
+    ],
+  };
+}
+
+export function buildListPassageLinksSql(docHash?: string): SqlQuery {
+  if (docHash) {
+    return {
+      sql: `
+        SELECT * FROM passage_links
+        WHERE from_doc_hash = ? OR to_doc_hash = ?
+        ORDER BY created_at DESC
+      `,
+      params: [docHash, docHash],
+    };
+  }
+  return {
+    sql: 'SELECT * FROM passage_links ORDER BY created_at DESC',
+    params: [],
+  };
+}
+
+export function buildDeletePassageLinkSql(id: string): SqlQuery {
+  return { sql: 'DELETE FROM passage_links WHERE id = ?', params: [id] };
+}
+
+export function mapRowToPassageLink(row: Record<string, unknown>): PassageLink {
+  return {
+    id: String(row.id),
+    from_doc_hash: String(row.from_doc_hash),
+    from_block_index: Number(row.from_block_index),
+    from_exact: String(row.from_exact),
+    to_doc_hash: String(row.to_doc_hash),
+    to_block_index: Number(row.to_block_index),
+    to_exact: String(row.to_exact),
+    ...(row.note != null ? { note: String(row.note) } : {}),
+    created_at: Number(row.created_at),
+  };
+}
+
+export function buildSaveVaultConfigSql(config: VaultConfig): SqlQuery {
+  return {
+    sql: `
+      INSERT INTO vault_config (id, vault_id, key_b64, last_seq, updated_at)
+      VALUES ('primary', ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        vault_id = excluded.vault_id,
+        key_b64 = excluded.key_b64,
+        last_seq = excluded.last_seq,
+        updated_at = excluded.updated_at
+    `,
+    params: [config.vault_id, config.key_b64, config.last_seq, config.updated_at],
+  };
+}
+
+export function buildGetVaultConfigSql(): SqlQuery {
+  return {
+    sql: "SELECT vault_id, key_b64, last_seq, updated_at FROM vault_config WHERE id = 'primary'",
+    params: [],
+  };
+}
+
+export function buildSetVaultCursorSql(lastSeq: number, now = Date.now()): SqlQuery {
+  return {
+    sql: "UPDATE vault_config SET last_seq = MAX(last_seq, ?), updated_at = ? WHERE id = 'primary'",
+    params: [lastSeq, now],
+  };
+}
+
+export function mapRowToVaultConfig(row: Record<string, unknown>): VaultConfig {
+  return {
+    vault_id: String(row.vault_id),
+    key_b64: String(row.key_b64),
+    last_seq: Number(row.last_seq ?? 0),
+    updated_at: Number(row.updated_at ?? 0),
   };
 }

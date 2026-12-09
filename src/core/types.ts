@@ -1,3 +1,5 @@
+import type { ReactionOp } from './reactionCrdt';
+
 export type BlockKind =
   | 'heading'
   | 'paragraph'
@@ -161,6 +163,16 @@ export interface Annotation {
   audio_remote_url?: string;
   waveform_peaks?: Uint8Array;
   created_at: number;
+  parent_id?: string;
+  updated_at?: number;
+  hlc?: string;
+  reactions?: Record<string, string[]>;
+  reaction_ops?: ReactionOp[];
+  signature?: string;
+  signer_public_jwk?: JsonWebKey;
+  transcript_text?: string;
+  unlock_at_block?: number;
+  unlock_chapter_title?: string;
 }
 
 export interface ResolvedAnchor {

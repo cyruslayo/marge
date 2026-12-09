@@ -13,3 +13,20 @@ export function downloadTextFile(filename: string, text: string, mimeType: strin
 export function downloadMarkdown(filename: string, markdown: string): void {
   downloadTextFile(filename, markdown, 'text/markdown');
 }
+
+/** Save binary bytes (such as a .marge archive) through a temporary object URL. */
+export function downloadBinaryFile(
+  filename: string,
+  bytes: Uint8Array,
+  mimeType = 'application/octet-stream'
+): void {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  const blob = new Blob([copy.buffer], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
+}

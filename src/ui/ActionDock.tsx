@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import type { Annotation } from '../core/types';
+import type { Annotation, ChapterMeta } from '../core/types';
+import { transcribeAudio } from '../workers/syncClient';
 import { mediaClient, storageClient } from '../workers/workerClient';
 import {
   CURRENT_USER_ID,
@@ -11,33 +12,44 @@ import type { SelectionResult } from './useOneSwipe';
 import { useVoiceRecorder } from './useVoiceRecorder';
 import type { RecordedVoiceResult } from './useVoiceRecorder';
 
-type DockMode = 'menu' | 'comment' | 'voice';
+type DockMode = 'menu' | 'comment' | 'voice' | 'link';
 
 interface ActionDockProps {
   selection: SelectionResult;
   groupId?: string;
   authorId?: string;
+  chapters?: ChapterMeta[];
+  hasE2eeKey?: boolean;
   onSaved: (saved: Annotation) => void;
   onCancel: () => void;
   /** Offered instead of Highlight and Copy when the selection is an existing highlight. */
   onRemoveHighlight?: () => void;
+  onLaser?: () => void;
 }
 
 export function ActionDock({
   selection,
   groupId = DEFAULT_GROUP_ID,
   authorId = CURRENT_USER_ID,
+  chapters = [],
+  hasE2eeKey = false,
   onSaved,
   onCancel,
   onRemoveHighlight,
+  onLaser,
 }: ActionDockProps) {
   const [mode, setMode] = useState<DockMode>('menu');
   const [commentText, setCommentText] = useState('');
+  const [sealChapterIdx, setSealChapterIdx] = useState<string>('');
+  const [linkQuery, setLinkQuery] = useState('');
+  const [linkHits, setLinkHits] = useState<Array<{ cts_hash: string; doc_title: string; block_index: number; snippet: string }>>([]);
+  const [linkNote, setLinkNote] = useState('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const dockRef = useRef<HTMLDivElement | null>(null);
   const [copied, setCopied] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
   // A stopped recording waits here until it is saved or discarded.
   const [review, setReview] = useState<RecordedVoiceResult | null>(null);
   const [previewing, setPreviewing] = useState(false);
@@ -205,6 +217,10 @@ export function ActionDock({
     setSaving(true);
     setError(null);
     try {
+      const targetChapter =
+        sealChapterIdx !== ''
+          ? chapters.find((c) => c.chapter_index === Number(sealChapterIdx))
+          : undefined;
       const annotation: Annotation = {
         id: globalThis.crypto.randomUUID(),
         doc_hash: selection.anchor.source_cts_hash,
@@ -214,6 +230,12 @@ export function ActionDock({
         anchor: selection.anchor,
         body_text: trimmed,
         created_at: Date.now(),
+        ...(targetChapter
+          ? {
+              unlock_at_block: targetChapter.start_block,
+              unlock_chapter_title: targetChapter.title,
+            }
+          : {}),
       };
       await storageClient.saveAnnotation(annotation);
       onSaved(annotation);
@@ -250,6 +272,26 @@ export function ActionDock({
       };
       await storageClient.saveAnnotation(annotation);
       onSaved(annotation);
+      if (
+        !hasE2eeKey &&
+        import.meta.env.MODE !== 'test' &&
+        typeof navigator !== 'undefined' &&
+        navigator.onLine !== false
+      ) {
+        const audioCopy = result.buffer.slice(0);
+        void transcribeAudio(audioCopy, result.mimeType)
+          .then(async (res) => {
+            if (!res.transcript) return;
+            const withTranscript: Annotation = {
+              ...annotation,
+              transcript_text: res.transcript,
+              updated_at: Date.now(),
+            };
+            await storageClient.saveAnnotation(withTranscript);
+            onSaved(withTranscript);
+          })
+          .catch(() => {});
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to save voice memo');
     } finally {
@@ -305,14 +347,53 @@ export function ActionDock({
             Voice
           </button>
           {!onRemoveHighlight && (
-            <button
-              type="button"
-              onClick={() => void copyQuote()}
-              aria-label={copied ? 'Copied quote' : 'Copy quote'}
-              className={menuButton}
-            >
-              {copied ? 'Copied' : 'Copy'}
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => void copyQuote()}
+                aria-label={copied ? 'Copied quote' : 'Copy quote'}
+                className={menuButton}
+              >
+                {copied ? 'Copied' : 'Copy'}
+              </button>
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => setMoreOpen((v) => !v)}
+                  aria-label="More actions"
+                  aria-expanded={moreOpen}
+                  className="flex min-h-[44px] min-w-[38px] items-center justify-center rounded-xl px-2 text-xs font-medium marge-muted marge-hover transition-transform duration-100 ease-out active:scale-95 cursor-pointer"
+                >
+                  ⋯
+                </button>
+                {moreOpen && (
+                  <div className="absolute right-0 bottom-full mb-1.5 w-36 rounded-xl border marge-panel p-1 shadow-xl">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMoreOpen(false);
+                        setMode('link');
+                      }}
+                      className="flex min-h-[40px] w-full items-center rounded-lg px-2.5 text-left text-xs font-medium marge-hover cursor-pointer"
+                    >
+                      Link passage
+                    </button>
+                    {onLaser && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMoreOpen(false);
+                          onLaser();
+                        }}
+                        className="flex min-h-[40px] w-full items-center rounded-lg px-2.5 text-left text-xs font-medium marge-hover cursor-pointer"
+                      >
+                        Laser pointer
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            </>
           )}
           <button
             type="button"
@@ -369,6 +450,25 @@ export function ActionDock({
               placeholder="Write a thought for your reading circle..."
               className="w-full resize-none rounded-xl border marge-field p-3 text-base"
             />
+            {chapters.some((c) => c.start_block > selection.anchor.block_index) && (
+              <label className="flex items-center justify-between gap-2 text-xs marge-muted">
+                <span>Seal until chapter (time capsule)</span>
+                <select
+                  value={sealChapterIdx}
+                  onChange={(e) => setSealChapterIdx(e.target.value)}
+                  className="max-w-[180px] rounded-lg border marge-field px-2 py-1 text-xs"
+                >
+                  <option value="">Visible immediately</option>
+                  {chapters
+                    .filter((c) => c.start_block > selection.anchor.block_index)
+                    .map((c) => (
+                      <option key={c.chapter_index} value={String(c.chapter_index)}>
+                        {c.title || `Chapter ${c.chapter_index + 1}`}
+                      </option>
+                    ))}
+                </select>
+              </label>
+            )}
             <div className="flex justify-end gap-2">
               <button type="button" onClick={onCancel} className={quiet}>
                 Cancel
@@ -380,6 +480,75 @@ export function ActionDock({
                 className={primary}
               >
                 {saving ? 'Saving...' : 'Save'}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {mode === 'link' && (
+          <div className="space-y-3">
+            <span className="block text-xs font-semibold uppercase tracking-wider marge-muted">
+              Link to another passage
+            </span>
+            <p className="line-clamp-2 border-l-2 border-amber-400 pl-2.5 text-xs italic marge-muted">
+              &ldquo;{selection.anchor.exact}&rdquo;
+            </p>
+            <input
+              type="search"
+              autoFocus
+              value={linkQuery}
+              onChange={(e) => {
+                const q = e.target.value;
+                setLinkQuery(q);
+                if (q.trim() && typeof storageClient.searchLibrary === 'function') {
+                  void storageClient
+                    .searchLibrary({ query: q.trim(), limit: 6, viewer_ids: [authorId] })
+                    .then((res) => setLinkHits(res))
+                    .catch(() => setLinkHits([]));
+                } else {
+                  setLinkHits([]);
+                }
+              }}
+              placeholder="Search any book in your library…"
+              className="min-h-[40px] w-full rounded-xl border marge-field px-3 text-xs"
+            />
+            <input
+              type="text"
+              value={linkNote}
+              onChange={(e) => setLinkNote(e.target.value)}
+              placeholder="Optional connection note…"
+              className="min-h-[38px] w-full rounded-xl border marge-field px-3 text-xs"
+            />
+            <div className="max-h-40 space-y-1.5 overflow-y-auto">
+              {linkHits.map((hit, idx) => (
+                <button
+                  key={`${hit.cts_hash}-${hit.block_index}-${idx}`}
+                  type="button"
+                  onClick={() => {
+                    if (typeof storageClient.createPassageLink === 'function') {
+                      void storageClient
+                        .createPassageLink({
+                          from_doc_hash: selection.anchor.source_cts_hash,
+                          from_block_index: selection.anchor.block_index,
+                          from_exact: selection.anchor.exact,
+                          to_doc_hash: hit.cts_hash,
+                          to_block_index: hit.block_index,
+                          to_exact: hit.snippet.replace(/<<|>>/g, ''),
+                          note: linkNote.trim() || undefined,
+                        })
+                        .then(() => onCancel());
+                    }
+                  }}
+                  className="w-full rounded-xl border marge-field p-2 text-left text-xs hover:opacity-80 cursor-pointer"
+                >
+                  <p className="font-semibold truncate">{hit.doc_title}</p>
+                  <p className="line-clamp-2 opacity-80">{hit.snippet.replace(/<<|>>/g, '')}</p>
+                </button>
+              ))}
+            </div>
+            <div className="flex justify-end">
+              <button type="button" onClick={onCancel} className={quiet}>
+                Cancel
               </button>
             </div>
           </div>

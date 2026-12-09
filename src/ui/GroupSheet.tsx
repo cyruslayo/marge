@@ -1,108 +1,22 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { extractKeyFromHash, generateGroupKey, stripKeyFromHash } from '../core/e2ee';
+import { generateSigningKeyPair } from '../core/signing';
 import { jaccardSimilarity } from '../core/textNormalize';
 import type { StoredDocumentWithProgress } from '../workers/rpcTypes';
 import {
   createGroup,
-  defaultProfileColor,
   downloadBlob,
   getGroup,
   getProfile,
   type GroupMeta,
   type GroupMode,
-  PROFILE_COLORS,
   type ReaderProfile,
-  setProfile,
   setSavedGroupForDoc,
   uploadBlob,
 } from '../workers/syncClient';
 import { mediaClient, storageClient } from '../workers/workerClient';
 import { BottomSheet } from './BottomSheet';
-
-const PROFILE_NAME_MAX = 40;
-
-interface ProfileEditorProps {
-  userId: string;
-  saveLabel?: string;
-  onSaved: (profile: ReaderProfile) => void;
-  onCancel?: () => void;
-}
-
-/** Name and colour for the reader's identity in circles. Shared with the library info sheet. */
-export function ProfileEditor({ userId, saveLabel = 'Save name', onSaved, onCancel }: ProfileEditorProps) {
-  const existing = getProfile();
-  const [name, setName] = useState(existing?.display_name ?? '');
-  const [color, setColor] = useState(existing?.color ?? defaultProfileColor(userId));
-  const [nameInvalid, setNameInvalid] = useState(false);
-
-  function save() {
-    const trimmed = name.trim();
-    if (trimmed.length < 1 || trimmed.length > PROFILE_NAME_MAX) {
-      setNameInvalid(true);
-      return;
-    }
-    const profile = { display_name: trimmed, color };
-    setProfile(profile);
-    onSaved(profile);
-  }
-
-  return (
-    <div className="space-y-3">
-      <label className="block space-y-1.5">
-        <span className="text-xs font-medium text-stone-800">Your name in this circle</span>
-        <input
-          type="text"
-          required
-          maxLength={PROFILE_NAME_MAX}
-          value={name}
-          placeholder="e.g. Ada"
-          aria-invalid={nameInvalid}
-          onChange={(e) => {
-            setName(e.target.value);
-            setNameInvalid(false);
-          }}
-          className="min-h-[44px] w-full rounded-xl border border-stone-200 bg-stone-50 px-3 text-sm text-stone-900"
-        />
-      </label>
-      {nameInvalid && (
-        <p className="text-[11px] text-rose-700">Enter a name between 1 and {PROFILE_NAME_MAX} characters.</p>
-      )}
-      <div role="radiogroup" aria-label="Your colour" className="flex flex-wrap gap-2">
-        {PROFILE_COLORS.map((c) => (
-          <button
-            key={c}
-            type="button"
-            role="radio"
-            aria-checked={c === color}
-            aria-label={`Colour ${c}`}
-            onClick={() => setColor(c)}
-            style={{ backgroundColor: c }}
-            className={`h-8 w-8 rounded-full border-2 cursor-pointer ${
-              c === color ? 'border-stone-900 ring-2 ring-stone-400 ring-offset-2' : 'border-white'
-            }`}
-          />
-        ))}
-      </div>
-      <div className="flex gap-2">
-        {onCancel && (
-          <button
-            type="button"
-            onClick={onCancel}
-            className="min-h-[44px] rounded-xl border border-stone-300 bg-white px-4 text-xs font-medium text-stone-800 cursor-pointer"
-          >
-            Cancel
-          </button>
-        )}
-        <button
-          type="button"
-          onClick={save}
-          className="min-h-[44px] flex-1 rounded-xl bg-stone-900 px-4 text-sm font-medium text-white active:scale-[0.98] cursor-pointer"
-        >
-          {saveLabel}
-        </button>
-      </div>
-    </div>
-  );
-}
+import { ProfileEditor } from './ProfileEditor';
 
 interface GroupSheetProps {
   open: boolean;
@@ -136,6 +50,8 @@ export function GroupSheet({
   const [authorEpubFile, setAuthorEpubFile] = useState<File | null>(null);
   const [creating, setCreating] = useState(false);
   const [createdGroup, setCreatedGroup] = useState<GroupMeta | null>(null);
+  const [useE2ee, setUseE2ee] = useState(false);
+  const [createdKeyB64, setCreatedKeyB64] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [profile, setProfileState] = useState<ReaderProfile | null>(() => getProfile());
@@ -251,6 +167,29 @@ export function GroupSheet({
         authorEpubKey = key;
       }
 
+      let hostPublicJwk: string | null = null;
+      if (typeof storageClient.getDeviceIdentity === 'function') {
+        try {
+          let identity = await storageClient.getDeviceIdentity();
+          if (!identity && typeof storageClient.saveDeviceIdentity === 'function') {
+            const pair = await generateSigningKeyPair();
+            identity = {
+              id: 'primary',
+              public_jwk: pair.publicJwk,
+              private_jwk: pair.privateJwk,
+              fingerprint: pair.fingerprint,
+              created_at: Date.now(),
+            };
+            await storageClient.saveDeviceIdentity(identity);
+          }
+          if (identity) {
+            hostPublicJwk = JSON.stringify(identity.public_jwk);
+          }
+        } catch {
+          // Proceed without host signing key if WebCrypto/storage is unavailable
+        }
+      }
+
       const group = await createGroup({
         mode,
         title: targetDoc.title,
@@ -258,7 +197,17 @@ export function GroupSheet({
         shingle_signature: targetDoc.shingle_signature,
         host_user_id: userId,
         author_epub_key: authorEpubKey,
+        host_public_jwk: hostPublicJwk,
       });
+      if (useE2ee) {
+        const { keyB64 } = await generateGroupKey();
+        if (typeof storageClient.saveGroupKey === 'function') {
+          await storageClient.saveGroupKey({ group_id: group.id, key_b64: keyB64 });
+        }
+        setCreatedKeyB64(keyB64);
+      } else {
+        setCreatedKeyB64(null);
+      }
       setSavedGroupForDoc(targetDoc.cts_hash, group.id);
       setCreatedGroup(group);
       onGroupCreated?.(group);
@@ -299,6 +248,18 @@ export function GroupSheet({
         }
       }
 
+      if (typeof window !== 'undefined') {
+        const keyFromUrl = extractKeyFromHash(window.location.hash);
+        if (keyFromUrl && typeof storageClient.saveGroupKey === 'function') {
+          await storageClient.saveGroupKey({ group_id: joinMeta.id, key_b64: keyFromUrl });
+          const cleanHash = stripKeyFromHash(window.location.hash);
+          window.history.replaceState(
+            window.history.state,
+            '',
+            `${window.location.pathname}${window.location.search}${cleanHash}`
+          );
+        }
+      }
       setSavedGroupForDoc(doc.cts_hash, joinMeta.id);
       onJoinedBook?.(doc, joinMeta.id);
       onClose();
@@ -317,6 +278,18 @@ export function GroupSheet({
       const buf = await downloadBlob(joinMeta.author_epub_key);
       const bytes = new Uint8Array(buf);
       const { doc } = await ingestBytesAndSave(bytes);
+      if (typeof window !== 'undefined') {
+        const keyFromUrl = extractKeyFromHash(window.location.hash);
+        if (keyFromUrl && typeof storageClient.saveGroupKey === 'function') {
+          await storageClient.saveGroupKey({ group_id: joinMeta.id, key_b64: keyFromUrl });
+          const cleanHash = stripKeyFromHash(window.location.hash);
+          window.history.replaceState(
+            window.history.state,
+            '',
+            `${window.location.pathname}${window.location.search}${cleanHash}`
+          );
+        }
+      }
       setSavedGroupForDoc(doc.cts_hash, joinMeta.id);
       onJoinedBook?.(doc, joinMeta.id);
       onClose();
@@ -329,7 +302,7 @@ export function GroupSheet({
 
   const inviteUrl =
     createdGroup && typeof window !== 'undefined'
-      ? `${window.location.origin}/?join=${encodeURIComponent(createdGroup.id)}`
+      ? `${window.location.origin}/?join=${encodeURIComponent(createdGroup.id)}${createdKeyB64 ? `#k=${createdKeyB64}` : ''}`
       : '';
 
   async function handleCopyInvite() {
@@ -598,6 +571,18 @@ export function GroupSheet({
                 </label>
               </div>
             )}
+
+            <label className="flex items-start gap-2.5 text-xs text-stone-700 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={useE2ee}
+                onChange={(e) => setUseE2ee(e.target.checked)}
+                className="mt-0.5 h-4 w-4 accent-amber-700"
+              />
+              <span>
+                End-to-end encrypted circle (zero-knowledge key stays in the invite link)
+              </span>
+            </label>
 
             <button
               type="button"
