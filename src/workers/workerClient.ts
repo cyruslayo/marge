@@ -262,6 +262,13 @@ function createMediaClient() {
       }) as unknown as WorkerLike
   );
   return {
+    ingestDocument: (bytes: Uint8Array, filename: string) => {
+      const transferable =
+        bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+          ? [bytes.buffer as ArrayBuffer]
+          : [];
+      return mediaRpc.call('ingestDocument', { bytes, filename }, transferable);
+    },
     ingestEpub: (epubBytes: Uint8Array) =>
       mediaRpc.call('ingestEpub', { epubBytes }, [epubBytes.buffer]),
     readCanonicalDocument: (opfs_cts_path: string) =>

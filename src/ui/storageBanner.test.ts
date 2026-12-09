@@ -69,7 +69,7 @@ beforeEach(() => {
     listDocuments: async () => (status.storageMode === 'opfs' ? [saved] : []),
     listDocumentsMissingMeta: async () => [],
   });
-  Object.assign(backend.media, { ingestEpub: ingest });
+  Object.assign(backend.media, { ingestDocument: ingest, ingestEpub: ingest });
 });
 
 afterEach(async () => {

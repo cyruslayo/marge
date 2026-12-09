@@ -1,6 +1,17 @@
-import { compileEpubPackage } from '../core/epubCompiler';
+import { compileEpubPackage, type ExtractedAsset } from '../core/epubCompiler';
+import {
+  compileDocxDocument,
+  compilePdfDocument,
+  compileTextDocument,
+} from '../core/documentCompilers';
 import type { CanonicalDocument } from '../core/types';
-import type { MediaRpcMap, RpcRequest, RpcResponse } from './rpcTypes';
+import type {
+  DocumentFormat,
+  IngestEpubResult,
+  MediaRpcMap,
+  RpcRequest,
+  RpcResponse,
+} from './rpcTypes';
 import { splitOpfsPath } from './opfsPath';
 
 interface SyncAccessHandleLike {
@@ -100,62 +111,105 @@ async function getOpfsFile(opfsPath: string): Promise<File> {
   return fileHandle.getFile();
 }
 
+function detectDocumentFormat(filename: string): DocumentFormat {
+  const extension = filename.toLowerCase().split('.').pop() ?? '';
+  switch (extension) {
+    case 'epub':
+      return 'epub';
+    case 'pdf':
+      return 'pdf';
+    case 'docx':
+      return 'docx';
+    case 'md':
+    case 'markdown':
+      return 'md';
+    case 'txt':
+    case 'text':
+      return 'txt';
+    default:
+      throw new Error(
+        `Unsupported file type “.${extension}”. Import an EPUB, PDF, DOCX, Markdown, or TXT file.`
+      );
+  }
+}
+
+async function compileDocumentBytes(
+  bytes: Uint8Array,
+  filename: string
+): Promise<{ doc: CanonicalDocument; assets: ExtractedAsset[] }> {
+  const format = detectDocumentFormat(filename);
+  if (format === 'epub') return compileEpubPackage(bytes);
+  if (format === 'pdf') return { doc: await compilePdfDocument(bytes, filename), assets: [] };
+  if (format === 'docx') return { doc: await compileDocxDocument(bytes, filename), assets: [] };
+  return { doc: await compileTextDocument(bytes, filename, format), assets: [] };
+}
+
+/** Write a compiled document (and its assets) to OPFS exactly like an EPUB import. */
+async function persistCanonicalDocument(
+  doc: CanonicalDocument,
+  assets: ExtractedAsset[]
+): Promise<IngestEpubResult> {
+  for (const asset of assets) {
+    await writeOpfsBytes(asset.opfs_path, asset.bytes);
+    if (
+      typeof createImageBitmap === 'function' &&
+      asset.mime_type !== 'image/svg+xml'
+    ) {
+      try {
+        const copy = new Uint8Array(asset.bytes.byteLength);
+        copy.set(asset.bytes);
+        const bitmap = await createImageBitmap(
+          new Blob([copy.buffer], { type: asset.mime_type })
+        );
+        const meta = doc.assets?.[asset.id];
+        if (meta) {
+          meta.width = bitmap.width;
+          meta.height = bitmap.height;
+        }
+        for (const block of doc.blocks) {
+          if (block.kind === 'image' && block.image?.asset_id === asset.id) {
+            block.image.width = bitmap.width;
+            block.image.height = bitmap.height;
+          }
+        }
+        bitmap.close();
+      } catch {
+        // Ignore corrupt or unsupported image decoding
+      }
+    }
+  }
+
+  const opfs_cts_path = `/docs/${doc.cts_hash}.cts.json`;
+  const encoded = textEncoder.encode(JSON.stringify(doc));
+  await writeOpfsBytes(opfs_cts_path, encoded);
+
+  return {
+    cts_hash: doc.cts_hash,
+    title: doc.title,
+    total_blocks: doc.total_blocks,
+    shingle_signature: doc.shingle_signature,
+    opfs_cts_path,
+    author: doc.author,
+    language: doc.language,
+    cover_asset_id: doc.cover_asset_id,
+  };
+}
+
 async function handleRpc<M extends keyof MediaRpcMap>(
   method: M,
   params: MediaRpcMap[M]['params']
 ): Promise<{ result: MediaRpcMap[M]['result']; transfer: Transferable[] }> {
   switch (method) {
+    case 'ingestDocument': {
+      const { bytes, filename } = params as MediaRpcMap['ingestDocument']['params'];
+      const { doc, assets } = await compileDocumentBytes(bytes, filename);
+      return { result: await persistCanonicalDocument(doc, assets), transfer: [] };
+    }
+
     case 'ingestEpub': {
       const { epubBytes } = params as MediaRpcMap['ingestEpub']['params'];
       const { doc, assets } = await compileEpubPackage(epubBytes);
-
-      for (const asset of assets) {
-        await writeOpfsBytes(asset.opfs_path, asset.bytes);
-        if (
-          typeof createImageBitmap === 'function' &&
-          asset.mime_type !== 'image/svg+xml'
-        ) {
-          try {
-            const copy = new Uint8Array(asset.bytes.byteLength);
-            copy.set(asset.bytes);
-            const bitmap = await createImageBitmap(
-              new Blob([copy.buffer], { type: asset.mime_type })
-            );
-            const meta = doc.assets?.[asset.id];
-            if (meta) {
-              meta.width = bitmap.width;
-              meta.height = bitmap.height;
-            }
-            for (const block of doc.blocks) {
-              if (block.kind === 'image' && block.image?.asset_id === asset.id) {
-                block.image.width = bitmap.width;
-                block.image.height = bitmap.height;
-              }
-            }
-            bitmap.close();
-          } catch {
-            // Ignore corrupt or unsupported image decoding
-          }
-        }
-      }
-
-      const opfs_cts_path = `/docs/${doc.cts_hash}.cts.json`;
-      const encoded = textEncoder.encode(JSON.stringify(doc));
-      await writeOpfsBytes(opfs_cts_path, encoded);
-
-      return {
-        result: {
-          cts_hash: doc.cts_hash,
-          title: doc.title,
-          total_blocks: doc.total_blocks,
-          shingle_signature: doc.shingle_signature,
-          opfs_cts_path,
-          author: doc.author,
-          language: doc.language,
-          cover_asset_id: doc.cover_asset_id,
-        },
-        transfer: [],
-      };
+      return { result: await persistCanonicalDocument(doc, assets), transfer: [] };
     }
 
     case 'readCanonicalDocument': {

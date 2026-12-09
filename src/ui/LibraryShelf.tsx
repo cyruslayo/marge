@@ -337,13 +337,13 @@ export function LibraryShelf({
     }
   }
 
-  async function ingestAndOpen(bytes: Uint8Array) {
+  async function ingestAndOpen(bytes: Uint8Array, filename: string) {
     setIngesting(true);
     setError(null);
     setInfoOpen(false);
     try {
-      // Note: ingestEpub transfers/detaches bytes.buffer — never reuse `bytes` after this call
-      const ingested = await mediaClient.ingestEpub(bytes);
+      // Note: ingestDocument transfers/detaches bytes.buffer — never reuse `bytes` after this call
+      const ingested = await mediaClient.ingestDocument(bytes, filename);
       await storageClient.upsertDocument({
         cts_hash: ingested.cts_hash,
         title: ingested.title,
@@ -394,7 +394,7 @@ export function LibraryShelf({
         };
       onOpenBook(opened);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to import EPUB');
+      setError(err instanceof Error ? err.message : 'Failed to import document');
     } finally {
       setIngesting(false);
     }
@@ -458,14 +458,21 @@ export function LibraryShelf({
       await importMargeFile(file);
       return;
     }
-    if (!lower.endsWith('.epub')) {
-      setError('Please select a valid .epub or .marge file.');
+    const supported =
+      lower.endsWith('.epub') ||
+      lower.endsWith('.pdf') ||
+      lower.endsWith('.docx') ||
+      lower.endsWith('.md') ||
+      lower.endsWith('.markdown') ||
+      lower.endsWith('.txt');
+    if (!supported) {
+      setError('Please select a valid EPUB, PDF, DOCX, Markdown, TXT, or .marge file.');
       return;
     }
     if (!guestImportAllowed()) return;
     const arrayBuf = await file.arrayBuffer();
     const bytes = new Uint8Array(arrayBuf);
-    await ingestAndOpen(bytes);
+    await ingestAndOpen(bytes, file.name);
   }
 
   function handleDrop(e: React.DragEvent<HTMLDivElement>) {
@@ -514,7 +521,7 @@ export function LibraryShelf({
       <input
         ref={fileInputRef}
         type="file"
-        accept=".epub,.marge,application/epub+zip,application/zip"
+        accept=".epub,.pdf,.docx,.md,.txt,.marge,application/epub+zip,application/pdf,application/octet-stream"
         className="hidden"
         disabled={!canImport}
         onChange={(e) => {
@@ -745,8 +752,7 @@ export function LibraryShelf({
               'Importing is off while books cannot be saved'
             ) : (
               <>
-                Drop an <code className="font-mono text-xs">.epub</code> file here, or click to
-                browse
+                Drop an EPUB, PDF, DOCX, or Markdown file here, or click to browse
               </>
             )}
           </p>
@@ -794,7 +800,7 @@ export function LibraryShelf({
                   'A book added now would be lost on reload. See the notice at the top of the page.'
                 ) : (
                   <>
-                    Import any DRM-free <code className="font-mono text-xs">.epub</code> or load
+                    Import any DRM-free EPUB, PDF, DOCX, or Markdown file, or load
                     the sample book to try swipe annotations, voice memos, and Spoiler Shield.
                   </>
                 )}
@@ -815,7 +821,7 @@ export function LibraryShelf({
                 onClick={openPicker}
                 className="min-h-[44px] rounded-xl border border-stone-300 bg-white px-5 text-sm font-medium text-stone-800 transition-transform duration-100 ease-out hover:bg-stone-50 active:scale-[0.97] disabled:opacity-50 cursor-pointer"
               >
-                Import EPUB
+                Import book
               </button>
             </div>
           </section>

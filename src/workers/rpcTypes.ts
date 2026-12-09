@@ -493,7 +493,15 @@ export interface IngestEpubResult {
   cover_asset_id?: string;
 }
 
+export type DocumentFormat = 'epub' | 'pdf' | 'docx' | 'md' | 'txt';
+
 export interface MediaRpcMap {
+  /** Import any supported book file, dispatched on its filename extension. */
+  ingestDocument: {
+    params: { bytes: Uint8Array; filename: string };
+    result: IngestEpubResult;
+  };
+  /** EPUB-only alias kept for callers and tests written before multi-format import. */
   ingestEpub: {
     params: { epubBytes: Uint8Array };
     result: IngestEpubResult;
