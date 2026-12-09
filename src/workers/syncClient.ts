@@ -30,6 +30,10 @@ export interface GroupMeta {
   plan_tier: PlanTier;
   plan_expires_at: number | null;
   author_epub_key: string | null;
+  /** URL-safe invite token embedded in the share link; rotating it invalidates old links. */
+  invite_token?: string | null;
+  /** Epoch ms when the host archived the Circle. */
+  archived_at?: number | null;
   created_at: number;
   entitlements: GroupEntitlements | null;
   blocked_join_requests: BlockedJoinRequest[];
@@ -100,6 +104,7 @@ export interface WsMessage<T = unknown> {
     | 'LASER_HIGHLIGHT'
     | 'WEBRTC_SIGNAL'
     | 'JOIN_BLOCKED'
+    | 'MEMBER_REMOVED'
     | 'ERROR';
   groupId: string;
   userId: string;
@@ -989,6 +994,7 @@ export interface GroupSummary {
   online_user_ids: string[];
   new_annotation_count: number;
   entitlements?: GroupEntitlements | null;
+  archived_at?: number | null;
   blocked_join_requests?: BlockedJoinRequest[];
 }
 
@@ -1047,17 +1053,57 @@ export async function fetchGroupMembers(groupId: string): Promise<GroupMember[]>
 export async function putMember(
   groupId: string,
   userId: string,
-  profile: ReaderProfile
+  profile: ReaderProfile,
+  inviteToken?: string | null
 ): Promise<void> {
   await fetchJson(`/api/groups/${encodeURIComponent(groupId)}/members/me`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
     body: JSON.stringify({
       user_id: userId,
       display_name: profile.display_name,
       color: profile.color,
+      ...(inviteToken ? { invite_token: inviteToken } : {}),
     }),
   });
+}
+
+/** Self-leave (own user id) or host kick of another member. */
+export async function removeGroupMember(
+  groupId: string,
+  userId: string,
+  options: { ban?: boolean } = {}
+): Promise<{ ok: boolean; removed: boolean; banned: boolean }> {
+  const query = options.ban ? '?ban=1' : '';
+  return fetchJson<{ ok: boolean; removed: boolean; banned: boolean }>(
+    `/api/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(userId)}${query}`,
+    { method: 'DELETE', credentials: 'include' }
+  );
+}
+
+export interface RotateInviteResponse {
+  ok: boolean;
+  invite_token: string | null;
+  invite_rotated_at: number | null;
+}
+
+/** Host-only: replaces the invite token, invalidating every previously shared link. */
+export async function rotateGroupInvite(groupId: string): Promise<RotateInviteResponse> {
+  return fetchJson<RotateInviteResponse>(
+    `/api/groups/${encodeURIComponent(groupId)}/invite/rotate`,
+    { method: 'POST', credentials: 'include' }
+  );
+}
+
+/** Host-only: soft-deletes the Circle, freeing a Free-plan hosting slot. */
+export async function archiveGroup(
+  groupId: string
+): Promise<{ ok: boolean; archived_at: number | null }> {
+  return fetchJson<{ ok: boolean; archived_at: number | null }>(
+    `/api/groups/${encodeURIComponent(groupId)}`,
+    { method: 'DELETE', credentials: 'include' }
+  );
 }
 
 const NOTES_SEEN_PREFIX = 'marge:notes-seen:';

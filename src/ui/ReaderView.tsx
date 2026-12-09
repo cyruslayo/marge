@@ -80,6 +80,8 @@ interface ReaderViewProps {
   storageMode: StorageMode;
   groupId?: string | null;
   onGroupChanged?: (groupId: string) => void;
+  /** The reader left or was removed from the Circle, or it was archived. */
+  onGroupCleared?: () => void;
   onBack: () => void;
   pendingJump?: PendingJump | null;
   onPendingJumpHandled?: () => void;
@@ -105,6 +107,7 @@ export function ReaderView({
   storageMode: _storageMode,
   groupId,
   onGroupChanged,
+  onGroupCleared,
   onBack,
   pendingJump = null,
   onPendingJumpHandled,
@@ -327,6 +330,7 @@ export function ReaderView({
         activeGroupId,
         'book_club_pro'
       ),
+    onMemberRemoved: () => onGroupCleared?.(),
     progressPctRef,
   });
 
@@ -882,6 +886,7 @@ export function ReaderView({
             targetDoc={docMeta}
             activeGroupId={activeGroupId}
             onGroupCreated={(group) => onGroupChanged?.(group.id)}
+            onGroupCleared={() => onGroupCleared?.()}
             me={me}
             onRequireAuth={onRequireAuth}
             onRequireUpgrade={onRequireUpgrade}

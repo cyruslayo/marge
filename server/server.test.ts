@@ -2696,3 +2696,281 @@ describe('Sprint 1D spoiler-safe web push & notifications', () => {
     expect(after.notifications.every((item) => item.read_at != null)).toBe(true);
   });
 });
+
+describe('Sprint 3A complete Circle management', () => {
+  let opsTmpDir: string;
+  let opsBase: string;
+  let opsServer: ReturnType<typeof createMargeServer>;
+
+  beforeAll(async () => {
+    opsTmpDir = mkdtempSync(path.join(os.tmpdir(), 'marge-sprint3a-'));
+    opsServer = createMargeServer({
+      dbPath: ':memory:',
+      blobsDir: path.join(opsTmpDir, 'blobs'),
+      port: 0,
+      requireAuth: true,
+      rateLimitPerMinute: 0,
+    });
+    opsBase = `http://127.0.0.1:${await opsServer.start(0)}`;
+  });
+
+  afterAll(async () => {
+    await opsServer.close();
+    rmSync(opsTmpDir, { recursive: true, force: true });
+  });
+
+  function account(email: string): { id: string; token: string } {
+    const user = opsServer.repo.upsertUserByEmail({ email });
+    const token = `s3a-token-${crypto.randomUUID()}`;
+    opsServer.repo.createSession(user.id, sha256Hex(token));
+    return { id: user.id, token };
+  }
+
+  function bearer(token: string): Record<string, string> {
+    return { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` };
+  }
+
+  function createCircle(
+    token: string,
+    id: string
+  ): Promise<Response> {
+    return fetch(`${opsBase}/api/groups`, {
+      method: 'POST',
+      headers: bearer(token),
+      body: JSON.stringify({
+        id,
+        mode: 'byo_epub',
+        title: `Circle ${id}`,
+        cts_hash: `hash-${id}`,
+        shingle_signature: [1, 2, 3],
+        host_user_id: 'ignored-when-signed-in',
+      }),
+    });
+  }
+
+  function joinCircle(
+    groupId: string,
+    userId: string,
+    token?: string,
+    extra: Record<string, unknown> = {}
+  ): Promise<Response> {
+    return fetch(`${opsBase}/api/groups/${groupId}/members/me`, {
+      method: 'PUT',
+      headers: token ? bearer(token) : { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        user_id: userId,
+        display_name: `Reader ${userId.slice(0, 8)}`,
+        ...extra,
+      }),
+    });
+  }
+
+  async function listMemberIds(groupId: string): Promise<string[]> {
+    const res = await fetch(`${opsBase}/api/groups/${groupId}/members`);
+    const members = (await res.json()) as Array<{ user_id: string }>;
+    return members.map((member) => member.user_id);
+  }
+
+  it('generates a 10-character URL-safe invite token for every new Circle', async () => {
+    const host = account('s3a-token-host@example.com');
+    const res = await createCircle(host.token, 's3a-token-circle');
+    expect(res.status).toBe(201);
+    const created = (await res.json()) as {
+      invite_token: string | null;
+      archived_at: number | null;
+    };
+    expect(created.invite_token).toMatch(/^[A-Za-z0-9_-]{10}$/);
+    expect(created.archived_at).toBeNull();
+
+    const detail = (await (
+      await fetch(`${opsBase}/api/groups/s3a-token-circle`)
+    ).json()) as { invite_token: string; archived_at: number | null };
+    expect(detail.invite_token).toBe(created.invite_token);
+    expect(detail.archived_at).toBeNull();
+  });
+
+  it('lets the host kick and ban a member who then cannot rejoin', async () => {
+    const host = account('s3a-kick-host@example.com');
+    const member = account('s3a-kick-member@example.com');
+    expect((await createCircle(host.token, 's3a-kick')).status).toBe(201);
+    expect((await joinCircle('s3a-kick', member.id, member.token)).status).toBe(200);
+    expect(await listMemberIds('s3a-kick')).toContain(member.id);
+
+    const kick = await fetch(
+      `${opsBase}/api/groups/s3a-kick/members/${encodeURIComponent(member.id)}?ban=1`,
+      { method: 'DELETE', headers: bearer(host.token) }
+    );
+    expect(kick.status).toBe(200);
+    expect(await kick.json()).toMatchObject({ ok: true, banned: true });
+    expect(await listMemberIds('s3a-kick')).not.toContain(member.id);
+    expect(opsServer.repo.isBannedFromGroup('s3a-kick', member.id)).toBe(true);
+
+    const rejoin = await joinCircle('s3a-kick', member.id, member.token);
+    expect(rejoin.status).toBe(403);
+    expect(await rejoin.json()).toMatchObject({ code: 'BANNED_FROM_CIRCLE' });
+
+    const bannedSocket = await connectSocket(
+      opsBase.replace(/^http/, 'ws'),
+      's3a-kick',
+      member.id
+    );
+    try {
+      const frame = await waitUntil(
+        () =>
+          bannedSocket.frames.find(
+            (f) => f.type === 'ERROR' && (f as { code?: string }).code === 'BANNED_FROM_CIRCLE'
+          ),
+        'BANNED_FROM_CIRCLE WebSocket frame'
+      );
+      expect(frame.type).toBe('ERROR');
+    } finally {
+      await closeSocket(bannedSocket);
+    }
+  });
+
+  it('lets a member leave without a ban while the host cannot leave', async () => {
+    const host = account('s3a-leave-host@example.com');
+    const member = account('s3a-leave-member@example.com');
+    expect((await createCircle(host.token, 's3a-leave')).status).toBe(201);
+    expect((await joinCircle('s3a-leave', member.id, member.token)).status).toBe(200);
+
+    const leave = await fetch(
+      `${opsBase}/api/groups/s3a-leave/members/${encodeURIComponent(member.id)}`,
+      { method: 'DELETE', headers: bearer(member.token) }
+    );
+    expect(leave.status).toBe(200);
+    expect(await leave.json()).toMatchObject({ ok: true, banned: false });
+    expect(await listMemberIds('s3a-leave')).not.toContain(member.id);
+    expect(opsServer.repo.isBannedFromGroup('s3a-leave', member.id)).toBe(false);
+
+    const hostLeave = await fetch(
+      `${opsBase}/api/groups/s3a-leave/members/${encodeURIComponent(host.id)}`,
+      { method: 'DELETE', headers: bearer(host.token) }
+    );
+    expect(hostLeave.status).toBe(403);
+    expect(await hostLeave.json()).toMatchObject({ code: 'HOST_CANNOT_LEAVE' });
+  });
+
+  it('rotates the invite link so the old token fails and the new one succeeds', async () => {
+    const host = account('s3a-rotate-host@example.com');
+    const first = await createCircle(host.token, 's3a-rotate');
+    const created = (await first.json()) as { invite_token: string };
+    const oldToken = created.invite_token;
+
+    const rotate = await fetch(`${opsBase}/api/groups/s3a-rotate/invite/rotate`, {
+      method: 'POST',
+      headers: bearer(host.token),
+    });
+    expect(rotate.status).toBe(200);
+    const rotated = (await rotate.json()) as { invite_token: string };
+    expect(rotated.invite_token).toMatch(/^[A-Za-z0-9_-]{10}$/);
+    expect(rotated.invite_token).not.toBe(oldToken);
+
+    const withOld = await joinCircle('s3a-rotate', 'rotate-old-reader', undefined, {
+      invite_token: oldToken,
+    });
+    expect(withOld.status).toBe(403);
+    expect(await withOld.json()).toMatchObject({ code: 'INVALID_INVITE_TOKEN' });
+
+    const withoutToken = await joinCircle('s3a-rotate', 'rotate-no-token-reader');
+    expect(withoutToken.status).toBe(403);
+    expect(await withoutToken.json()).toMatchObject({ code: 'INVITE_TOKEN_REQUIRED' });
+
+    const withNew = await joinCircle('s3a-rotate', 'rotate-new-reader', undefined, {
+      invite_token: rotated.invite_token,
+    });
+    expect(withNew.status).toBe(200);
+  });
+
+  it('archives a Circle, frees the Free-plan slot and rejects new joins with 410', async () => {
+    const host = account('s3a-archive-host@example.com');
+    expect((await createCircle(host.token, 's3a-archive-first')).status).toBe(201);
+
+    const blocked = await createCircle(host.token, 's3a-archive-second');
+    expect(blocked.status).toBe(403);
+    expect(await blocked.json()).toMatchObject({ code: 'FREE_CIRCLE_LIMIT' });
+
+    const archive = await fetch(`${opsBase}/api/groups/s3a-archive-first`, {
+      method: 'DELETE',
+      headers: bearer(host.token),
+    });
+    expect(archive.status).toBe(200);
+    const archived = (await archive.json()) as { ok: boolean; archived_at: number };
+    expect(archived.ok).toBe(true);
+    expect(typeof archived.archived_at).toBe('number');
+
+    // The archived Circle no longer counts against the Free one-Circle limit.
+    expect((await createCircle(host.token, 's3a-archive-second')).status).toBe(201);
+
+    const late = await joinCircle('s3a-archive-first', 'archive-late-reader');
+    expect(late.status).toBe(410);
+    expect(await late.json()).toMatchObject({ code: 'CIRCLE_ARCHIVED' });
+
+    const detail = (await (
+      await fetch(`${opsBase}/api/groups/s3a-archive-first`)
+    ).json()) as { archived_at: number };
+    expect(detail.archived_at).toBe(archived.archived_at);
+
+    // A socket that tries to join an archived Circle receives one CIRCLE_ARCHIVED frame.
+    const lateSocket = await connectSocket(
+      opsBase.replace(/^http/, 'ws'),
+      's3a-archive-first',
+      'late-reader'
+    );
+    try {
+      const frame = await waitUntil(
+        () =>
+          lateSocket.frames.find(
+            (f) => f.type === 'ERROR' && (f as { code?: string }).code === 'CIRCLE_ARCHIVED'
+          ),
+        'CIRCLE_ARCHIVED WebSocket frame'
+      );
+      expect(frame.type).toBe('ERROR');
+    } finally {
+      await closeSocket(lateSocket);
+    }
+  });
+
+  it('refuses kick, rotate and archive for anyone who is not the host', async () => {
+    const host = account('s3a-guard-host@example.com');
+    const member = account('s3a-guard-member@example.com');
+    const target = account('s3a-guard-target@example.com');
+    expect((await createCircle(host.token, 's3a-guard')).status).toBe(201);
+    expect((await joinCircle('s3a-guard', member.id, member.token)).status).toBe(200);
+    expect((await joinCircle('s3a-guard', target.id, target.token)).status).toBe(200);
+
+    const kick = await fetch(
+      `${opsBase}/api/groups/s3a-guard/members/${encodeURIComponent(target.id)}`,
+      { method: 'DELETE', headers: bearer(member.token) }
+    );
+    expect(kick.status).toBe(403);
+    expect(await kick.json()).toMatchObject({ code: 'HOST_ONLY' });
+
+    const rotate = await fetch(`${opsBase}/api/groups/s3a-guard/invite/rotate`, {
+      method: 'POST',
+      headers: bearer(member.token),
+    });
+    expect(rotate.status).toBe(403);
+
+    const archive = await fetch(`${opsBase}/api/groups/s3a-guard`, {
+      method: 'DELETE',
+      headers: bearer(member.token),
+    });
+    expect(archive.status).toBe(403);
+
+    const anonymousRotate = await fetch(`${opsBase}/api/groups/s3a-guard/invite/rotate`, {
+      method: 'POST',
+    });
+    expect(anonymousRotate.status).toBe(403);
+
+    // The host's own tools still work.
+    expect(
+      (
+        await fetch(`${opsBase}/api/groups/s3a-guard/invite/rotate`, {
+          method: 'POST',
+          headers: bearer(host.token),
+        })
+      ).status
+    ).toBe(200);
+  });
+});

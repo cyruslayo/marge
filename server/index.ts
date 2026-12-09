@@ -622,6 +622,7 @@ export function createMargeServer(options: MargeServerOptions = {}) {
   function groupAccessFields(groupId: string) {
     return {
       entitlements: repo.resolveGroupEntitlements(groupId),
+      archived_at: repo.getGroup(groupId)?.archived_at ?? null,
       blocked_join_requests: repo.listJoinAttempts(groupId).map((attempt) => ({
         id: attempt.id,
         user_id: attempt.requester_user_id,
@@ -810,6 +811,36 @@ export function createMargeServer(options: MargeServerOptions = {}) {
     const clients = rooms.get(groupId);
     if (!clients) return [];
     return Array.from(new Set(Array.from(clients, (c) => c.userId))).sort();
+  }
+
+  /** Sends a final frame and closes every socket belonging to one reader in a room. */
+  function disconnectUserFromRoom(groupId: string, userId: string, frame?: unknown): void {
+    const clients = rooms.get(groupId);
+    if (!clients) return;
+    const encoded = frame === undefined ? null : JSON.stringify(frame);
+    for (const client of [...clients]) {
+      if (client.userId !== userId) continue;
+      if (encoded && client.ws.readyState === WebSocket.OPEN) {
+        client.ws.send(encoded);
+      }
+      client.ws.close(4001, 'member removed');
+      clients.delete(client);
+    }
+    if (clients.size === 0) rooms.delete(groupId);
+  }
+
+  /** Sends a final frame and closes every socket in a room. */
+  function disconnectRoom(groupId: string, frame?: unknown): void {
+    const clients = rooms.get(groupId);
+    if (!clients) return;
+    const encoded = frame === undefined ? null : JSON.stringify(frame);
+    for (const client of [...clients]) {
+      if (encoded && client.ws.readyState === WebSocket.OPEN) {
+        client.ws.send(encoded);
+      }
+      client.ws.close(4100, 'circle archived');
+    }
+    rooms.delete(groupId);
   }
 
   const rateLimitPerMinute = options.rateLimitPerMinute ?? 300;
@@ -1406,6 +1437,7 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           user_id?: unknown;
           display_name?: string | null;
           color?: string | null;
+          invite_token?: unknown;
         };
         if (typeof body.user_id !== 'string' || !body.user_id) {
           sendJson(res, 400, { error: 'Missing user_id' });
@@ -1416,13 +1448,57 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           sendJson(res, 400, { error: fieldError });
           return;
         }
-        if (!repo.getGroup(groupId)) {
+        const group = repo.getGroup(groupId);
+        if (!group) {
           sendJson(res, 404, { error: 'Group not found' });
+          return;
+        }
+        if (group.archived_at != null) {
+          sendJson(res, 410, {
+            error: 'This Circle has been archived',
+            code: 'CIRCLE_ARCHIVED',
+          });
+          return;
+        }
+        const sessionUser = userFromRequest(req);
+        if (
+          repo.isBannedFromGroup(groupId, body.user_id) ||
+          (sessionUser && repo.isBannedFromGroup(groupId, sessionUser.id))
+        ) {
+          sendJson(res, 403, {
+            error: 'You were removed from this Circle',
+            code: 'BANNED_FROM_CIRCLE',
+          });
           return;
         }
         const entitlements = repo.resolveGroupEntitlements(groupId);
         const members = repo.listMembers(groupId);
         const alreadyMember = members.some((m) => m.user_id === body.user_id);
+        const isHost =
+          body.user_id === group.host_user_id ||
+          (sessionUser != null && sessionUser.id === group.host_user_id);
+        // A rotated invite link requires the token. A never-rotated link stays backward
+        // compatible with older invitees who arrive without a token.
+        if (!alreadyMember && !isHost && group.invite_token) {
+          if (body.invite_token !== undefined) {
+            if (
+              typeof body.invite_token !== 'string' ||
+              body.invite_token !== group.invite_token
+            ) {
+              sendJson(res, 403, {
+                error: 'This invite link is no longer valid',
+                code: 'INVALID_INVITE_TOKEN',
+              });
+              return;
+            }
+          } else if (group.invite_rotated_at != null) {
+            sendJson(res, 403, {
+              error: 'This Circle now requires a fresh invite link',
+              code: 'INVITE_TOKEN_REQUIRED',
+            });
+            return;
+          }
+        }
         if (
           entitlements &&
           !alreadyMember &&
@@ -1434,8 +1510,7 @@ export function createMargeServer(options: MargeServerOptions = {}) {
             body.display_name ?? null
           );
           const displayName = attempt.display_name?.trim() || 'A reader';
-          const group = repo.getGroup(groupId);
-          dispatchNotification(group?.host_user_id ?? 'the-host', {
+          dispatchNotification(group.host_user_id ?? 'the-host', {
             kind: 'join_blocked',
             title: `${displayName} tried to join ${group?.title ?? 'your Circle'}`,
             body: 'Unlock up to 50 seats for ₦2,000/mo.',
@@ -1493,6 +1568,91 @@ export function createMargeServer(options: MargeServerOptions = {}) {
         return;
       }
 
+      // DELETE /api/groups/:id/members/:userId — self-leave, or host kick (?ban=1)
+      const memberDeleteMatch = pathname.match(/^\/api\/groups\/([^/]+)\/members\/([^/]+)$/);
+      if (method === 'DELETE' && memberDeleteMatch) {
+        const groupId = decodeURIComponent(memberDeleteMatch[1]);
+        const targetUserId = decodeURIComponent(memberDeleteMatch[2]);
+        const group = repo.getGroup(groupId);
+        if (!group) {
+          sendJson(res, 404, { error: 'Group not found' });
+          return;
+        }
+        const sessionUser = userFromRequest(req);
+        if (!sessionUser) {
+          sendJson(res, 401, {
+            error: 'Sign in to manage Circle membership',
+            code: 'AUTH_REQUIRED',
+          });
+          return;
+        }
+        const isSelf = sessionUser.id === targetUserId;
+        const isHost = sessionUser.id === group.host_user_id;
+        if (!isSelf && !isHost) {
+          sendJson(res, 403, {
+            error: 'Only the Circle host can remove another reader',
+            code: 'HOST_ONLY',
+          });
+          return;
+        }
+        if (isSelf && targetUserId === group.host_user_id) {
+          sendJson(res, 403, {
+            error: 'The host must archive the Circle instead of leaving it',
+            code: 'HOST_CANNOT_LEAVE',
+          });
+          return;
+        }
+        const ban =
+          isHost &&
+          !isSelf &&
+          ['1', 'true', 'yes'].includes(
+            (url.searchParams.get('ban') ?? '').toLowerCase()
+          );
+        const removed = repo.removeMember(groupId, targetUserId, ban);
+        broadcastToGroup(groupId, null, {
+          type: 'MEMBER_REMOVED',
+          groupId,
+          userId: sessionUser.id,
+          payload: {
+            userId: targetUserId,
+            banned: ban,
+            removed_by: sessionUser.id,
+          },
+          timestamp: Date.now(),
+        });
+        disconnectUserFromRoom(groupId, targetUserId);
+        sendJson(res, 200, { ok: true, removed, banned: ban, user_id: targetUserId });
+        return;
+      }
+
+      // POST /api/groups/:id/invite/rotate — host-only invite link rotation
+      const inviteRotateMatch = pathname.match(
+        /^\/api\/groups\/([^/]+)\/invite\/rotate$/
+      );
+      if (method === 'POST' && inviteRotateMatch) {
+        const groupId = decodeURIComponent(inviteRotateMatch[1]);
+        const group = repo.getGroup(groupId);
+        if (!group) {
+          sendJson(res, 404, { error: 'Group not found' });
+          return;
+        }
+        const sessionUser = userFromRequest(req);
+        if (!sessionUser || sessionUser.id !== group.host_user_id) {
+          sendJson(res, 403, {
+            error: 'Only the Circle host can rotate the invite link',
+            code: 'HOST_ONLY',
+          });
+          return;
+        }
+        const rotated = repo.rotateGroupInviteToken(groupId);
+        sendJson(res, 200, {
+          ok: true,
+          invite_token: rotated?.invite_token ?? null,
+          invite_rotated_at: rotated?.invite_rotated_at ?? null,
+        });
+        return;
+      }
+
       // POST /api/groups/:id/join-attempts/dismiss
       const joinDismissMatch = pathname.match(/^\/api\/groups\/([^/]+)\/join-attempts\/dismiss$/);
       if (method === 'POST' && joinDismissMatch) {
@@ -1539,8 +1699,42 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           plan_tier: group.plan_tier,
           plan_expires_at: group.plan_expires_at,
           author_epub_key: group.author_epub_key,
+          invite_token: group.invite_token,
           created_at: group.created_at,
           ...groupAccessFields(group.id),
+        });
+        return;
+      }
+
+      // DELETE /api/groups/:id — host-only archive (soft delete)
+      const groupDeleteMatch = pathname.match(/^\/api\/groups\/([^/]+)$/);
+      if (method === 'DELETE' && groupDeleteMatch) {
+        const groupId = decodeURIComponent(groupDeleteMatch[1]);
+        const group = repo.getGroup(groupId);
+        if (!group) {
+          sendJson(res, 404, { error: 'Group not found' });
+          return;
+        }
+        const sessionUser = userFromRequest(req);
+        if (!sessionUser || sessionUser.id !== group.host_user_id) {
+          sendJson(res, 403, {
+            error: 'Only the Circle host can archive it',
+            code: 'HOST_ONLY',
+          });
+          return;
+        }
+        const archived = repo.archiveGroup(groupId);
+        disconnectRoom(groupId, {
+          type: 'ERROR',
+          code: 'CIRCLE_ARCHIVED',
+          groupId,
+          userId: sessionUser.id,
+          payload: { archived_at: archived?.archived_at ?? Date.now() },
+          timestamp: Date.now(),
+        });
+        sendJson(res, 200, {
+          ok: true,
+          archived_at: archived?.archived_at ?? null,
         });
         return;
       }
@@ -1651,8 +1845,14 @@ export function createMargeServer(options: MargeServerOptions = {}) {
             return;
           }
           // Member upsert first so the returned snapshot carries the current name/color.
-          // A progress ping must not become a back door past the Circle's seat cap.
-          if (repo.getGroup(groupId)) {
+          // A progress ping must not become a back door past the Circle's seat cap,
+          // an archived Circle, or a host's ban.
+          const progressGroup = repo.getGroup(groupId);
+          if (
+            progressGroup &&
+            progressGroup.archived_at == null &&
+            !repo.isBannedFromGroup(groupId, body.user_id)
+          ) {
             const entitlements = repo.resolveGroupEntitlements(groupId);
             const members = repo.listMembers(groupId);
             const alreadyMember = members.some((m) => m.user_id === body.user_id);
@@ -2687,6 +2887,41 @@ export function createMargeServer(options: MargeServerOptions = {}) {
   wss.on(
     'connection',
     (ws: WebSocket, _req: http.IncomingMessage, groupId: string, userId: string) => {
+      // Archived Circles and banned readers get one explanatory frame, then the door.
+      const connectionGroup = repo.getGroup(groupId);
+      if (connectionGroup?.archived_at != null) {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(
+            JSON.stringify({
+              type: 'ERROR',
+              code: 'CIRCLE_ARCHIVED',
+              groupId,
+              userId,
+              payload: { archived_at: connectionGroup.archived_at },
+              timestamp: Date.now(),
+            })
+          );
+        }
+        ws.close(4100, 'circle archived');
+        return;
+      }
+      if (repo.isBannedFromGroup(groupId, userId)) {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(
+            JSON.stringify({
+              type: 'ERROR',
+              code: 'BANNED_FROM_CIRCLE',
+              groupId,
+              userId,
+              payload: {},
+              timestamp: Date.now(),
+            })
+          );
+        }
+        ws.close(4403, 'banned from circle');
+        return;
+      }
+
       let room = rooms.get(groupId);
       if (!room) {
         room = new Set();
@@ -2695,7 +2930,7 @@ export function createMargeServer(options: MargeServerOptions = {}) {
       const client = { ws, userId };
       room.add(client);
 
-      if (repo.getGroup(groupId)) {
+      if (repo.getGroup(groupId) && !repo.isBannedFromGroup(groupId, userId)) {
         // A socket may announce presence, but it must not take a seat past the Circle's cap.
         const entitlements = repo.resolveGroupEntitlements(groupId);
         const members = repo.listMembers(groupId);

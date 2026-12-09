@@ -11,6 +11,7 @@ import { resolveEditionAnchor } from '../core/editionMatcher';
 import { generateSigningKeyPair, signPayload } from '../core/signing';
 import type { Annotation, CanonicalDocument } from '../core/types';
 import {
+  clearSavedGroupForDoc,
   fetchGroupMembers,
   getGroup,
   getOwnUserIds,
@@ -63,6 +64,8 @@ interface UseGroupSyncOptions {
   }) => void;
   /** The reader's current percent, read when progress is sent. */
   progressPctRef?: RefObject<number | null>;
+  /** This reader was removed from the Circle (kicked or banned) or it was archived. */
+  onMemberRemoved?: (groupId: string) => void;
 }
 
 /** At most one unknown-reader roster refetch per group in this window; a trailing call catches up. */
@@ -196,6 +199,7 @@ export function useGroupSync({
   onJoinBlocked,
   onCircleFull,
   progressPctRef,
+  onMemberRemoved,
 }: UseGroupSyncOptions) {
   const [groupMeta, setGroupMeta] = useState<GroupMeta | null>(null);
   const [connectionStatus, setConnectionStatus] = useState<SocketStatus>('offline');
@@ -229,6 +233,8 @@ export function useGroupSync({
   onJoinBlockedRef.current = onJoinBlocked;
   const onCircleFullRef = useRef(onCircleFull);
   onCircleFullRef.current = onCircleFull;
+  const onMemberRemovedRef = useRef(onMemberRemoved);
+  onMemberRemovedRef.current = onMemberRemoved;
 
   const isSyncedGroup = Boolean(groupId && groupId !== DEFAULT_GROUP_ID);
 
@@ -506,7 +512,24 @@ export function useGroupSync({
         } else if (msg.type === 'WEBRTC_SIGNAL') {
           onWebRtcRef.current?.(msg.userId, msg.payload as WebRtcSignalPayload);
         } else if (msg.type === 'ERROR') {
-          if (msg.code) onUpgradeRequiredRef.current?.(msg.code);
+          if (msg.code === 'CIRCLE_ARCHIVED' || msg.code === 'BANNED_FROM_CIRCLE') {
+            if (docRef.current) clearSavedGroupForDoc(docRef.current.cts_hash);
+            onMemberRemovedRef.current?.(groupId);
+            socketRef.current?.close();
+          } else if (msg.code) {
+            onUpgradeRequiredRef.current?.(msg.code);
+          }
+        } else if (msg.type === 'MEMBER_REMOVED') {
+          const removedId = (msg.payload as { userId?: unknown } | undefined)?.userId;
+          if (
+            typeof removedId === 'string' &&
+            (removedId === userId || getOwnUserIds().includes(removedId))
+          ) {
+            if (docRef.current) clearSavedGroupForDoc(docRef.current.cts_hash);
+            onMemberRemovedRef.current?.(groupId);
+            socketRef.current?.close();
+          }
+          void refreshRoster();
         } else if (msg.type === 'JOIN_BLOCKED') {
           onJoinBlockedRef.current?.(
             msg.payload as {

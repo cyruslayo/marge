@@ -71,6 +71,12 @@ export interface GroupRecord {
   plan_expires_at: number | null;
   paystack_reference: string | null;
   host_public_jwk: string | null;
+  /** URL-safe token embedded in the invite link. Rotating it invalidates old links. */
+  invite_token: string | null;
+  /** Epoch ms when the invite token was last rotated. Null means the first token was never shared. */
+  invite_rotated_at: number | null;
+  /** Epoch ms when the host archived the Circle. Archived Circles reject new joins. */
+  archived_at: number | null;
   created_at: number;
 }
 
@@ -333,6 +339,10 @@ export interface ServerRepository {
   getGroupByPaystackReference(reference: string): GroupRecord | null;
   countGroupsHostedBy(hostUserId: string, now?: number): number;
   listGroupsHostedBy(hostUserId: string, now?: number): GroupRecord[];
+  rotateGroupInviteToken(groupId: string): GroupRecord | null;
+  archiveGroup(groupId: string): GroupRecord | null;
+  removeMember(groupId: string, userId: string, ban?: boolean): boolean;
+  isBannedFromGroup(groupId: string, userId: string): boolean;
   updateGroupPlan(
     id: string,
     planTier: PlanTier,
@@ -485,6 +495,9 @@ CREATE TABLE IF NOT EXISTS groups (
   plan_expires_at INTEGER,
   paystack_reference TEXT,
   host_public_jwk TEXT,
+  invite_token TEXT,
+  invite_rotated_at INTEGER,
+  archived_at INTEGER,
   created_at INTEGER NOT NULL
 );
 
@@ -522,6 +535,15 @@ CREATE TABLE IF NOT EXISTS group_members (
   last_seen_at INTEGER NOT NULL,
   PRIMARY KEY (group_id, user_id)
 );
+
+CREATE TABLE IF NOT EXISTS group_bans (
+  group_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  banned_at INTEGER NOT NULL,
+  PRIMARY KEY (group_id, user_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_group_bans_group ON group_bans(group_id);
 
 CREATE TABLE IF NOT EXISTS group_revisions (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -730,6 +752,9 @@ function mapGroupRow(row: Record<string, unknown>): GroupRecord {
     plan_expires_at: numOrNull(row.plan_expires_at),
     paystack_reference: row.paystack_reference != null ? String(row.paystack_reference) : null,
     host_public_jwk: row.host_public_jwk != null ? String(row.host_public_jwk) : null,
+    invite_token: strOrNull(row.invite_token),
+    invite_rotated_at: numOrNull(row.invite_rotated_at),
+    archived_at: numOrNull(row.archived_at),
     created_at: Number(row.created_at),
   };
 }
@@ -860,6 +885,16 @@ function isTombstone(payloadJson: string): boolean {
   }
 }
 
+/** 10-character URL-safe invite token. Rotation replaces it, invalidating old links. */
+export function generateInviteToken(): string {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+  let token = '';
+  for (const byte of crypto.randomBytes(10)) {
+    token += alphabet[byte % alphabet.length];
+  }
+  return token;
+}
+
 export function createServerRepository(
   dbPath: string = path.resolve(process.cwd(), 'server/marge-server.db')
 ): ServerRepository {
@@ -878,6 +913,26 @@ export function createServerRepository(
   }
   if (!groupCols.some((c) => c.name === 'plan_expires_at')) {
     db.exec('ALTER TABLE groups ADD COLUMN plan_expires_at INTEGER');
+  }
+  if (!groupCols.some((c) => c.name === 'invite_token')) {
+    db.exec('ALTER TABLE groups ADD COLUMN invite_token TEXT');
+  }
+  if (!groupCols.some((c) => c.name === 'invite_rotated_at')) {
+    db.exec('ALTER TABLE groups ADD COLUMN invite_rotated_at INTEGER');
+  }
+  if (!groupCols.some((c) => c.name === 'archived_at')) {
+    db.exec('ALTER TABLE groups ADD COLUMN archived_at INTEGER');
+  }
+  // Older Circles predate invite tokens. Backfill one per row so every Circle has a sharable
+  // link, while leaving invite_rotated_at null so legacy invitees can still join without it.
+  const untokenedGroups = db
+    .prepare('SELECT id FROM groups WHERE invite_token IS NULL')
+    .all() as Array<{ id: string }>;
+  if (untokenedGroups.length > 0) {
+    const stmtSetToken = db.prepare('UPDATE groups SET invite_token = ? WHERE id = ?');
+    for (const row of untokenedGroups) {
+      stmtSetToken.run(generateInviteToken(), String(row.id));
+    }
   }
 
   // Migration: progress_pct was added after the first release. CREATE TABLE above
@@ -917,19 +972,21 @@ export function createServerRepository(
     INSERT INTO groups (
       id, mode, title, cts_hash, shingle_signature, host_user_id,
       author_epub_key, plan_tier, plan_expires_at, paystack_reference,
-      host_public_jwk, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      host_public_jwk, invite_token, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const stmtGetGroup = db.prepare('SELECT * FROM groups WHERE id = ?');
   const stmtGetGroupByRef = db.prepare('SELECT * FROM groups WHERE paystack_reference = ?');
   const stmtCountHostedGroups = db.prepare(
     `SELECT COUNT(*) AS total FROM groups
      WHERE host_user_id = ?
+       AND archived_at IS NULL
        AND (plan_expires_at IS NULL OR plan_expires_at > ?)`
   );
   const stmtListHostedGroups = db.prepare(
     `SELECT * FROM groups
      WHERE host_user_id = ?
+       AND archived_at IS NULL
        AND (plan_expires_at IS NULL OR plan_expires_at > ?)
      ORDER BY created_at DESC`
   );
@@ -1039,6 +1096,21 @@ export function createServerRepository(
   const stmtListMembers = db.prepare(
     'SELECT * FROM group_members WHERE group_id = ?'
   );
+  const stmtDeleteMember = db.prepare(
+    'DELETE FROM group_members WHERE group_id = ? AND user_id = ?'
+  );
+  const stmtBanMember = db.prepare(`
+    INSERT INTO group_bans (group_id, user_id, banned_at)
+    VALUES (?, ?, ?)
+    ON CONFLICT(group_id, user_id) DO UPDATE SET banned_at = excluded.banned_at
+  `);
+  const stmtGetBan = db.prepare(
+    'SELECT 1 AS banned FROM group_bans WHERE group_id = ? AND user_id = ?'
+  );
+  const stmtRotateInvite = db.prepare(
+    'UPDATE groups SET invite_token = ?, invite_rotated_at = ? WHERE id = ?'
+  );
+  const stmtArchiveGroup = db.prepare('UPDATE groups SET archived_at = ? WHERE id = ?');
   const stmtGetProgressFor = db.prepare(
     'SELECT user_id, high_water_block, total_blocks, progress_pct FROM reading_progress_snapshots WHERE group_id = ?'
   );
@@ -1136,6 +1208,7 @@ export function createServerRepository(
         input.plan_expires_at ?? null,
         null,
         input.host_public_jwk ?? null,
+        generateInviteToken(),
         createdAt
       );
       return this.getGroup(input.id)!;
@@ -1162,6 +1235,28 @@ export function createServerRepository(
       return (stmtListHostedGroups.all(hostUserId, now) as Record<string, unknown>[]).map(
         mapGroupRow
       );
+    },
+
+    rotateGroupInviteToken(groupId) {
+      stmtRotateInvite.run(generateInviteToken(), Date.now(), groupId);
+      return this.getGroup(groupId);
+    },
+
+    archiveGroup(groupId) {
+      stmtArchiveGroup.run(Date.now(), groupId);
+      return this.getGroup(groupId);
+    },
+
+    removeMember(groupId, userId, ban = false) {
+      const info = stmtDeleteMember.run(groupId, userId);
+      if (ban) {
+        stmtBanMember.run(groupId, userId, Date.now());
+      }
+      return Number(info.changes ?? 0) > 0;
+    },
+
+    isBannedFromGroup(groupId, userId) {
+      return Boolean(stmtGetBan.get(groupId, userId));
     },
 
     updateGroupPlan(id, planTier, paystackReference = null, planExpiresAt = null) {
