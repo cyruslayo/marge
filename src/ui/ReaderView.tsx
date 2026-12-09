@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createHlcState, tickHlc } from '../core/hlc';
-import { countWords, toLocalDayKey } from '../core/readingStats';
+import { countWords, estimateReadingMinutes, toLocalDayKey } from '../core/readingStats';
 import { type Annotation, type CanonicalBlock, CTS_SCHEMA_VERSION } from '../core/types';
 import { storageClient } from '../workers/workerClient';
 import type {
@@ -36,6 +36,10 @@ const ChapterPulseSheet = lazy(() =>
 );
 const GroupSheet = lazy(() => import('./GroupSheet').then((m) => ({ default: m.GroupSheet })));
 const SearchSheet = lazy(() => import('./SearchSheet').then((m) => ({ default: m.SearchSheet })));
+const ShareCardSheet = lazy(() =>
+  import('./ShareCardSheet').then((m) => ({ default: m.ShareCardSheet }))
+);
+import type { ShareCardQuotePayload, ShareCardRequest } from './ShareCardSheet';
 import { useCommentaryMode } from './useCommentaryMode';
 import { useLiveStage } from './useLiveStage';
 import { useReadingTelemetry } from './useReadingTelemetry';
@@ -124,6 +128,8 @@ export function ReaderView({
   const [selection, setSelection] = useState<SelectionResult | null>(null);
   const [activeThread, setActiveThread] = useState<ActiveThreadState | null>(null);
   const [activeSheet, setActiveSheet] = useState<ActiveSheet>('none');
+  const [shareCard, setShareCard] = useState<ShareCardRequest | null>(null);
+  const [finishedBanner, setFinishedBanner] = useState(false);
   const [chromeVisible, setChromeVisible] = useState(false);
   const [prefs, setPrefs] = useState<ReaderPrefs>(() => loadReaderPrefs());
   const [lightboxImage, setLightboxImage] = useState<LightboxPayload | null>(null);
@@ -421,6 +427,47 @@ export function ReaderView({
     if (doc) progressPctRef.current = currentProgressPct;
   }, [doc, currentProgressPct, progressPctRef]);
 
+  // The finished card celebrates what this reader actually left in the book.
+  const bookHighlights = useMemo(() => {
+    let count = 0;
+    for (const ann of annotationsById.values()) {
+      if (ann.type === 'highlight') count += 1;
+    }
+    return count;
+  }, [annotationsById]);
+
+  const favoriteHighlight = useMemo(() => {
+    let best: VisibleAnnotation | null = null;
+    for (const ann of annotationsById.values()) {
+      if (ann.type !== 'highlight' || !isOwnAnnotation(ann, userId, getOwnUserIds())) continue;
+      if (!best || ann.created_at > best.created_at) best = ann;
+    }
+    return best?.anchor.exact.trim() || null;
+  }, [annotationsById, userId]);
+
+  const bookReadingMinutes = useMemo(() => {
+    if (!doc) return 0;
+    const words = doc.blocks.reduce((total, block) => total + countWords(block.text), 0);
+    return estimateReadingMinutes(words);
+  }, [doc]);
+
+  // Celebrate only the first finish in this session, and only for a book that was not
+  // already finished when it opened.
+  const finishCelebratedRef = useRef(false);
+  useEffect(() => {
+    if (!doc || currentProgressPct < 100 || docMeta.finished_at != null) return;
+    if (finishCelebratedRef.current) return;
+    finishCelebratedRef.current = true;
+    const key = `marge:finished-card:${docMeta.cts_hash}`;
+    try {
+      if (window.sessionStorage.getItem(key) === '1') return;
+      window.sessionStorage.setItem(key, '1');
+    } catch {
+      // Session storage can be blocked; still celebrate once for this mount.
+    }
+    setFinishedBanner(true);
+  }, [doc, currentProgressPct, docMeta.cts_hash, docMeta.finished_at]);
+
   const refreshBookmarks = useCallback(async () => {
     if (!doc || typeof storageClient.listBookmarks !== 'function') return;
     try {
@@ -680,6 +727,10 @@ export function ReaderView({
     [debriefMode, userId, highWaterBlock]
   );
 
+  const openShareCard = useCallback((payload: ShareCardQuotePayload) => {
+    setShareCard({ mode: 'quote', ...payload });
+  }, []);
+
   const threadActions = useMemo(
     () => ({
       canDelete,
@@ -690,6 +741,7 @@ export function ReaderView({
       },
       onReply: handleReply,
       onToggleReaction: handleToggleReaction,
+      onShareCard: openShareCard,
       currentUserId: userId,
       isSealed,
     }),
@@ -700,6 +752,7 @@ export function ReaderView({
       removeAnnotations,
       handleReply,
       handleToggleReaction,
+      openShareCard,
       userId,
       isSealed,
     ]
@@ -983,6 +1036,7 @@ export function ReaderView({
           }
           isGuest={isGuest}
           isSyncedGroup={isSyncedGroup}
+          onShareCard={openShareCard}
           onRequireAuth={onRequireAuth}
         />
       )}
@@ -1215,6 +1269,60 @@ export function ReaderView({
             ✕
           </button>
         </div>
+      )}
+
+      {finishedBanner && (
+        <div
+          role="status"
+          aria-live="polite"
+          style={{
+            backgroundColor: 'var(--reader-surface, #FFFFFF)',
+            borderColor: 'var(--reader-accent, #B45309)',
+            color: 'var(--reader-text, #1C1917)',
+          }}
+          className="fixed bottom-24 left-1/2 z-40 flex w-[calc(100%-2rem)] max-w-md -translate-x-1/2 items-center gap-2 rounded-2xl border px-3.5 py-2.5 shadow-lg"
+        >
+          <div className="min-w-0 flex-1 text-xs">
+            <p className="font-semibold">You finished {bookTitle}!</p>
+            <p className="opacity-80">Share your reading card</p>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setFinishedBanner(false);
+              setShareCard({
+                mode: 'finished',
+                highlightCount: bookHighlights,
+                readingMinutes: bookReadingMinutes,
+                favoriteQuote: favoriteHighlight,
+              });
+            }}
+            style={{ backgroundColor: 'var(--reader-accent, #B45309)', color: '#FFFFFF' }}
+            className="min-h-[34px] shrink-0 rounded-xl px-3 text-xs font-semibold cursor-pointer"
+          >
+            Share card
+          </button>
+          <button
+            type="button"
+            onClick={() => setFinishedBanner(false)}
+            aria-label="Dismiss finished-book message"
+            className="min-h-[34px] min-w-[34px] shrink-0 rounded-xl text-xs opacity-70 cursor-pointer"
+          >
+            ✕
+          </button>
+        </div>
+      )}
+
+      {shareCard && (
+        <Suspense fallback={null}>
+          <ShareCardSheet
+            open
+            request={shareCard}
+            bookTitle={bookTitle}
+            bookAuthor={docMeta.author}
+            onClose={() => setShareCard(null)}
+          />
+        </Suspense>
       )}
 
       {activeSheet === 'search' && (

@@ -24,6 +24,16 @@ export function downloadHtml(filename: string, html: string): void {
   downloadTextFile(filename, html, 'text/html');
 }
 
+/** Save a ready-made Blob, such as a rendered share card. */
+export function downloadBlobFile(filename: string, blob: Blob): void {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
 /** Save binary bytes (such as a .marge archive) through a temporary object URL. */
 export function downloadBinaryFile(
   filename: string,

@@ -3,6 +3,7 @@ import { verifyPayload } from '../core/signing';
 import type { VisibleAnnotation } from '../workers/rpcTypes';
 import type { Roster } from '../workers/syncClient';
 import { scrollBehavior } from './motion';
+import type { ShareCardQuotePayload } from './ShareCardSheet';
 import { getAuthorMeta } from './readerHelpers';
 import { VoicePill } from './VoicePill';
 
@@ -21,6 +22,8 @@ export const ThreadActionsContext = createContext<{
   onToggleReaction?: (annotation: VisibleAnnotation, emoji: string) => Promise<void>;
   currentUserId?: string;
   isSealed?: (annotation: VisibleAnnotation) => boolean;
+  /** Turns this note into an editorial share card. */
+  onShareCard?: (payload: ShareCardQuotePayload) => void;
 } | null>(null);
 
 const QUICK_REACTIONS = ['👍', '❤️', '🤔', '🔥'] as const;
@@ -221,7 +224,12 @@ export function InlineThread({ annotations, onClose, bare = false }: InlineThrea
           </>
         )}
 
-        {!sealed && (actions?.onToggleReaction || actions?.onReply || actions?.canDelete(ann)) && (
+        {!sealed && (
+          actions?.onToggleReaction ||
+          actions?.onReply ||
+          actions?.canDelete(ann) ||
+          (ann.type === 'comment' && ann.body_text && actions?.onShareCard)
+        ) && (
           <div className="flex flex-wrap items-center justify-between gap-1.5 pt-0.5">
             <div className="flex flex-wrap items-center gap-1">
               {actions?.onToggleReaction &&
@@ -249,6 +257,33 @@ export function InlineThread({ annotations, onClose, bare = false }: InlineThrea
                 })}
             </div>
             <div className="flex items-center gap-1">
+              {ann.type === 'comment' && ann.body_text && actions?.onShareCard && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    actions.onShareCard?.({
+                      quote: ann.anchor.exact,
+                      note: ann.body_text,
+                      authorName: author.name,
+                    })
+                  }
+                  aria-label="Share this margin note as a card"
+                  style={{ color: 'var(--reader-muted, #78716C)' }}
+                  className="inline-flex min-h-[36px] items-center gap-1 rounded-xl px-2.5 text-xs font-medium transition-transform duration-100 ease-out hover:opacity-80 active:scale-95 cursor-pointer"
+                >
+                  <svg
+                    viewBox="0 0 16 16"
+                    aria-hidden="true"
+                    className="h-3.5 w-3.5 stroke-current"
+                    fill="none"
+                    strokeWidth="1.5"
+                  >
+                    <path d="M8 2.5v7.2M5.2 5.2 8 2.4l2.8 2.8" strokeLinecap="round" strokeLinejoin="round" />
+                    <path d="M3.4 8.6v3.6a1.4 1.4 0 0 0 1.4 1.4h6.4a1.4 1.4 0 0 0 1.4-1.4V8.6" strokeLinecap="round" />
+                  </svg>
+                  Share
+                </button>
+              )}
               {!isReply && actions?.onReply && (
                 <button
                   type="button"
