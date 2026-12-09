@@ -1023,30 +1023,31 @@ export function LibraryShelf({
             Opening your local library...
           </p>
         ) : documents.length === 0 ? (
-          <section className="rounded-3xl border border-stone-200 bg-white p-7 text-center shadow-xs space-y-5">
-            <div className="space-y-2">
-              <h2 className="marge-serif text-2xl font-semibold text-stone-900">
-                {temporary ? 'Importing is paused' : 'Your shelf is empty'}
-              </h2>
-              <p className="mx-auto max-w-md text-sm leading-relaxed text-stone-600">
-                {temporary ? (
-                  'A book added now would be lost on reload. See the notice at the top of the page.'
-                ) : (
-                  <>
-                    Import any DRM-free EPUB, PDF, DOCX, or Markdown file, or load
-                    the sample book to try swipe annotations, voice memos, and Spoiler Shield.
-                  </>
-                )}
+          <section className="rounded-3xl border border-stone-200 bg-white p-6 shadow-xs sm:p-8">
+            <p className="text-[11px] font-semibold uppercase tracking-[0.18em] text-amber-800">
+              Reading Circles, on the page
+            </p>
+            <h2 className="marge-serif mt-2 text-[26px] font-semibold leading-[1.14] text-stone-900 sm:text-3xl">
+              Your book club, inside the margins.
+            </h2>
+            <p className="mt-2.5 max-w-md text-sm leading-relaxed text-stone-600">
+              Highlight lines, drop voice notes, and react with friends right on the page.
+              Spoilers stay locked until you get there — and it works offline.
+            </p>
+            {temporary && (
+              <p className="mt-2.5 rounded-xl bg-amber-50 px-3 py-2 text-xs leading-relaxed text-amber-900">
+                This browser cannot save books right now, so the sample and imports are paused.
+                See the notice at the top of the page.
               </p>
-            </div>
-            <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-center gap-2.5">
+            )}
+            <div className="mt-5 flex flex-col gap-2.5 sm:flex-row">
               <button
                 type="button"
                 disabled={importDisabled}
                 onClick={() => void openSample()}
                 className="min-h-[44px] rounded-xl bg-stone-900 px-5 text-sm font-medium text-white shadow-xs transition-transform duration-100 ease-out hover:bg-stone-800 active:scale-[0.97] disabled:opacity-50 cursor-pointer"
               >
-                {ingesting ? 'Loading...' : 'Load Sample Book'}
+                {ingesting ? 'Opening...' : 'Try Sample Circle'}
               </button>
               <button
                 type="button"
@@ -1054,8 +1055,26 @@ export function LibraryShelf({
                 onClick={openPicker}
                 className="min-h-[44px] rounded-xl border border-stone-300 bg-white px-5 text-sm font-medium text-stone-800 transition-transform duration-100 ease-out hover:bg-stone-50 active:scale-[0.97] disabled:opacity-50 cursor-pointer"
               >
-                Import book
+                Import Book
               </button>
+            </div>
+            <div className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs font-medium">
+              <button
+                type="button"
+                onClick={() => setDiscoverOpen(true)}
+                className="min-h-[32px] text-amber-800 underline decoration-amber-300 underline-offset-4 hover:text-amber-900 cursor-pointer"
+              >
+                Explore Open Clubs
+              </button>
+              {!me?.user && onOpenAccount && (
+                <button
+                  type="button"
+                  onClick={() => onOpenAccount()}
+                  className="min-h-[32px] text-stone-600 underline decoration-stone-300 underline-offset-4 hover:text-stone-900 cursor-pointer"
+                >
+                  Sign in
+                </button>
+              )}
             </div>
           </section>
         ) : shelfDocs.length === 0 ? (

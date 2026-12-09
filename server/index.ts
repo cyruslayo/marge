@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdirSync, readFileSync, statSync, writeFileSync, existsSync } from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -34,6 +34,12 @@ export interface MargeServerOptions {
   dbPath?: string;
   blobsDir?: string;
   port?: number;
+  /**
+   * Built SPA directory for single-process deployments. Defaults to ./dist when
+   * SERVE_STATIC=1. When set, the server delivers index.html (with dynamic link
+   * previews) and static assets for non-API routes.
+   */
+  staticDir?: string;
   paystackSecretKey?: string;
   openaiApiKey?: string;
   r2BucketUrl?: string;
@@ -397,6 +403,171 @@ function sendJson(res: http.ServerResponse, status: number, body: unknown): void
   res.end(json);
 }
 
+/** Escapes text for safe use in HTML attributes and inline SVG text. */
+function escapeHtmlAttr(s: string): string {
+  return s
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+/** A Circle or Living Edition reduced to the facts a link preview may reveal. */
+interface LinkPreview {
+  kind: 'circle' | 'edition';
+  /** Group or edition id, used to build the og:image URL. */
+  id: string;
+  bookTitle: string;
+  title: string;
+  description: string;
+  memberCount?: number;
+  noteCount: number;
+  creatorName?: string;
+  priceLabel?: string;
+}
+
+const OG_IMAGE_WIDTH = 1200;
+const OG_IMAGE_HEIGHT = 630;
+
+/** Greedy word wrap for SVG headlines. Long single words are clipped, not split. */
+function wrapSvgText(text: string, maxChars: number, maxLines: number): string[] {
+  const words = text.trim().replace(/\s+/g, ' ').split(' ').filter(Boolean);
+  const lines: string[] = [];
+  let line = '';
+  for (const word of words) {
+    const candidate = line ? `${line} ${word}` : word;
+    if (candidate.length <= maxChars || !line) {
+      line = candidate;
+      continue;
+    }
+    lines.push(line);
+    line = word;
+    if (lines.length === maxLines) break;
+  }
+  if (lines.length < maxLines && line) lines.push(line);
+  if (lines.length === 0) lines.push('Untitled');
+  const lastIndex = lines.length - 1;
+  if (lines[lastIndex].length > maxChars) {
+    lines[lastIndex] = `${lines[lastIndex].slice(0, Math.max(1, maxChars - 1))}…`;
+  }
+  // Anything that did not fit is replaced by an ellipsis on the final line.
+  const consumed = lines.reduce((total, current) => total + current.length, 0) + lines.length - 1;
+  const whole = words.join(' ').length;
+  if (consumed < whole && !lines[lastIndex].endsWith('…')) {
+    lines[lastIndex] = `${lines[lastIndex].replace(/\s+\S*$/, '')}…`;
+  }
+  return lines;
+}
+
+/** Formats kobo as a compact Naira label without depending on ICU locale data. */
+function formatNaira(kobo: number): string {
+  const naira = Math.round(kobo / 100);
+  return `₦${naira.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',')}`;
+}
+
+/** The editorial 1200×630 SVG card served by /api/og-image. */
+function renderOgImageSvg(preview: LinkPreview): string {
+  const label =
+    preview.kind === 'circle' ? 'MARGE · BOOK CLUB' : 'MARGE · LIVING EDITION';
+  const titleLines = wrapSvgText(preview.bookTitle, 26, 3);
+  const titleMarkup = titleLines
+    .map(
+      (line, index) =>
+        `<text x="96" y="${244 + index * 78}" font-family="Georgia, 'Times New Roman', serif" font-size="68" font-weight="600" fill="#1C1917">${escapeHtmlAttr(line)}</text>`
+    )
+    .join('');
+
+  const statLine =
+    preview.kind === 'circle'
+      ? `${preview.memberCount ?? 0} ${(preview.memberCount ?? 0) === 1 ? 'reader' : 'readers'} · ${preview.noteCount} margin ${preview.noteCount === 1 ? 'note' : 'notes'}`
+      : `${preview.creatorName ?? 'A creator'} · ${preview.noteCount} ${preview.noteCount === 1 ? 'note' : 'notes'} · ${preview.priceLabel ?? 'Free'}`;
+  const footNote =
+    preview.kind === 'circle'
+      ? 'Spoilers stay locked until you reach the page.'
+      : 'A commentary track you can read beside the book.';
+
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${OG_IMAGE_WIDTH}" height="${OG_IMAGE_HEIGHT}" viewBox="0 0 ${OG_IMAGE_WIDTH} ${OG_IMAGE_HEIGHT}" role="img" aria-label="${escapeHtmlAttr(preview.title)}">
+  <rect width="${OG_IMAGE_WIDTH}" height="${OG_IMAGE_HEIGHT}" fill="#FAF8F4"/>
+  <rect x="40" y="40" width="${OG_IMAGE_WIDTH - 80}" height="${OG_IMAGE_HEIGHT - 80}" fill="none" stroke="#E7E0D5" stroke-width="2"/>
+  <rect x="40" y="40" width="8" height="${OG_IMAGE_HEIGHT - 80}" fill="#B45309"/>
+  <text x="96" y="128" font-family="'Helvetica Neue', Arial, sans-serif" font-size="18" font-weight="600" letter-spacing="4" fill="#92400E">${escapeHtmlAttr(label)}</text>
+  ${titleMarkup}
+  <line x1="96" y1="474" x2="${OG_IMAGE_WIDTH - 96}" y2="474" stroke="#E7E0D5" stroke-width="2"/>
+  <text x="96" y="524" font-family="Georgia, 'Times New Roman', serif" font-size="30" fill="#44403C">${escapeHtmlAttr(statLine)}</text>
+  <text x="96" y="566" font-family="'Helvetica Neue', Arial, sans-serif" font-size="20" fill="#78716C">${escapeHtmlAttr(footNote)}</text>
+  <text x="${OG_IMAGE_WIDTH - 96}" y="566" text-anchor="end" font-family="'Helvetica Neue', Arial, sans-serif" font-size="20" font-weight="600" fill="#92400E">marge.app</text>
+</svg>`;
+}
+
+const STATIC_CONTENT_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf',
+  '.otf': 'font/otf',
+  '.txt': 'text/plain; charset=utf-8',
+  '.wasm': 'application/wasm',
+  '.pdf': 'application/pdf',
+  '.epub': 'application/epub+zip',
+};
+
+function staticContentType(filePath: string): string {
+  return STATIC_CONTENT_TYPES[path.extname(filePath).toLowerCase()] ?? 'application/octet-stream';
+}
+
+/** Replaces one meta tag (matched by property or name) and inserts the new value. */
+function upsertMetaTag(html: string, key: string, content: string): string {
+  const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const pattern = new RegExp(
+    `<meta\\b[^>]*(?:property|name)\\s*=\\s*["']${escapedKey}["'][^>]*>\\s*`,
+    'gi'
+  );
+  const cleaned = html.replace(pattern, '');
+  const tag = `<meta property="${escapeHtmlAttr(key)}" content="${escapeHtmlAttr(content)}" />`;
+  if (/<\/head>/i.test(cleaned)) {
+    return cleaned.replace(/<\/head>/i, `    ${tag}\n  </head>`);
+  }
+  return `${cleaned}\n${tag}`;
+}
+
+/** Swaps the document title for the preview's title. */
+function replaceDocumentTitle(html: string, title: string): string {
+  const tag = `<title>${escapeHtmlAttr(title)}</title>`;
+  if (/<title\b[^>]*>[\s\S]*?<\/title>/i.test(html)) {
+    return html.replace(/<title\b[^>]*>[\s\S]*?<\/title>/i, tag);
+  }
+  return html.replace(/<\/head>/i, `    ${tag}\n  </head>`);
+}
+
+/** Injects accurate Open Graph tags into the app shell for one shared link. */
+function injectLinkPreview(html: string, preview: LinkPreview | null, imageUrl: string | null): string {
+  if (!preview || !imageUrl) return html;
+  let output = replaceDocumentTitle(html, preview.title);
+  output = upsertMetaTag(output, 'og:title', preview.title);
+  output = upsertMetaTag(output, 'og:description', preview.description);
+  output = upsertMetaTag(output, 'og:image', imageUrl);
+  output = upsertMetaTag(output, 'og:image:width', String(OG_IMAGE_WIDTH));
+  output = upsertMetaTag(output, 'og:image:height', String(OG_IMAGE_HEIGHT));
+  output = upsertMetaTag(output, 'twitter:card', 'summary_large_image');
+  output = upsertMetaTag(output, 'twitter:title', preview.title);
+  output = upsertMetaTag(output, 'twitter:description', preview.description);
+  output = upsertMetaTag(output, 'twitter:image', imageUrl);
+  return output;
+}
+
 /**
  * CORS for cookie-backed sessions. A wildcard origin cannot carry credentials,
  * so reflect a concrete Origin, allow credentials and vary on Origin. The
@@ -539,6 +710,9 @@ export function createMargeServer(options: MargeServerOptions = {}) {
   const blobsDir = options.blobsDir ?? path.resolve(process.cwd(), 'server/blobs');
   mkdirSync(blobsDir, { recursive: true });
   const requireAuth = options.requireAuth ?? false;
+  const staticDir =
+    options.staticDir ??
+    (process.env.SERVE_STATIC === '1' ? path.resolve(process.cwd(), 'dist') : undefined);
 
   // Live Voice ICE configuration: Google STUN is always available, TURN is added
   // only when the deployment supplies relay URLs (Cloudflare Calls, Metered, …).
@@ -808,6 +982,73 @@ export function createMargeServer(options: MargeServerOptions = {}) {
     if (hostUser?.display_name) return hostUser.display_name;
     const hostMember = repo.listMembers(groupId).find((m) => m.user_id === group.host_user_id);
     return hostMember?.display_name?.trim() || 'the host';
+  }
+
+  /** Counts live (non-tombstone) margin notes on a Circle. */
+  function countCircleNotes(groupId: string): number {
+    return repo.listAnnotations(groupId).filter((row) => {
+      try {
+        const payload = JSON.parse(row.payload_json) as { deleted_at?: unknown };
+        return !payload.deleted_at;
+      } catch {
+        return true;
+      }
+    }).length;
+  }
+
+  /**
+   * The public facts behind a shared link. Only the book title, headline counts,
+   * creator name and price are exposed — never note bodies or reader identities.
+   */
+  function buildLinkPreview(params: URLSearchParams): LinkPreview | null {
+    const joinId = (params.get('join') ?? '').trim();
+    if (joinId) {
+      const group = repo.getGroup(joinId);
+      if (!group) return null;
+      const memberCount = repo.listMembers(joinId).length;
+      const noteCount = countCircleNotes(joinId);
+      return {
+        kind: 'circle',
+        id: group.id,
+        bookTitle: group.title,
+        title: `Join "${group.title}" Book Club on Marge`,
+        description: `${memberCount} ${memberCount === 1 ? 'reader' : 'readers'} · ${noteCount} margin ${noteCount === 1 ? 'note' : 'notes'} (spoilers locked until you reach the page)`,
+        memberCount,
+        noteCount,
+      };
+    }
+    const editionId = (params.get('edition') ?? '').trim();
+    if (editionId) {
+      const edition = repo.getEdition(editionId);
+      if (!edition) return null;
+      const priceLabel = edition.price_kobo > 0 ? formatNaira(edition.price_kobo) : 'Free';
+      return {
+        kind: 'edition',
+        id: edition.id,
+        bookTitle: edition.title,
+        title: `"${edition.title}" — a Living Edition by ${edition.creator_name}`,
+        description: `${edition.creator_name} · ${edition.annotation_count} margin ${edition.annotation_count === 1 ? 'note' : 'notes'} · ${priceLabel}`,
+        noteCount: edition.annotation_count,
+        creatorName: edition.creator_name,
+        priceLabel,
+      };
+    }
+    return null;
+  }
+
+  /** The absolute og:image URL a crawler should fetch for this link. */
+  function linkPreviewImageUrl(preview: LinkPreview, req: http.IncomingMessage): string {
+    const forwardedHost = req.headers['x-forwarded-host'];
+    const hostHeader = Array.isArray(forwardedHost) ? forwardedHost[0] : forwardedHost;
+    const host = hostHeader ?? req.headers.host ?? 'localhost';
+    const forwardedProto = req.headers['x-forwarded-proto'];
+    const protoHeader = Array.isArray(forwardedProto) ? forwardedProto[0] : forwardedProto;
+    const proto = protoHeader?.split(',')[0]?.trim() || 'http';
+    const query =
+      preview.kind === 'circle'
+        ? `join=${encodeURIComponent(preview.id)}`
+        : `edition=${encodeURIComponent(preview.id)}`;
+    return `${proto}://${host}/api/og-image?${query}`;
   }
 
   function applyPaidPlan(groupId: string, tier: Exclude<PlanTier, 'free'>, reference?: string | null) {
@@ -1142,6 +1383,32 @@ export function createMargeServer(options: MargeServerOptions = {}) {
       // Health check
       if (method === 'GET' && pathname === '/api/health') {
         sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      // GET /api/og-image?join=<groupId> | ?edition=<editionId>
+      // Editorial 1200×630 SVG card for rich link previews. Public by design:
+      // it carries only the shared book's public headline facts.
+      if (method === 'GET' && pathname === '/api/og-image') {
+        const hasTarget = Boolean(
+          (url.searchParams.get('join') ?? '').trim() ||
+            (url.searchParams.get('edition') ?? '').trim()
+        );
+        if (!hasTarget) {
+          sendJson(res, 400, { error: 'Provide a join or edition id' });
+          return;
+        }
+        const preview = buildLinkPreview(url.searchParams);
+        if (!preview) {
+          sendJson(res, 404, { error: 'No preview found for that link' });
+          return;
+        }
+        const svg = renderOgImageSvg(preview);
+        res.writeHead(200, {
+          'Content-Type': 'image/svg+xml; charset=utf-8',
+          'Cache-Control': 'public, max-age=300',
+        });
+        res.end(svg);
         return;
       }
 
@@ -3480,6 +3747,51 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           payments: receipts,
         });
         return;
+      }
+
+      // Static SPA delivery for single-process deployments. Every path is
+      // resolved strictly inside staticDir, so an encoded ../ can never escape it.
+      if (staticDir && (method === 'GET' || method === 'HEAD') && !pathname.startsWith('/api/')) {
+        let decodedPath: string;
+        try {
+          decodedPath = decodeURIComponent(pathname);
+        } catch {
+          sendJson(res, 400, { error: 'Malformed path' });
+          return;
+        }
+        const root = path.resolve(staticDir);
+        const hasExtension = Boolean(path.extname(decodedPath));
+        const wantsHtml = decodedPath === '/' || decodedPath.endsWith('/') || !hasExtension;
+        const indexPath = path.join(root, 'index.html');
+
+        if (wantsHtml && existsSync(indexPath)) {
+          const preview = buildLinkPreview(url.searchParams);
+          let html = readFileSync(indexPath, 'utf8');
+          if (preview) {
+            html = injectLinkPreview(html, preview, linkPreviewImageUrl(preview, req));
+          }
+          res.writeHead(200, {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Cache-Control': 'no-cache',
+          });
+          res.end(method === 'HEAD' ? undefined : html);
+          return;
+        }
+
+        const candidate = path.resolve(root, `.${decodedPath}`);
+        const insideRoot = candidate === root || candidate.startsWith(`${root}${path.sep}`);
+        if (insideRoot && existsSync(candidate) && statSync(candidate).isFile()) {
+          const body = readFileSync(candidate);
+          res.writeHead(200, {
+            'Content-Type': staticContentType(candidate),
+            'Content-Length': String(body.byteLength),
+            'Cache-Control': decodedPath.startsWith('/assets/')
+              ? 'public, max-age=31536000, immutable'
+              : 'public, max-age=300',
+          });
+          res.end(method === 'HEAD' ? undefined : body);
+          return;
+        }
       }
 
       sendJson(res, 404, { error: 'Not found' });

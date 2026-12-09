@@ -599,10 +599,11 @@ export default function App() {
 
       {accessSheets}
 
-      {storageMode === 'opfs' && Boolean(joinGroupId || shareDoc) && (
+      {Boolean(joinGroupId || shareDoc) && (
         <Suspense fallback={null}>
           <GroupSheet
-            // Joining imports a book, so an invite waits until it can be saved.
+            // An invite always opens. Readers on a browser that cannot save books
+            // see the Circle preview and a clear Chrome/Safari prompt instead.
             open
             onClose={() => {
               setShareDoc(null);
@@ -623,6 +624,7 @@ export default function App() {
             targetDoc={shareDoc}
             activeGroupId={shareDoc ? getSavedGroupForDoc(shareDoc.cts_hash) : null}
             joinGroupId={joinGroupId}
+            storageMode={storageMode}
             me={me}
             onRequireAuth={openAccount}
             onRequireUpgrade={openUpgrade}

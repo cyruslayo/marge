@@ -226,7 +226,7 @@ export function DiscoverSheet({
                       <span>Hosted by {club.host_name}</span>
                       <span aria-hidden="true">·</span>
                       <span className="uppercase tracking-wide">
-                        {club.mode === 'author_beta' ? 'Author beta' : 'BYO-EPUB'}
+                        {club.mode === 'author_beta' ? 'Author beta' : 'Book Club'}
                       </span>
                     </div>
                     <button
