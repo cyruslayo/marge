@@ -1679,3 +1679,398 @@ describe('Sprint 1B three-tier entitlements', () => {
     });
   });
 });
+
+describe('Sprint 1C Paystack monetization', () => {
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  const sprintSecret = 'sk_test_sprint1c_hmac_secret_98765';
+  let sprintTmpDir: string;
+  let devServer: ReturnType<typeof createMargeServer>;
+  let devBase: string;
+  let secretServer: ReturnType<typeof createMargeServer>;
+  let secretBase: string;
+
+  beforeAll(async () => {
+    sprintTmpDir = mkdtempSync(path.join(os.tmpdir(), 'marge-sprint1c-'));
+    devServer = createMargeServer({
+      dbPath: ':memory:',
+      blobsDir: path.join(sprintTmpDir, 'dev-blobs'),
+      port: 0,
+    });
+    devBase = `http://127.0.0.1:${await devServer.start(0)}`;
+
+    secretServer = createMargeServer({
+      dbPath: ':memory:',
+      blobsDir: path.join(sprintTmpDir, 'secret-blobs'),
+      port: 0,
+      paystackSecretKey: sprintSecret,
+    });
+    secretBase = `http://127.0.0.1:${await secretServer.start(0)}`;
+  });
+
+  afterAll(async () => {
+    await devServer.close();
+    await secretServer.close();
+    rmSync(sprintTmpDir, { recursive: true, force: true });
+  });
+
+  function account(
+    server: ReturnType<typeof createMargeServer>,
+    email: string,
+    proExpiresAt: number | null = null
+  ): { id: string; token: string } {
+    const user = server.repo.upsertUserByEmail({ email, pro_expires_at: proExpiresAt });
+    const token = `s1c-token-${crypto.randomUUID()}`;
+    server.repo.createSession(user.id, sha256Hex(token));
+    return { id: user.id, token };
+  }
+
+  function groupFor(server: ReturnType<typeof createMargeServer>, hostUserId: string, id?: string) {
+    const groupId = id ?? `s1c-${crypto.randomUUID().slice(0, 8)}`;
+    return server.repo.createGroup({
+      id: groupId,
+      mode: 'byo_epub',
+      title: `Sprint 1C ${groupId}`,
+      cts_hash: `hash-${groupId}`,
+      shingle_signature: [1, 2, 3],
+      host_user_id: hostUserId,
+    });
+  }
+
+  function bearer(token: string): Record<string, string> {
+    return { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` };
+  }
+
+  function postJson(base: string, pathname: string, body: unknown, token?: string) {
+    return fetch(`${base}${pathname}`, {
+      method: 'POST',
+      headers: token ? bearer(token) : { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  }
+
+  function sendWebhook(base: string, secret: string, payload: unknown): Promise<Response> {
+    const body = JSON.stringify(payload);
+    const signature = crypto.createHmac('sha512', secret).update(body).digest('hex');
+    return fetch(`${base}/api/paystack/webhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-paystack-signature': signature },
+      body,
+    });
+  }
+
+  it('sells all kobo-priced SKUs and extends the correct entitlement', async () => {
+    // Monthly: ₦2,000 → +30 days on the host.
+    const monthlyHost = account(devServer, 's1c-monthly@example.com');
+    const monthlyGroup = groupFor(devServer, monthlyHost.id);
+    const monthlyRes = await postJson(devBase, '/api/paystack/initialize', {
+      sku: 'book_club_pro_monthly',
+      groupId: monthlyGroup.id,
+      email: 's1c-monthly@example.com',
+    });
+    expect(monthlyRes.status).toBe(200);
+    expect(await monthlyRes.json()).toMatchObject({
+      devUpgraded: true,
+      plan_tier: 'book_club_pro',
+      amount_kobo: 200000,
+      sku: 'book_club_pro_monthly',
+    });
+    const afterMonthly = devServer.repo.getUserById(monthlyHost.id)!;
+    const monthlyDelta = (afterMonthly.pro_expires_at ?? 0) - Date.now();
+    expect(monthlyDelta).toBeGreaterThan(29.9 * DAY_MS);
+    expect(monthlyDelta).toBeLessThan(30.1 * DAY_MS);
+
+    // Yearly: ₦20,000 → +365 days.
+    const yearlyHost = account(devServer, 's1c-yearly@example.com');
+    const yearlyGroup = groupFor(devServer, yearlyHost.id);
+    const yearlyRes = await postJson(devBase, '/api/paystack/initialize', {
+      sku: 'book_club_pro_yearly',
+      groupId: yearlyGroup.id,
+      email: 's1c-yearly@example.com',
+    });
+    expect(yearlyRes.status).toBe(200);
+    expect(await yearlyRes.json()).toMatchObject({ amount_kobo: 2000000, devUpgraded: true });
+    const afterYearly = devServer.repo.getUserById(yearlyHost.id)!;
+    const yearlyDelta = (afterYearly.pro_expires_at ?? 0) - Date.now();
+    expect(yearlyDelta).toBeGreaterThan(364.9 * DAY_MS);
+    expect(yearlyDelta).toBeLessThan(365.1 * DAY_MS);
+
+    // Author Pass: ₦15,000 → author_pass for +90 days.
+    const author = account(devServer, 's1c-author@example.com');
+    const authorGroup = groupFor(devServer, author.id);
+    const authorRes = await postJson(devBase, '/api/paystack/initialize', {
+      sku: 'author_pass',
+      groupId: authorGroup.id,
+      email: 's1c-author@example.com',
+    });
+    expect(authorRes.status).toBe(200);
+    expect(await authorRes.json()).toMatchObject({
+      amount_kobo: 1500000,
+      plan_tier: 'author_pass',
+      devUpgraded: true,
+    });
+    const afterAuthor = devServer.repo.getGroup(authorGroup.id)!;
+    expect(afterAuthor.plan_tier).toBe('author_pass');
+    const authorDelta = (afterAuthor.plan_expires_at ?? 0) - Date.now();
+    expect(authorDelta).toBeGreaterThan(89.9 * DAY_MS);
+    expect(authorDelta).toBeLessThan(90.1 * DAY_MS);
+  });
+
+  it('extends another Circle host when a member sponsors the club', async () => {
+    const host = account(devServer, 's1c-sponsor-host@example.com');
+    const group = groupFor(devServer, host.id);
+    const sponsor = account(devServer, 's1c-sponsor-member@example.com');
+
+    const res = await postJson(
+      devBase,
+      '/api/paystack/initialize',
+      {
+        sku: 'book_club_pro_monthly',
+        sponsorGroupId: group.id,
+        email: 's1c-sponsor-member@example.com',
+      },
+      sponsor.token
+    );
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ devUpgraded: true, sku: 'book_club_pro_monthly' });
+
+    const hostAfter = devServer.repo.getUserById(host.id)!;
+    const delta = (hostAfter.pro_expires_at ?? 0) - Date.now();
+    expect(delta).toBeGreaterThan(29.9 * DAY_MS);
+    expect(delta).toBeLessThan(30.1 * DAY_MS);
+
+    const summaryRes = await fetch(`${devBase}/api/billing/summary`, {
+      headers: bearer(host.token),
+    });
+    expect(summaryRes.status).toBe(200);
+    const summary = (await summaryRes.json()) as {
+      tier: string;
+      pro_expires_at: number | null;
+      hosted_circle_count: number;
+      receipts: Array<{ sku: string; amount_kobo: number }>;
+    };
+    expect(summary.tier).toBe('book_club_pro');
+    expect(summary.pro_expires_at).toBe(hostAfter.pro_expires_at);
+    expect(summary.hosted_circle_count).toBe(1);
+    expect(summary.receipts.some((r) => r.sku === 'book_club_pro_monthly')).toBe(true);
+  });
+
+  it('never double-extends when verify and webhook fire for the same reference', async () => {
+    const host = account(secretServer, 's1c-idempotent@example.com');
+    const group = groupFor(secretServer, host.id);
+    const reference = 'ps_s1c_idempotent_1';
+    const event = {
+      event: 'charge.success',
+      data: {
+        reference,
+        amount: 200000,
+        metadata: { sku: 'book_club_pro_monthly', groupId: group.id },
+      },
+    };
+
+    expect((await sendWebhook(secretBase, sprintSecret, event)).status).toBe(200);
+    const afterFirst = secretServer.repo.getUserById(host.id)!;
+    const firstExpiry = afterFirst.pro_expires_at!;
+    expect(firstExpiry - Date.now()).toBeGreaterThan(29.9 * DAY_MS);
+
+    // The same delivery again must be a no-op.
+    expect((await sendWebhook(secretBase, sprintSecret, event)).status).toBe(200);
+    expect(secretServer.repo.getUserById(host.id)!.pro_expires_at).toBe(firstExpiry);
+
+    // Verify afterwards must also be a no-op, even though Paystack reports success.
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes('api.paystack.co/transaction/verify/')) {
+        return new Response(
+          JSON.stringify({
+            status: true,
+            data: {
+              status: 'success',
+              reference,
+              amount: 200000,
+              metadata: { sku: 'book_club_pro_monthly', groupId: group.id },
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return originalFetch(input, init);
+    }) as typeof fetch;
+    try {
+      const verifyRes = await fetch(
+        `${secretBase}/api/paystack/verify/${encodeURIComponent(reference)}`
+      );
+      expect(verifyRes.status).toBe(200);
+      expect(await verifyRes.json()).toMatchObject({
+        verified: true,
+        already_processed: true,
+        groupId: group.id,
+      });
+      expect(secretServer.repo.getUserById(host.id)!.pro_expires_at).toBe(firstExpiry);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('redeems promo codes and rejects them after max_uses is reached', async () => {
+    const user = account(devServer, 's1c-promo@example.com');
+    devServer.repo.createPromoCode({
+      code: 'LAUNCHSEED',
+      sku: 'book_club_pro_monthly',
+      duration_days: 30,
+      max_uses: 1,
+    });
+
+    const first = await postJson(
+      devBase,
+      '/api/billing/promo/redeem',
+      { code: 'launchseed' },
+      user.token
+    );
+    expect(first.status).toBe(200);
+    const firstJson = (await first.json()) as {
+      ok: boolean;
+      duration_days: number;
+      uses: number;
+      pro_expires_at: number;
+    };
+    expect(firstJson).toMatchObject({ ok: true, duration_days: 30, uses: 1 });
+    expect(firstJson.pro_expires_at - Date.now()).toBeGreaterThan(29.9 * DAY_MS);
+
+    const second = await postJson(
+      devBase,
+      '/api/billing/promo/redeem',
+      { code: 'LAUNCHSEED' },
+      user.token
+    );
+    expect(second.status).toBe(409);
+    expect(await second.json()).toMatchObject({ code: 'PROMO_EXHAUSTED' });
+    // The rejected redemption did not extend the plan again.
+    expect(devServer.repo.getUserById(user.id)!.pro_expires_at).toBe(firstJson.pro_expires_at);
+
+    const unknown = await postJson(
+      devBase,
+      '/api/billing/promo/redeem',
+      { code: 'NOPE' },
+      user.token
+    );
+    expect(unknown.status).toBe(404);
+  });
+
+  it('refuses the dev auto-upgrade fallback in production without a Paystack key', async () => {
+    const prodDir = mkdtempSync(path.join(os.tmpdir(), 'marge-prod-guard-'));
+    const prodServer = createMargeServer({
+      dbPath: ':memory:',
+      blobsDir: prodDir,
+      port: 0,
+    });
+    const prodBase = `http://127.0.0.1:${await prodServer.start(0)}`;
+    const previous = process.env.NODE_ENV;
+    process.env.NODE_ENV = 'production';
+    try {
+      const res = await postJson(prodBase, '/api/paystack/initialize', {
+        sku: 'book_club_pro_monthly',
+        email: 'prod@example.com',
+      });
+      expect(res.status).toBe(503);
+      expect(await res.json()).toMatchObject({ code: 'BILLING_UNAVAILABLE' });
+    } finally {
+      process.env.NODE_ENV = previous;
+      await prodServer.close();
+      rmSync(prodDir, { recursive: true, force: true });
+    }
+  });
+
+  it('unlocks a paid edition before the .marge blob can be downloaded', async () => {
+    const buyer = account(devServer, 's1c-edition-buyer@example.com');
+    const other = account(devServer, 's1c-edition-other@example.com');
+    const blob = new Uint8Array([0x4d, 0x41, 0x52, 0x47, 0x45, 1, 2, 3, 4]);
+
+    const blobRes = await fetch(`${devBase}/api/blobs/paid_edition.marge`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: blob,
+    });
+    expect(blobRes.status).toBe(200);
+
+    const publishRes = await postJson(devBase, '/api/editions', {
+      id: 'paid-edition-1',
+      cts_hash: 'paid-edition-hash',
+      title: 'The Paid Odyssey',
+      shingle_signature: [10, 20, 30],
+      creator_name: 'Creator Ada',
+      edition_title: 'Premium Seminar Track',
+      track_kind: 'study_guide',
+      blob_key: 'paid_edition.marge',
+      annotation_count: 12,
+      price_kobo: 250000,
+    });
+    expect(publishRes.status).toBe(201);
+
+    const listBefore = (await (
+      await fetch(`${devBase}/api/editions`, { headers: bearer(buyer.token) })
+    ).json()) as { editions: Array<{ id: string; price_kobo: number; owned: boolean }> };
+    const before = listBefore.editions.find((e) => e.id === 'paid-edition-1')!;
+    expect(before.price_kobo).toBe(250000);
+    expect(before.owned).toBe(false);
+
+    // Anonymous and non-owners cannot download.
+    expect((await fetch(`${devBase}/api/editions/paid-edition-1/download`)).status).toBe(401);
+    const locked = await fetch(`${devBase}/api/editions/paid-edition-1/download`, {
+      headers: bearer(other.token),
+    });
+    expect(locked.status).toBe(403);
+    expect(await locked.json()).toMatchObject({ code: 'EDITION_LOCKED' });
+
+    // The raw blob key is gated too, so the listing cannot be used as a bypass.
+    expect((await fetch(`${devBase}/api/blobs/paid_edition.marge`)).status).toBe(401);
+    expect(
+      (
+        await fetch(`${devBase}/api/blobs/paid_edition.marge`, {
+          headers: bearer(other.token),
+        })
+      ).status
+    ).toBe(403);
+
+    // Buying the edition in dev mode grants a personal entitlement.
+    const purchase = await postJson(
+      devBase,
+      '/api/paystack/initialize',
+      {
+        sku: 'edition_purchase',
+        editionId: 'paid-edition-1',
+        email: 's1c-edition-buyer@example.com',
+      },
+      buyer.token
+    );
+    expect(purchase.status).toBe(200);
+    expect(await purchase.json()).toMatchObject({
+      devUpgraded: true,
+      sku: 'edition_purchase',
+      amount_kobo: 250000,
+    });
+    expect(devServer.repo.getEditionEntitlement(buyer.id, 'paid-edition-1')).not.toBeNull();
+
+    const listAfter = (await (
+      await fetch(`${devBase}/api/editions`, { headers: bearer(buyer.token) })
+    ).json()) as { editions: Array<{ id: string; owned: boolean }> };
+    expect(listAfter.editions.find((e) => e.id === 'paid-edition-1')?.owned).toBe(true);
+
+    const download = await fetch(`${devBase}/api/editions/paid-edition-1/download`, {
+      headers: bearer(buyer.token),
+    });
+    expect(download.status).toBe(200);
+    expect(Array.from(new Uint8Array(await download.arrayBuffer()))).toEqual(Array.from(blob));
+
+    const rawBlob = await fetch(`${devBase}/api/blobs/paid_edition.marge`, {
+      headers: bearer(buyer.token),
+    });
+    expect(rawBlob.status).toBe(200);
+
+    // Another signed-in reader still needs their own purchase.
+    const otherDownload = await fetch(`${devBase}/api/editions/paid-edition-1/download`, {
+      headers: bearer(other.token),
+    });
+    expect(otherDownload.status).toBe(403);
+  });
+});

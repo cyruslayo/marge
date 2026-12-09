@@ -211,7 +211,57 @@ export interface PublishedEditionRecord {
   track_kind: 'commentary' | 'study_guide' | 'club_archive';
   blob_key: string;
   annotation_count: number;
+  /** Zero means the track is free to attach. */
+  price_kobo: number;
+  /** Optional Paystack subaccount code for the creator's 85% split. */
+  creator_subaccount: string | null;
   created_at: number;
+}
+
+export interface PaymentRecord {
+  reference: string;
+  user_id: string | null;
+  group_id: string | null;
+  edition_id: string | null;
+  sku: string;
+  amount_kobo: number;
+  currency: string;
+  status: string;
+  created_at: number;
+  paid_at: number | null;
+}
+
+export interface CreatePaymentInput {
+  reference: string;
+  user_id?: string | null;
+  group_id?: string | null;
+  edition_id?: string | null;
+  sku: string;
+  amount_kobo: number;
+  currency?: string;
+  status?: string;
+  created_at?: number;
+  paid_at?: number | null;
+}
+
+export interface PromoCodeRecord {
+  code: string;
+  sku: string;
+  duration_days: number;
+  max_uses: number;
+  uses: number;
+  expires_at: number | null;
+}
+
+export type PromoRedeemResult =
+  | { ok: true; promo: PromoCodeRecord }
+  | { ok: false; reason: 'not_found' | 'exhausted' | 'expired' };
+
+export interface EditionEntitlementRecord {
+  user_id: string;
+  edition_id: string;
+  reference: string | null;
+  granted_at: number;
 }
 
 export interface ServerRepository {
@@ -286,8 +336,41 @@ export interface ServerRepository {
   respondCheckpoint(checkpointId: string, userId: string, choice: string, noteText?: string | null): void;
   pushVaultOp(vaultId: string, opId: string, hlc: string, ciphertextJson: string): VaultOpRecord;
   listVaultOpsSince(vaultId: string, sinceSeq: number): { rows: VaultOpRecord[]; latest_seq: number };
-  publishEdition(input: Omit<PublishedEditionRecord, 'created_at'>): PublishedEditionRecord;
+  publishEdition(
+    input: Omit<PublishedEditionRecord, 'created_at' | 'price_kobo' | 'creator_subaccount'> & {
+      price_kobo?: number;
+      creator_subaccount?: string | null;
+      created_at?: number;
+    }
+  ): PublishedEditionRecord;
   listEditions(): PublishedEditionRecord[];
+  getEdition(id: string): PublishedEditionRecord | null;
+  createPayment(input: CreatePaymentInput): PaymentRecord;
+  getPayment(reference: string): PaymentRecord | null;
+  markPaymentPaid(
+    reference: string,
+    patch?: Partial<Omit<CreatePaymentInput, 'reference' | 'created_at'>>,
+    paidAt?: number
+  ): { payment: PaymentRecord; alreadyPaid: boolean } | null;
+  listPaymentsForUser(userId: string, limit?: number): PaymentRecord[];
+  createPromoCode(input: {
+    code: string;
+    sku: string;
+    duration_days: number;
+    max_uses: number;
+    uses?: number;
+    expires_at?: number | null;
+  }): PromoCodeRecord;
+  getPromoCode(code: string): PromoCodeRecord | null;
+  redeemPromoCode(code: string, now?: number): PromoRedeemResult;
+  grantEditionEntitlement(
+    userId: string,
+    editionId: string,
+    reference?: string | null,
+    now?: number
+  ): EditionEntitlementRecord;
+  getEditionEntitlement(userId: string, editionId: string): EditionEntitlementRecord | null;
+  listEditionEntitlements(userId: string): EditionEntitlementRecord[];
   upsertUserByEmail(input: UpsertUserInput): UserRecord;
   setUserProExpiresAt(userId: string, expiresAt: number | null): UserRecord | null;
   getUserByEmail(email: string): UserRecord | null;
@@ -422,7 +505,42 @@ CREATE TABLE IF NOT EXISTS published_editions (
   track_kind TEXT NOT NULL,
   blob_key TEXT NOT NULL,
   annotation_count INTEGER NOT NULL,
+  price_kobo INTEGER NOT NULL DEFAULT 0,
+  creator_subaccount TEXT,
   created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS edition_entitlements (
+  user_id TEXT NOT NULL,
+  edition_id TEXT NOT NULL,
+  reference TEXT,
+  granted_at INTEGER NOT NULL,
+  PRIMARY KEY (user_id, edition_id)
+);
+
+CREATE TABLE IF NOT EXISTS payments (
+  reference TEXT PRIMARY KEY,
+  user_id TEXT,
+  group_id TEXT,
+  edition_id TEXT,
+  sku TEXT NOT NULL,
+  amount_kobo INTEGER NOT NULL,
+  currency TEXT NOT NULL DEFAULT 'NGN',
+  status TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  paid_at INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_payments_user ON payments(user_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_payments_group ON payments(group_id, created_at);
+
+CREATE TABLE IF NOT EXISTS promo_codes (
+  code TEXT PRIMARY KEY,
+  sku TEXT NOT NULL,
+  duration_days INTEGER NOT NULL,
+  max_uses INTEGER NOT NULL,
+  uses INTEGER NOT NULL DEFAULT 0,
+  expires_at INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS users (
@@ -532,6 +650,59 @@ function mapSessionRow(row: Record<string, unknown>): AuthSessionRecord {
   };
 }
 
+function mapEditionRow(row: Record<string, unknown>): PublishedEditionRecord {
+  return {
+    id: String(row.id),
+    cts_hash: String(row.cts_hash),
+    title: String(row.title),
+    shingle_signature: JSON.parse(String(row.shingle_signature || '[]')) as number[],
+    creator_name: String(row.creator_name),
+    edition_title: String(row.edition_title),
+    description: strOrNull(row.description),
+    track_kind: String(row.track_kind) as PublishedEditionRecord['track_kind'],
+    blob_key: String(row.blob_key),
+    annotation_count: Number(row.annotation_count ?? 0),
+    price_kobo: Number(row.price_kobo ?? 0),
+    creator_subaccount: strOrNull(row.creator_subaccount),
+    created_at: Number(row.created_at),
+  };
+}
+
+function mapPaymentRow(row: Record<string, unknown>): PaymentRecord {
+  return {
+    reference: String(row.reference),
+    user_id: strOrNull(row.user_id),
+    group_id: strOrNull(row.group_id),
+    edition_id: strOrNull(row.edition_id),
+    sku: String(row.sku),
+    amount_kobo: Number(row.amount_kobo),
+    currency: String(row.currency ?? 'NGN'),
+    status: String(row.status),
+    created_at: Number(row.created_at),
+    paid_at: numOrNull(row.paid_at),
+  };
+}
+
+function mapPromoRow(row: Record<string, unknown>): PromoCodeRecord {
+  return {
+    code: String(row.code),
+    sku: String(row.sku),
+    duration_days: Number(row.duration_days),
+    max_uses: Number(row.max_uses),
+    uses: Number(row.uses ?? 0),
+    expires_at: numOrNull(row.expires_at),
+  };
+}
+
+function mapEntitlementRow(row: Record<string, unknown>): EditionEntitlementRecord {
+  return {
+    user_id: String(row.user_id),
+    edition_id: String(row.edition_id),
+    reference: strOrNull(row.reference),
+    granted_at: Number(row.granted_at),
+  };
+}
+
 /** True when a stored annotation payload carries a deleted_at tombstone. */
 function isTombstone(payloadJson: string): boolean {
   try {
@@ -584,6 +755,16 @@ export function createServerRepository(
     db.exec('ALTER TABLE synced_annotations ADD COLUMN updated_at INTEGER');
   }
   db.exec('CREATE INDEX IF NOT EXISTS idx_synced_annotations_seq ON synced_annotations(group_id, seq)');
+
+  const editionCols = db.prepare('PRAGMA table_info(published_editions)').all() as Array<{
+    name: string;
+  }>;
+  if (!editionCols.some((c) => c.name === 'price_kobo')) {
+    db.exec('ALTER TABLE published_editions ADD COLUMN price_kobo INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!editionCols.some((c) => c.name === 'creator_subaccount')) {
+    db.exec('ALTER TABLE published_editions ADD COLUMN creator_subaccount TEXT');
+  }
 
   const stmtInsertGroup = db.prepare(`
     INSERT INTO groups (
@@ -1251,11 +1432,13 @@ export function createServerRepository(
     },
 
     publishEdition(input) {
-      const createdAt = Date.now();
+      const createdAt = input.created_at ?? Date.now();
+      const priceKobo = Math.max(0, Math.trunc(input.price_kobo ?? 0));
+      const creatorSubaccount = input.creator_subaccount ?? null;
       db.prepare(
         `INSERT OR REPLACE INTO published_editions (
-          id, cts_hash, title, shingle_signature, creator_name, edition_title, description, track_kind, blob_key, annotation_count, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          id, cts_hash, title, shingle_signature, creator_name, edition_title, description, track_kind, blob_key, annotation_count, price_kobo, creator_subaccount, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ).run(
         input.id,
         input.cts_hash,
@@ -1267,28 +1450,210 @@ export function createServerRepository(
         input.track_kind,
         input.blob_key,
         input.annotation_count,
+        priceKobo,
+        creatorSubaccount,
         createdAt
       );
-      return { ...input, created_at: createdAt };
+      return {
+        ...input,
+        price_kobo: priceKobo,
+        creator_subaccount: creatorSubaccount,
+        created_at: createdAt,
+      };
     },
 
     listEditions() {
       const rows = db
         .prepare('SELECT * FROM published_editions ORDER BY created_at DESC')
         .all() as Record<string, unknown>[];
-      return rows.map((r) => ({
-        id: String(r.id),
-        cts_hash: String(r.cts_hash),
-        title: String(r.title),
-        shingle_signature: JSON.parse(String(r.shingle_signature || '[]')) as number[],
-        creator_name: String(r.creator_name),
-        edition_title: String(r.edition_title),
-        description: strOrNull(r.description),
-        track_kind: String(r.track_kind) as PublishedEditionRecord['track_kind'],
-        blob_key: String(r.blob_key),
-        annotation_count: Number(r.annotation_count ?? 0),
-        created_at: Number(r.created_at),
-      }));
+      return rows.map(mapEditionRow);
+    },
+
+    getEdition(id) {
+      const row = db.prepare('SELECT * FROM published_editions WHERE id = ?').get(id) as
+        | Record<string, unknown>
+        | undefined;
+      return row ? mapEditionRow(row) : null;
+    },
+
+    createPayment(input) {
+      const createdAt = input.created_at ?? Date.now();
+      db.prepare(
+        `INSERT INTO payments (
+          reference, user_id, group_id, edition_id, sku, amount_kobo, currency, status, created_at, paid_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(reference) DO UPDATE SET
+          user_id = COALESCE(excluded.user_id, payments.user_id),
+          group_id = COALESCE(excluded.group_id, payments.group_id),
+          edition_id = COALESCE(excluded.edition_id, payments.edition_id),
+          sku = excluded.sku,
+          amount_kobo = excluded.amount_kobo,
+          currency = excluded.currency`
+      ).run(
+        input.reference,
+        input.user_id ?? null,
+        input.group_id ?? null,
+        input.edition_id ?? null,
+        input.sku,
+        input.amount_kobo,
+        input.currency ?? 'NGN',
+        input.status ?? 'pending',
+        createdAt,
+        input.paid_at ?? null
+      );
+      return this.getPayment(input.reference)!;
+    },
+
+    getPayment(reference) {
+      const row = db.prepare('SELECT * FROM payments WHERE reference = ?').get(reference) as
+        | Record<string, unknown>
+        | undefined;
+      return row ? mapPaymentRow(row) : null;
+    },
+
+    markPaymentPaid(reference, patch = {}, paidAt = Date.now()) {
+      const existing = this.getPayment(reference);
+      if (existing?.status === 'success') {
+        return { payment: existing, alreadyPaid: true };
+      }
+      const sku = patch.sku ?? existing?.sku;
+      const amountKobo = patch.amount_kobo ?? existing?.amount_kobo;
+      if (!existing && (!sku || amountKobo == null)) return null;
+
+      if (!existing) {
+        db.prepare(
+          `INSERT INTO payments (
+            reference, user_id, group_id, edition_id, sku, amount_kobo, currency, status, created_at, paid_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'success', ?, ?)`
+        ).run(
+          reference,
+          patch.user_id ?? null,
+          patch.group_id ?? null,
+          patch.edition_id ?? null,
+          sku!,
+          amountKobo!,
+          patch.currency ?? 'NGN',
+          paidAt,
+          paidAt
+        );
+      } else {
+        db.prepare(
+          `UPDATE payments SET
+            status = 'success',
+            paid_at = COALESCE(paid_at, ?),
+            user_id = COALESCE(?, user_id),
+            group_id = COALESCE(?, group_id),
+            edition_id = COALESCE(?, edition_id),
+            sku = ?,
+            amount_kobo = ?,
+            currency = ?
+          WHERE reference = ?`
+        ).run(
+          paidAt,
+          patch.user_id ?? null,
+          patch.group_id ?? null,
+          patch.edition_id ?? null,
+          sku!,
+          amountKobo!,
+          patch.currency ?? existing.currency,
+          reference
+        );
+      }
+      return { payment: this.getPayment(reference)!, alreadyPaid: false };
+    },
+
+    listPaymentsForUser(userId, limit = 50) {
+      const rows = db
+        .prepare(
+          `SELECT * FROM payments
+           WHERE user_id = ?
+              OR group_id IN (SELECT id FROM groups WHERE host_user_id = ?)
+           ORDER BY created_at DESC
+           LIMIT ?`
+        )
+        .all(userId, userId, Math.max(1, limit)) as Record<string, unknown>[];
+      return rows.map(mapPaymentRow);
+    },
+
+    createPromoCode(input) {
+      const code = String(input.code).trim().toUpperCase();
+      db.prepare(
+        `INSERT INTO promo_codes (code, sku, duration_days, max_uses, uses, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(code) DO UPDATE SET
+           sku = excluded.sku,
+           duration_days = excluded.duration_days,
+           max_uses = excluded.max_uses,
+           uses = excluded.uses,
+           expires_at = excluded.expires_at`
+      ).run(
+        code,
+        input.sku,
+        Math.max(1, Math.trunc(input.duration_days)),
+        Math.max(1, Math.trunc(input.max_uses)),
+        Math.max(0, Math.trunc(input.uses ?? 0)),
+        input.expires_at ?? null
+      );
+      return this.getPromoCode(code)!;
+    },
+
+    getPromoCode(code) {
+      const row = db
+        .prepare('SELECT * FROM promo_codes WHERE code = ?')
+        .get(String(code).trim().toUpperCase()) as Record<string, unknown> | undefined;
+      return row ? mapPromoRow(row) : null;
+    },
+
+    redeemPromoCode(code, now = Date.now()) {
+      const normalized = String(code).trim().toUpperCase();
+      const promo = this.getPromoCode(normalized);
+      if (!promo) return { ok: false, reason: 'not_found' };
+      if (promo.expires_at != null && promo.expires_at <= now) {
+        return { ok: false, reason: 'expired' };
+      }
+      const info = db
+        .prepare(
+          `UPDATE promo_codes SET uses = uses + 1
+           WHERE code = ? AND uses < max_uses AND (expires_at IS NULL OR expires_at > ?)`
+        )
+        .run(normalized, now);
+      if (Number(info.changes ?? 0) === 0) {
+        const fresh = this.getPromoCode(normalized);
+        if (fresh && fresh.expires_at != null && fresh.expires_at <= now) {
+          return { ok: false, reason: 'expired' };
+        }
+        return { ok: false, reason: 'exhausted' };
+      }
+      return { ok: true, promo: this.getPromoCode(normalized)! };
+    },
+
+    grantEditionEntitlement(userId, editionId, reference = null, now = Date.now()) {
+      db.prepare(
+        `INSERT INTO edition_entitlements (user_id, edition_id, reference, granted_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(user_id, edition_id) DO UPDATE SET
+           reference = COALESCE(excluded.reference, edition_entitlements.reference),
+           granted_at = edition_entitlements.granted_at`
+      ).run(userId, editionId, reference, now);
+      return this.getEditionEntitlement(userId, editionId)!;
+    },
+
+    getEditionEntitlement(userId, editionId) {
+      const row = db
+        .prepare(
+          'SELECT * FROM edition_entitlements WHERE user_id = ? AND edition_id = ?'
+        )
+        .get(userId, editionId) as Record<string, unknown> | undefined;
+      return row ? mapEntitlementRow(row) : null;
+    },
+
+    listEditionEntitlements(userId) {
+      const rows = db
+        .prepare(
+          'SELECT * FROM edition_entitlements WHERE user_id = ? ORDER BY granted_at DESC'
+        )
+        .all(userId) as Record<string, unknown>[];
+      return rows.map(mapEntitlementRow);
     },
 
     upsertUserByEmail(input) {

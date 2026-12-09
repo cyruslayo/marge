@@ -13,6 +13,7 @@ import {
   type ReaderProfile,
 } from '../workers/syncClient';
 import { mediaClient, storageClient } from '../workers/workerClient';
+import { BillingSheet } from './BillingSheet';
 import { BookCard } from './BookCard';
 import { BookCover } from './BookCover';
 import { BookListRow } from './BookListRow';
@@ -91,6 +92,8 @@ interface LibraryShelfProps {
     groupId?: string | null,
     tier?: 'book_club_pro' | 'author_pass'
   ) => void;
+  /** Re-read the account after a renewal or promo redemption. */
+  onRefreshMe?: () => void;
 }
 
 function accountPlanLabel(me?: MeResponse | null): string {
@@ -115,10 +118,12 @@ export function LibraryShelf({
   me,
   onOpenAccount,
   onRequireUpgrade,
+  onRefreshMe,
 }: LibraryShelfProps) {
   const [ingesting, setIngesting] = useState(false);
   const [dragActive, setDragActive] = useState(false);
   const [infoOpen, setInfoOpen] = useState(false);
+  const [billingOpen, setBillingOpen] = useState(false);
   const [ftsSearchOpen, setFtsSearchOpen] = useState(false);
   const [vaultOpen, setVaultOpen] = useState(false);
   const [editionsOpen, setEditionsOpen] = useState(false);
@@ -1011,6 +1016,25 @@ export function LibraryShelf({
             </span>
           </button>
 
+          <button
+            type="button"
+            onClick={() => {
+              setInfoOpen(false);
+              setBillingOpen(true);
+            }}
+            className="flex min-h-[44px] w-full items-center justify-between gap-3 rounded-2xl border border-stone-200 bg-white p-4 text-left transition-colors hover:bg-stone-50 cursor-pointer"
+          >
+            <span className="min-w-0">
+              <span className="block text-sm font-medium text-stone-800">Billing &amp; Receipts</span>
+              <span className="block truncate text-xs text-stone-500">
+                Plan, expiry date and payment history
+              </span>
+            </span>
+            <span className="shrink-0 text-stone-400" aria-hidden="true">
+              →
+            </span>
+          </button>
+
           <div className="rounded-2xl border border-stone-200 bg-white p-4 space-y-2">
             <div className="flex items-center justify-between gap-2">
               <span className="text-sm font-medium text-stone-800">Device Storage</span>
@@ -1151,9 +1175,20 @@ export function LibraryShelf({
             onClose={() => setEditionsOpen(false)}
             documents={documents}
             onAttached={(target) => onOpenBook(target)}
+            me={me}
+            onNeedSignIn={onOpenAccount}
+            onPurchased={onRefreshMe}
           />
         </Suspense>
       )}
+
+      <BillingSheet
+        open={billingOpen}
+        onClose={() => setBillingOpen(false)}
+        me={me ?? null}
+        onNeedSignIn={onOpenAccount}
+        onUpgraded={onRefreshMe}
+      />
 
       {commonplaceOpen && (
         <Suspense fallback={null}>

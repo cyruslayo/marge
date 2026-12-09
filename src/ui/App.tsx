@@ -7,6 +7,7 @@ import {
   getMe,
   getSavedGroupForDoc,
   setSavedGroupForDoc,
+  verifyPaystackReference,
   type MeResponse,
 } from '../workers/syncClient';
 import { onBookDeleted, storageClient } from '../workers/workerClient';
@@ -59,6 +60,7 @@ export default function App() {
   const [upgradeTier, setUpgradeTier] = useState<'book_club_pro' | 'author_pass'>(
     'book_club_pro'
   );
+  const [upgradeSponsorGroupId, setUpgradeSponsorGroupId] = useState<string | null>(null);
 
   useEffect(() => {
     if (import.meta.env.MODE === 'test') return;
@@ -84,11 +86,13 @@ export default function App() {
     (
       reason?: string,
       groupId?: string | null,
-      tier: 'book_club_pro' | 'author_pass' = 'book_club_pro'
+      tier: 'book_club_pro' | 'author_pass' = 'book_club_pro',
+      sponsorGroupId?: string | null
     ) => {
       setUpgradeReason(reason ?? null);
       setUpgradeGroupId(groupId ?? null);
       setUpgradeTier(tier);
+      setUpgradeSponsorGroupId(sponsorGroupId ?? null);
       setUpgradeOpen(true);
     },
     []
@@ -102,6 +106,50 @@ export default function App() {
       // Keep the cached plan when the server is unreachable.
     }
   }, []);
+
+  // Paystack redirects back with ?paystack_ref=...; sponsor links arrive as ?sponsor=...
+  useEffect(() => {
+    if (import.meta.env.MODE === 'test') return;
+    const params = new URLSearchParams(window.location.search);
+    const reference = params.get('paystack_ref');
+    const sponsor = params.get('sponsor');
+    if (!reference && !sponsor) return;
+
+    if (reference) {
+      params.delete('paystack_ref');
+      void verifyPaystackReference(reference)
+        .then((result) => {
+          if (result.verified) {
+            setBannerMessage('Payment confirmed — your plan is active.');
+            void refreshMe();
+          } else {
+            setBannerMessage(
+              'We could not confirm that payment yet. If you were charged, it will reconcile shortly.'
+            );
+          }
+        })
+        .catch(() => {
+          setBannerMessage(
+            'We could not confirm that payment yet. If you were charged, it will reconcile shortly.'
+          );
+        });
+    }
+    if (sponsor) {
+      params.delete('sponsor');
+      openUpgrade(
+        'Sponsor this Circle with 30 days of Book Club Pro — up to 50 seats, unlimited voice memos and Live Stage.',
+        null,
+        'book_club_pro',
+        sponsor
+      );
+    }
+    const search = params.toString();
+    window.history.replaceState(
+      window.history.state,
+      '',
+      `${window.location.pathname}${search ? `?${search}` : ''}${window.location.hash}`
+    );
+  }, [openUpgrade, refreshMe]);
 
   /** A guest creating a brand-new circle is asked to sign in; existing circles stay open. */
   const requestShare = useCallback(
@@ -427,9 +475,13 @@ export default function App() {
       />
       <UpgradeSheet
         open={upgradeOpen}
-        onClose={() => setUpgradeOpen(false)}
+        onClose={() => {
+          setUpgradeOpen(false);
+          setUpgradeSponsorGroupId(null);
+        }}
         me={me}
         groupId={upgradeGroupId}
+        sponsorGroupId={upgradeSponsorGroupId}
         reason={upgradeReason}
         tier={upgradeTier}
         onNeedSignIn={(reason) => {
@@ -527,6 +579,7 @@ export default function App() {
         me={me}
         onOpenAccount={openAccount}
         onRequireUpgrade={openUpgrade}
+        onRefreshMe={() => void refreshMe()}
       />
 
       {accessSheets}

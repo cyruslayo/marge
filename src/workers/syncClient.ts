@@ -458,25 +458,112 @@ export async function getGroup(groupId: string): Promise<GroupMeta> {
   return fetchJson<GroupMeta>(`/api/groups/${encodeURIComponent(groupId)}`);
 }
 
+export type BillingSku =
+  | 'book_club_pro_monthly'
+  | 'book_club_pro_yearly'
+  | 'author_pass'
+  | 'edition_purchase';
+
 export interface PaystackInitializeResult {
   authorization_url: string | null;
   reference: string;
   devUpgraded: boolean;
   plan_tier: PlanTier;
+  sku?: BillingSku;
+  amount_kobo?: number;
 }
 
-/** Starts a plan upgrade for a Circle. Dev mode upgrades immediately without a Paystack key. */
-export async function initializePaystack(input: {
-  tier: Exclude<PlanTier, 'free'>;
-  groupId: string;
+export interface PaystackInitializeInput {
+  sku?: BillingSku;
+  /** Legacy Circle-level upgrade path. */
+  tier?: Exclude<PlanTier, 'free'>;
+  groupId?: string | null;
+  /** A member paying for another Circle's host. */
+  sponsorGroupId?: string | null;
+  editionId?: string | null;
   email: string;
   callbackUrl?: string;
-}): Promise<PaystackInitializeResult> {
+}
+
+/** Starts a plan, sponsorship or edition purchase. Dev mode fulfils immediately. */
+export async function initializePaystack(
+  input: PaystackInitializeInput
+): Promise<PaystackInitializeResult> {
   return fetchJson<PaystackInitializeResult>('/api/paystack/initialize', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     credentials: 'include',
     body: JSON.stringify(input),
+  });
+}
+
+export interface PaystackVerifyResult {
+  verified: boolean;
+  status: string;
+  groupId?: string | null;
+  plan_tier?: PlanTier;
+  sku?: BillingSku | null;
+  edition_id?: string | null;
+  already_processed?: boolean;
+}
+
+export async function verifyPaystackReference(
+  reference: string
+): Promise<PaystackVerifyResult> {
+  return fetchJson<PaystackVerifyResult>(
+    `/api/paystack/verify/${encodeURIComponent(reference)}`,
+    { credentials: 'include' }
+  );
+}
+
+export interface PaymentReceipt {
+  reference: string;
+  user_id: string | null;
+  group_id: string | null;
+  edition_id: string | null;
+  sku: string;
+  amount_kobo: number;
+  currency: string;
+  status: string;
+  created_at: number;
+  paid_at: number | null;
+}
+
+export interface BillingSummary {
+  tier: AuthTier;
+  plan: AuthTier;
+  pro_expires_at: number | null;
+  pro_active: boolean;
+  hosted_circle_count: number;
+  hosted_circles: number;
+  entitlements: Entitlements;
+  receipts: PaymentReceipt[];
+  payments: PaymentReceipt[];
+}
+
+export async function getBillingSummary(): Promise<BillingSummary> {
+  return fetchJson<BillingSummary>('/api/billing/summary', { credentials: 'include' });
+}
+
+export interface PromoRedeemResponse {
+  ok: boolean;
+  code: string;
+  sku: string;
+  duration_days: number;
+  uses: number;
+  max_uses: number;
+  pro_expires_at: number | null;
+}
+
+export async function redeemPromoCode(
+  code: string,
+  groupId?: string | null
+): Promise<PromoRedeemResponse> {
+  return fetchJson<PromoRedeemResponse>('/api/billing/promo/redeem', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+    body: JSON.stringify({ code, ...(groupId ? { groupId } : {}) }),
   });
 }
 
@@ -721,11 +808,18 @@ export interface PublishedEdition {
   track_kind: 'commentary' | 'study_guide' | 'club_archive';
   blob_key: string;
   annotation_count: number;
+  /** Zero means free to attach. Stored in kobo. */
+  price_kobo: number;
+  creator_subaccount: string | null;
+  /** True when the signed-in reader already owns a paid track (or it is free). */
+  owned?: boolean;
   created_at: number;
 }
 
 export async function listPublishedEditions(): Promise<PublishedEdition[]> {
-  const res = await fetchJson<{ editions: PublishedEdition[] }>('/api/editions');
+  const res = await fetchJson<{ editions: PublishedEdition[] }>('/api/editions', {
+    credentials: 'include',
+  });
   return res.editions;
 }
 
@@ -739,12 +833,32 @@ export async function publishEdition(input: {
   track_kind: 'commentary' | 'study_guide' | 'club_archive';
   blob_key: string;
   annotation_count: number;
+  price_kobo?: number;
+  creator_subaccount?: string | null;
 }): Promise<PublishedEdition> {
   return fetchJson<PublishedEdition>('/api/editions', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(input),
   });
+}
+
+/** Downloads an edition with entitlement enforcement on the server. */
+export async function downloadEditionBlob(editionId: string): Promise<ArrayBuffer> {
+  const res = await fetch(
+    `/api/editions/${encodeURIComponent(editionId)}/download`,
+    { credentials: 'include' }
+  );
+  if (!res.ok) {
+    const data = (await res.json().catch(() => ({}))) as { error?: string; code?: string };
+    throw new ApiError(
+      data.error || `Failed to download edition (${res.status})`,
+      res.status,
+      data.code,
+      data
+    );
+  }
+  return res.arrayBuffer();
 }
 
 export interface ProgressExtras {
