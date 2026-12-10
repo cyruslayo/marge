@@ -345,6 +345,25 @@ export interface PushSubscriptionInput {
   created_at?: number;
 }
 
+/** One stored blob, tracked so a Circle's storage quota can be enforced. */
+export interface BlobObjectRecord {
+  key: string;
+  group_id: string | null;
+  owner_user_id: string | null;
+  bytes: number;
+  content_type: string | null;
+  created_at: number;
+}
+
+export interface RecordBlobObjectInput {
+  key: string;
+  group_id?: string | null;
+  owner_user_id?: string | null;
+  bytes: number;
+  content_type?: string | null;
+  created_at?: number;
+}
+
 export type NotificationKind =
   | 'join_blocked'
   | 'reply'
@@ -539,6 +558,10 @@ export interface ServerRepository {
   ): PushSubscriptionRecord;
   deletePushSubscription(endpoint: string, userId?: string): boolean;
   listPushSubscriptions(userId: string): PushSubscriptionRecord[];
+  /** Stores accounting for a blob, replacing the row when the key is overwritten. */
+  recordBlobObject(input: RecordBlobObjectInput): BlobObjectRecord;
+  /** Total bytes stored for a Circle, used to enforce its storage quota. */
+  sumBlobBytesForGroup(groupId: string): number;
   createNotification(input: CreateNotificationInput): NotificationRecord;
   listNotifications(userId: string, limit?: number): NotificationListRecord;
   markNotificationsRead(userId: string, ids?: string[] | null, now?: number): number;
@@ -817,6 +840,18 @@ CREATE TABLE IF NOT EXISTS push_subscriptions (
 
 CREATE INDEX IF NOT EXISTS idx_push_subscriptions_user
   ON push_subscriptions(user_id);
+
+CREATE TABLE IF NOT EXISTS blob_objects (
+  key TEXT PRIMARY KEY,
+  group_id TEXT,
+  owner_user_id TEXT,
+  bytes INTEGER NOT NULL,
+  content_type TEXT,
+  created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_blob_objects_group
+  ON blob_objects(group_id);
 
 CREATE TABLE IF NOT EXISTS notifications (
   id TEXT PRIMARY KEY,
@@ -1294,6 +1329,20 @@ export function createServerRepository(
   );
   const stmtListPushSubscriptions = db.prepare(
     'SELECT * FROM push_subscriptions WHERE user_id = ? ORDER BY created_at DESC'
+  );
+  const stmtRecordBlobObject = db.prepare(`
+    INSERT INTO blob_objects (key, group_id, owner_user_id, bytes, content_type, created_at)
+    VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT(key) DO UPDATE SET
+      group_id = excluded.group_id,
+      owner_user_id = COALESCE(excluded.owner_user_id, blob_objects.owner_user_id),
+      bytes = excluded.bytes,
+      content_type = COALESCE(excluded.content_type, blob_objects.content_type),
+      created_at = excluded.created_at
+  `);
+  const stmtGetBlobObject = db.prepare('SELECT * FROM blob_objects WHERE key = ?');
+  const stmtSumBlobBytesForGroup = db.prepare(
+    'SELECT COALESCE(SUM(bytes), 0) AS total FROM blob_objects WHERE group_id = ?'
   );
   const stmtInsertNotification = db.prepare(`
     INSERT INTO notifications (
@@ -2337,6 +2386,32 @@ export function createServerRepository(
     listPushSubscriptions(userId) {
       const rows = stmtListPushSubscriptions.all(userId) as Record<string, unknown>[];
       return rows.map(mapPushSubscriptionRow);
+    },
+
+    recordBlobObject(input) {
+      const createdAt = input.created_at ?? Date.now();
+      stmtRecordBlobObject.run(
+        input.key,
+        input.group_id ?? null,
+        input.owner_user_id ?? null,
+        Math.max(0, Math.trunc(input.bytes)),
+        input.content_type ?? null,
+        createdAt
+      );
+      const row = stmtGetBlobObject.get(input.key) as Record<string, unknown>;
+      return {
+        key: String(row.key),
+        group_id: strOrNull(row.group_id),
+        owner_user_id: strOrNull(row.owner_user_id),
+        bytes: Number(row.bytes),
+        content_type: strOrNull(row.content_type),
+        created_at: Number(row.created_at),
+      };
+    },
+
+    sumBlobBytesForGroup(groupId) {
+      const row = stmtSumBlobBytesForGroup.get(groupId) as { total?: number } | undefined;
+      return Number(row?.total ?? 0);
     },
 
     createNotification(input) {

@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
 import { generateSigningKeyPair, signPayload } from '../src/core/signing';
 import { createMargeServer, type GoogleIdentity, type PushPayload } from './index';
@@ -1119,6 +1119,185 @@ describe('Marge Sync, Blob & Paystack Server', () => {
     } finally {
       await rlServer.close();
       rmSync(rlDir, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces per-Circle blob storage quotas with 413 STORAGE_QUOTA_EXCEEDED', async () => {
+    const gid = 'quota-free-circle';
+    await createTestGroup(baseUrl, gid);
+    const quota = 50 * 1024 * 1024;
+    serverRepo.recordBlobObject({
+      key: 'quota-seed.bin',
+      group_id: gid,
+      bytes: quota - 10,
+    });
+
+    const rejected = await fetch(`${baseUrl}/api/blobs/quota-over.bin?groupId=${gid}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: new Uint8Array(20),
+    });
+    expect(rejected.status).toBe(413);
+    const body = (await rejected.json()) as Record<string, unknown>;
+    expect(body).toMatchObject({
+      error: 'Circle storage quota reached',
+      code: 'STORAGE_QUOTA_EXCEEDED',
+      used_bytes: quota - 10,
+      quota_bytes: quota,
+    });
+
+    // The x-marge-group-id header is equivalent to the query parameter and the
+    // accepted upload is recorded against the Circle.
+    const accepted = await fetch(`${baseUrl}/api/blobs/quota-ok.bin`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'x-marge-group-id': gid,
+      },
+      body: new Uint8Array(5),
+    });
+    expect(accepted.status).toBe(200);
+    expect(serverRepo.sumBlobBytesForGroup(gid)).toBe(quota - 5);
+
+    // Pro Circles get the larger 500 MB ceiling.
+    const proGid = 'quota-pro-circle';
+    await createTestGroup(baseUrl, proGid);
+    const upgrade = await fetch(`${baseUrl}/api/paystack/initialize`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        tier: 'book_club_pro',
+        groupId: proGid,
+        email: 'quota@marge.app',
+      }),
+    });
+    expect(upgrade.status).toBe(200);
+    serverRepo.recordBlobObject({
+      key: 'quota-pro-seed.bin',
+      group_id: proGid,
+      bytes: quota + 1024,
+    });
+    const proAccepted = await fetch(`${baseUrl}/api/blobs/quota-pro-ok.bin`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'x-marge-group-id': proGid,
+      },
+      body: new Uint8Array(10),
+    });
+    expect(proAccepted.status).toBe(200);
+    expect(serverRepo.sumBlobBytesForGroup(proGid)).toBe(quota + 1024 + 10);
+  });
+
+  it('signs authenticated R2 PUT and GET requests', async () => {
+    const originalFetch = globalThis.fetch;
+    const r2Calls: Array<{ url: string; init: RequestInit }> = [];
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const rawUrl =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (rawUrl.startsWith('https://r2.test/')) {
+          r2Calls.push({ url: rawUrl, init: init ?? {} });
+          if ((init?.method ?? 'GET').toUpperCase() === 'PUT') {
+            return new Response('{}', { status: 200 });
+          }
+          return new Response(new Uint8Array([9, 8, 7, 6]), {
+            status: 200,
+            headers: { 'Content-Type': 'audio/ogg' },
+          });
+        }
+        return originalFetch(input as RequestInfo, init);
+      }
+    );
+
+    const r2Dir = mkdtempSync(path.join(os.tmpdir(), 'marge-r2-test-'));
+    const r2Server = createMargeServer({
+      dbPath: ':memory:',
+      blobsDir: r2Dir,
+      port: 0,
+      r2Config: {
+        endpoint: 'https://r2.test',
+        bucket: 'marge-bucket',
+        accessKeyId: 'test-key',
+        secretAccessKey: 'test-secret',
+      },
+    });
+    await r2Server.start(0);
+    const addr = r2Server.server.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+    const r2Base = `http://127.0.0.1:${port}`;
+    const payload = new Uint8Array([1, 2, 3, 4]);
+
+    try {
+      const put = await fetch(`${r2Base}/api/blobs/voice_r2.opus`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'audio/ogg' },
+        body: payload,
+      });
+      expect(put.status).toBe(200);
+      expect(r2Calls).toHaveLength(1);
+      const putCall = r2Calls[0];
+      expect(putCall.url).toBe('https://r2.test/marge-bucket/voice_r2.opus');
+      const putHeaders = putCall.init.headers as Record<string, string>;
+      expect(putHeaders.Authorization).toMatch(/^AWS4-HMAC-SHA256 /);
+      expect(putHeaders.Authorization).toContain('Credential=test-key/');
+      expect(putHeaders.Authorization).toContain('/auto/s3/aws4_request');
+      expect(putHeaders.Authorization).toContain(
+        'SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date'
+      );
+      expect(putHeaders['x-amz-date']).toMatch(/^\d{8}T\d{6}Z$/);
+      expect(putHeaders['x-amz-content-sha256']).toBe(
+        crypto.createHash('sha256').update(payload).digest('hex')
+      );
+      expect(putHeaders['Content-Type']).toBe('audio/ogg');
+
+      const get = await fetch(`${r2Base}/api/blobs/voice_r2.opus`);
+      expect(get.status).toBe(200);
+      expect(Array.from(new Uint8Array(await get.arrayBuffer()))).toEqual([9, 8, 7, 6]);
+      expect(r2Calls).toHaveLength(2);
+      expect(r2Calls[1].init.method).toBe('GET');
+      const getHeaders = r2Calls[1].init.headers as Record<string, string>;
+      expect(getHeaders.Authorization).toMatch(/^AWS4-HMAC-SHA256 /);
+      expect(getHeaders.Authorization).toContain(
+        'SignedHeaders=host;x-amz-content-sha256;x-amz-date'
+      );
+      expect(getHeaders['x-amz-content-sha256']).toBe(
+        crypto.createHash('sha256').update('').digest('hex')
+      );
+    } finally {
+      await r2Server.close();
+      fetchSpy.mockRestore();
+      rmSync(r2Dir, { recursive: true, force: true });
+    }
+  });
+
+  it('installs a 25s WebSocket heartbeat and clears it on close', async () => {
+    const setIntervalSpy = vi.spyOn(globalThis, 'setInterval');
+    const clearIntervalSpy = vi.spyOn(globalThis, 'clearInterval');
+    const hbDir = mkdtempSync(path.join(os.tmpdir(), 'marge-hb-test-'));
+    try {
+      const hbServer = createMargeServer({
+        dbPath: ':memory:',
+        blobsDir: hbDir,
+        port: 0,
+        wsHeartbeatMs: 25_000,
+      });
+      await hbServer.start(0);
+      const index = setIntervalSpy.mock.calls.findIndex((args) => args[1] === 25_000);
+      expect(index).toBeGreaterThanOrEqual(0);
+      const handle = setIntervalSpy.mock.results[index]?.value;
+      expect(handle).toBeDefined();
+
+      await hbServer.close();
+      expect(clearIntervalSpy).toHaveBeenCalledWith(handle);
+    } finally {
+      setIntervalSpy.mockRestore();
+      clearIntervalSpy.mockRestore();
+      rmSync(hbDir, { recursive: true, force: true });
     }
   });
 
