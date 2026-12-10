@@ -412,6 +412,33 @@ export interface NotificationListRecord {
   unread_count: number;
 }
 
+/** The kinds of content a reader can report from the safety menu. */
+export type AbuseTargetKind = 'user' | 'annotation' | 'message' | 'group' | 'edition';
+
+export interface AbuseReportRecord {
+  id: string;
+  reporter_user_id: string;
+  target_kind: string;
+  target_id: string;
+  group_id: string | null;
+  reason: string;
+  details: string | null;
+  status: string;
+  created_at: number;
+}
+
+export interface CreateAbuseReportInput {
+  id?: string;
+  reporter_user_id: string;
+  target_kind: AbuseTargetKind | string;
+  target_id: string;
+  group_id?: string | null;
+  reason: string;
+  details?: string | null;
+  status?: string;
+  created_at?: number;
+}
+
 export interface ServerRepository {
   createGroup(input: CreateGroupInput): GroupRecord;
   getGroup(id: string): GroupRecord | null;
@@ -570,6 +597,13 @@ export interface ServerRepository {
     userId: string,
     patch: NotificationPrefsPatch
   ): NotificationPrefsRecord;
+  /** Records one reader's block against another. Idempotent. */
+  blockUser(blockerUserId: string, blockedUserId: string): void;
+  /** Removes a block. Returns true when a row was deleted. */
+  unblockUser(blockerUserId: string, blockedUserId: string): boolean;
+  listBlockedUserIds(blockerUserId: string): string[];
+  createAbuseReport(input: CreateAbuseReportInput): AbuseReportRecord;
+  listAbuseReports(limit?: number): AbuseReportRecord[];
   createOtp(
     email: string,
     code: string,
@@ -875,6 +909,31 @@ CREATE TABLE IF NOT EXISTS notification_prefs (
   live_stage INTEGER NOT NULL DEFAULT 1,
   host_alerts INTEGER NOT NULL DEFAULT 1
 );
+
+CREATE TABLE IF NOT EXISTS user_blocks (
+  blocker_user_id TEXT NOT NULL,
+  blocked_user_id TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (blocker_user_id, blocked_user_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_blocks_blocker
+  ON user_blocks(blocker_user_id);
+
+CREATE TABLE IF NOT EXISTS abuse_reports (
+  id TEXT PRIMARY KEY,
+  reporter_user_id TEXT NOT NULL,
+  target_kind TEXT NOT NULL,
+  target_id TEXT NOT NULL,
+  group_id TEXT,
+  reason TEXT NOT NULL,
+  details TEXT,
+  status TEXT NOT NULL DEFAULT 'open',
+  created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_abuse_reports_created
+  ON abuse_reports(created_at DESC);
 `;
 
 function mapGroupRow(row: Record<string, unknown>): GroupRecord {
@@ -1025,6 +1084,20 @@ function mapNotificationPrefsRow(row: Record<string, unknown>): NotificationPref
     circle_activity: Number(row.circle_activity ?? 1) !== 0,
     live_stage: Number(row.live_stage ?? 1) !== 0,
     host_alerts: Number(row.host_alerts ?? 1) !== 0,
+  };
+}
+
+function mapAbuseReportRow(row: Record<string, unknown>): AbuseReportRecord {
+  return {
+    id: String(row.id),
+    reporter_user_id: String(row.reporter_user_id),
+    target_kind: String(row.target_kind),
+    target_id: String(row.target_id),
+    group_id: strOrNull(row.group_id),
+    reason: String(row.reason),
+    details: strOrNull(row.details),
+    status: String(row.status ?? 'open'),
+    created_at: Number(row.created_at),
   };
 }
 
@@ -1375,6 +1448,29 @@ export function createServerRepository(
       circle_activity = excluded.circle_activity,
       live_stage = excluded.live_stage,
       host_alerts = excluded.host_alerts
+  `);
+  const stmtBlockUser = db.prepare(`
+    INSERT INTO user_blocks (blocker_user_id, blocked_user_id, created_at)
+    VALUES (?, ?, ?)
+    ON CONFLICT(blocker_user_id, blocked_user_id) DO UPDATE SET
+      created_at = excluded.created_at
+  `);
+  const stmtUnblockUser = db.prepare(
+    'DELETE FROM user_blocks WHERE blocker_user_id = ? AND blocked_user_id = ?'
+  );
+  const stmtListBlockedUsers = db.prepare(
+    'SELECT blocked_user_id FROM user_blocks WHERE blocker_user_id = ? ORDER BY created_at DESC'
+  );
+  const stmtInsertAbuseReport = db.prepare(`
+    INSERT INTO abuse_reports (
+      id, reporter_user_id, target_kind, target_id, group_id, reason, details, status, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  const stmtGetAbuseReport = db.prepare('SELECT * FROM abuse_reports WHERE id = ?');
+  const stmtListAbuseReports = db.prepare(`
+    SELECT * FROM abuse_reports
+    ORDER BY created_at DESC, id DESC
+    LIMIT ?
   `);
 
   function mapJoinAttemptRow(row: Record<string, unknown>): JoinAttemptRecord {
@@ -2499,6 +2595,46 @@ export function createServerRepository(
         next.host_alerts ? 1 : 0
       );
       return this.getNotificationPrefs(userId);
+    },
+
+    blockUser(blockerUserId, blockedUserId) {
+      if (!blockerUserId || !blockedUserId || blockerUserId === blockedUserId) return;
+      stmtBlockUser.run(blockerUserId, blockedUserId, Date.now());
+    },
+
+    unblockUser(blockerUserId, blockedUserId) {
+      const info = stmtUnblockUser.run(blockerUserId, blockedUserId);
+      return Number(info.changes ?? 0) > 0;
+    },
+
+    listBlockedUserIds(blockerUserId) {
+      const rows = stmtListBlockedUsers.all(blockerUserId) as Array<{ blocked_user_id: string }>;
+      return rows.map((row) => String(row.blocked_user_id));
+    },
+
+    createAbuseReport(input) {
+      const id = input.id?.trim() || crypto.randomUUID();
+      const createdAt = input.created_at ?? Date.now();
+      const status = input.status ?? 'open';
+      stmtInsertAbuseReport.run(
+        id,
+        input.reporter_user_id,
+        input.target_kind,
+        input.target_id,
+        input.group_id ?? null,
+        input.reason,
+        input.details ?? null,
+        status,
+        createdAt
+      );
+      const row = stmtGetAbuseReport.get(id) as Record<string, unknown>;
+      return mapAbuseReportRow(row);
+    },
+
+    listAbuseReports(limit = 100) {
+      const safeLimit = Number.isFinite(limit) ? Math.max(1, Math.trunc(limit)) : 100;
+      const rows = stmtListAbuseReports.all(safeLimit) as Record<string, unknown>[];
+      return rows.map(mapAbuseReportRow);
     },
 
     upsertUserByEmail(input) {

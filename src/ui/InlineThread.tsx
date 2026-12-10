@@ -5,6 +5,13 @@ import type { Roster } from '../workers/syncClient';
 import { scrollBehavior } from './motion';
 import type { ShareCardQuotePayload } from './ShareCardSheet';
 import { getAuthorMeta } from './readerHelpers';
+import {
+  ReportSheet,
+  SafetyMenu,
+  blockReader,
+  useBlockedUsers,
+  type ReportTarget,
+} from './SafetyActions';
 import { VoicePill } from './VoicePill';
 
 interface InlineThreadProps {
@@ -89,15 +96,24 @@ export function InlineThread({ annotations, onClose, bare = false }: InlineThrea
   const asideRef = useRef<HTMLElement | null>(null);
   const actions = useContext(ThreadActionsContext);
   const roster = useContext(RosterContext);
+  const { blockedSet } = useBlockedUsers();
   const [replyTargetId, setReplyTargetId] = useState<string | null>(null);
   const [replyText, setReplyText] = useState('');
   const [sendingReply, setSendingReply] = useState(false);
+  const [reportTarget, setReportTarget] = useState<ReportTarget | null>(null);
+  const [safetyNotice, setSafetyNotice] = useState<string | null>(null);
+
+  // Hide blocked readers immediately, before the server round trip.
+  const visibleAnnotations = useMemo(
+    () => annotations.filter((annotation) => !blockedSet.has(annotation.author_id)),
+    [annotations, blockedSet]
+  );
 
   const { roots, repliesByParent } = useMemo(() => {
-    const idSet = new Set(annotations.map((a) => a.id));
+    const idSet = new Set(visibleAnnotations.map((a) => a.id));
     const rootList: VisibleAnnotation[] = [];
     const replyMap = new Map<string, VisibleAnnotation[]>();
-    for (const ann of annotations) {
+    for (const ann of visibleAnnotations) {
       if (ann.parent_id && idSet.has(ann.parent_id)) {
         const list = replyMap.get(ann.parent_id) ?? [];
         list.push(ann);
@@ -112,15 +128,15 @@ export function InlineThread({ annotations, onClose, bare = false }: InlineThrea
       );
     }
     return { roots: rootList, repliesByParent: replyMap };
-  }, [annotations]);
+  }, [visibleAnnotations]);
 
   useEffect(() => {
     const el = asideRef.current;
     if (!el || bare) return;
     el.scrollIntoView({ behavior: scrollBehavior(), block: 'nearest' });
-  }, [annotations, bare]);
+  }, [visibleAnnotations, bare]);
 
-  if (annotations.length === 0) return null;
+  if (visibleAnnotations.length === 0) return null;
 
   async function submitReply(parent: VisibleAnnotation) {
     const text = replyText.trim();
@@ -163,15 +179,51 @@ export function InlineThread({ annotations, onClose, bare = false }: InlineThrea
               {ann.unlock_at_block != null ? 'prediction' : isReply ? 'reply' : ann.type}
             </span>
           </div>
-          <span
-            style={{ color: 'var(--reader-muted, #A8A29E)' }}
-            className="text-[11px]"
-          >
-            {new Date(ann.created_at).toLocaleTimeString([], {
-              hour: '2-digit',
-              minute: '2-digit',
-            })}
-          </span>
+          <div className="flex items-center gap-1">
+            <span
+              style={{ color: 'var(--reader-muted, #A8A29E)' }}
+              className="text-[11px]"
+            >
+              {new Date(ann.created_at).toLocaleTimeString([], {
+                hour: '2-digit',
+                minute: '2-digit',
+              })}
+            </span>
+            {!actions?.currentUserId || ann.author_id !== actions.currentUserId ? (
+              <SafetyMenu
+                label="Note safety actions"
+                items={[
+                  {
+                    label: 'Report',
+                    onSelect: () =>
+                      setReportTarget({
+                        kind: 'annotation',
+                        id: ann.id,
+                        groupId: ann.group_id,
+                        label: ann.body_text
+                          ? `“${ann.body_text.slice(0, 90)}”`
+                          : `Note on “${ann.anchor.exact.slice(0, 60)}”`,
+                      }),
+                  },
+                  {
+                    label: 'Block user',
+                    tone: 'danger',
+                    onSelect: () => {
+                      void blockReader(ann.author_id)
+                        .then(() =>
+                          setSafetyNotice(`Blocked ${author.name}. Their notes are now hidden.`)
+                        )
+                        .catch((err: unknown) =>
+                          setSafetyNotice(
+                            err instanceof Error ? err.message : 'Could not block this reader'
+                          )
+                        );
+                    },
+                  },
+                ]}
+              />
+            ) : null}
+          </div>
         </div>
 
         {!isReply && (
@@ -381,7 +433,7 @@ export function InlineThread({ annotations, onClose, bare = false }: InlineThrea
           style={{ color: 'var(--reader-muted, #78716C)' }}
           className="text-xs font-semibold uppercase tracking-wider"
         >
-          Margin Thread ({annotations.length})
+          Margin Thread ({visibleAnnotations.length})
         </span>
         <button
           type="button"
@@ -393,9 +445,25 @@ export function InlineThread({ annotations, onClose, bare = false }: InlineThrea
         </button>
       </div>
 
+      {safetyNotice && (
+        <p
+          aria-live="polite"
+          style={{ color: 'var(--reader-muted, #78716C)' }}
+          className="text-[11px]"
+        >
+          {safetyNotice}
+        </p>
+      )}
+
       <div className="space-y-3">
         {roots.map((ann) => renderEntry(ann, false))}
       </div>
+
+      <ReportSheet
+        open={Boolean(reportTarget)}
+        target={reportTarget}
+        onClose={() => setReportTarget(null)}
+      />
     </aside>
   );
 }

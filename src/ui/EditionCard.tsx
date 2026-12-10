@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { resolveEditionAnchor } from '../core/editionMatcher';
 import { importMargeArchive } from '../core/margeArchive';
 import { jaccardSimilarity } from '../core/textNormalize';
@@ -21,6 +21,8 @@ interface EditionCardProps {
   onPurchased?: () => void;
   /** Show the Discover category pill next to the track kind. */
   showCategory?: boolean;
+  /** Optional safety ⋯ menu supplied by Discover. */
+  menu?: ReactNode;
 }
 
 const MATCH_THRESHOLD = 0.85;
@@ -37,6 +39,7 @@ export function EditionCard({
   onAttached,
   onPurchased,
   showCategory = false,
+  menu,
 }: EditionCardProps) {
   const [owned, setOwned] = useState(Boolean(edition.owned));
   const [attaching, setAttaching] = useState(false);
@@ -142,6 +145,7 @@ export function EditionCard({
           </p>
         </div>
         <div className="flex shrink-0 flex-col items-end gap-1">
+          {menu}
           <span
             className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase ${
               edition.price_kobo > 0

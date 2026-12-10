@@ -6,6 +6,10 @@ import {
   type VisibleAnnotation,
 } from '../workers/rpcTypes';
 import { mediaClient, storageClient } from '../workers/workerClient';
+import {
+  BLOCKED_USERS_CHANGED,
+  getCachedBlockedUserIds,
+} from '../workers/syncClient';
 import type { ChapterNavTarget } from './ReaderCanvas';
 import { CURRENT_USER_ID, DEFAULT_GROUP_ID, sanitizeChapterTitle } from './readerHelpers';
 import { computeProgressPct, type ReadingPosition } from './readingPosition';
@@ -158,8 +162,17 @@ export function useReaderDocument({
       end_block: Math.max(0, doc.total_blocks - 1),
       debrief_mode: debriefMode,
     });
-    setAnnotations(rows);
+    const blocked = new Set(getCachedBlockedUserIds());
+    setAnnotations(blocked.size === 0 ? rows : rows.filter((row) => !blocked.has(row.author_id)));
   }, [doc, debriefMode, groupId, userId]);
+
+  // Blocking someone hides their notes immediately, without waiting for a sync pass.
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const refresh = () => setAnnotationVersion((version) => version + 1);
+    window.addEventListener(BLOCKED_USERS_CHANGED, refresh);
+    return () => window.removeEventListener(BLOCKED_USERS_CHANGED, refresh);
+  }, []);
 
   useEffect(() => {
     void refreshAnnotations();

@@ -1833,6 +1833,122 @@ export function createMargeServer(options: MargeServerOptions = {}) {
         }
       }
 
+      // GET/POST /api/safety/blocks — the signed-in reader's personal block list.
+      if (pathname === '/api/safety/blocks') {
+        const user = userFromRequest(req);
+        if (!user) {
+          sendJson(res, 401, {
+            error: 'Sign in to manage blocked readers',
+            code: 'AUTH_REQUIRED',
+          });
+          return;
+        }
+        if (method === 'GET') {
+          sendJson(res, 200, { blocked_user_ids: repo.listBlockedUserIds(user.id) });
+          return;
+        }
+        if (method === 'POST') {
+          const raw = await readRawBody(req);
+          const body = JSON.parse(raw.toString('utf8') || '{}') as { user_id?: unknown };
+          const targetId = typeof body.user_id === 'string' ? body.user_id.trim() : '';
+          if (!targetId) {
+            sendJson(res, 400, { error: 'Missing user_id' });
+            return;
+          }
+          if (targetId === user.id) {
+            sendJson(res, 400, {
+              error: 'You cannot block yourself',
+              code: 'SELF_BLOCK',
+            });
+            return;
+          }
+          repo.blockUser(user.id, targetId);
+          sendJson(res, 201, {
+            ok: true,
+            blocked_user_ids: repo.listBlockedUserIds(user.id),
+          });
+          return;
+        }
+      }
+
+      // DELETE /api/safety/blocks/:userId
+      const unblockMatch = pathname.match(/^\/api\/safety\/blocks\/([^/]+)$/);
+      if (method === 'DELETE' && unblockMatch) {
+        const user = userFromRequest(req);
+        if (!user) {
+          sendJson(res, 401, {
+            error: 'Sign in to manage blocked readers',
+            code: 'AUTH_REQUIRED',
+          });
+          return;
+        }
+        const targetId = decodeURIComponent(unblockMatch[1]);
+        const removed = repo.unblockUser(user.id, targetId);
+        sendJson(res, 200, {
+          ok: true,
+          removed,
+          blocked_user_ids: repo.listBlockedUserIds(user.id),
+        });
+        return;
+      }
+
+      // POST /api/safety/reports — report spam, harassment, spoilers or illegal content.
+      if (method === 'POST' && pathname === '/api/safety/reports') {
+        const user = userFromRequest(req);
+        if (!user) {
+          sendJson(res, 401, {
+            error: 'Sign in to report content',
+            code: 'AUTH_REQUIRED',
+          });
+          return;
+        }
+        const raw = await readRawBody(req);
+        const body = JSON.parse(raw.toString('utf8') || '{}') as {
+          target_kind?: unknown;
+          target_id?: unknown;
+          group_id?: unknown;
+          reason?: unknown;
+          details?: unknown;
+        };
+        const targetKinds = new Set(['user', 'annotation', 'message', 'group', 'edition']);
+        const targetKind = typeof body.target_kind === 'string' ? body.target_kind.trim() : '';
+        if (!targetKinds.has(targetKind)) {
+          sendJson(res, 400, {
+            error: 'target_kind must be user, annotation, message, group, or edition',
+          });
+          return;
+        }
+        const targetId = typeof body.target_id === 'string' ? body.target_id.trim() : '';
+        if (!targetId || targetId.length > 200) {
+          sendJson(res, 400, { error: 'Missing or invalid target_id' });
+          return;
+        }
+        const reason = typeof body.reason === 'string' ? body.reason.trim() : '';
+        if (reason.length < 1 || reason.length > 80) {
+          sendJson(res, 400, { error: 'reason must be between 1 and 80 characters' });
+          return;
+        }
+        const details = typeof body.details === 'string' ? body.details.trim() : null;
+        if (details !== null && details.length > 1000) {
+          sendJson(res, 400, { error: 'details must be 1,000 characters or fewer' });
+          return;
+        }
+        const groupId =
+          typeof body.group_id === 'string' && body.group_id.trim()
+            ? body.group_id.trim().slice(0, 200)
+            : null;
+        const report = repo.createAbuseReport({
+          reporter_user_id: user.id,
+          target_kind: targetKind,
+          target_id: targetId,
+          group_id: groupId,
+          reason,
+          details,
+        });
+        sendJson(res, 201, { id: report.id, status: report.status });
+        return;
+      }
+
       // POST /api/groups
       if (method === 'POST' && pathname === '/api/groups') {
         const raw = await readRawBody(req);
@@ -2303,6 +2419,11 @@ export function createMargeServer(options: MargeServerOptions = {}) {
       if (annMatch) {
         const groupId = decodeURIComponent(annMatch[1]);
         if (method === 'GET') {
+          // A signed-in reader never receives margin notes from readers they blocked.
+          const viewer = userFromRequest(req);
+          const blockedAuthors = new Set(
+            viewer ? repo.listBlockedUserIds(viewer.id) : []
+          );
           const sinceParam = url.searchParams.get('since_seq');
           if (sinceParam !== null) {
             const sinceSeq = Number(sinceParam);
@@ -2311,15 +2432,19 @@ export function createMargeServer(options: MargeServerOptions = {}) {
               return;
             }
             const { rows, latest_seq } = repo.listAnnotationsSince(groupId, sinceSeq);
-            const annotations = rows.map((r) => ({
-              ...(JSON.parse(r.payload_json) as Record<string, unknown>),
-              seq: r.seq,
-            }));
+            const annotations = rows
+              .filter((r) => !blockedAuthors.has(r.author_id))
+              .map((r) => ({
+                ...(JSON.parse(r.payload_json) as Record<string, unknown>),
+                seq: r.seq,
+              }));
             sendJson(res, 200, { annotations, latest_seq });
             return;
           }
           const rows = repo.listAnnotations(groupId);
-          const annotations = rows.map((r) => JSON.parse(r.payload_json) as Record<string, unknown>);
+          const annotations = rows
+            .filter((r) => !blockedAuthors.has(r.author_id))
+            .map((r) => JSON.parse(r.payload_json) as Record<string, unknown>);
           const latestSeq = rows.reduce((max, r) => Math.max(max, r.seq), 0);
           sendJson(res, 200, { annotations, latest_seq: latestSeq });
           return;
@@ -2713,8 +2838,15 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           }
 
           // Read the whole set server-side so locked chapters can be counted
-          // without ever sending their bodies.
-          const all = repo.listGroupMessages(groupId, null, 5000);
+          // without ever sending their bodies. Readers never see messages from
+          // people they blocked.
+          const viewer = userFromRequest(req);
+          const blockedAuthors = new Set(
+            viewer ? repo.listBlockedUserIds(viewer.id) : []
+          );
+          const all = repo
+            .listGroupMessages(groupId, null, 5000)
+            .filter((message) => !blockedAuthors.has(message.author_id));
           const counts = new Map<number, number>();
           for (const message of all) {
             counts.set(message.chapter_index, (counts.get(message.chapter_index) ?? 0) + 1);
@@ -3008,12 +3140,14 @@ export function createMargeServer(options: MargeServerOptions = {}) {
         }
         const kind = rawKind as 'all' | 'clubs' | 'editions';
         const user = userFromRequest(req);
+        const blockedHosts = new Set(user ? repo.listBlockedUserIds(user.id) : []);
 
         const clubs =
           kind === 'editions'
             ? []
             : repo
                 .listPublicGroups({ query, category, limit: 50 })
+                .filter((club) => !blockedHosts.has(club.host_user_id))
                 .map((club) => ({
                   id: club.id,
                   title: club.title,
@@ -3022,6 +3156,7 @@ export function createMargeServer(options: MargeServerOptions = {}) {
                   mode: club.mode,
                   cts_hash: club.cts_hash,
                   host_name: hostDisplayName(club.id),
+                  host_user_id: club.host_user_id,
                   member_count: repo.listMembers(club.id).length,
                   max_members: repo.resolveGroupEntitlements(club.id)?.maxMembers ?? 3,
                   invite_token: club.invite_token,

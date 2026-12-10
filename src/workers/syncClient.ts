@@ -678,6 +678,104 @@ export async function updateNotificationPrefs(
   });
 }
 
+/** Kinds of content a reader can report from the safety menu. */
+export type ReportTargetKind = 'user' | 'annotation' | 'message' | 'group' | 'edition';
+
+export interface SubmitReportInput {
+  target_kind: ReportTargetKind;
+  target_id: string;
+  group_id?: string | null;
+  reason: string;
+  details?: string;
+}
+
+const BLOCKED_USERS_KEY = 'marge:blocked-user-ids';
+/** Fired on `window` whenever the cached block list changes. */
+export const BLOCKED_USERS_CHANGED = 'marge:blocked-users-changed';
+
+function readBlockedCache(): string[] {
+  try {
+    if (typeof window === 'undefined') return [];
+    const raw = window.localStorage.getItem(BLOCKED_USERS_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((id): id is string => typeof id === 'string' && id.length > 0);
+  } catch {
+    return [];
+  }
+}
+
+function writeBlockedCache(ids: string[]): string[] {
+  const unique = [...new Set(ids.filter((id) => typeof id === 'string' && id.length > 0))];
+  try {
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem(BLOCKED_USERS_KEY, JSON.stringify(unique));
+      window.dispatchEvent(new Event(BLOCKED_USERS_CHANGED));
+    }
+  } catch {
+    // Ignore storage failures; the in-memory callers still hide content.
+  }
+  return unique;
+}
+
+/** Synchronous view of the local block list, for filtering notes without a round trip. */
+export function getCachedBlockedUserIds(): string[] {
+  return readBlockedCache();
+}
+
+/** Refreshes the cache from the server. Throws only for real transport/server errors. */
+export async function getBlockedUsers(): Promise<string[]> {
+  const res = await fetchJson<{ blocked_user_ids?: unknown }>('/api/safety/blocks', {
+    credentials: 'include',
+  });
+  const ids = Array.isArray(res.blocked_user_ids)
+    ? res.blocked_user_ids.filter(
+        (id): id is string => typeof id === 'string' && id.length > 0
+      )
+    : [];
+  return writeBlockedCache(ids);
+}
+
+export async function blockUser(userId: string): Promise<string[]> {
+  const res = await fetchJson<{ blocked_user_ids?: unknown }>('/api/safety/blocks', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+    body: JSON.stringify({ user_id: userId }),
+  });
+  const ids = Array.isArray(res.blocked_user_ids)
+    ? res.blocked_user_ids.filter(
+        (id): id is string => typeof id === 'string' && id.length > 0
+      )
+    : [...readBlockedCache(), userId];
+  return writeBlockedCache(ids);
+}
+
+export async function unblockUser(userId: string): Promise<string[]> {
+  const res = await fetchJson<{ blocked_user_ids?: unknown }>(
+    `/api/safety/blocks/${encodeURIComponent(userId)}`,
+    { method: 'DELETE', credentials: 'include' }
+  );
+  const ids = Array.isArray(res.blocked_user_ids)
+    ? res.blocked_user_ids.filter(
+        (id): id is string => typeof id === 'string' && id.length > 0
+      )
+    : readBlockedCache().filter((id) => id !== userId);
+  return writeBlockedCache(ids);
+}
+
+export async function submitReport(
+  input: SubmitReportInput
+): Promise<{ id: string; status: string }> {
+  return fetchJson<{ id: string; status: string }>('/api/safety/reports', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+    body: JSON.stringify(input),
+  });
+}
+
 export async function getPushVapidKey(): Promise<{ publicKey: string | null }> {
   return fetchJson<{ publicKey: string | null }>('/api/push/vapid-key');
 }
@@ -1092,6 +1190,8 @@ export interface DiscoverClub {
   mode: GroupMode;
   cts_hash: string;
   host_name: string;
+  /** Host account id, so a reader can block the host from a club card. */
+  host_user_id?: string;
   member_count: number;
   max_members: number;
   invite_token: string | null;

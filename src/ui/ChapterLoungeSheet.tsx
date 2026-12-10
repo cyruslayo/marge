@@ -10,6 +10,13 @@ import {
   listGroupMessages,
   postGroupMessage,
 } from '../workers/syncClient';
+import {
+  ReportSheet,
+  SafetyMenu,
+  blockReader,
+  useBlockedUsers,
+  type ReportTarget,
+} from './SafetyActions';
 
 export interface LoungeChapter {
   index: number;
@@ -117,6 +124,9 @@ export function ChapterLoungeSheet({
   const [draft, setDraft] = useState('');
   const [sending, setSending] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [reportTarget, setReportTarget] = useState<ReportTarget | null>(null);
+  const [safetyNotice, setSafetyNotice] = useState<string | null>(null);
+  const { blockedSet } = useBlockedUsers();
   const loadedKeyRef = useRef<string>('');
 
   // Follow the chapter the reader opened the sheet from, and reset on Circle switch.
@@ -185,18 +195,23 @@ export function ChapterLoungeSheet({
     [lockedCounts, chapterIndex]
   );
 
+  const visibleMessages = useMemo(
+    () => messages.filter((message) => !blockedSet.has(message.author_id)),
+    [messages, blockedSet]
+  );
+
   const members = useMemo<MemberPill[]>(() => {
     const byId = new Map<string, MemberPill>();
     for (const [userId, entry] of Object.entries(roster)) {
       const name = entry?.display_name?.trim();
-      if (!name || userId === authorId) continue;
+      if (!name || userId === authorId || blockedSet.has(userId)) continue;
       byId.set(userId, {
         user_id: userId,
         name,
         color: entry.color || defaultProfileColor(userId),
       });
     }
-    for (const message of messages) {
+    for (const message of visibleMessages) {
       if (!message.author_id || message.author_id === authorId) continue;
       if (byId.has(message.author_id)) continue;
       const name = message.author_name?.trim();
@@ -208,7 +223,7 @@ export function ChapterLoungeSheet({
       });
     }
     return [...byId.values()].sort((a, b) => a.name.localeCompare(b.name));
-  }, [roster, messages, authorId]);
+  }, [roster, visibleMessages, authorId, blockedSet]);
 
   const mentionQuery = useMemo(() => {
     const match = draft.match(/(?:^|\s)@([A-Za-z0-9_.-]*)$/);
@@ -282,6 +297,17 @@ export function ChapterLoungeSheet({
     }
   }
 
+  async function handleBlock(userId: string, name: string) {
+    setSafetyNotice(null);
+    try {
+      await blockReader(userId);
+      setMessages((prev) => prev.filter((message) => message.author_id !== userId));
+      setSafetyNotice(`Blocked ${name}. Their Lounge messages are now hidden.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not block this reader');
+    }
+  }
+
   return (
     <div className="space-y-3">
       <section className="space-y-2.5 rounded-2xl border p-3.5" style={CARD_STYLE}>
@@ -332,18 +358,24 @@ export function ChapterLoungeSheet({
         </div>
       )}
 
+      {safetyNotice && (
+        <p aria-live="polite" className="text-[11px]" style={MUTED_STYLE}>
+          {safetyNotice}
+        </p>
+      )}
+
       <section className="space-y-3 rounded-2xl border p-3.5" style={CARD_STYLE}>
         {loading ? (
           <p className="text-xs" style={MUTED_STYLE}>
             Opening the Chapter Lounge…
           </p>
-        ) : messages.length === 0 ? (
+        ) : visibleMessages.length === 0 ? (
           <p className="text-xs" style={MUTED_STYLE}>
             No one has posted about Chapter {selectedChapter + 1} yet. Start the conversation.
           </p>
         ) : (
           <ul className="space-y-3" aria-label={`Chapter ${selectedChapter + 1} messages`}>
-            {messages.map((message) => {
+            {visibleMessages.map((message) => {
               const member = roster[message.author_id];
               const name =
                 member?.display_name?.trim() ||
@@ -368,17 +400,41 @@ export function ChapterLoungeSheet({
                         {relativeTime(message.created_at)}
                       </span>
                     </div>
-                    {canDelete && (
-                      <button
-                        type="button"
-                        onClick={() => void handleDelete(message.id)}
-                        disabled={deletingId === message.id}
-                        aria-label={`Delete message from ${name}`}
-                        className="min-h-[28px] rounded-lg px-2 text-[11px] font-medium text-rose-700 disabled:opacity-40 cursor-pointer"
-                      >
-                        {deletingId === message.id ? 'Deleting…' : 'Delete'}
-                      </button>
-                    )}
+                    <div className="flex shrink-0 items-center gap-1">
+                      {message.author_id !== authorId && (
+                        <SafetyMenu
+                          label="Message safety actions"
+                          items={[
+                            {
+                              label: 'Report',
+                              onSelect: () =>
+                                setReportTarget({
+                                  kind: 'message',
+                                  id: message.id,
+                                  groupId,
+                                  label: `“${message.body.slice(0, 90)}”`,
+                                }),
+                            },
+                            {
+                              label: 'Block user',
+                              tone: 'danger',
+                              onSelect: () => void handleBlock(message.author_id, name),
+                            },
+                          ]}
+                        />
+                      )}
+                      {canDelete && (
+                        <button
+                          type="button"
+                          onClick={() => void handleDelete(message.id)}
+                          disabled={deletingId === message.id}
+                          aria-label={`Delete message from ${name}`}
+                          className="min-h-[28px] rounded-lg px-2 text-[11px] font-medium text-rose-700 disabled:opacity-40 cursor-pointer"
+                        >
+                          {deletingId === message.id ? 'Deleting…' : 'Delete'}
+                        </button>
+                      )}
+                    </div>
                   </div>
                   <p className="whitespace-pre-wrap break-words text-sm leading-relaxed select-text">
                     {splitMentionSegments(message.body).map((segment, index) =>
@@ -463,6 +519,13 @@ export function ChapterLoungeSheet({
           </button>
         </div>
       </form>
+
+      <ReportSheet
+        open={Boolean(reportTarget)}
+        target={reportTarget}
+        onClose={() => setReportTarget(null)}
+        onNeedSignIn={onRequireAuth}
+      />
     </div>
   );
 }
