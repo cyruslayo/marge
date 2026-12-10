@@ -1,9 +1,43 @@
+import { writeFileSync } from 'node:fs';
+import path from 'node:path';
 import { defineConfig } from 'vitest/config';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
+import type { Plugin } from 'vite';
+
+/**
+ * Wrangler rejects any single static asset larger than 25 MiB. The ORT wasm
+ * emitted for the optional whisper worker is ~25.6 MiB, so it is listed in
+ * dist/.assetsignore and served by the container instead of the edge upload.
+ * The worker routes /assets/ort-wasm-*.wasm to the container for that reason.
+ */
+function cloudflareAssetLimit(): Plugin {
+  const LIMIT_BYTES = 25 * 1024 * 1024;
+  return {
+    name: 'marge-cloudflare-asset-limit',
+    apply: 'build',
+    writeBundle(options, bundle) {
+      if (!options.dir) return;
+      const excluded = Object.entries(bundle)
+        .filter(([, output]) => {
+          if (output.type !== 'asset') return false;
+          const bytes =
+            typeof output.source === 'string'
+              ? Buffer.byteLength(output.source)
+              : output.source.byteLength;
+          return bytes > LIMIT_BYTES;
+        })
+        .map(([fileName]) => fileName);
+      writeFileSync(
+        path.join(options.dir, '.assetsignore'),
+        excluded.length > 0 ? `${excluded.join('\n')}\n` : ''
+      );
+    },
+  };
+}
 
 export default defineConfig({
-  plugins: [react(), tailwindcss()],
+  plugins: [react(), tailwindcss(), cloudflareAssetLimit()],
   optimizeDeps: {
     exclude: ['@sqlite.org/sqlite-wasm', '@huggingface/transformers'],
   },

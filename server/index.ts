@@ -210,6 +210,25 @@ function isProduction(): boolean {
   return process.env.NODE_ENV === 'production';
 }
 
+/** Reported by /api/health. Reads package.json once, with an env override. */
+function resolveAppVersion(): string {
+  const fromEnv = process.env.MARGE_VERSION?.trim();
+  if (fromEnv) return fromEnv;
+  try {
+    const pkg = JSON.parse(
+      readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8')
+    ) as { version?: unknown };
+    if (typeof pkg.version === 'string' && pkg.version.trim()) {
+      return pkg.version.trim();
+    }
+  } catch {
+    // The image may not ship package.json (or cwd may differ in tests).
+  }
+  return process.env.npm_package_version ?? '0.1.0';
+}
+
+const APP_VERSION = resolveAppVersion();
+
 function parseCookies(header: string | undefined): Record<string, string> {
   const cookies: Record<string, string> = {};
   if (!header) return cookies;
@@ -732,6 +751,7 @@ function parseTurnServerUrls(raw: string | string[] | undefined): string[] {
 }
 
 export function createMargeServer(options: MargeServerOptions = {}) {
+  const startedAt = Date.now();
   const repo: ServerRepository = createServerRepository(options.dbPath);
   const blobsDir = options.blobsDir ?? path.resolve(process.cwd(), 'server/blobs');
   mkdirSync(blobsDir, { recursive: true });
@@ -1473,9 +1493,22 @@ export function createMargeServer(options: MargeServerOptions = {}) {
     }
 
     try {
-      // Health check
+      // Health check. The DB round-trip is what turns a container that is still
+      // booting (or has lost its data volume) into a 503 for the edge/proxy.
       if (method === 'GET' && pathname === '/api/health') {
-        sendJson(res, 200, { ok: true });
+        let dbOk = false;
+        try {
+          dbOk = repo.ping();
+        } catch {
+          dbOk = false;
+        }
+        sendJson(res, dbOk ? 200 : 503, {
+          ok: dbOk,
+          uptime_s: Math.max(0, Math.round((Date.now() - startedAt) / 1000)),
+          db: dbOk ? 'ok' : 'error',
+          active_ws_clients: wss.clients.size,
+          version: APP_VERSION,
+        });
         return;
       }
 
@@ -4314,11 +4347,26 @@ export function createMargeServer(options: MargeServerOptions = {}) {
         clearInterval(wsHeartbeatTimer);
         wsHeartbeatTimer = null;
       }
+      // Stop accepting new HTTP connections first, then let idle keep-alives go
+      // so a rolling deploy does not wait on parked clients.
+      const httpClosed = new Promise<void>((resolve) => server.close(() => resolve()));
+      server.closeIdleConnections?.();
+      // Close WebSockets cleanly (1001 = going away), but never let a stuck peer
+      // hold the process past the graceful window.
+      const wsForceTimer = setTimeout(() => {
+        for (const client of wss.clients) client.terminate();
+      }, 1_000);
+      wsForceTimer.unref?.();
       for (const client of wss.clients) {
-        client.terminate();
+        try {
+          client.close(1001, 'server shutting down');
+        } catch {
+          client.terminate();
+        }
       }
       await new Promise<void>((resolve) => wss.close(() => resolve()));
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      clearTimeout(wsForceTimer);
+      await httpClosed;
       repo.close();
     },
   };
@@ -4331,6 +4379,38 @@ const isEntrypoint =
 
 if (isEntrypoint) {
   const instance = createMargeServer({ requireAuth: true });
+  let shuttingDown = false;
+
+  const shutdown = (signal: NodeJS.Signals): void => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[marge-server] ${signal} received, closing gracefully`);
+
+    // Cloudflare Containers sends SIGTERM on rollout. Close the listener + WS
+    // clients + SQLite, but never exceed the platform's patience.
+    const forceExit = setTimeout(() => {
+      console.error('[marge-server] graceful shutdown timed out after 10s');
+      process.exit(1);
+    }, 10_000);
+    forceExit.unref();
+
+    void instance
+      .close()
+      .then(() => {
+        clearTimeout(forceExit);
+        console.log('[marge-server] shutdown complete');
+        process.exit(0);
+      })
+      .catch((err: unknown) => {
+        clearTimeout(forceExit);
+        console.error('[marge-server] shutdown failed', err);
+        process.exit(1);
+      });
+  };
+
+  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', shutdown);
+
   instance.start().then((port) => {
     console.log(`[marge-server] listening on http://localhost:${port}`);
   });

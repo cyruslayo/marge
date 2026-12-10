@@ -618,6 +618,8 @@ export interface ServerRepository {
   getSession(tokenHash: string, now?: number): AuthSessionRecord | null;
   deleteSession(tokenHash: string): void;
   linkGuestUser(guestUserId: string, userId: string): void;
+  /** Round-trips a trivial query so /api/health can prove SQLite is alive. */
+  ping(): boolean;
   close(): void;
 }
 
@@ -2823,6 +2825,11 @@ export function createServerRepository(
         db.exec('ROLLBACK');
         throw err;
       }
+    },
+
+    ping() {
+      const row = db.prepare('SELECT 1 AS ok').get() as { ok?: number } | undefined;
+      return row?.ok === 1;
     },
 
     close() {

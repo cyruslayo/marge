@@ -1,0 +1,47 @@
+{
+  "$schema": "https://raw.githubusercontent.com/cloudflare/workers-sdk/main/packages/wrangler/config-schema.json",
+  "name": "marge",
+  "main": "cloudflare/worker.ts",
+  "compatibility_date": "2026-01-01",
+  "compatibility_flags": ["nodejs_compat"],
+
+  // Static SPA output. Everything not listed in run_worker_first is served
+  // straight from the nearest Cloudflare PoP (including Lagos, LOS).
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "run_worker_first": ["/", "/api/*", "/ws"]
+  },
+
+  // The entire Node/SQLite server runs as one container. One instance is the
+  // single-writer guarantee for SQLite; Litestream replicates WAL to R2.
+  "containers": [
+    {
+      "class_name": "MargeContainer",
+      "image": "./Dockerfile",
+      "max_instances": 1
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "MARGE_CONTAINER",
+        "class_name": "MargeContainer"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["MargeContainer"]
+    }
+  ],
+
+  // Blob store for voice memos, EPUBs and generated OG assets.
+  "r2_buckets": [
+    {
+      "binding": "MARGE_BLOBS",
+      "bucket_name": "marge-blobs"
+    }
+  ]
+}

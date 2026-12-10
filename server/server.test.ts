@@ -1080,6 +1080,40 @@ describe('Marge Sync, Blob & Paystack Server', () => {
     expect(sameOrigin.headers.get('access-control-allow-origin')).toBe('*');
   });
 
+  it('reports an enhanced health payload backed by SQLite and live sockets', async () => {
+    const res = await fetch(`${baseUrl}/api/health`);
+    expect(res.status).toBe(200);
+    const health = (await res.json()) as {
+      ok: boolean;
+      uptime_s: number;
+      db: string;
+      active_ws_clients: number;
+      version: string;
+    };
+    expect(health.ok).toBe(true);
+    expect(health.db).toBe('ok');
+    expect(typeof health.uptime_s).toBe('number');
+    expect(health.uptime_s).toBeGreaterThanOrEqual(0);
+    expect(Number.isInteger(health.active_ws_clients)).toBe(true);
+    expect(typeof health.version).toBe('string');
+    expect(health.version.length).toBeGreaterThan(0);
+
+    const groupId = 'health-ws-clients';
+    await createTestGroup(baseUrl, groupId);
+    const wsBase = baseUrl.replace(/^http/, 'ws');
+    const socket = await connectSocket(wsBase, groupId, 'health-reader');
+    try {
+      const withClient = (await (await fetch(`${baseUrl}/api/health`)).json()) as {
+        active_ws_clients: number;
+        db: string;
+      };
+      expect(withClient.db).toBe('ok');
+      expect(withClient.active_ws_clients).toBe(health.active_ws_clients + 1);
+    } finally {
+      await closeSocket(socket);
+    }
+  });
+
   it('rejects oversized JSON payloads with 413 Payload Too Large', async () => {
     const hugeTitle = 'x'.repeat(600 * 1024);
     const res = await fetch(`${baseUrl}/api/groups`, {
