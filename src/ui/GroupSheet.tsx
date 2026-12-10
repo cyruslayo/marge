@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { DISCOVER_CATEGORIES } from '../core/discover';
 import { extractKeyFromHash, generateGroupKey, stripKeyFromHash } from '../core/e2ee';
 import { generateSigningKeyPair } from '../core/signing';
 import { jaccardSimilarity } from '../core/textNormalize';
-import type { StoredDocumentWithProgress } from '../workers/rpcTypes';
+import type { StorageMode, StoredDocumentWithProgress } from '../workers/rpcTypes';
 import {
   ApiError,
   archiveGroup,
@@ -35,6 +36,8 @@ interface GroupSheetProps {
   targetDoc?: StoredDocumentWithProgress | null;
   activeGroupId?: string | null;
   joinGroupId?: string | null;
+  /** Where the library can be saved. A non-OPFS reader gets an invite preview, not a dead link. */
+  storageMode?: StorageMode | null;
   onGroupCreated?: (group: GroupMeta) => void;
   /** The reader left or was removed from the Circle, or the host archived it. */
   onGroupCleared?: () => void;
@@ -81,6 +84,7 @@ export function GroupSheet({
   targetDoc,
   activeGroupId,
   joinGroupId,
+  storageMode,
   onGroupCreated,
   onGroupCleared,
   onJoinedBook,
@@ -96,6 +100,9 @@ export function GroupSheet({
   const [createdGroup, setCreatedGroup] = useState<GroupMeta | null>(null);
   const [useE2ee, setUseE2ee] = useState(false);
   const [createdKeyB64, setCreatedKeyB64] = useState<string | null>(null);
+  const [listInDiscover, setListInDiscover] = useState(false);
+  const [discoverCategory, setDiscoverCategory] = useState<string>(DISCOVER_CATEGORIES[0]);
+  const [discoverDescription, setDiscoverDescription] = useState('');
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [profile, setProfileState] = useState<ReaderProfile | null>(() => getProfile());
@@ -108,6 +115,7 @@ export function GroupSheet({
 
   // Join-mode state
   const [joinMeta, setJoinMeta] = useState<GroupMeta | null>(null);
+  const [joinMemberCount, setJoinMemberCount] = useState<number | null>(null);
   const [joinLoading, setJoinLoading] = useState(false);
   const [joining, setJoining] = useState(false);
   const [dragActive, setDragActive] = useState(false);
@@ -121,6 +129,9 @@ export function GroupSheet({
   const joinFileRef = useRef<HTMLInputElement | null>(null);
 
   const isJoinMode = Boolean(joinGroupId);
+  const canStoreLocally = storageMode === 'opfs';
+  // Unknown storage (still booting) shows nothing; a known non-OPFS browser gets the banner.
+  const storageWarning = storageMode != null && storageMode !== 'opfs';
 
   useEffect(() => {
     if (!open) {
@@ -129,18 +140,26 @@ export function GroupSheet({
       setJoinFull(null);
       setKickTarget(null);
       setConfirmArchive(false);
+      setListInDiscover(false);
+      setDiscoverDescription('');
       return;
     }
     setJoinFull(null);
     if (joinGroupId) {
       setJoinLoading(true);
       setError(null);
+      setJoinMemberCount(null);
       getGroup(joinGroupId)
         .then((meta) => setJoinMeta(meta))
         .catch((err) =>
           setError(err instanceof Error ? err.message : 'Unable to load reading circle')
         )
         .finally(() => setJoinLoading(false));
+      fetchGroupMembers(joinGroupId)
+        .then((list) => setJoinMemberCount(list.length))
+        .catch(() => {
+          // Offline: the preview still shows the book title and invite.
+        });
     } else if (activeGroupId && activeGroupId !== 'local-circle') {
       getGroup(activeGroupId)
         .then((meta) => setCreatedGroup(meta))
@@ -268,6 +287,9 @@ export function GroupSheet({
         host_user_id: userId,
         author_epub_key: authorEpubKey,
         host_public_jwk: hostPublicJwk,
+        is_public: listInDiscover,
+        category: listInDiscover ? discoverCategory : null,
+        description: listInDiscover ? discoverDescription.trim() || null : null,
       });
       if (useE2ee) {
         const { keyB64 } = await generateGroupKey();
@@ -341,7 +363,7 @@ export function GroupSheet({
             : jaccardSimilarity(ingested.shingle_signature, joinMeta.shingle_signature);
         if (sim < MATCH_THRESHOLD) {
           setError(
-            `This copy does not match "${joinMeta.title}" (similarity ${Math.round(sim * 100)}%, requires >= 85%).`
+            `This copy does not match "${joinMeta.title}". Try the edition your club is reading.`
           );
           return;
         }
@@ -663,6 +685,18 @@ export function GroupSheet({
           </div>
         )}
 
+        {isJoinMode && storageWarning && (
+          <div
+            role="status"
+            className="rounded-2xl border border-amber-200 bg-amber-50 px-3.5 py-3 text-xs leading-relaxed text-amber-950"
+          >
+            <p className="font-semibold">This browser cannot save books offline.</p>
+            <p className="mt-1">
+              Open this link in Chrome or Safari to save your book offline and join.
+            </p>
+          </div>
+        )}
+
         {!createdGroup && (!isJoinMode || joinMeta) &&
           (profile && !editingProfile ? (
             <div className="flex items-center justify-between gap-2 rounded-xl border border-stone-200 bg-white/70 px-3.5 py-2.5 text-xs text-stone-800">
@@ -729,16 +763,18 @@ export function GroupSheet({
               <div className="space-y-3 rounded-2xl border border-stone-200 bg-white/80 p-4 text-stone-900">
                 <div className="flex items-center justify-between gap-2">
                   <span className="rounded-full bg-emerald-100 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-900">
-                    BYO-EPUB Circle
+                    Book Club
                   </span>
-                  <span className="text-[11px] text-stone-500">Zero-Hosting Verified</span>
+                  <span className="text-[11px] text-stone-500">
+                    {joinMemberCount == null
+                      ? 'Spoiler-safe margin notes'
+                      : `${joinMemberCount} ${joinMemberCount === 1 ? 'reader' : 'readers'}`}
+                  </span>
                 </div>
-                <h3 className="marge-serif text-base font-semibold">
-                  Drop your copy of {joinMeta.title} to join.
-                </h3>
+                <h3 className="marge-serif text-base font-semibold">{joinMeta.title}</h3>
                 <p className="text-xs leading-relaxed text-stone-600">
-                  Marge never hosts copyrighted books. Drop your own EPUB, PDF, DOCX, or Markdown
-                  copy — we verify text similarity locally (&ge;85%) and sync notes across editions.
+                  Everyone uses their own copy — notes align automatically across editions.
+                  Marge never hosts the book itself.
                 </p>
 
                 {matchingShelfDoc && (
@@ -772,45 +808,55 @@ export function GroupSheet({
                   type="file"
                   accept=".epub,.pdf,.docx,.md,.txt,.marge,application/epub+zip,application/pdf,application/octet-stream"
                   className="hidden"
+                  disabled={!canStoreLocally}
                   onChange={(e) => {
                     const f = e.target.files?.[0];
                     if (f) void handleJoinWithFile(f);
                     e.target.value = '';
                   }}
                 />
-                <div
-                  onDragOver={(e) => {
-                    e.preventDefault();
-                    setDragActive(true);
-                  }}
-                  onDragLeave={() => setDragActive(false)}
-                  onDrop={(e) => {
-                    e.preventDefault();
-                    setDragActive(false);
-                    const f = e.dataTransfer.files?.[0];
-                    if (f) void handleJoinWithFile(f);
-                  }}
-                  onClick={() => joinFileRef.current?.click()}
-                  role="button"
-                  tabIndex={0}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
+                {canStoreLocally ? (
+                  <div
+                    onDragOver={(e) => {
                       e.preventDefault();
-                      joinFileRef.current?.click();
-                    }
-                  }}
-                  className={`rounded-xl border-2 border-dashed p-5 text-center transition-colors cursor-pointer ${
-                    dragActive
-                      ? 'border-amber-600 bg-amber-50'
-                      : 'border-stone-300 bg-stone-50 hover:border-stone-400'
-                  }`}
-                >
-                  <p className="text-xs font-medium text-stone-800">
-                    {joining
-                      ? 'Verifying edition...'
-                      : 'Drop EPUB, PDF, DOCX, or Markdown here or tap to select'}
-                  </p>
-                </div>
+                      setDragActive(true);
+                    }}
+                    onDragLeave={() => setDragActive(false)}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      setDragActive(false);
+                      const f = e.dataTransfer.files?.[0];
+                      if (f) void handleJoinWithFile(f);
+                    }}
+                    onClick={() => joinFileRef.current?.click()}
+                    role="button"
+                    tabIndex={0}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        joinFileRef.current?.click();
+                      }
+                    }}
+                    className={`rounded-xl border-2 border-dashed p-5 text-center transition-colors cursor-pointer ${
+                      dragActive
+                        ? 'border-amber-600 bg-amber-50'
+                        : 'border-stone-300 bg-stone-50 hover:border-stone-400'
+                    }`}
+                  >
+                    <p className="text-xs font-medium text-stone-800">
+                      {joining
+                        ? 'Matching your edition...'
+                        : 'Drop EPUB, PDF, DOCX, or Markdown here or tap to select'}
+                    </p>
+                  </div>
+                ) : (
+                  <div className="rounded-xl border border-dashed border-stone-300 bg-stone-50 p-4 text-center">
+                    <p className="text-xs font-medium text-stone-800">Preview only</p>
+                    <p className="mt-1 text-[11px] leading-relaxed text-stone-500">
+                      Open this invite in Chrome or Safari to add your copy and take a seat.
+                    </p>
+                  </div>
+                )}
               </div>
             )
           ) : null
@@ -830,7 +876,7 @@ export function GroupSheet({
                   <span className="rounded-full bg-emerald-100 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-900">
                     {createdGroup.mode === 'author_beta'
                       ? 'Author Beta Circle'
-                      : 'BYO-EPUB Circle'}
+                      : 'Book Club'}
                   </span>
                 </div>
                 <p className="text-xs text-stone-600">
@@ -1073,7 +1119,7 @@ export function GroupSheet({
                     : 'border-stone-200 bg-white/70 text-stone-700'
                 }`}
               >
-                <div className="text-xs font-semibold">BYO-EPUB Club</div>
+                <div className="text-xs font-semibold">Book Club</div>
                 <div className="mt-0.5 text-[11px] opacity-75">
                   Each reader brings their own copy
                 </div>
@@ -1095,9 +1141,8 @@ export function GroupSheet({
 
             {mode === 'byo_epub' ? (
               <p className="text-xs leading-relaxed opacity-80">
-                Only a cryptographic text fingerprint is saved on the relay. Friends join with
-                their own copy of <strong>{targetDoc?.title}</strong> and notes align across
-                editions automatically.
+                Everyone uses their own copy of <strong>{targetDoc?.title}</strong>. A private
+                text fingerprint keeps notes aligned across editions — no book file is uploaded.
               </p>
             ) : (
               <div className="space-y-3 rounded-2xl border border-stone-200 bg-white/80 p-3.5 text-stone-900">
@@ -1143,9 +1188,56 @@ export function GroupSheet({
                 className="mt-0.5 h-4 w-4 accent-amber-700"
               />
               <span>
-                End-to-end encrypted circle (zero-knowledge key stays in the invite link)
+                End-to-end encrypted Circle (the key travels only in the invite link)
               </span>
             </label>
+
+            <label className="flex items-start gap-2.5 text-xs text-stone-700 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={listInDiscover}
+                onChange={(e) => setListInDiscover(e.target.checked)}
+                className="mt-0.5 h-4 w-4 accent-amber-700"
+              />
+              <span>List in Discover (Open Book Club)</span>
+            </label>
+
+            {listInDiscover && (
+              <div className="space-y-2.5 rounded-2xl border border-stone-200 bg-white/80 p-3.5 text-stone-900">
+                <label className="block space-y-1">
+                  <span className="block text-[11px] font-semibold uppercase tracking-wide text-stone-500">
+                    Category
+                  </span>
+                  <select
+                    value={discoverCategory}
+                    onChange={(e) => setDiscoverCategory(e.target.value)}
+                    className="min-h-[40px] w-full rounded-xl border border-stone-300 bg-white px-3 text-sm text-stone-900 focus:border-amber-700 focus:outline-none focus:ring-2 focus:ring-amber-700/25"
+                  >
+                    {DISCOVER_CATEGORIES.map((option) => (
+                      <option key={option} value={option}>
+                        {option}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="block space-y-1">
+                  <span className="block text-[11px] font-semibold uppercase tracking-wide text-stone-500">
+                    One-line description
+                  </span>
+                  <input
+                    type="text"
+                    value={discoverDescription}
+                    onChange={(e) => setDiscoverDescription(e.target.value)}
+                    maxLength={240}
+                    placeholder="What is this club reading, and who should join?"
+                    className="min-h-[40px] w-full rounded-xl border border-stone-300 bg-white px-3 text-sm text-stone-900 focus:border-amber-700 focus:outline-none focus:ring-2 focus:ring-amber-700/25"
+                  />
+                  <span className="block text-right text-[10px] text-stone-400">
+                    {discoverDescription.length}/240
+                  </span>
+                </label>
+              </div>
+            )}
 
             <button
               type="button"

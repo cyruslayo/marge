@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -105,6 +105,7 @@ describe('Marge Sync, Blob & Paystack Server', () => {
   let tmpDir: string;
   let baseUrl: string;
   let closeServer: () => Promise<void>;
+  let serverRepo: ReturnType<typeof createMargeServer>['repo'];
   const testSecret = 'sk_test_marge_hmac_secret_12345';
 
   beforeAll(async () => {
@@ -114,6 +115,7 @@ describe('Marge Sync, Blob & Paystack Server', () => {
       blobsDir: path.join(tmpDir, 'blobs'),
       port: 0,
     });
+    serverRepo = srv.repo;
     const port = await srv.start(0);
     baseUrl = `http://127.0.0.1:${port}`;
     closeServer = srv.close;
@@ -876,6 +878,153 @@ describe('Marge Sync, Blob & Paystack Server', () => {
       editions: Array<{ edition_title: string; creator_name: string; annotation_count: number }>;
     };
     expect(listRes.editions.some((e) => e.edition_title === 'Classics Seminar Track')).toBe(true);
+  });
+
+  it('creates a public Discover club with category and description', async () => {
+    const res = await fetch(`${baseUrl}/api/groups`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: 'discover-public-club',
+        mode: 'byo_epub',
+        title: 'Open Fiction Circle',
+        cts_hash: 'hash-open-fiction',
+        shingle_signature: [1, 2, 3],
+        host_user_id: 'host-open',
+        is_public: true,
+        category: 'Fiction',
+        description: 'A warm weekly circle reading new Nigerian fiction.',
+      }),
+    });
+    expect(res.status).toBe(201);
+    const club = (await res.json()) as Record<string, unknown>;
+    expect(club.is_public).toBe(true);
+    expect(club.category).toBe('Fiction');
+    expect(club.description).toBe('A warm weekly circle reading new Nigerian fiction.');
+
+    const fetched = (await (await fetch(`${baseUrl}/api/groups/discover-public-club`)).json()) as Record<
+      string,
+      unknown
+    >;
+    expect(fetched.is_public).toBe(true);
+    expect(fetched.category).toBe('Fiction');
+
+    const discover = (await (
+      await fetch(`${baseUrl}/api/discover?q=Open%20Fiction`)
+    ).json()) as {
+      clubs: Array<Record<string, unknown>>;
+      editions: unknown[];
+    };
+    const found = discover.clubs.find((c) => c.id === 'discover-public-club');
+    expect(found).toBeTruthy();
+    expect(found?.category).toBe('Fiction');
+    expect(found?.description).toBe('A warm weekly circle reading new Nigerian fiction.');
+    expect(found?.max_members).toBe(3);
+    expect(typeof found?.host_name).toBe('string');
+  });
+
+  it('filters Discover by q, category, kind, and excludes archived/private clubs', async () => {
+    const createClub = async (body: Record<string, unknown>) => {
+      const res = await fetch(`${baseUrl}/api/groups`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: 'byo_epub',
+          cts_hash: `hash-${String(body.id)}`,
+          shingle_signature: [9, 8, 7],
+          host_user_id: 'host-discover',
+          ...body,
+        }),
+      });
+      expect(res.status).toBe(201);
+    };
+
+    await createClub({
+      id: 'discover-tech-club',
+      title: 'Lagos Tech Salon',
+      is_public: true,
+      category: 'Tech',
+      description: 'Builders reading systems design and product books.',
+    });
+    await createClub({
+      id: 'discover-faith-club',
+      title: 'Sunday Faith Circle',
+      is_public: true,
+      category: 'Faith',
+      description: 'Slow reading through classics of the faith.',
+    });
+    await createClub({
+      id: 'discover-archived-club',
+      title: 'Archived Tech Circle',
+      is_public: true,
+      category: 'Tech',
+      description: 'This Circle was archived by its host.',
+    });
+    await createClub({
+      id: 'discover-private-club',
+      title: 'Private Tech Circle',
+      is_public: false,
+      category: 'Tech',
+      description: 'Invite-only, never listed in Discover.',
+    });
+
+    serverRepo.archiveGroup('discover-archived-club');
+
+    const editionRes = await fetch(`${baseUrl}/api/editions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: 'discover-tech-edition',
+        cts_hash: 'tech-edition-hash',
+        title: 'Designing Data-Intensive Applications',
+        shingle_signature: [4, 5, 6],
+        creator_name: 'Ada Systems',
+        edition_title: 'Systems Reading Track',
+        track_kind: 'commentary',
+        blob_key: 'discover_tech_track.marge',
+        annotation_count: 12,
+        category: 'Tech',
+      }),
+    });
+    expect(editionRes.status).toBe(201);
+
+    async function discover(query: string) {
+      return (await (await fetch(`${baseUrl}/api/discover?${query}`)).json()) as {
+        clubs: Array<Record<string, unknown>>;
+        editions: Array<Record<string, unknown>>;
+      };
+    }
+
+    // Free-text matches the title.
+    const byTitle = await discover('q=Lagos%20Tech');
+    expect(byTitle.clubs.map((c) => c.id)).toContain('discover-tech-club');
+    expect(byTitle.clubs.map((c) => c.id)).not.toContain('discover-faith-club');
+
+    // Free-text also matches the description.
+    const byDescription = await discover('q=systems%20design');
+    expect(byDescription.clubs.map((c) => c.id)).toContain('discover-tech-club');
+
+    // Category narrows both clubs and editions.
+    const byCategory = await discover('category=Tech');
+    expect(byCategory.clubs.map((c) => c.id)).toContain('discover-tech-club');
+    expect(byCategory.clubs.map((c) => c.id)).not.toContain('discover-faith-club');
+    expect(byCategory.editions.map((e) => e.id)).toContain('discover-tech-edition');
+
+    // Archived and private clubs never leak.
+    const all = await discover('');
+    const allIds = all.clubs.map((c) => c.id);
+    expect(allIds).toContain('discover-tech-club');
+    expect(allIds).not.toContain('discover-archived-club');
+    expect(allIds).not.toContain('discover-private-club');
+
+    // kind=clubs returns no editions; kind=editions returns no clubs.
+    const clubsOnly = await discover('kind=clubs');
+    expect(clubsOnly.clubs.length).toBeGreaterThan(0);
+    expect(clubsOnly.editions).toEqual([]);
+
+    const editionsOnly = await discover('kind=editions');
+    expect(editionsOnly.clubs).toEqual([]);
+    expect(editionsOnly.editions.map((e) => e.id)).toContain('discover-tech-edition');
   });
 
   it('relays LASER_HIGHLIGHT and WEBRTC_SIGNAL WebSocket frames on a Pro Circle', async () => {
@@ -3943,5 +4092,185 @@ describe('Sprint 3D TURN ICE config & Live Stage host controls', () => {
       if (hostWs) await closeSocket(hostWs);
       await closeSocket(observer);
     }
+  });
+});
+
+describe('Sprint 4C OG link previews & static delivery', () => {
+  let tmpDir: string;
+  let staticDir: string;
+  let baseUrl: string;
+  let closeServer: () => Promise<void>;
+  const groupTitle = 'Marge <script>alert(1)</script> & Friends';
+
+  beforeAll(async () => {
+    tmpDir = mkdtempSync(path.join(os.tmpdir(), 'marge-og-test-'));
+    staticDir = path.join(tmpDir, 'dist');
+    mkdirSync(staticDir, { recursive: true });
+    mkdirSync(path.join(staticDir, 'assets'), { recursive: true });
+    writeFileSync(
+      path.join(staticDir, 'index.html'),
+      `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta property="og:site_name" content="Marge" />
+    <meta property="og:title" content="Marge — Read Together in the Margins" />
+    <meta property="og:description" content="Spoiler-shielded book clubs, margin voice notes, and offline EPUB/PDF reading." />
+    <meta name="twitter:card" content="summary_large_image" />
+    <title>Marge — Read Together in the Margins</title>
+  </head>
+  <body><div id="root"></div></body>
+</html>
+`
+    );
+    writeFileSync(path.join(staticDir, 'app.js'), 'console.log("marge");');
+    writeFileSync(path.join(staticDir, 'assets', 'app-123.js'), 'console.log("asset");');
+    // A sibling file the static handler must never reach through ../ traversal.
+    writeFileSync(path.join(tmpDir, 'secret.txt'), 'top-secret');
+
+    const srv = createMargeServer({
+      dbPath: ':memory:',
+      blobsDir: path.join(tmpDir, 'blobs'),
+      port: 0,
+      staticDir,
+    });
+    const port = await srv.start(0);
+    baseUrl = `http://127.0.0.1:${port}`;
+    closeServer = srv.close;
+  });
+
+  afterAll(async () => {
+    await closeServer();
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  async function seedCircle(id: string): Promise<void> {
+    const created = await fetch(`${baseUrl}/api/groups`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id,
+        mode: 'byo_epub',
+        title: groupTitle,
+        cts_hash: `hash-${id}`,
+        shingle_signature: [7, 8, 9],
+        host_user_id: 'og-host',
+      }),
+    });
+    expect(created.status).toBe(201);
+
+    for (const member of ['og-host', 'og-reader']) {
+      const seated = await fetch(`${baseUrl}/api/groups/${id}/members/me`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ user_id: member, display_name: member }),
+      });
+      expect(seated.status).toBe(200);
+    }
+
+    for (const noteId of ['og-note-1', 'og-note-2']) {
+      const pushed = await fetch(`${baseUrl}/api/groups/${id}/annotations`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: noteId,
+          doc_hash: `hash-${id}`,
+          author_id: 'og-host',
+          body_text: 'A private margin note',
+          anchor: { block_index: 4, start_offset: 0, end_offset: 6 },
+        }),
+      });
+      expect(pushed.status).toBe(200);
+    }
+  }
+
+  it('serves a 1200×630 SVG preview with an XML-escaped book title and live counts', async () => {
+    await seedCircle('og-circle');
+
+    const res = await fetch(`${baseUrl}/api/og-image?join=og-circle`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-type')).toContain('image/svg+xml');
+    expect(res.headers.get('cache-control')).toContain('max-age=300');
+
+    const svg = await res.text();
+    expect(svg).toContain('width="1200"');
+    expect(svg).toContain('height="630"');
+    // The title's markup is escaped rather than executed by a preview renderer.
+    expect(svg).toContain('&lt;script&gt;alert(1)&lt;/script&gt;');
+    expect(svg).not.toContain('<script>');
+    expect(svg).toContain('2 readers');
+    expect(svg).toContain('2 margin notes');
+    expect(svg).toContain('Spoilers stay locked');
+  });
+
+  it('renders an edition preview with creator, note count, and price', async () => {
+    const created = await fetch(`${baseUrl}/api/editions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: 'og-edition',
+        cts_hash: 'hash-og-edition',
+        title: 'The Lagos Review',
+        shingle_signature: [1, 4, 9],
+        creator_name: 'Ada Author',
+        edition_title: 'Notes on the city',
+        blob_key: 'og-edition.marge',
+        annotation_count: 12,
+        price_kobo: 250000,
+      }),
+    });
+    expect(created.status).toBe(201);
+
+    const res = await fetch(`${baseUrl}/api/og-image?edition=og-edition`);
+    expect(res.status).toBe(200);
+    const svg = await res.text();
+    expect(svg).toContain('Ada Author');
+    expect(svg).toContain('12 notes');
+    expect(svg).toContain('₦2,500');
+  });
+
+  it('injects dynamic og:title, og:description, and og:image into the SPA shell', async () => {
+    await seedCircle('og-invite');
+
+    const res = await fetch(`${baseUrl}/?join=og-invite`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-type')).toContain('text/html');
+
+    const html = await res.text();
+    const title = /<meta property="og:title" content="([^"]*)"/.exec(html)?.[1] ?? '';
+    const description =
+      /<meta property="og:description" content="([^"]*)"/.exec(html)?.[1] ?? '';
+    const image = /<meta property="og:image" content="([^"]*)"/.exec(html)?.[1] ?? '';
+
+    expect(title).toContain('Join &quot;Marge &lt;script&gt;alert(1)&lt;/script&gt; &amp; Friends&quot; Book Club on Marge');
+    expect(description).toContain('2 readers');
+    expect(description).toContain('2 margin notes');
+    expect(description).toContain('spoilers locked until you reach the page');
+    expect(image).toContain('/api/og-image?join=og-invite');
+    expect(html).toContain(`<title>${title}</title>`);
+    // The default static tag is replaced, not duplicated.
+    expect((html.match(/property="og:title"/g) ?? []).length).toBe(1);
+    expect((html.match(/<title>/g) ?? []).length).toBe(1);
+  });
+
+  it('serves static assets and refuses paths outside staticDir', async () => {
+    const asset = await fetch(`${baseUrl}/assets/app-123.js`);
+    expect(asset.status).toBe(200);
+    expect(asset.headers.get('content-type')).toContain('text/javascript');
+    expect(await asset.text()).toContain('asset');
+
+    const traversal = await fetch(`${baseUrl}/%2e%2e%2fsecret.txt`);
+    expect(traversal.status).toBe(404);
+    expect(await traversal.text()).not.toContain('top-secret');
+
+    const missing = await fetch(`${baseUrl}/assets/does-not-exist.js`);
+    expect(missing.status).toBe(404);
+  });
+
+  it('returns a clear error when no preview target is supplied', async () => {
+    const res = await fetch(`${baseUrl}/api/og-image`);
+    expect(res.status).toBe(400);
+    const unknown = await fetch(`${baseUrl}/api/og-image?join=no-such-circle`);
+    expect(unknown.status).toBe(404);
   });
 });

@@ -20,6 +20,7 @@ import {
   computeKeyboardScrollDelta,
 } from './readerHelpers';
 import { scrollBehavior } from './motion';
+import type { ShareCardQuotePayload } from './ShareCardSheet';
 import type { SelectionResult } from './useOneSwipe';
 import { useVoiceRecorder } from './useVoiceRecorder';
 import type { RecordedVoiceResult } from './useVoiceRecorder';
@@ -37,6 +38,8 @@ interface ActionDockProps {
   /** Offered instead of Highlight and Copy when the selection is an existing highlight. */
   onRemoveHighlight?: () => void;
   onLaser?: () => void;
+  /** Opens the editorial share-card sheet for the selected passage. */
+  onShareCard?: (payload: ShareCardQuotePayload) => void;
   /** True when the reader is signed out. Voice memos and Circle comments are locked. */
   isGuest?: boolean;
   isSyncedGroup?: boolean;
@@ -53,6 +56,7 @@ export function ActionDock({
   onCancel,
   onRemoveHighlight,
   onLaser,
+  onShareCard,
   isGuest = false,
   isSyncedGroup = false,
   onRequireAuth,
@@ -525,6 +529,19 @@ export function ActionDock({
                 </button>
                 {moreOpen && (
                   <div className="absolute right-0 bottom-full mb-1.5 w-36 rounded-xl border marge-panel p-1 shadow-xl">
+                    {onShareCard && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMoreOpen(false);
+                          onCancel();
+                          onShareCard({ quote: selection.anchor.exact });
+                        }}
+                        className="flex min-h-[40px] w-full items-center rounded-lg px-2.5 text-left text-xs font-medium marge-hover cursor-pointer"
+                      >
+                        Share Card
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => {

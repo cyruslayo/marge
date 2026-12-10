@@ -1,5 +1,35 @@
-const CACHE_NAME = 'marge-shell-v3';
+const CACHE_NAME = 'marge-shell-v4';
 const APP_SHELL = ['/', '/index.html', '/manifest.webmanifest'];
+
+/** Shared files wait here between the OS share sheet and the library screen. */
+const SHARE_CACHE = 'marge-share-v1';
+const SHARED_FILE_PATH = '/__shared-file';
+
+/**
+ * "Share to Marge": the manifest share target POSTs a multipart form here.
+ * The file is parked in its own cache so the app can pick it up after the
+ * redirect, then the browser is sent back to the shelf.
+ */
+async function handleShareTarget(request) {
+  try {
+    const formData = await request.formData();
+    const file = formData.get('file');
+    if (file instanceof File) {
+      const headers = new Headers();
+      headers.set('Content-Type', file.type || 'application/octet-stream');
+      headers.set('X-Shared-Filename', encodeURIComponent(file.name));
+      const cache = await caches.open(SHARE_CACHE);
+      await cache.put(
+        new Request(new URL(SHARED_FILE_PATH, self.location.origin).href),
+        new Response(file, { headers })
+      );
+      return Response.redirect(new URL('/?shared=1', self.location.origin).href, 303);
+    }
+  } catch {
+    // A malformed share still lands on the shelf instead of an error page.
+  }
+  return Response.redirect(new URL('/', self.location.origin).href, 303);
+}
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -80,7 +110,11 @@ self.addEventListener('activate', (event) => {
     caches
       .keys()
       .then((keys) =>
-        Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
+        Promise.all(
+          keys
+            .filter((k) => k !== CACHE_NAME && k !== SHARE_CACHE)
+            .map((k) => caches.delete(k))
+        )
       )
       .then(() => self.clients.claim())
   );
@@ -88,9 +122,17 @@ self.addEventListener('activate', (event) => {
 
 self.addEventListener('fetch', (event) => {
   const { request } = event;
-  if (request.method !== 'GET') return;
-
   const url = new URL(request.url);
+
+  // The OS share sheet POSTs the file here; answer before the GET-only paths below.
+  if (request.method === 'POST' && url.origin === self.location.origin) {
+    if (url.pathname === '/share-target') {
+      event.respondWith(handleShareTarget(request));
+      return;
+    }
+  }
+
+  if (request.method !== 'GET') return;
   if (url.origin !== self.location.origin) return;
   if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/ws')) return;
 

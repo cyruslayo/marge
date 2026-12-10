@@ -34,6 +34,10 @@ export interface GroupMeta {
   invite_token?: string | null;
   /** Epoch ms when the host archived the Circle. */
   archived_at?: number | null;
+  /** True when the Circle is listed in Discover as an Open Book Club. */
+  is_public?: boolean;
+  category?: string | null;
+  description?: string | null;
   created_at: number;
   entitlements: GroupEntitlements | null;
   blocked_join_requests: BlockedJoinRequest[];
@@ -48,6 +52,10 @@ export interface CreateGroupRequest {
   host_user_id: string;
   author_epub_key?: string | null;
   host_public_jwk?: string | null;
+  /** List this Circle in Discover as an Open Book Club. */
+  is_public?: boolean;
+  category?: string | null;
+  description?: string | null;
 }
 
 export interface SyncedAnnotationWire extends Omit<Annotation, 'waveform_peaks'> {
@@ -1061,6 +1069,8 @@ export interface PublishedEdition {
   /** Zero means free to attach. Stored in kobo. */
   price_kobo: number;
   creator_subaccount: string | null;
+  /** Discover category chosen by the creator, or null when unlisted. */
+  category: string | null;
   /** True when the signed-in reader already owns a paid track (or it is free). */
   owned?: boolean;
   created_at: number;
@@ -1071,6 +1081,54 @@ export async function listPublishedEditions(): Promise<PublishedEdition[]> {
     credentials: 'include',
   });
   return res.editions;
+}
+
+/** One public Open Book Club card in Discover. */
+export interface DiscoverClub {
+  id: string;
+  title: string;
+  description: string | null;
+  category: string | null;
+  mode: GroupMode;
+  cts_hash: string;
+  host_name: string;
+  member_count: number;
+  max_members: number;
+  invite_token: string | null;
+  created_at: number;
+}
+
+export interface DiscoverEdition extends PublishedEdition {
+  owned: boolean;
+}
+
+export interface DiscoverCatalog {
+  clubs: DiscoverClub[];
+  editions: DiscoverEdition[];
+}
+
+export type DiscoverKind = 'all' | 'clubs' | 'editions';
+
+/** Public marketplace search across Open Book Clubs and published Living Editions. */
+export async function discoverCatalog(
+  params: { q?: string; category?: string; kind?: DiscoverKind } = {}
+): Promise<DiscoverCatalog> {
+  const search = new URLSearchParams();
+  const query = params.q?.trim();
+  if (query) search.set('q', query);
+  if (params.category && params.category !== 'All') {
+    search.set('category', params.category);
+  }
+  if (params.kind && params.kind !== 'all') search.set('kind', params.kind);
+  const suffix = search.toString();
+  const data = await fetchJson<Partial<DiscoverCatalog>>(
+    `/api/discover${suffix ? `?${suffix}` : ''}`,
+    { credentials: 'include' }
+  );
+  return {
+    clubs: Array.isArray(data.clubs) ? data.clubs : [],
+    editions: Array.isArray(data.editions) ? data.editions : [],
+  };
 }
 
 export async function publishEdition(input: {
@@ -1085,6 +1143,7 @@ export async function publishEdition(input: {
   annotation_count: number;
   price_kobo?: number;
   creator_subaccount?: string | null;
+  category?: string | null;
 }): Promise<PublishedEdition> {
   return fetchJson<PublishedEdition>('/api/editions', {
     method: 'POST',

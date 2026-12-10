@@ -77,6 +77,12 @@ export interface GroupRecord {
   invite_rotated_at: number | null;
   /** Epoch ms when the host archived the Circle. Archived Circles reject new joins. */
   archived_at: number | null;
+  /** True when the Circle is listed in Discover as an Open Book Club. */
+  is_public: boolean;
+  /** Discover category chosen by the host, or null when unlisted. */
+  category: string | null;
+  /** One-line public pitch shown in Discover. */
+  description: string | null;
   created_at: number;
 }
 
@@ -91,6 +97,9 @@ export interface CreateGroupInput {
   plan_tier?: PlanTier;
   plan_expires_at?: number | null;
   host_public_jwk?: string | null;
+  is_public?: boolean;
+  category?: string | null;
+  description?: string | null;
   created_at?: number;
 }
 
@@ -269,6 +278,8 @@ export interface PublishedEditionRecord {
   price_kobo: number;
   /** Optional Paystack subaccount code for the creator's 85% split. */
   creator_subaccount: string | null;
+  /** Discover category chosen by the creator, or null when unlisted. */
+  category: string | null;
   created_at: number;
 }
 
@@ -388,6 +399,12 @@ export interface ServerRepository {
   getGroupByPaystackReference(reference: string): GroupRecord | null;
   countGroupsHostedBy(hostUserId: string, now?: number): number;
   listGroupsHostedBy(hostUserId: string, now?: number): GroupRecord[];
+  /** Non-archived Open Book Clubs, newest first, with optional text/category filters. */
+  listPublicGroups(options?: {
+    query?: string;
+    category?: string;
+    limit?: number;
+  }): GroupRecord[];
   rotateGroupInviteToken(groupId: string): GroupRecord | null;
   archiveGroup(groupId: string): GroupRecord | null;
   removeMember(groupId: string, userId: string, ban?: boolean): boolean;
@@ -472,13 +489,18 @@ export interface ServerRepository {
   pushVaultOp(vaultId: string, opId: string, hlc: string, ciphertextJson: string): VaultOpRecord;
   listVaultOpsSince(vaultId: string, sinceSeq: number): { rows: VaultOpRecord[]; latest_seq: number };
   publishEdition(
-    input: Omit<PublishedEditionRecord, 'created_at' | 'price_kobo' | 'creator_subaccount'> & {
+    input: Omit<
+      PublishedEditionRecord,
+      'created_at' | 'price_kobo' | 'creator_subaccount' | 'category'
+    > & {
       price_kobo?: number;
       creator_subaccount?: string | null;
+      category?: string | null;
       created_at?: number;
     }
   ): PublishedEditionRecord;
-  listEditions(): PublishedEditionRecord[];
+  /** Newest first, optionally narrowed by free text and Discover category. */
+  listEditions(options?: { query?: string; category?: string }): PublishedEditionRecord[];
   getEdition(id: string): PublishedEditionRecord | null;
   createPayment(input: CreatePaymentInput): PaymentRecord;
   getPayment(reference: string): PaymentRecord | null;
@@ -558,6 +580,9 @@ CREATE TABLE IF NOT EXISTS groups (
   invite_token TEXT,
   invite_rotated_at INTEGER,
   archived_at INTEGER,
+  is_public INTEGER NOT NULL DEFAULT 0,
+  category TEXT,
+  description TEXT,
   created_at INTEGER NOT NULL
 );
 
@@ -696,6 +721,7 @@ CREATE TABLE IF NOT EXISTS published_editions (
   annotation_count INTEGER NOT NULL,
   price_kobo INTEGER NOT NULL DEFAULT 0,
   creator_subaccount TEXT,
+  category TEXT,
   created_at INTEGER NOT NULL
 );
 
@@ -843,6 +869,9 @@ function mapGroupRow(row: Record<string, unknown>): GroupRecord {
     invite_token: strOrNull(row.invite_token),
     invite_rotated_at: numOrNull(row.invite_rotated_at),
     archived_at: numOrNull(row.archived_at),
+    is_public: Number(row.is_public ?? 0) !== 0,
+    category: strOrNull(row.category),
+    description: strOrNull(row.description),
     created_at: Number(row.created_at),
   };
 }
@@ -890,6 +919,7 @@ function mapEditionRow(row: Record<string, unknown>): PublishedEditionRecord {
     annotation_count: Number(row.annotation_count ?? 0),
     price_kobo: Number(row.price_kobo ?? 0),
     creator_subaccount: strOrNull(row.creator_subaccount),
+    category: strOrNull(row.category),
     created_at: Number(row.created_at),
   };
 }
@@ -1011,6 +1041,15 @@ export function createServerRepository(
   if (!groupCols.some((c) => c.name === 'archived_at')) {
     db.exec('ALTER TABLE groups ADD COLUMN archived_at INTEGER');
   }
+  if (!groupCols.some((c) => c.name === 'is_public')) {
+    db.exec('ALTER TABLE groups ADD COLUMN is_public INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!groupCols.some((c) => c.name === 'category')) {
+    db.exec('ALTER TABLE groups ADD COLUMN category TEXT');
+  }
+  if (!groupCols.some((c) => c.name === 'description')) {
+    db.exec('ALTER TABLE groups ADD COLUMN description TEXT');
+  }
   // Older Circles predate invite tokens. Backfill one per row so every Circle has a sharable
   // link, while leaving invite_rotated_at null so legacy invitees can still join without it.
   const untokenedGroups = db
@@ -1058,13 +1097,16 @@ export function createServerRepository(
   if (!editionCols.some((c) => c.name === 'creator_subaccount')) {
     db.exec('ALTER TABLE published_editions ADD COLUMN creator_subaccount TEXT');
   }
+  if (!editionCols.some((c) => c.name === 'category')) {
+    db.exec('ALTER TABLE published_editions ADD COLUMN category TEXT');
+  }
 
   const stmtInsertGroup = db.prepare(`
     INSERT INTO groups (
       id, mode, title, cts_hash, shingle_signature, host_user_id,
       author_epub_key, plan_tier, plan_expires_at, paystack_reference,
-      host_public_jwk, invite_token, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      host_public_jwk, invite_token, is_public, category, description, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const stmtGetGroup = db.prepare('SELECT * FROM groups WHERE id = ?');
   const stmtGetGroupByRef = db.prepare('SELECT * FROM groups WHERE paystack_reference = ?');
@@ -1345,6 +1387,9 @@ export function createServerRepository(
         null,
         input.host_public_jwk ?? null,
         generateInviteToken(),
+        input.is_public ? 1 : 0,
+        input.category ?? null,
+        input.description ?? null,
         createdAt
       );
       return this.getGroup(input.id)!;
@@ -1371,6 +1416,33 @@ export function createServerRepository(
       return (stmtListHostedGroups.all(hostUserId, now) as Record<string, unknown>[]).map(
         mapGroupRow
       );
+    },
+
+    listPublicGroups(options = {}) {
+      const clauses = ['archived_at IS NULL', 'is_public = 1'];
+      const params: Array<string | number> = [];
+      const query = options.query?.trim();
+      if (query) {
+        const like = `%${query.toLowerCase()}%`;
+        clauses.push("(LOWER(title) LIKE ? OR LOWER(COALESCE(description, '')) LIKE ?)");
+        params.push(like, like);
+      }
+      const category = options.category?.trim();
+      if (category) {
+        clauses.push('category = ?');
+        params.push(category);
+      }
+      const limit = Math.max(1, Math.min(200, Math.trunc(options.limit ?? 50)));
+      params.push(limit);
+      const rows = db
+        .prepare(
+          `SELECT * FROM groups
+           WHERE ${clauses.join(' AND ')}
+           ORDER BY created_at DESC, id DESC
+           LIMIT ?`
+        )
+        .all(...params) as Record<string, unknown>[];
+      return rows.map(mapGroupRow);
     },
 
     rotateGroupInviteToken(groupId) {
@@ -1998,10 +2070,11 @@ export function createServerRepository(
       const createdAt = input.created_at ?? Date.now();
       const priceKobo = Math.max(0, Math.trunc(input.price_kobo ?? 0));
       const creatorSubaccount = input.creator_subaccount ?? null;
+      const category = input.category ?? null;
       db.prepare(
         `INSERT OR REPLACE INTO published_editions (
-          id, cts_hash, title, shingle_signature, creator_name, edition_title, description, track_kind, blob_key, annotation_count, price_kobo, creator_subaccount, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          id, cts_hash, title, shingle_signature, creator_name, edition_title, description, track_kind, blob_key, annotation_count, price_kobo, creator_subaccount, category, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ).run(
         input.id,
         input.cts_hash,
@@ -2015,20 +2088,39 @@ export function createServerRepository(
         input.annotation_count,
         priceKobo,
         creatorSubaccount,
+        category,
         createdAt
       );
       return {
         ...input,
         price_kobo: priceKobo,
         creator_subaccount: creatorSubaccount,
+        category,
         created_at: createdAt,
       };
     },
 
-    listEditions() {
+    listEditions(options = {}) {
+      const clauses: string[] = [];
+      const params: string[] = [];
+      const query = options.query?.trim();
+      if (query) {
+        const like = `%${query.toLowerCase()}%`;
+        clauses.push(
+          `(LOWER(title) LIKE ? OR LOWER(edition_title) LIKE ? OR LOWER(creator_name) LIKE ?
+            OR LOWER(COALESCE(description, '')) LIKE ?)`
+        );
+        params.push(like, like, like, like);
+      }
+      const category = options.category?.trim();
+      if (category) {
+        clauses.push('category = ?');
+        params.push(category);
+      }
+      const where = clauses.length > 0 ? ` WHERE ${clauses.join(' AND ')}` : '';
       const rows = db
-        .prepare('SELECT * FROM published_editions ORDER BY created_at DESC')
-        .all() as Record<string, unknown>[];
+        .prepare(`SELECT * FROM published_editions${where} ORDER BY created_at DESC`)
+        .all(...params) as Record<string, unknown>[];
       return rows.map(mapEditionRow);
     },
 
