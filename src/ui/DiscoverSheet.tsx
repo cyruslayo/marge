@@ -9,6 +9,13 @@ import {
 } from '../workers/syncClient';
 import { BottomSheet } from './BottomSheet';
 import { EditionCard } from './EditionCard';
+import {
+  ReportSheet,
+  SafetyMenu,
+  blockReader,
+  useBlockedUsers,
+  type ReportTarget,
+} from './SafetyActions';
 
 type DiscoverTab = 'clubs' | 'editions';
 
@@ -45,6 +52,9 @@ export function DiscoverSheet({
   const [catalog, setCatalog] = useState<DiscoverCatalog>(EMPTY_CATALOG);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [reportTarget, setReportTarget] = useState<ReportTarget | null>(null);
+  const [safetyNotice, setSafetyNotice] = useState<string | null>(null);
+  const { blockedSet } = useBlockedUsers();
   const requestRef = useRef(0);
 
   useEffect(() => {
@@ -90,7 +100,20 @@ export function DiscoverSheet({
     onJoinClub(club.id);
   }
 
-  const clubCount = catalog.clubs.length;
+  async function blockHost(userId: string, name: string) {
+    setSafetyNotice(null);
+    try {
+      await blockReader(userId);
+      setSafetyNotice(`Blocked ${name}. Their clubs are now hidden from you.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not block this host');
+    }
+  }
+
+  const visibleClubs = catalog.clubs.filter(
+    (club) => !club.host_user_id || !blockedSet.has(club.host_user_id)
+  );
+  const clubCount = visibleClubs.length;
   const editionCount = catalog.editions.length;
 
   return (
@@ -187,17 +210,24 @@ export function DiscoverSheet({
           </p>
         )}
 
+        {safetyNotice && (
+          <p aria-live="polite" className="rounded-xl bg-stone-100 px-3 py-2 text-xs text-stone-700">
+            {safetyNotice}
+          </p>
+        )}
+
         {loading ? (
           <p className="py-8 text-center text-xs text-stone-500">Searching Discover…</p>
         ) : tab === 'clubs' ? (
-          catalog.clubs.length === 0 ? (
+          visibleClubs.length === 0 ? (
             <p className="py-8 text-center text-xs text-stone-500">
               No open book clubs match this search yet.
             </p>
           ) : (
             <div className="space-y-3">
-              {catalog.clubs.map((club) => {
+              {visibleClubs.map((club) => {
                 const full = club.member_count >= club.max_members;
+                const isOwnHost = Boolean(me?.user?.id && club.host_user_id === me.user.id);
                 return (
                   <div
                     key={club.id}
@@ -207,11 +237,40 @@ export function DiscoverSheet({
                       <p className="min-w-0 truncate text-sm font-semibold text-stone-900">
                         {club.title}
                       </p>
-                      {club.category && (
-                        <span className="shrink-0 rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-amber-900">
-                          {club.category}
-                        </span>
-                      )}
+                      <div className="flex shrink-0 items-center gap-1">
+                        {club.category && (
+                          <span className="rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-amber-900">
+                            {club.category}
+                          </span>
+                        )}
+                        {!isOwnHost && (
+                          <SafetyMenu
+                            label="Club safety actions"
+                            items={[
+                              {
+                                label: 'Report',
+                                onSelect: () =>
+                                  setReportTarget({
+                                    kind: 'group',
+                                    id: club.id,
+                                    groupId: club.id,
+                                    label: `Open club “${club.title}” hosted by ${club.host_name}`,
+                                  }),
+                              },
+                              ...(club.host_user_id
+                                ? [
+                                    {
+                                      label: 'Block host',
+                                      tone: 'danger' as const,
+                                      onSelect: () =>
+                                        void blockHost(club.host_user_id!, club.host_name),
+                                    },
+                                  ]
+                                : []),
+                            ]}
+                          />
+                        )}
+                      </div>
                     </div>
                     {club.description && (
                       <p className="text-xs leading-relaxed text-stone-600">
@@ -264,11 +323,34 @@ export function DiscoverSheet({
                   onAttached={onAttached}
                   onPurchased={onPurchased}
                   showCategory
+                  menu={
+                    <SafetyMenu
+                      label="Track safety actions"
+                      items={[
+                        {
+                          label: 'Report',
+                          onSelect: () =>
+                            setReportTarget({
+                              kind: 'edition',
+                              id: edition.id,
+                              label: `Commentary track “${edition.edition_title}” by ${edition.creator_name}`,
+                            }),
+                        },
+                      ]}
+                    />
+                  }
                 />
               </div>
             ))}
           </div>
         )}
+
+        <ReportSheet
+          open={Boolean(reportTarget)}
+          target={reportTarget}
+          onClose={() => setReportTarget(null)}
+          onNeedSignIn={onNeedSignIn}
+        />
       </div>
     </BottomSheet>
   );

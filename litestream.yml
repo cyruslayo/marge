@@ -1,0 +1,14 @@
+# Continuous SQLite WAL replication to Cloudflare R2 (S3-compatible).
+# R2_* variables are expanded by Litestream at startup.
+dbs:
+  - path: /data/marge.sqlite
+    replicas:
+      - type: s3
+        url: s3://${R2_BUCKET}/backups/marge.sqlite
+        endpoint: ${R2_ENDPOINT}
+        region: auto
+        access-key-id: ${R2_ACCESS_KEY_ID}
+        secret-access-key: ${R2_SECRET_ACCESS_KEY}
+        # Keep 7 days of point-in-time restore history.
+        retention: 168h
+        sync-interval: 1s

@@ -345,6 +345,25 @@ export interface PushSubscriptionInput {
   created_at?: number;
 }
 
+/** One stored blob, tracked so a Circle's storage quota can be enforced. */
+export interface BlobObjectRecord {
+  key: string;
+  group_id: string | null;
+  owner_user_id: string | null;
+  bytes: number;
+  content_type: string | null;
+  created_at: number;
+}
+
+export interface RecordBlobObjectInput {
+  key: string;
+  group_id?: string | null;
+  owner_user_id?: string | null;
+  bytes: number;
+  content_type?: string | null;
+  created_at?: number;
+}
+
 export type NotificationKind =
   | 'join_blocked'
   | 'reply'
@@ -391,6 +410,33 @@ export type NotificationPrefsPatch = Partial<Omit<NotificationPrefsRecord, 'user
 export interface NotificationListRecord {
   notifications: NotificationRecord[];
   unread_count: number;
+}
+
+/** The kinds of content a reader can report from the safety menu. */
+export type AbuseTargetKind = 'user' | 'annotation' | 'message' | 'group' | 'edition';
+
+export interface AbuseReportRecord {
+  id: string;
+  reporter_user_id: string;
+  target_kind: string;
+  target_id: string;
+  group_id: string | null;
+  reason: string;
+  details: string | null;
+  status: string;
+  created_at: number;
+}
+
+export interface CreateAbuseReportInput {
+  id?: string;
+  reporter_user_id: string;
+  target_kind: AbuseTargetKind | string;
+  target_id: string;
+  group_id?: string | null;
+  reason: string;
+  details?: string | null;
+  status?: string;
+  created_at?: number;
 }
 
 export interface ServerRepository {
@@ -539,6 +585,10 @@ export interface ServerRepository {
   ): PushSubscriptionRecord;
   deletePushSubscription(endpoint: string, userId?: string): boolean;
   listPushSubscriptions(userId: string): PushSubscriptionRecord[];
+  /** Stores accounting for a blob, replacing the row when the key is overwritten. */
+  recordBlobObject(input: RecordBlobObjectInput): BlobObjectRecord;
+  /** Total bytes stored for a Circle, used to enforce its storage quota. */
+  sumBlobBytesForGroup(groupId: string): number;
   createNotification(input: CreateNotificationInput): NotificationRecord;
   listNotifications(userId: string, limit?: number): NotificationListRecord;
   markNotificationsRead(userId: string, ids?: string[] | null, now?: number): number;
@@ -547,6 +597,13 @@ export interface ServerRepository {
     userId: string,
     patch: NotificationPrefsPatch
   ): NotificationPrefsRecord;
+  /** Records one reader's block against another. Idempotent. */
+  blockUser(blockerUserId: string, blockedUserId: string): void;
+  /** Removes a block. Returns true when a row was deleted. */
+  unblockUser(blockerUserId: string, blockedUserId: string): boolean;
+  listBlockedUserIds(blockerUserId: string): string[];
+  createAbuseReport(input: CreateAbuseReportInput): AbuseReportRecord;
+  listAbuseReports(limit?: number): AbuseReportRecord[];
   createOtp(
     email: string,
     code: string,
@@ -561,6 +618,8 @@ export interface ServerRepository {
   getSession(tokenHash: string, now?: number): AuthSessionRecord | null;
   deleteSession(tokenHash: string): void;
   linkGuestUser(guestUserId: string, userId: string): void;
+  /** Round-trips a trivial query so /api/health can prove SQLite is alive. */
+  ping(): boolean;
   close(): void;
 }
 
@@ -818,6 +877,18 @@ CREATE TABLE IF NOT EXISTS push_subscriptions (
 CREATE INDEX IF NOT EXISTS idx_push_subscriptions_user
   ON push_subscriptions(user_id);
 
+CREATE TABLE IF NOT EXISTS blob_objects (
+  key TEXT PRIMARY KEY,
+  group_id TEXT,
+  owner_user_id TEXT,
+  bytes INTEGER NOT NULL,
+  content_type TEXT,
+  created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_blob_objects_group
+  ON blob_objects(group_id);
+
 CREATE TABLE IF NOT EXISTS notifications (
   id TEXT PRIMARY KEY,
   user_id TEXT NOT NULL,
@@ -840,6 +911,31 @@ CREATE TABLE IF NOT EXISTS notification_prefs (
   live_stage INTEGER NOT NULL DEFAULT 1,
   host_alerts INTEGER NOT NULL DEFAULT 1
 );
+
+CREATE TABLE IF NOT EXISTS user_blocks (
+  blocker_user_id TEXT NOT NULL,
+  blocked_user_id TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (blocker_user_id, blocked_user_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_blocks_blocker
+  ON user_blocks(blocker_user_id);
+
+CREATE TABLE IF NOT EXISTS abuse_reports (
+  id TEXT PRIMARY KEY,
+  reporter_user_id TEXT NOT NULL,
+  target_kind TEXT NOT NULL,
+  target_id TEXT NOT NULL,
+  group_id TEXT,
+  reason TEXT NOT NULL,
+  details TEXT,
+  status TEXT NOT NULL DEFAULT 'open',
+  created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_abuse_reports_created
+  ON abuse_reports(created_at DESC);
 `;
 
 function mapGroupRow(row: Record<string, unknown>): GroupRecord {
@@ -990,6 +1086,20 @@ function mapNotificationPrefsRow(row: Record<string, unknown>): NotificationPref
     circle_activity: Number(row.circle_activity ?? 1) !== 0,
     live_stage: Number(row.live_stage ?? 1) !== 0,
     host_alerts: Number(row.host_alerts ?? 1) !== 0,
+  };
+}
+
+function mapAbuseReportRow(row: Record<string, unknown>): AbuseReportRecord {
+  return {
+    id: String(row.id),
+    reporter_user_id: String(row.reporter_user_id),
+    target_kind: String(row.target_kind),
+    target_id: String(row.target_id),
+    group_id: strOrNull(row.group_id),
+    reason: String(row.reason),
+    details: strOrNull(row.details),
+    status: String(row.status ?? 'open'),
+    created_at: Number(row.created_at),
   };
 }
 
@@ -1295,6 +1405,20 @@ export function createServerRepository(
   const stmtListPushSubscriptions = db.prepare(
     'SELECT * FROM push_subscriptions WHERE user_id = ? ORDER BY created_at DESC'
   );
+  const stmtRecordBlobObject = db.prepare(`
+    INSERT INTO blob_objects (key, group_id, owner_user_id, bytes, content_type, created_at)
+    VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT(key) DO UPDATE SET
+      group_id = excluded.group_id,
+      owner_user_id = COALESCE(excluded.owner_user_id, blob_objects.owner_user_id),
+      bytes = excluded.bytes,
+      content_type = COALESCE(excluded.content_type, blob_objects.content_type),
+      created_at = excluded.created_at
+  `);
+  const stmtGetBlobObject = db.prepare('SELECT * FROM blob_objects WHERE key = ?');
+  const stmtSumBlobBytesForGroup = db.prepare(
+    'SELECT COALESCE(SUM(bytes), 0) AS total FROM blob_objects WHERE group_id = ?'
+  );
   const stmtInsertNotification = db.prepare(`
     INSERT INTO notifications (
       id, user_id, kind, title, body, url, group_id, read_at, created_at
@@ -1326,6 +1450,29 @@ export function createServerRepository(
       circle_activity = excluded.circle_activity,
       live_stage = excluded.live_stage,
       host_alerts = excluded.host_alerts
+  `);
+  const stmtBlockUser = db.prepare(`
+    INSERT INTO user_blocks (blocker_user_id, blocked_user_id, created_at)
+    VALUES (?, ?, ?)
+    ON CONFLICT(blocker_user_id, blocked_user_id) DO UPDATE SET
+      created_at = excluded.created_at
+  `);
+  const stmtUnblockUser = db.prepare(
+    'DELETE FROM user_blocks WHERE blocker_user_id = ? AND blocked_user_id = ?'
+  );
+  const stmtListBlockedUsers = db.prepare(
+    'SELECT blocked_user_id FROM user_blocks WHERE blocker_user_id = ? ORDER BY created_at DESC'
+  );
+  const stmtInsertAbuseReport = db.prepare(`
+    INSERT INTO abuse_reports (
+      id, reporter_user_id, target_kind, target_id, group_id, reason, details, status, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  const stmtGetAbuseReport = db.prepare('SELECT * FROM abuse_reports WHERE id = ?');
+  const stmtListAbuseReports = db.prepare(`
+    SELECT * FROM abuse_reports
+    ORDER BY created_at DESC, id DESC
+    LIMIT ?
   `);
 
   function mapJoinAttemptRow(row: Record<string, unknown>): JoinAttemptRecord {
@@ -2339,6 +2486,32 @@ export function createServerRepository(
       return rows.map(mapPushSubscriptionRow);
     },
 
+    recordBlobObject(input) {
+      const createdAt = input.created_at ?? Date.now();
+      stmtRecordBlobObject.run(
+        input.key,
+        input.group_id ?? null,
+        input.owner_user_id ?? null,
+        Math.max(0, Math.trunc(input.bytes)),
+        input.content_type ?? null,
+        createdAt
+      );
+      const row = stmtGetBlobObject.get(input.key) as Record<string, unknown>;
+      return {
+        key: String(row.key),
+        group_id: strOrNull(row.group_id),
+        owner_user_id: strOrNull(row.owner_user_id),
+        bytes: Number(row.bytes),
+        content_type: strOrNull(row.content_type),
+        created_at: Number(row.created_at),
+      };
+    },
+
+    sumBlobBytesForGroup(groupId) {
+      const row = stmtSumBlobBytesForGroup.get(groupId) as { total?: number } | undefined;
+      return Number(row?.total ?? 0);
+    },
+
     createNotification(input) {
       const createdAt = input.created_at ?? Date.now();
       const id = input.id ?? crypto.randomUUID();
@@ -2424,6 +2597,46 @@ export function createServerRepository(
         next.host_alerts ? 1 : 0
       );
       return this.getNotificationPrefs(userId);
+    },
+
+    blockUser(blockerUserId, blockedUserId) {
+      if (!blockerUserId || !blockedUserId || blockerUserId === blockedUserId) return;
+      stmtBlockUser.run(blockerUserId, blockedUserId, Date.now());
+    },
+
+    unblockUser(blockerUserId, blockedUserId) {
+      const info = stmtUnblockUser.run(blockerUserId, blockedUserId);
+      return Number(info.changes ?? 0) > 0;
+    },
+
+    listBlockedUserIds(blockerUserId) {
+      const rows = stmtListBlockedUsers.all(blockerUserId) as Array<{ blocked_user_id: string }>;
+      return rows.map((row) => String(row.blocked_user_id));
+    },
+
+    createAbuseReport(input) {
+      const id = input.id?.trim() || crypto.randomUUID();
+      const createdAt = input.created_at ?? Date.now();
+      const status = input.status ?? 'open';
+      stmtInsertAbuseReport.run(
+        id,
+        input.reporter_user_id,
+        input.target_kind,
+        input.target_id,
+        input.group_id ?? null,
+        input.reason,
+        input.details ?? null,
+        status,
+        createdAt
+      );
+      const row = stmtGetAbuseReport.get(id) as Record<string, unknown>;
+      return mapAbuseReportRow(row);
+    },
+
+    listAbuseReports(limit = 100) {
+      const safeLimit = Number.isFinite(limit) ? Math.max(1, Math.trunc(limit)) : 100;
+      const rows = stmtListAbuseReports.all(safeLimit) as Record<string, unknown>[];
+      return rows.map(mapAbuseReportRow);
     },
 
     upsertUserByEmail(input) {
@@ -2612,6 +2825,11 @@ export function createServerRepository(
         db.exec('ROLLBACK');
         throw err;
       }
+    },
+
+    ping() {
+      const row = db.prepare('SELECT 1 AS ok').get() as { ok?: number } | undefined;
+      return row?.ok === 1;
     },
 
     close() {

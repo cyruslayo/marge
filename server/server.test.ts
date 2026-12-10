@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
 import { generateSigningKeyPair, signPayload } from '../src/core/signing';
 import { createMargeServer, type GoogleIdentity, type PushPayload } from './index';
@@ -1080,6 +1080,40 @@ describe('Marge Sync, Blob & Paystack Server', () => {
     expect(sameOrigin.headers.get('access-control-allow-origin')).toBe('*');
   });
 
+  it('reports an enhanced health payload backed by SQLite and live sockets', async () => {
+    const res = await fetch(`${baseUrl}/api/health`);
+    expect(res.status).toBe(200);
+    const health = (await res.json()) as {
+      ok: boolean;
+      uptime_s: number;
+      db: string;
+      active_ws_clients: number;
+      version: string;
+    };
+    expect(health.ok).toBe(true);
+    expect(health.db).toBe('ok');
+    expect(typeof health.uptime_s).toBe('number');
+    expect(health.uptime_s).toBeGreaterThanOrEqual(0);
+    expect(Number.isInteger(health.active_ws_clients)).toBe(true);
+    expect(typeof health.version).toBe('string');
+    expect(health.version.length).toBeGreaterThan(0);
+
+    const groupId = 'health-ws-clients';
+    await createTestGroup(baseUrl, groupId);
+    const wsBase = baseUrl.replace(/^http/, 'ws');
+    const socket = await connectSocket(wsBase, groupId, 'health-reader');
+    try {
+      const withClient = (await (await fetch(`${baseUrl}/api/health`)).json()) as {
+        active_ws_clients: number;
+        db: string;
+      };
+      expect(withClient.db).toBe('ok');
+      expect(withClient.active_ws_clients).toBe(health.active_ws_clients + 1);
+    } finally {
+      await closeSocket(socket);
+    }
+  });
+
   it('rejects oversized JSON payloads with 413 Payload Too Large', async () => {
     const hugeTitle = 'x'.repeat(600 * 1024);
     const res = await fetch(`${baseUrl}/api/groups`, {
@@ -1119,6 +1153,185 @@ describe('Marge Sync, Blob & Paystack Server', () => {
     } finally {
       await rlServer.close();
       rmSync(rlDir, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces per-Circle blob storage quotas with 413 STORAGE_QUOTA_EXCEEDED', async () => {
+    const gid = 'quota-free-circle';
+    await createTestGroup(baseUrl, gid);
+    const quota = 50 * 1024 * 1024;
+    serverRepo.recordBlobObject({
+      key: 'quota-seed.bin',
+      group_id: gid,
+      bytes: quota - 10,
+    });
+
+    const rejected = await fetch(`${baseUrl}/api/blobs/quota-over.bin?groupId=${gid}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: new Uint8Array(20),
+    });
+    expect(rejected.status).toBe(413);
+    const body = (await rejected.json()) as Record<string, unknown>;
+    expect(body).toMatchObject({
+      error: 'Circle storage quota reached',
+      code: 'STORAGE_QUOTA_EXCEEDED',
+      used_bytes: quota - 10,
+      quota_bytes: quota,
+    });
+
+    // The x-marge-group-id header is equivalent to the query parameter and the
+    // accepted upload is recorded against the Circle.
+    const accepted = await fetch(`${baseUrl}/api/blobs/quota-ok.bin`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'x-marge-group-id': gid,
+      },
+      body: new Uint8Array(5),
+    });
+    expect(accepted.status).toBe(200);
+    expect(serverRepo.sumBlobBytesForGroup(gid)).toBe(quota - 5);
+
+    // Pro Circles get the larger 500 MB ceiling.
+    const proGid = 'quota-pro-circle';
+    await createTestGroup(baseUrl, proGid);
+    const upgrade = await fetch(`${baseUrl}/api/paystack/initialize`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        tier: 'book_club_pro',
+        groupId: proGid,
+        email: 'quota@marge.app',
+      }),
+    });
+    expect(upgrade.status).toBe(200);
+    serverRepo.recordBlobObject({
+      key: 'quota-pro-seed.bin',
+      group_id: proGid,
+      bytes: quota + 1024,
+    });
+    const proAccepted = await fetch(`${baseUrl}/api/blobs/quota-pro-ok.bin`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'x-marge-group-id': proGid,
+      },
+      body: new Uint8Array(10),
+    });
+    expect(proAccepted.status).toBe(200);
+    expect(serverRepo.sumBlobBytesForGroup(proGid)).toBe(quota + 1024 + 10);
+  });
+
+  it('signs authenticated R2 PUT and GET requests', async () => {
+    const originalFetch = globalThis.fetch;
+    const r2Calls: Array<{ url: string; init: RequestInit }> = [];
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const rawUrl =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (rawUrl.startsWith('https://r2.test/')) {
+          r2Calls.push({ url: rawUrl, init: init ?? {} });
+          if ((init?.method ?? 'GET').toUpperCase() === 'PUT') {
+            return new Response('{}', { status: 200 });
+          }
+          return new Response(new Uint8Array([9, 8, 7, 6]), {
+            status: 200,
+            headers: { 'Content-Type': 'audio/ogg' },
+          });
+        }
+        return originalFetch(input as RequestInfo, init);
+      }
+    );
+
+    const r2Dir = mkdtempSync(path.join(os.tmpdir(), 'marge-r2-test-'));
+    const r2Server = createMargeServer({
+      dbPath: ':memory:',
+      blobsDir: r2Dir,
+      port: 0,
+      r2Config: {
+        endpoint: 'https://r2.test',
+        bucket: 'marge-bucket',
+        accessKeyId: 'test-key',
+        secretAccessKey: 'test-secret',
+      },
+    });
+    await r2Server.start(0);
+    const addr = r2Server.server.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+    const r2Base = `http://127.0.0.1:${port}`;
+    const payload = new Uint8Array([1, 2, 3, 4]);
+
+    try {
+      const put = await fetch(`${r2Base}/api/blobs/voice_r2.opus`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'audio/ogg' },
+        body: payload,
+      });
+      expect(put.status).toBe(200);
+      expect(r2Calls).toHaveLength(1);
+      const putCall = r2Calls[0];
+      expect(putCall.url).toBe('https://r2.test/marge-bucket/voice_r2.opus');
+      const putHeaders = putCall.init.headers as Record<string, string>;
+      expect(putHeaders.Authorization).toMatch(/^AWS4-HMAC-SHA256 /);
+      expect(putHeaders.Authorization).toContain('Credential=test-key/');
+      expect(putHeaders.Authorization).toContain('/auto/s3/aws4_request');
+      expect(putHeaders.Authorization).toContain(
+        'SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date'
+      );
+      expect(putHeaders['x-amz-date']).toMatch(/^\d{8}T\d{6}Z$/);
+      expect(putHeaders['x-amz-content-sha256']).toBe(
+        crypto.createHash('sha256').update(payload).digest('hex')
+      );
+      expect(putHeaders['Content-Type']).toBe('audio/ogg');
+
+      const get = await fetch(`${r2Base}/api/blobs/voice_r2.opus`);
+      expect(get.status).toBe(200);
+      expect(Array.from(new Uint8Array(await get.arrayBuffer()))).toEqual([9, 8, 7, 6]);
+      expect(r2Calls).toHaveLength(2);
+      expect(r2Calls[1].init.method).toBe('GET');
+      const getHeaders = r2Calls[1].init.headers as Record<string, string>;
+      expect(getHeaders.Authorization).toMatch(/^AWS4-HMAC-SHA256 /);
+      expect(getHeaders.Authorization).toContain(
+        'SignedHeaders=host;x-amz-content-sha256;x-amz-date'
+      );
+      expect(getHeaders['x-amz-content-sha256']).toBe(
+        crypto.createHash('sha256').update('').digest('hex')
+      );
+    } finally {
+      await r2Server.close();
+      fetchSpy.mockRestore();
+      rmSync(r2Dir, { recursive: true, force: true });
+    }
+  });
+
+  it('installs a 25s WebSocket heartbeat and clears it on close', async () => {
+    const setIntervalSpy = vi.spyOn(globalThis, 'setInterval');
+    const clearIntervalSpy = vi.spyOn(globalThis, 'clearInterval');
+    const hbDir = mkdtempSync(path.join(os.tmpdir(), 'marge-hb-test-'));
+    try {
+      const hbServer = createMargeServer({
+        dbPath: ':memory:',
+        blobsDir: hbDir,
+        port: 0,
+        wsHeartbeatMs: 25_000,
+      });
+      await hbServer.start(0);
+      const index = setIntervalSpy.mock.calls.findIndex((args) => args[1] === 25_000);
+      expect(index).toBeGreaterThanOrEqual(0);
+      const handle = setIntervalSpy.mock.results[index]?.value;
+      expect(handle).toBeDefined();
+
+      await hbServer.close();
+      expect(clearIntervalSpy).toHaveBeenCalledWith(handle);
+    } finally {
+      setIntervalSpy.mockRestore();
+      clearIntervalSpy.mockRestore();
+      rmSync(hbDir, { recursive: true, force: true });
     }
   });
 
@@ -4272,5 +4485,284 @@ describe('Sprint 4C OG link previews & static delivery', () => {
     expect(res.status).toBe(400);
     const unknown = await fetch(`${baseUrl}/api/og-image?join=no-such-circle`);
     expect(unknown.status).toBe(404);
+  });
+});
+
+describe('Sprint 5B safety controls', () => {
+  let safetyTmpDir: string;
+  let safetyBase: string;
+  let safetyServer: ReturnType<typeof createMargeServer>;
+
+  beforeAll(async () => {
+    safetyTmpDir = mkdtempSync(path.join(os.tmpdir(), 'marge-safety-test-'));
+    safetyServer = createMargeServer({
+      dbPath: ':memory:',
+      blobsDir: path.join(safetyTmpDir, 'blobs'),
+      port: 0,
+      requireAuth: true,
+    });
+    const port = await safetyServer.start(0);
+    safetyBase = `http://127.0.0.1:${port}`;
+  });
+
+  afterAll(async () => {
+    await safetyServer.close();
+    rmSync(safetyTmpDir, { recursive: true, force: true });
+  });
+
+  function createAccount(email: string): { id: string; token: string } {
+    const user = safetyServer.repo.upsertUserByEmail({ email });
+    const token = `safety-token-${crypto.randomUUID()}`;
+    safetyServer.repo.createSession(user.id, sha256Hex(token));
+    return { id: user.id, token };
+  }
+
+  function authHeaders(token: string): Record<string, string> {
+    return { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` };
+  }
+
+  async function postJson(pathname: string, body: unknown, token?: string): Promise<Response> {
+    return fetch(`${safetyBase}${pathname}`, {
+      method: 'POST',
+      headers: token ? authHeaders(token) : { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  }
+
+  function seedGroup(hostId: string, id: string) {
+    return safetyServer.repo.createGroup({
+      id,
+      mode: 'byo_epub',
+      title: `Safety ${id}`,
+      cts_hash: `hash-${id}`,
+      shingle_signature: [1, 2, 3],
+      host_user_id: hostId,
+    });
+  }
+
+  it('blocks and unblocks a reader, and rejects a self-block', async () => {
+    const blocker = createAccount('blocker@example.com');
+    const target = createAccount('target@example.com');
+
+    const empty = await fetch(`${safetyBase}/api/safety/blocks`, {
+      headers: authHeaders(blocker.token),
+    });
+    expect(empty.status).toBe(200);
+    expect((await empty.json()) as { blocked_user_ids: string[] }).toEqual({
+      blocked_user_ids: [],
+    });
+
+    const self = await postJson('/api/safety/blocks', { user_id: blocker.id }, blocker.token);
+    expect(self.status).toBe(400);
+    expect(await self.json()).toMatchObject({ code: 'SELF_BLOCK' });
+
+    const blocked = await postJson('/api/safety/blocks', { user_id: target.id }, blocker.token);
+    expect(blocked.status).toBe(201);
+    const blockedJson = (await blocked.json()) as { blocked_user_ids: string[] };
+    expect(blockedJson.blocked_user_ids).toContain(target.id);
+
+    // Blocking twice is idempotent.
+    expect(
+      (await postJson('/api/safety/blocks', { user_id: target.id }, blocker.token)).status
+    ).toBe(201);
+
+    const listed = await fetch(`${safetyBase}/api/safety/blocks`, {
+      headers: authHeaders(blocker.token),
+    });
+    expect(((await listed.json()) as { blocked_user_ids: string[] }).blocked_user_ids).toEqual([
+      target.id,
+    ]);
+
+    const removed = await fetch(`${safetyBase}/api/safety/blocks/${target.id}`, {
+      method: 'DELETE',
+      headers: authHeaders(blocker.token),
+    });
+    expect(removed.status).toBe(200);
+    expect(await removed.json()).toMatchObject({ ok: true, removed: true });
+
+    const after = await fetch(`${safetyBase}/api/safety/blocks`, {
+      headers: authHeaders(blocker.token),
+    });
+    expect(((await after.json()) as { blocked_user_ids: string[] }).blocked_user_ids).toEqual([]);
+  });
+
+  it('hides a blocked reader\'s annotations and lounge messages from the blocker', async () => {
+    const blocker = createAccount('reader-blocker@example.com');
+    const noisy = createAccount('reader-noisy@example.com');
+    const friend = createAccount('reader-friend@example.com');
+    const group = seedGroup(blocker.id, 'safety-hidden');
+    const now = Date.now();
+
+    for (const [author, id, body] of [
+      [noisy.id, 'ann-noisy', 'Noisy note'],
+      [friend.id, 'ann-friend', 'Friendly note'],
+    ] as const) {
+      safetyServer.repo.upsertAnnotation(
+        group.id,
+        group.cts_hash,
+        author,
+        id,
+        {
+          id,
+          group_id: group.id,
+          doc_hash: group.cts_hash,
+          author_id: author,
+          type: 'comment',
+          anchor: { exact: body, prefix: '', suffix: '', block_index: 0 },
+          body_text: body,
+          created_at: now,
+        },
+        now
+      );
+    }
+
+    for (const [author, id, body] of [
+      [noisy.id, 'msg-noisy', 'Noisy Lounge message'],
+      [friend.id, 'msg-friend', 'Friendly Lounge message'],
+    ] as const) {
+      safetyServer.repo.createGroupMessage({
+        id,
+        group_id: group.id,
+        chapter_index: 0,
+        author_id: author,
+        body,
+        created_at: now,
+      });
+    }
+
+    const before = await fetch(`${safetyBase}/api/groups/${group.id}/annotations`, {
+      headers: authHeaders(blocker.token),
+    });
+    const beforeAnnotations = (await before.json()) as { annotations: Array<{ id: string }> };
+    expect(beforeAnnotations.annotations.map((a) => a.id).sort()).toEqual([
+      'ann-friend',
+      'ann-noisy',
+    ]);
+
+    expect(
+      (await postJson('/api/safety/blocks', { user_id: noisy.id }, blocker.token)).status
+    ).toBe(201);
+
+    const after = await fetch(`${safetyBase}/api/groups/${group.id}/annotations`, {
+      headers: authHeaders(blocker.token),
+    });
+    const afterAnnotations = (await after.json()) as { annotations: Array<{ id: string }> };
+    expect(afterAnnotations.annotations.map((a) => a.id)).toEqual(['ann-friend']);
+
+    const delta = await fetch(
+      `${safetyBase}/api/groups/${group.id}/annotations?since_seq=0`,
+      { headers: authHeaders(blocker.token) }
+    );
+    const deltaJson = (await delta.json()) as { annotations: Array<{ id: string }> };
+    expect(deltaJson.annotations.map((a) => a.id)).toEqual(['ann-friend']);
+
+    const lounge = await fetch(
+      `${safetyBase}/api/groups/${group.id}/messages?chapter=0`,
+      { headers: authHeaders(blocker.token) }
+    );
+    const loungeJson = (await lounge.json()) as { messages: Array<{ id: string }> };
+    expect(loungeJson.messages.map((m) => m.id)).toEqual(['msg-friend']);
+
+    // Signed-out readers still see the full public Lounge.
+    const anonymous = await fetch(
+      `${safetyBase}/api/groups/${group.id}/messages?chapter=0`
+    );
+    const anonymousJson = (await anonymous.json()) as { messages: Array<{ id: string }> };
+    expect(anonymousJson.messages.map((m) => m.id).sort()).toEqual([
+      'msg-friend',
+      'msg-noisy',
+    ]);
+
+    // Unblocking restores the noisy reader's content.
+    await fetch(`${safetyBase}/api/safety/blocks/${noisy.id}`, {
+      method: 'DELETE',
+      headers: authHeaders(blocker.token),
+    });
+    const restored = await fetch(`${safetyBase}/api/groups/${group.id}/annotations`, {
+      headers: authHeaders(blocker.token),
+    });
+    const restoredJson = (await restored.json()) as { annotations: Array<{ id: string }> };
+    expect(restoredJson.annotations.map((a) => a.id).sort()).toEqual([
+      'ann-friend',
+      'ann-noisy',
+    ]);
+  });
+
+  it('creates an abuse report and validates its reason, details and target kind', async () => {
+    const reporter = createAccount('reporter@example.com');
+
+    const created = await postJson(
+      '/api/safety/reports',
+      {
+        target_kind: 'annotation',
+        target_id: 'ann-123',
+        group_id: 'safety-group',
+        reason: 'Harassment',
+        details: 'Repeated personal attacks in the margin thread.',
+      },
+      reporter.token
+    );
+    expect(created.status).toBe(201);
+    const createdJson = (await created.json()) as { id: string; status: string };
+    expect(createdJson.status).toBe('open');
+    expect(createdJson.id).toMatch(/[0-9a-f-]{36}/);
+
+    const reports = safetyServer.repo.listAbuseReports();
+    expect(reports).toHaveLength(1);
+    expect(reports[0]).toMatchObject({
+      reporter_user_id: reporter.id,
+      target_kind: 'annotation',
+      target_id: 'ann-123',
+      group_id: 'safety-group',
+      reason: 'Harassment',
+      status: 'open',
+    });
+
+    expect(
+      (await postJson('/api/safety/reports', {
+        target_kind: 'message',
+        target_id: 'msg-1',
+        reason: '',
+      }, reporter.token)).status
+    ).toBe(400);
+    expect(
+      (await postJson('/api/safety/reports', {
+        target_kind: 'message',
+        target_id: 'msg-1',
+        reason: 'x'.repeat(81),
+      }, reporter.token)).status
+    ).toBe(400);
+    expect(
+      (await postJson('/api/safety/reports', {
+        target_kind: 'message',
+        target_id: 'msg-1',
+        reason: 'Spam',
+        details: 'x'.repeat(1001),
+      }, reporter.token)).status
+    ).toBe(400);
+    expect(
+      (await postJson('/api/safety/reports', {
+        target_kind: 'nonsense',
+        target_id: 'msg-1',
+        reason: 'Spam',
+      }, reporter.token)).status
+    ).toBe(400);
+    expect(
+      (await postJson('/api/safety/reports', {
+        target_kind: 'user',
+        target_id: 'reader-9',
+        reason: 'Spam',
+      })).status
+    ).toBe(401);
+
+    // A valid report with no details and the Other reason is accepted.
+    expect(
+      (await postJson('/api/safety/reports', {
+        target_kind: 'user',
+        target_id: 'reader-9',
+        reason: 'Other',
+      }, reporter.token)).status
+    ).toBe(201);
+    expect(safetyServer.repo.listAbuseReports()).toHaveLength(2);
   });
 });

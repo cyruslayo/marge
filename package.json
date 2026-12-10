@@ -7,6 +7,9 @@
     "dev": "vite",
     "dev:server": "tsx watch server/index.ts",
     "build": "tsc --noEmit && vite build",
+    "start": "SERVE_STATIC=1 tsx server/index.ts",
+    "deploy": "npm run build && npx wrangler deploy",
+    "typecheck:cloudflare": "tsc -p cloudflare/tsconfig.json --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
     "preview": "vite preview"
@@ -22,11 +25,14 @@
     "qrcode": "^1.5.4",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
+    "tsx": "^4.23.15",
     "uuid": "^11.1.0",
     "web-push": "^4.0.0",
     "ws": "^8.23.1"
   },
   "devDependencies": {
+    "@cloudflare/containers": "^0.3.7",
+    "@cloudflare/workers-types": "^5.20261208.1",
     "@tailwindcss/vite": "^4.0.0",
     "@types/node": "^22.10.0",
     "@types/qrcode": "^1.5.6",
@@ -39,7 +45,6 @@
     "fast-check": "^3.23.2",
     "happy-dom": "^21.0.4",
     "tailwindcss": "^4.0.0",
-    "tsx": "^4.23.15",
     "typescript": "^5.7.2",
     "vitest": "^3.0.5"
   }

@@ -4,7 +4,11 @@ dist/
 *.local
 .env
 .env.*
+!.env.example
 
 # Local sync-server database
 server/*.db
 server/*.db-*
+
+# Wrangler local state
+.wrangler/

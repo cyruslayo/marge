@@ -25,6 +25,7 @@ import { BookListRow } from './BookListRow';
 import { BookMenu } from './BookMenu';
 import { BottomSheet } from './BottomSheet';
 import { ProfileEditor } from './ProfileEditor';
+import { removeBlockedUser, useBlockedUsers } from './SafetyActions';
 import {
   formatProgressLabel,
   isFinished,
@@ -171,6 +172,9 @@ export function LibraryShelf({
   const [readerId] = useState(() => getClientUserId());
   const [profile, setProfileState] = useState<ReaderProfile | null>(() => getProfile());
   const [editingProfile, setEditingProfile] = useState(false);
+  const { blockedIds } = useBlockedUsers();
+  const [unblockingId, setUnblockingId] = useState<string | null>(null);
+  const [safetyError, setSafetyError] = useState<string | null>(null);
   const [prefs, setPrefs] = useState<LibraryPrefs>(() => loadLibraryPrefs());
   const [shelves, setShelves] = useState<Shelf[]>([]);
   const [bookShelfMap, setBookShelfMap] = useState<Record<string, string[]>>({});
@@ -505,6 +509,19 @@ export function LibraryShelf({
       setError(err instanceof Error ? err.message : 'Failed to load the sample book');
     } finally {
       setIngesting(false);
+    }
+  }
+
+  async function handleUnblock(userId: string) {
+    if (unblockingId) return;
+    setUnblockingId(userId);
+    setSafetyError(null);
+    try {
+      await removeBlockedUser(userId);
+    } catch (err) {
+      setSafetyError(err instanceof Error ? err.message : 'Could not unblock this reader');
+    } finally {
+      setUnblockingId(null);
     }
   }
 
@@ -1591,6 +1608,52 @@ export function LibraryShelf({
                   onCancel={profile ? () => setEditingProfile(false) : undefined}
                 />
               </>
+            )}
+          </div>
+
+          <div className="rounded-2xl border border-stone-200 bg-white p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-sm font-medium text-stone-800">Blocked users</span>
+              <span className="rounded-full border border-stone-200 bg-stone-50 px-2.5 py-0.5 text-[11px] font-semibold text-stone-700">
+                {blockedIds.length}
+              </span>
+            </div>
+            {blockedIds.length === 0 ? (
+              <p className="text-xs leading-relaxed text-stone-600">
+                No one is blocked. You can block a reader from the ⋯ menu on their notes, Lounge
+                messages, or a Discover club.
+              </p>
+            ) : (
+              <ul className="space-y-2">
+                {blockedIds.map((userId) => (
+                  <li
+                    key={userId}
+                    className="flex items-center justify-between gap-2 rounded-xl border border-stone-200 px-3 py-2"
+                  >
+                    <span className="min-w-0">
+                      <span className="block text-xs font-medium text-stone-800">
+                        Blocked reader ···{userId.slice(-6)}
+                      </span>
+                      <span className="block truncate text-[11px] text-stone-500">
+                        Their notes and Lounge messages are hidden.
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleUnblock(userId)}
+                      disabled={unblockingId === userId}
+                      className="min-h-[36px] shrink-0 rounded-xl border border-stone-300 bg-white px-3 text-xs font-medium text-stone-800 hover:bg-stone-50 disabled:opacity-50 cursor-pointer"
+                    >
+                      {unblockingId === userId ? 'Unblocking…' : 'Unblock'}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+            {safetyError && (
+              <p role="alert" className="rounded-xl bg-rose-50 px-3 py-2 text-xs text-rose-800">
+                {safetyError}
+              </p>
             )}
           </div>
 

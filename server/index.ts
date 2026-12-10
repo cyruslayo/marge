@@ -21,6 +21,7 @@ import {
   type ServerRepository,
   type UserRecord,
 } from './db';
+import { signR2Request } from './r2Signer';
 
 export interface GoogleIdentity {
   sub: string;
@@ -29,6 +30,20 @@ export interface GoogleIdentity {
   picture?: string | null;
   aud?: string | null;
 }
+
+/** Everything needed to sign requests against a Cloudflare R2 / S3 bucket. */
+export interface R2Config {
+  endpoint: string;
+  bucket: string;
+  accessKeyId: string;
+  secretAccessKey: string;
+  /** R2 uses `auto`; S3 uses the bucket region. */
+  region?: string;
+}
+
+/** R2's free/pro storage ceilings per Circle, in bytes. */
+export const FREE_CIRCLE_STORAGE_BYTES = 50 * 1024 * 1024;
+export const PRO_CIRCLE_STORAGE_BYTES = 500 * 1024 * 1024;
 
 export interface MargeServerOptions {
   dbPath?: string;
@@ -42,9 +57,20 @@ export interface MargeServerOptions {
   staticDir?: string;
   paystackSecretKey?: string;
   openaiApiKey?: string;
+  /**
+   * Legacy worker-proxy bucket URL. Only meant for dev/worker-proxy setups: the
+   * production path is signed R2 via `r2Config` / the R2_* environment variables.
+   */
   r2BucketUrl?: string;
+  /** Injectable R2 configuration for tests. Falls back to the R2_* env vars. */
+  r2Config?: R2Config;
   /** Per-IP sliding-window limit per minute on /api/* routes (0 disables). Default 300. */
   rateLimitPerMinute?: number;
+  /**
+   * WebSocket ping/pong heartbeat interval in milliseconds. Keeps mobile carrier
+   * CGNATs from silently dropping reading sessions. 0 disables. Default 25_000.
+   */
+  wsHeartbeatMs?: number;
   /** Google OAuth web client id. Falls back to GOOGLE_CLIENT_ID. */
   googleClientId?: string;
   /** Injectable Google verifier for unit tests. Defaults to Google's tokeninfo endpoint. */
@@ -183,6 +209,25 @@ function normalizeEmail(raw: unknown): string | null {
 function isProduction(): boolean {
   return process.env.NODE_ENV === 'production';
 }
+
+/** Reported by /api/health. Reads package.json once, with an env override. */
+function resolveAppVersion(): string {
+  const fromEnv = process.env.MARGE_VERSION?.trim();
+  if (fromEnv) return fromEnv;
+  try {
+    const pkg = JSON.parse(
+      readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8')
+    ) as { version?: unknown };
+    if (typeof pkg.version === 'string' && pkg.version.trim()) {
+      return pkg.version.trim();
+    }
+  } catch {
+    // The image may not ship package.json (or cwd may differ in tests).
+  }
+  return process.env.npm_package_version ?? '0.1.0';
+}
+
+const APP_VERSION = resolveAppVersion();
 
 function parseCookies(header: string | undefined): Record<string, string> {
   const cookies: Record<string, string> = {};
@@ -576,7 +621,7 @@ function injectLinkPreview(html: string, preview: LinkPreview | null, imageUrl: 
 function corsHeaders(req: http.IncomingMessage): Record<string, string> {
   const origin = req.headers.origin;
   const methods = 'GET, POST, PUT, DELETE, OPTIONS';
-  const headers = 'Content-Type, Authorization, x-paystack-signature, x-marge-sig';
+  const headers = 'Content-Type, Authorization, x-paystack-signature, x-marge-sig, x-marge-group-id';
   if (!origin) {
     return {
       'Access-Control-Allow-Origin': '*',
@@ -706,6 +751,7 @@ function parseTurnServerUrls(raw: string | string[] | undefined): string[] {
 }
 
 export function createMargeServer(options: MargeServerOptions = {}) {
+  const startedAt = Date.now();
   const repo: ServerRepository = createServerRepository(options.dbPath);
   const blobsDir = options.blobsDir ?? path.resolve(process.cwd(), 'server/blobs');
   mkdirSync(blobsDir, { recursive: true });
@@ -713,6 +759,54 @@ export function createMargeServer(options: MargeServerOptions = {}) {
   const staticDir =
     options.staticDir ??
     (process.env.SERVE_STATIC === '1' ? path.resolve(process.cwd(), 'dist') : undefined);
+
+  // Cloudflare R2 / S3 configuration. When the four secrets are present we sign
+  // every blob PUT/GET ourselves; otherwise the legacy bucket URL or local disk
+  // is used.
+  const envR2 =
+    process.env.R2_ENDPOINT &&
+    process.env.R2_BUCKET &&
+    process.env.R2_ACCESS_KEY_ID &&
+    process.env.R2_SECRET_ACCESS_KEY
+      ? {
+          endpoint: process.env.R2_ENDPOINT,
+          bucket: process.env.R2_BUCKET,
+          accessKeyId: process.env.R2_ACCESS_KEY_ID,
+          secretAccessKey: process.env.R2_SECRET_ACCESS_KEY,
+          region: process.env.R2_REGION ?? 'auto',
+        }
+      : null;
+  const r2Config: R2Config | null = options.r2Config ?? envR2;
+
+  /** Path-style object URL: <endpoint>/<bucket>/<key>. */
+  function r2ObjectUrl(key: string): string {
+    if (!r2Config) throw new Error('R2 is not configured');
+    return `${r2Config.endpoint.replace(/\/$/, '')}/${encodeURIComponent(
+      r2Config.bucket
+    )}/${encodeURIComponent(key)}`;
+  }
+
+  /** Signs an R2 request and strips Host, which the HTTP client sets itself. */
+  function signedR2Headers(
+    method: string,
+    targetUrl: string,
+    body: Buffer | null,
+    contentType?: string | null
+  ): Record<string, string> {
+    if (!r2Config) throw new Error('R2 is not configured');
+    const signed = signR2Request({
+      method,
+      url: targetUrl,
+      accessKeyId: r2Config.accessKeyId,
+      secretAccessKey: r2Config.secretAccessKey,
+      region: r2Config.region ?? 'auto',
+      body,
+      contentType,
+    });
+    const headers: Record<string, string> = { ...signed };
+    delete headers.Host;
+    return headers;
+  }
 
   // Live Voice ICE configuration: Google STUN is always available, TURN is added
   // only when the deployment supplies relay URLs (Cloudflare Calls, Metered, …).
@@ -1148,8 +1242,27 @@ export function createMargeServer(options: MargeServerOptions = {}) {
     return { applied: false, reason: 'unknown_sku' };
   }
 
-  /** Serves a stored .marge/audio blob from R2 when configured, otherwise from disk. */
+  /** Serves a stored .marge/audio blob from signed R2, a legacy proxy, or disk. */
   async function serveBlob(key: string, res: http.ServerResponse): Promise<void> {
+    if (r2Config) {
+      const targetUrl = r2ObjectUrl(key);
+      const r2Res = await fetch(targetUrl, {
+        method: 'GET',
+        headers: signedR2Headers('GET', targetUrl, null),
+      });
+      if (!r2Res.ok) {
+        sendJson(res, 404, { error: 'Blob not found' });
+        return;
+      }
+      const arr = Buffer.from(await r2Res.arrayBuffer());
+      res.writeHead(200, {
+        'Content-Type': r2Res.headers.get('content-type') ?? 'application/octet-stream',
+        'Content-Length': String(arr.byteLength),
+      });
+      res.end(arr);
+      return;
+    }
+
     const r2Url = options.r2BucketUrl ?? process.env.R2_BUCKET_URL;
     if (r2Url) {
       const targetUrl = `${r2Url.replace(/\/$/, '')}/${encodeURIComponent(key)}`;
@@ -1380,9 +1493,22 @@ export function createMargeServer(options: MargeServerOptions = {}) {
     }
 
     try {
-      // Health check
+      // Health check. The DB round-trip is what turns a container that is still
+      // booting (or has lost its data volume) into a 503 for the edge/proxy.
       if (method === 'GET' && pathname === '/api/health') {
-        sendJson(res, 200, { ok: true });
+        let dbOk = false;
+        try {
+          dbOk = repo.ping();
+        } catch {
+          dbOk = false;
+        }
+        sendJson(res, dbOk ? 200 : 503, {
+          ok: dbOk,
+          uptime_s: Math.max(0, Math.round((Date.now() - startedAt) / 1000)),
+          db: dbOk ? 'ok' : 'error',
+          active_ws_clients: wss.clients.size,
+          version: APP_VERSION,
+        });
         return;
       }
 
@@ -1738,6 +1864,122 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           sendJson(res, 200, repo.updateNotificationPrefs(user.id, patch));
           return;
         }
+      }
+
+      // GET/POST /api/safety/blocks — the signed-in reader's personal block list.
+      if (pathname === '/api/safety/blocks') {
+        const user = userFromRequest(req);
+        if (!user) {
+          sendJson(res, 401, {
+            error: 'Sign in to manage blocked readers',
+            code: 'AUTH_REQUIRED',
+          });
+          return;
+        }
+        if (method === 'GET') {
+          sendJson(res, 200, { blocked_user_ids: repo.listBlockedUserIds(user.id) });
+          return;
+        }
+        if (method === 'POST') {
+          const raw = await readRawBody(req);
+          const body = JSON.parse(raw.toString('utf8') || '{}') as { user_id?: unknown };
+          const targetId = typeof body.user_id === 'string' ? body.user_id.trim() : '';
+          if (!targetId) {
+            sendJson(res, 400, { error: 'Missing user_id' });
+            return;
+          }
+          if (targetId === user.id) {
+            sendJson(res, 400, {
+              error: 'You cannot block yourself',
+              code: 'SELF_BLOCK',
+            });
+            return;
+          }
+          repo.blockUser(user.id, targetId);
+          sendJson(res, 201, {
+            ok: true,
+            blocked_user_ids: repo.listBlockedUserIds(user.id),
+          });
+          return;
+        }
+      }
+
+      // DELETE /api/safety/blocks/:userId
+      const unblockMatch = pathname.match(/^\/api\/safety\/blocks\/([^/]+)$/);
+      if (method === 'DELETE' && unblockMatch) {
+        const user = userFromRequest(req);
+        if (!user) {
+          sendJson(res, 401, {
+            error: 'Sign in to manage blocked readers',
+            code: 'AUTH_REQUIRED',
+          });
+          return;
+        }
+        const targetId = decodeURIComponent(unblockMatch[1]);
+        const removed = repo.unblockUser(user.id, targetId);
+        sendJson(res, 200, {
+          ok: true,
+          removed,
+          blocked_user_ids: repo.listBlockedUserIds(user.id),
+        });
+        return;
+      }
+
+      // POST /api/safety/reports — report spam, harassment, spoilers or illegal content.
+      if (method === 'POST' && pathname === '/api/safety/reports') {
+        const user = userFromRequest(req);
+        if (!user) {
+          sendJson(res, 401, {
+            error: 'Sign in to report content',
+            code: 'AUTH_REQUIRED',
+          });
+          return;
+        }
+        const raw = await readRawBody(req);
+        const body = JSON.parse(raw.toString('utf8') || '{}') as {
+          target_kind?: unknown;
+          target_id?: unknown;
+          group_id?: unknown;
+          reason?: unknown;
+          details?: unknown;
+        };
+        const targetKinds = new Set(['user', 'annotation', 'message', 'group', 'edition']);
+        const targetKind = typeof body.target_kind === 'string' ? body.target_kind.trim() : '';
+        if (!targetKinds.has(targetKind)) {
+          sendJson(res, 400, {
+            error: 'target_kind must be user, annotation, message, group, or edition',
+          });
+          return;
+        }
+        const targetId = typeof body.target_id === 'string' ? body.target_id.trim() : '';
+        if (!targetId || targetId.length > 200) {
+          sendJson(res, 400, { error: 'Missing or invalid target_id' });
+          return;
+        }
+        const reason = typeof body.reason === 'string' ? body.reason.trim() : '';
+        if (reason.length < 1 || reason.length > 80) {
+          sendJson(res, 400, { error: 'reason must be between 1 and 80 characters' });
+          return;
+        }
+        const details = typeof body.details === 'string' ? body.details.trim() : null;
+        if (details !== null && details.length > 1000) {
+          sendJson(res, 400, { error: 'details must be 1,000 characters or fewer' });
+          return;
+        }
+        const groupId =
+          typeof body.group_id === 'string' && body.group_id.trim()
+            ? body.group_id.trim().slice(0, 200)
+            : null;
+        const report = repo.createAbuseReport({
+          reporter_user_id: user.id,
+          target_kind: targetKind,
+          target_id: targetId,
+          group_id: groupId,
+          reason,
+          details,
+        });
+        sendJson(res, 201, { id: report.id, status: report.status });
+        return;
       }
 
       // POST /api/groups
@@ -2210,6 +2452,11 @@ export function createMargeServer(options: MargeServerOptions = {}) {
       if (annMatch) {
         const groupId = decodeURIComponent(annMatch[1]);
         if (method === 'GET') {
+          // A signed-in reader never receives margin notes from readers they blocked.
+          const viewer = userFromRequest(req);
+          const blockedAuthors = new Set(
+            viewer ? repo.listBlockedUserIds(viewer.id) : []
+          );
           const sinceParam = url.searchParams.get('since_seq');
           if (sinceParam !== null) {
             const sinceSeq = Number(sinceParam);
@@ -2218,15 +2465,19 @@ export function createMargeServer(options: MargeServerOptions = {}) {
               return;
             }
             const { rows, latest_seq } = repo.listAnnotationsSince(groupId, sinceSeq);
-            const annotations = rows.map((r) => ({
-              ...(JSON.parse(r.payload_json) as Record<string, unknown>),
-              seq: r.seq,
-            }));
+            const annotations = rows
+              .filter((r) => !blockedAuthors.has(r.author_id))
+              .map((r) => ({
+                ...(JSON.parse(r.payload_json) as Record<string, unknown>),
+                seq: r.seq,
+              }));
             sendJson(res, 200, { annotations, latest_seq });
             return;
           }
           const rows = repo.listAnnotations(groupId);
-          const annotations = rows.map((r) => JSON.parse(r.payload_json) as Record<string, unknown>);
+          const annotations = rows
+            .filter((r) => !blockedAuthors.has(r.author_id))
+            .map((r) => JSON.parse(r.payload_json) as Record<string, unknown>);
           const latestSeq = rows.reduce((max, r) => Math.max(max, r.seq), 0);
           sendJson(res, 200, { annotations, latest_seq: latestSeq });
           return;
@@ -2620,8 +2871,15 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           }
 
           // Read the whole set server-side so locked chapters can be counted
-          // without ever sending their bodies.
-          const all = repo.listGroupMessages(groupId, null, 5000);
+          // without ever sending their bodies. Readers never see messages from
+          // people they blocked.
+          const viewer = userFromRequest(req);
+          const blockedAuthors = new Set(
+            viewer ? repo.listBlockedUserIds(viewer.id) : []
+          );
+          const all = repo
+            .listGroupMessages(groupId, null, 5000)
+            .filter((message) => !blockedAuthors.has(message.author_id));
           const counts = new Map<number, number>();
           for (const message of all) {
             counts.set(message.chapter_index, (counts.get(message.chapter_index) ?? 0) + 1);
@@ -2915,12 +3173,14 @@ export function createMargeServer(options: MargeServerOptions = {}) {
         }
         const kind = rawKind as 'all' | 'clubs' | 'editions';
         const user = userFromRequest(req);
+        const blockedHosts = new Set(user ? repo.listBlockedUserIds(user.id) : []);
 
         const clubs =
           kind === 'editions'
             ? []
             : repo
                 .listPublicGroups({ query, category, limit: 50 })
+                .filter((club) => !blockedHosts.has(club.host_user_id))
                 .map((club) => ({
                   id: club.id,
                   title: club.title,
@@ -2929,6 +3189,7 @@ export function createMargeServer(options: MargeServerOptions = {}) {
                   mode: club.mode,
                   cts_hash: club.cts_hash,
                   host_name: hostDisplayName(club.id),
+                  host_user_id: club.host_user_id,
                   member_count: repo.listMembers(club.id).length,
                   max_members: repo.resolveGroupEntitlements(club.id)?.maxMembers ?? 3,
                   invite_token: club.invite_token,
@@ -3159,25 +3420,80 @@ export function createMargeServer(options: MargeServerOptions = {}) {
         const r2Url = options.r2BucketUrl ?? process.env.R2_BUCKET_URL;
 
         if (method === 'PUT') {
-          if (r2Url) {
-            const targetUrl = `${r2Url.replace(/\/$/, '')}/${encodeURIComponent(key)}`;
-            const buf = await readRawBody(req, LARGE_BODY_MAX_BYTES);
+          const buf = await readRawBody(req, LARGE_BODY_MAX_BYTES);
+          const contentTypeHeader = req.headers['content-type'];
+          const contentType =
+            (Array.isArray(contentTypeHeader) ? contentTypeHeader[0] : contentTypeHeader) ||
+            'application/octet-stream';
+          const groupIdHeader = req.headers['x-marge-group-id'];
+          const groupId =
+            (Array.isArray(groupIdHeader) ? groupIdHeader[0] : groupIdHeader)?.trim() ||
+            url.searchParams.get('groupId')?.trim() ||
+            null;
+          const ownerUser = userFromRequest(req);
+
+          // Per-Circle storage quotas: Free 50 MB, Pro/Author Pass 500 MB.
+          if (groupId) {
+            const entitlements = repo.resolveGroupEntitlements(groupId);
+            if (!entitlements) {
+              sendJson(res, 404, { error: 'Group not found' });
+              return;
+            }
+            const quotaBytes =
+              entitlements.effectiveTier === 'free'
+                ? FREE_CIRCLE_STORAGE_BYTES
+                : PRO_CIRCLE_STORAGE_BYTES;
+            const usedBytes = repo.sumBlobBytesForGroup(groupId);
+            if (usedBytes + buf.byteLength > quotaBytes) {
+              sendJson(res, 413, {
+                error: 'Circle storage quota reached',
+                code: 'STORAGE_QUOTA_EXCEEDED',
+                used_bytes: usedBytes,
+                quota_bytes: quotaBytes,
+              });
+              return;
+            }
+          }
+
+          if (r2Config) {
+            const targetUrl = r2ObjectUrl(key);
             const r2Res = await fetch(targetUrl, {
               method: 'PUT',
-              headers: { 'Content-Type': req.headers['content-type'] ?? 'application/octet-stream' },
+              headers: signedR2Headers('PUT', targetUrl, buf, contentType),
               body: new Uint8Array(buf),
             });
             if (!r2Res.ok) {
               sendJson(res, 502, { error: 'Failed to store blob in R2' });
               return;
             }
-            sendJson(res, 200, { ok: true, key, url: `/api/blobs/${key}` });
-            return;
+          } else if (r2Url) {
+            const targetUrl = `${r2Url.replace(/\/$/, '')}/${encodeURIComponent(key)}`;
+            const r2Res = await fetch(targetUrl, {
+              method: 'PUT',
+              headers: { 'Content-Type': contentType },
+              body: new Uint8Array(buf),
+            });
+            if (!r2Res.ok) {
+              sendJson(res, 502, { error: 'Failed to store blob in R2' });
+              return;
+            }
+          } else {
+            writeFileSync(path.join(blobsDir, key), buf);
           }
-          const blobPath = path.join(blobsDir, key);
-          const buf = await readRawBody(req, LARGE_BODY_MAX_BYTES);
-          writeFileSync(blobPath, buf);
-          sendJson(res, 200, { ok: true, key, bytes: buf.byteLength, url: `/api/blobs/${key}` });
+
+          repo.recordBlobObject({
+            key,
+            group_id: groupId,
+            owner_user_id: ownerUser?.id ?? null,
+            bytes: buf.byteLength,
+            content_type: contentType,
+          });
+          sendJson(res, 200, {
+            ok: true,
+            key,
+            bytes: buf.byteLength,
+            url: `/api/blobs/${key}`,
+          });
           return;
         }
         if (method === 'GET') {
@@ -3805,6 +4121,33 @@ export function createMargeServer(options: MargeServerOptions = {}) {
 
   const wss = new WebSocketServer({ noServer: true });
 
+  // Mobile carriers often place readers behind CGNATs that drop idle TCP flows
+  // without a FIN. A protocol-level ping every 25s keeps the session (and the
+  // reading room) alive; sockets that miss a pong are terminated.
+  const wsHeartbeatMs = options.wsHeartbeatMs ?? 25_000;
+  const wsLiveness = new WeakMap<WebSocket, { isAlive: boolean }>();
+  let wsHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  if (wsHeartbeatMs > 0) {
+    wsHeartbeatTimer = setInterval(() => {
+      for (const ws of wss.clients) {
+        const liveness = wsLiveness.get(ws);
+        if (!liveness) continue;
+        if (!liveness.isAlive) {
+          ws.terminate();
+          continue;
+        }
+        liveness.isAlive = false;
+        try {
+          ws.ping();
+        } catch {
+          ws.terminate();
+        }
+      }
+    }, wsHeartbeatMs);
+    // A heartbeat must never keep a draining process alive on its own.
+    wsHeartbeatTimer.unref?.();
+  }
+
   server.on('upgrade', (req, socket, head) => {
     const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
     if (url.pathname !== '/ws') {
@@ -3875,6 +4218,14 @@ export function createMargeServer(options: MargeServerOptions = {}) {
       }
       const client = { ws, userId };
       room.add(client);
+
+      // A pong proves the carrier path survived; a missing one gets the socket
+      // terminated by the heartbeat interval.
+      const liveness = { isAlive: true };
+      wsLiveness.set(ws, liveness);
+      ws.on('pong', () => {
+        liveness.isAlive = true;
+      });
 
       if (repo.getGroup(groupId) && !repo.isBannedFromGroup(groupId, userId)) {
         // A socket may announce presence, but it must not take a seat past the Circle's cap.
@@ -3992,11 +4343,30 @@ export function createMargeServer(options: MargeServerOptions = {}) {
       return typeof addr === 'object' && addr ? addr.port : port;
     },
     async close(): Promise<void> {
+      if (wsHeartbeatTimer) {
+        clearInterval(wsHeartbeatTimer);
+        wsHeartbeatTimer = null;
+      }
+      // Stop accepting new HTTP connections first, then let idle keep-alives go
+      // so a rolling deploy does not wait on parked clients.
+      const httpClosed = new Promise<void>((resolve) => server.close(() => resolve()));
+      server.closeIdleConnections?.();
+      // Close WebSockets cleanly (1001 = going away), but never let a stuck peer
+      // hold the process past the graceful window.
+      const wsForceTimer = setTimeout(() => {
+        for (const client of wss.clients) client.terminate();
+      }, 1_000);
+      wsForceTimer.unref?.();
       for (const client of wss.clients) {
-        client.terminate();
+        try {
+          client.close(1001, 'server shutting down');
+        } catch {
+          client.terminate();
+        }
       }
       await new Promise<void>((resolve) => wss.close(() => resolve()));
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      clearTimeout(wsForceTimer);
+      await httpClosed;
       repo.close();
     },
   };
@@ -4009,6 +4379,38 @@ const isEntrypoint =
 
 if (isEntrypoint) {
   const instance = createMargeServer({ requireAuth: true });
+  let shuttingDown = false;
+
+  const shutdown = (signal: NodeJS.Signals): void => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[marge-server] ${signal} received, closing gracefully`);
+
+    // Cloudflare Containers sends SIGTERM on rollout. Close the listener + WS
+    // clients + SQLite, but never exceed the platform's patience.
+    const forceExit = setTimeout(() => {
+      console.error('[marge-server] graceful shutdown timed out after 10s');
+      process.exit(1);
+    }, 10_000);
+    forceExit.unref();
+
+    void instance
+      .close()
+      .then(() => {
+        clearTimeout(forceExit);
+        console.log('[marge-server] shutdown complete');
+        process.exit(0);
+      })
+      .catch((err: unknown) => {
+        clearTimeout(forceExit);
+        console.error('[marge-server] shutdown failed', err);
+        process.exit(1);
+      });
+  };
+
+  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', shutdown);
+
   instance.start().then((port) => {
     console.log(`[marge-server] listening on http://localhost:${port}`);
   });
