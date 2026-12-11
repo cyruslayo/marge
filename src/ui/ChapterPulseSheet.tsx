@@ -327,8 +327,8 @@ export function ChapterPulseSheet({
     const rawBytes = new Uint8Array(await file.arrayBuffer());
     const ingested = await mediaClient.ingestEpub(rawBytes.slice());
     const newDoc = await mediaClient.readCanonicalDocument(ingested.opfs_cts_path);
-    const epubKey = `rev_${groupId}_${Date.now()}.epub`;
-    await uploadBlob(epubKey, rawBytes, 'application/epub+zip');
+    const epubKey = `rev_${groupId}_${globalThis.crypto.randomUUID()}.epub`;
+    await uploadBlob(epubKey, rawBytes, 'application/epub+zip', groupId);
     const revPayload = {
       cts_hash: ingested.cts_hash,
       shingle_signature: ingested.shingle_signature,

@@ -699,7 +699,7 @@ export function useGroupSync({
           if (ann.type === 'voice' && ann.audio_opfs_path && !remoteUrl) {
             const { buffer } = await mediaClient.readAudioBlob(ann.audio_opfs_path);
             const blobKey = `voice_${ann.id}.opus`;
-            const uploaded = await uploadBlob(blobKey, buffer, 'audio/ogg');
+            const uploaded = await uploadBlob(blobKey, buffer, 'audio/ogg', groupId);
             remoteUrl = uploaded.url;
           }
           const directWire = toWireAnnotation({

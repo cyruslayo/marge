@@ -747,30 +747,30 @@ describe('Marge Sync, Blob & Paystack Server', () => {
   it('supports author_beta revisions, telemetry aggregation, and chapter checkpoints', async () => {
     const gid = 'beta-studio-2';
     const jsonHeaders = { 'Content-Type': 'application/json' };
-    await fetch(`${baseUrl}/api/groups`, {
-      method: 'POST',
-      headers: jsonHeaders,
-      body: JSON.stringify({
-        id: gid,
-        mode: 'author_beta',
-        title: 'Beta Novel',
-        cts_hash: 'draft-1-hash',
-        shingle_signature: [1, 2, 3],
-        host_user_id: 'author-1',
-        author_epub_key: 'draft1.epub',
-      }),
+    const identity = await generateSigningKeyPair();
+    serverRepo.createGroup({
+      id: gid,
+      mode: 'author_beta',
+      title: 'Beta Novel',
+      cts_hash: 'draft-1-hash',
+      shingle_signature: [1, 2, 3],
+      host_user_id: 'author-1',
+      author_epub_key: 'draft1.epub',
+      plan_tier: 'author_pass',
+      host_public_jwk: JSON.stringify(identity.publicJwk),
     });
 
     // Revisions
+    const revPayload = {
+      cts_hash: 'draft-2-hash',
+      shingle_signature: [1, 2, 4],
+      author_epub_key: 'draft2.epub',
+      label: 'Draft 2',
+    };
     const revRes = await fetch(`${baseUrl}/api/groups/${gid}/revisions`, {
       method: 'POST',
-      headers: jsonHeaders,
-      body: JSON.stringify({
-        cts_hash: 'draft-2-hash',
-        shingle_signature: [1, 2, 4],
-        author_epub_key: 'draft2.epub',
-        label: 'Draft 2',
-      }),
+      headers: { ...jsonHeaders, 'x-marge-sig': await signPayload(identity.privateJwk, revPayload) },
+      body: JSON.stringify(revPayload),
     });
     expect(revRes.status).toBe(201);
     const revJson = (await revRes.json()) as { revision_number: number; label: string };
@@ -801,14 +801,15 @@ describe('Marge Sync, Blob & Paystack Server', () => {
     });
 
     // Checkpoints
+    const cpPayload = {
+      id: 'cp-ch1',
+      chapter_index: 0,
+      prompt_text: 'Did the opening hook work?',
+    };
     const cpPost = await fetch(`${baseUrl}/api/groups/${gid}/checkpoints`, {
       method: 'POST',
-      headers: jsonHeaders,
-      body: JSON.stringify({
-        id: 'cp-ch1',
-        chapter_index: 0,
-        prompt_text: 'Did the opening hook work?',
-      }),
+      headers: { ...jsonHeaders, 'x-marge-sig': await signPayload(identity.privateJwk, cpPayload) },
+      body: JSON.stringify(cpPayload),
     });
     expect(cpPost.status).toBe(201);
 
@@ -832,18 +833,17 @@ describe('Marge Sync, Blob & Paystack Server', () => {
   it('moves the live revision pointer and mirror when a revision is posted (S0)', async () => {
     const gid = 'beta-pointer-1';
     const jsonHeaders = { 'Content-Type': 'application/json' };
-    await fetch(`${baseUrl}/api/groups`, {
-      method: 'POST',
-      headers: jsonHeaders,
-      body: JSON.stringify({
-        id: gid,
-        mode: 'author_beta',
-        title: 'Pointer Novel',
-        cts_hash: 'draft-1-hash',
-        shingle_signature: [1, 1, 1],
-        host_user_id: 'author-ptr',
-        author_epub_key: 'ptr-draft1.epub',
-      }),
+    const identity = await generateSigningKeyPair();
+    serverRepo.createGroup({
+      id: gid,
+      mode: 'author_beta',
+      title: 'Pointer Novel',
+      cts_hash: 'draft-1-hash',
+      shingle_signature: [1, 1, 1],
+      host_user_id: 'author-ptr',
+      author_epub_key: 'ptr-draft1.epub',
+      plan_tier: 'author_pass',
+      host_public_jwk: JSON.stringify(identity.publicJwk),
     });
 
     const before = (await (await fetch(`${baseUrl}/api/groups/${gid}`)).json()) as Record<
@@ -853,15 +853,19 @@ describe('Marge Sync, Blob & Paystack Server', () => {
     expect(before.cts_hash).toBe('draft-1-hash');
     expect(before.current_revision).toBeNull();
 
+    const rev1Payload = {
+      cts_hash: 'draft-2-hash',
+      shingle_signature: [1, 2, 4],
+      author_epub_key: 'ptr-draft2.epub',
+      label: 'Draft 2',
+    };
     const rev1 = await fetch(`${baseUrl}/api/groups/${gid}/revisions`, {
       method: 'POST',
-      headers: jsonHeaders,
-      body: JSON.stringify({
-        cts_hash: 'draft-2-hash',
-        shingle_signature: [1, 2, 4],
-        author_epub_key: 'ptr-draft2.epub',
-        label: 'Draft 2',
-      }),
+      headers: {
+        ...jsonHeaders,
+        'x-marge-sig': await signPayload(identity.privateJwk, rev1Payload),
+      },
+      body: JSON.stringify(rev1Payload),
     });
     expect(rev1.status).toBe(201);
     const rev1Json = (await rev1.json()) as { id: number; revision_number: number };
@@ -882,15 +886,19 @@ describe('Marge Sync, Blob & Paystack Server', () => {
       label: 'Draft 2',
     });
 
+    const rev2Payload = {
+      cts_hash: 'draft-3-hash',
+      shingle_signature: [9, 9],
+      author_epub_key: 'ptr-draft3.epub',
+      label: 'Draft 3',
+    };
     const rev2Res = await fetch(`${baseUrl}/api/groups/${gid}/revisions`, {
       method: 'POST',
-      headers: jsonHeaders,
-      body: JSON.stringify({
-        cts_hash: 'draft-3-hash',
-        shingle_signature: [9, 9],
-        author_epub_key: 'ptr-draft3.epub',
-        label: 'Draft 3',
-      }),
+      headers: {
+        ...jsonHeaders,
+        'x-marge-sig': await signPayload(identity.privateJwk, rev2Payload),
+      },
+      body: JSON.stringify(rev2Payload),
     });
     expect(rev2Res.status).toBe(201);
     const rev2Json = (await rev2Res.json()) as { revision_number: number };
@@ -2089,7 +2097,9 @@ describe('Sprint 1B three-tier entitlements', () => {
         maxMembers: 3,
       });
 
-      const detailRes = await fetch(`${tierBase}/api/groups/${group.id}`);
+      const detailRes = await fetch(`${tierBase}/api/groups/${group.id}`, {
+        headers: { Authorization: `Bearer ${host.token}` },
+      });
       const detail = (await detailRes.json()) as GroupDetailJson;
       expect(detail.entitlements).toMatchObject({
         effectiveTier: 'free',
@@ -2109,7 +2119,9 @@ describe('Sprint 1B three-tier entitlements', () => {
       expect(members.map((m) => m.user_id)).not.toContain('friend-four');
 
       const summary = (await (
-        await fetch(`${tierBase}/api/groups/summary?ids=${group.id}`)
+        await fetch(`${tierBase}/api/groups/summary?ids=${group.id}`, {
+          headers: { Authorization: `Bearer ${host.token}` },
+        })
       ).json()) as Record<string, GroupDetailJson>;
       expect(summary[group.id].entitlements.maxMembers).toBe(3);
       expect(summary[group.id].blocked_join_requests).toHaveLength(1);
@@ -4900,5 +4912,221 @@ describe('Sprint 5B safety controls', () => {
       }, reporter.token)).status
     ).toBe(201);
     expect(safetyServer.repo.listAbuseReports()).toHaveLength(2);
+  });
+});
+
+describe('Author Beta S1 auth, blob gate & responses', () => {
+  let s1TmpDir: string;
+  let s1Base: string;
+  let s1Server: ReturnType<typeof createMargeServer>;
+
+  beforeAll(async () => {
+    s1TmpDir = mkdtempSync(path.join(os.tmpdir(), 'marge-s1-test-'));
+    s1Server = createMargeServer({
+      dbPath: ':memory:',
+      blobsDir: path.join(s1TmpDir, 'blobs'),
+      port: 0,
+      requireAuth: true,
+    });
+    s1Base = `http://127.0.0.1:${await s1Server.start(0)}`;
+  });
+
+  afterAll(async () => {
+    await s1Server.close();
+    rmSync(s1TmpDir, { recursive: true, force: true });
+  });
+
+  function account(email: string): { id: string; token: string } {
+    const user = s1Server.repo.upsertUserByEmail({ email });
+    const token = `s1-token-${crypto.randomUUID()}`;
+    s1Server.repo.createSession(user.id, sha256Hex(token));
+    return { id: user.id, token };
+  }
+
+  function bearer(token: string): Record<string, string> {
+    return { Authorization: `Bearer ${token}` };
+  }
+
+  function betaGroup(hostId: string, overrides: Record<string, unknown> = {}) {
+    const id = `s1-${crypto.randomUUID().slice(0, 8)}`;
+    s1Server.repo.createGroup({
+      id,
+      mode: 'author_beta',
+      title: `S1 Beta ${id}`,
+      cts_hash: `hash-${id}`,
+      shingle_signature: [1, 2, 3],
+      host_user_id: hostId,
+      author_epub_key: `ms-${id}.epub`,
+      plan_tier: 'author_pass',
+      ...(overrides as object),
+    });
+    return s1Server.repo.getGroup(id)!;
+  }
+
+  it('strips manuscript secrets from non-member previews and gates blob GET', async () => {
+    const host = account('s1-host@example.com');
+    const member = account('s1-member@example.com');
+    const group = betaGroup(host.id);
+    s1Server.repo.upsertMember(group.id, member.id, { display_name: 'Member' });
+
+    const put = await fetch(`${s1Base}/api/blobs/${group.author_epub_key}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/epub+zip', ...bearer(host.token) },
+      body: new Uint8Array([80, 75, 3, 4]),
+    });
+    // Key already referenced by the Circle: overwrite attempts are rejected.
+    expect(put.status).toBe(409);
+
+    // Seed the blob file directly (repo-created group bypasses the HTTP claim path).
+    const { writeFileSync: wf } = await import('node:fs');
+    wf(path.join(s1TmpDir, 'blobs', group.author_epub_key!), new Uint8Array([80, 75, 3, 4]));
+
+    const preview = (await (
+      await fetch(`${s1Base}/api/groups/${group.id}`)
+    ).json()) as Record<string, unknown>;
+    expect(preview.author_epub_key).toBeNull();
+    expect(preview.invite_token).toBeNull();
+    expect(preview.cts_hash).toBeNull();
+    expect(preview.title).toBe(group.title);
+
+    const anonBlob = await fetch(`${s1Base}/api/blobs/${group.author_epub_key}`);
+    expect(anonBlob.status).toBe(404);
+
+    const memberBlob = await fetch(`${s1Base}/api/blobs/${group.author_epub_key}`, {
+      headers: bearer(member.token),
+    });
+    expect(memberBlob.status).toBe(200);
+    expect(Array.from(new Uint8Array(await memberBlob.arrayBuffer()))).toEqual([80, 75, 3, 4]);
+  });
+
+  it('issues guest capabilities at putMember and revokes them on kick', async () => {
+    const host = account('s1-cap-host@example.com');
+    const group = betaGroup(host.id);
+    const { writeFileSync: wf } = await import('node:fs');
+    wf(path.join(s1TmpDir, 'blobs', group.author_epub_key!), new Uint8Array([1, 2, 3]));
+
+    const joined = await fetch(`${s1Base}/api/groups/${group.id}/members/me`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ user_id: 's1-guest', display_name: 'Guest' }),
+    });
+    expect(joined.status).toBe(200);
+    const joinedJson = (await joined.json()) as { capability_token?: string };
+    expect(joinedJson.capability_token).toBeTruthy();
+
+    const okRes = await fetch(`${s1Base}/api/blobs/${group.author_epub_key}`, {
+      headers: { 'x-marge-capability': joinedJson.capability_token! },
+    });
+    expect(okRes.status).toBe(200);
+
+    const kicked = await fetch(`${s1Base}/api/groups/${group.id}/members/s1-guest`, {
+      method: 'DELETE',
+      headers: bearer(host.token),
+    });
+    expect(kicked.status).toBe(200);
+
+    const denied = await fetch(`${s1Base}/api/blobs/${group.author_epub_key}`, {
+      headers: { 'x-marge-capability': joinedJson.capability_token! },
+    });
+    expect(denied.status).toBe(404);
+  });
+
+  it('fails closed on unsigned revisions and gates free-tier editorial writes', async () => {
+    const host = account('s1-rev-host@example.com');
+    const group = betaGroup(host.id); // author_pass, no JWK enrolled
+    const payload = {
+      cts_hash: 's1-draft2',
+      shingle_signature: [4, 5],
+      author_epub_key: 's1-draft2.epub',
+      label: 'Draft 2',
+    };
+    const unsigned = await fetch(`${s1Base}/api/groups/${group.id}/revisions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    expect(unsigned.status).toBe(401);
+
+    const freeGroup = betaGroup(host.id, { plan_tier: 'free' });
+    const freePost = await fetch(`${s1Base}/api/groups/${freeGroup.id}/revisions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...bearer(host.token) },
+      body: JSON.stringify(payload),
+    });
+    expect(freePost.status).toBe(403);
+    expect(await freePost.json()).toMatchObject({ code: 'UPGRADE_REQUIRED' });
+  });
+
+  it('surfaces checkpoint note_text to the host only', async () => {
+    const host = account('s1-cp-host@example.com');
+    const reader = account('s1-cp-reader@example.com');
+    const group = betaGroup(host.id);
+    s1Server.repo.upsertMember(group.id, reader.id, { display_name: 'Reader' });
+
+    const created = await fetch(`${s1Base}/api/groups/${group.id}/checkpoints`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...bearer(host.token) },
+      body: JSON.stringify({ chapter_index: 0, prompt_text: 'Hook landed?' }),
+    });
+    expect(created.status).toBe(201);
+    const poll = (await created.json()) as { id: string };
+
+    const responded = await fetch(
+      `${s1Base}/api/groups/${group.id}/checkpoints/${poll.id}/respond`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...bearer(reader.token) },
+        body: JSON.stringify({
+          user_id: 'spoofed-victim',
+          choice: 'Landed well',
+          note_text: 'The opening image stayed with me',
+        }),
+      }
+    );
+    expect(responded.status).toBe(200);
+
+    const generic = (await (
+      await fetch(`${s1Base}/api/groups/${group.id}/checkpoints`)
+    ).json()) as { checkpoints: Array<Record<string, unknown>> };
+    expect(JSON.stringify(generic)).not.toContain('stayed with me');
+
+    const hostView = await fetch(
+      `${s1Base}/api/groups/${group.id}/checkpoints/${poll.id}/responses`,
+      { headers: bearer(host.token) }
+    );
+    expect(hostView.status).toBe(200);
+    const hostJson = (await hostView.json()) as {
+      responses: Array<{ user_id: string; choice: string; note_text: string | null }>;
+    };
+    expect(hostJson.responses).toHaveLength(1);
+    expect(hostJson.responses[0]).toMatchObject({
+      user_id: reader.id,
+      choice: 'Landed well',
+      note_text: 'The opening image stayed with me',
+    });
+
+    const readerView = await fetch(
+      `${s1Base}/api/groups/${group.id}/checkpoints/${poll.id}/responses`,
+      { headers: bearer(reader.token) }
+    );
+    expect(readerView.status).toBe(403);
+  });
+
+  it('gates telemetry reads/writes to host-editorial and members in auth mode', async () => {
+    const host = account('s1-tel-host@example.com');
+    const outsider = account('s1-tel-outsider@example.com');
+    const group = betaGroup(host.id);
+
+    const telGet = await fetch(`${s1Base}/api/groups/${group.id}/telemetry`, {
+      headers: bearer(outsider.token),
+    });
+    expect(telGet.status).toBe(403);
+
+    const telPost = await fetch(`${s1Base}/api/groups/${group.id}/telemetry`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...bearer(outsider.token) },
+      body: JSON.stringify({ entries: [{ block_index: 1, dwell_ms: 1000, reread_count: 0 }] }),
+    });
+    expect(telPost.status).toBe(403);
   });
 });

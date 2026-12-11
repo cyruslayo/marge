@@ -594,6 +594,20 @@ export interface ServerRepository {
   recordBlobObject(input: RecordBlobObjectInput): BlobObjectRecord;
   /** Total bytes stored for a Circle, used to enforce its storage quota. */
   sumBlobBytesForGroup(groupId: string): number;
+  /** Groups (if any) whose live manuscript or a revision references this blob key. */
+  findGroupsByBlobKey(key: string): string[];
+  /** Backfills blob_objects.group_id for a pre-creation upload now claimed by a Circle. */
+  claimBlobKey(key: string, groupId: string): void;
+  /** Issues/rotates a member capability token; returns the plaintext token once. */
+  issueCapability(groupId: string, userId: string): string;
+  /** Resolves a capability token (header) to a user_id, or null when invalid/revoked. */
+  verifyCapability(groupId: string, token: string): string | null;
+  revokeCapability(groupId: string, userId: string): void;
+  /** Host-visible checkpoint responses incl. free-text notes (never in generic list). */
+  listCheckpointResponses(
+    groupId: string,
+    checkpointId: string
+  ): Array<{ user_id: string; choice: string; note_text: string | null; created_at: number }>;
   createNotification(input: CreateNotificationInput): NotificationRecord;
   listNotifications(userId: string, limit?: number): NotificationListRecord;
   markNotificationsRead(userId: string, ids?: string[] | null, now?: number): number;
@@ -731,6 +745,15 @@ CREATE TABLE IF NOT EXISTS group_checkpoints (
   prompt_text TEXT NOT NULL,
   options_json TEXT NOT NULL,
   created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS member_capabilities (
+  group_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  token_hash TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  revoked_at INTEGER,
+  PRIMARY KEY (group_id, user_id)
 );
 
 CREATE TABLE IF NOT EXISTS checkpoint_responses (
@@ -1459,7 +1482,7 @@ export function createServerRepository(
     INSERT INTO blob_objects (key, group_id, owner_user_id, bytes, content_type, created_at)
     VALUES (?, ?, ?, ?, ?, ?)
     ON CONFLICT(key) DO UPDATE SET
-      group_id = excluded.group_id,
+      group_id = COALESCE(excluded.group_id, blob_objects.group_id),
       owner_user_id = COALESCE(excluded.owner_user_id, blob_objects.owner_user_id),
       bytes = excluded.bytes,
       content_type = COALESCE(excluded.content_type, blob_objects.content_type),
@@ -2617,6 +2640,71 @@ export function createServerRepository(
     sumBlobBytesForGroup(groupId) {
       const row = stmtSumBlobBytesForGroup.get(groupId) as { total?: number } | undefined;
       return Number(row?.total ?? 0);
+    },
+
+    findGroupsByBlobKey(key) {
+      const rows = db
+        .prepare(
+          `SELECT id FROM groups WHERE author_epub_key = ?
+           UNION
+           SELECT group_id FROM group_revisions WHERE author_epub_key = ?`
+        )
+        .all(key, key) as Array<{ id: string }>;
+      return rows.map((r) => String(r.id));
+    },
+
+    claimBlobKey(key, groupId) {
+      db.prepare('UPDATE blob_objects SET group_id = ? WHERE key = ? AND group_id IS NULL').run(
+        groupId,
+        key
+      );
+    },
+
+    issueCapability(groupId, userId) {
+      const token = crypto.randomBytes(32).toString('base64url');
+      db.prepare(
+        `INSERT INTO member_capabilities (group_id, user_id, token_hash, created_at, revoked_at)
+         VALUES (?, ?, ?, ?, NULL)
+         ON CONFLICT(group_id, user_id) DO UPDATE SET
+           token_hash = excluded.token_hash,
+           created_at = excluded.created_at,
+           revoked_at = NULL`
+      ).run(groupId, userId, hashOtpCode(token), Date.now());
+      return token;
+    },
+
+    verifyCapability(groupId, token) {
+      if (!token) return null;
+      const row = db
+        .prepare(
+          'SELECT user_id FROM member_capabilities WHERE group_id = ? AND token_hash = ? AND revoked_at IS NULL'
+        )
+        .get(groupId, hashOtpCode(token)) as { user_id: string } | undefined;
+      return row ? String(row.user_id) : null;
+    },
+
+    revokeCapability(groupId, userId) {
+      db.prepare(
+        'UPDATE member_capabilities SET revoked_at = ? WHERE group_id = ? AND user_id = ?'
+      ).run(Date.now(), groupId, userId);
+    },
+
+    listCheckpointResponses(groupId, checkpointId) {
+      const rows = db
+        .prepare(
+          `SELECT r.user_id AS user_id, r.choice AS choice, r.note_text AS note_text, r.created_at AS created_at
+           FROM checkpoint_responses r
+           JOIN group_checkpoints c ON c.id = r.checkpoint_id
+           WHERE c.group_id = ? AND r.checkpoint_id = ?
+           ORDER BY r.created_at ASC`
+        )
+        .all(groupId, checkpointId) as Array<Record<string, unknown>>;
+      return rows.map((r) => ({
+        user_id: String(r.user_id),
+        choice: String(r.choice),
+        note_text: strOrNull(r.note_text),
+        created_at: Number(r.created_at),
+      }));
     },
 
     createNotification(input) {

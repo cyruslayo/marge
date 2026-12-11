@@ -19,7 +19,8 @@ export interface DrainOutboxOptions {
   uploadBlob: (
     key: string,
     data: ArrayBuffer | Uint8Array,
-    contentType?: string
+    contentType?: string,
+    groupId?: string
   ) => Promise<{ ok: boolean; key: string; url: string }>;
   broadcast?: (wire: SyncedAnnotationWire) => void;
   encryptWire?: (wire: SyncedAnnotationWire) => Promise<SyncedAnnotationWire>;
@@ -60,7 +61,7 @@ export async function drainGroupOutbox({
         const { buffer } = await media.readAudioBlob(wire.audio_opfs_path);
         const bytes = encryptBlob ? await encryptBlob(buffer) : buffer;
         const blobKey = `voice_${wire.id}.opus`;
-        const uploaded = await uploadBlob(blobKey, bytes, 'audio/ogg');
+        const uploaded = await uploadBlob(blobKey, bytes, 'audio/ogg', groupId);
         wire = { ...wire, audio_remote_url: uploaded.url };
       }
 

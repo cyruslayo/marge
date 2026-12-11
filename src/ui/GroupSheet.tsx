@@ -251,7 +251,7 @@ export function GroupSheet({
         }
         const buf = await authorEpubFile.arrayBuffer();
         const extension = manuscriptExtension(authorEpubFile.name);
-        const key = `manuscript_${targetDoc.cts_hash.slice(0, 12)}_${Date.now()}.${extension}`;
+        const key = `manuscript_${globalThis.crypto.randomUUID()}.${extension}`;
         await uploadBlob(key, buf, manuscriptMimeType(authorEpubFile.name));
         authorEpubKey = key;
       }
@@ -397,7 +397,7 @@ export function GroupSheet({
     setError(null);
     try {
       if (!(await reserveSeat())) return;
-      const buf = await downloadBlob(joinMeta.author_epub_key);
+      const buf = await downloadBlob(joinMeta.author_epub_key, joinMeta.id);
       const bytes = new Uint8Array(buf);
       const filename = joinMeta.author_epub_key.split('/').pop() || 'manuscript.epub';
       const { doc } = await ingestBytesAndSave(bytes, filename);

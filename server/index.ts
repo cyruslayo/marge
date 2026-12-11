@@ -11,6 +11,7 @@ import {
   createServerRepository,
   SESSION_TTL_MS,
   type GroupMode,
+  type GroupRecord,
   type MemberRecord,
   type NotificationPrefsRecord,
   type NotificationRecord,
@@ -1055,17 +1056,23 @@ export function createMargeServer(options: MargeServerOptions = {}) {
     }
   }
 
-  /** The public access facts every group response carries. */
-  function groupAccessFields(groupId: string) {
+  /** The public access facts every group response carries. Blocked join requests name
+   * other readers, so they are host-only in auth mode (legacy dev mode keeps them). */
+  function groupAccessFields(groupId: string, req?: http.IncomingMessage) {
+    const group = repo.getGroup(groupId);
+    const actorId = req ? requestActorId(req, groupId) : null;
+    const showBlocked = !requireAuth || (group != null && actorId === group.host_user_id);
     return {
       entitlements: repo.resolveGroupEntitlements(groupId),
-      archived_at: repo.getGroup(groupId)?.archived_at ?? null,
-      blocked_join_requests: repo.listJoinAttempts(groupId).map((attempt) => ({
-        id: attempt.id,
-        user_id: attempt.requester_user_id,
-        display_name: attempt.display_name,
-        attempted_at: attempt.attempted_at,
-      })),
+      archived_at: group?.archived_at ?? null,
+      blocked_join_requests: showBlocked
+        ? repo.listJoinAttempts(groupId).map((attempt) => ({
+            id: attempt.id,
+            user_id: attempt.requester_user_id,
+            display_name: attempt.display_name,
+            attempted_at: attempt.attempted_at,
+          }))
+        : [],
     };
   }
 
@@ -1423,6 +1430,83 @@ export function createMargeServer(options: MargeServerOptions = {}) {
     const session = repo.getSession(hashSessionToken(token));
     if (!session) return null;
     return repo.getUserById(session.user_id);
+  }
+
+  /** Guest capability token (`x-marge-capability`) issued at putMember, resolved to a user id. */
+  function capabilityUserId(req: http.IncomingMessage, groupId: string): string | null {
+    const header = req.headers['x-marge-capability'];
+    const token = Array.isArray(header) ? header[0] : header;
+    if (!token) return null;
+    return repo.verifyCapability(groupId, token);
+  }
+
+  /** The authenticated actor for a Circle request: session user, else capability holder. */
+  function requestActorId(req: http.IncomingMessage, groupId?: string): string | null {
+    const sessionUser = userFromRequest(req);
+    if (sessionUser) return sessionUser.id;
+    if (groupId) return capabilityUserId(req, groupId);
+    return null;
+  }
+
+  function isHostActor(group: GroupRecord, actorId: string | null): boolean {
+    return actorId != null && actorId === group.host_user_id;
+  }
+
+  function isMemberActor(group: GroupRecord, actorId: string | null): boolean {
+    if (!actorId) return false;
+    if (actorId === group.host_user_id) return true;
+    return repo.listMembers(group.id).some((m) => m.user_id === actorId);
+  }
+
+  /**
+   * Host-mutation gate shared by revisions/checkpoints/forms/triage.
+   * If the Circle enrolled a host signing key, a valid ECDSA signature is required.
+   * Otherwise the caller's session must be the host. With neither credential the
+   * mutation fails closed when `failClosed` is set (author_beta editorial writes)
+   * or when the server requires auth; legacy dev/test flows stay open otherwise.
+   * Returns true when the mutation may proceed; writes the error response itself.
+   */
+  async function requireHostMutation(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    group: GroupRecord,
+    body: unknown,
+    options: { editorial?: boolean; failClosed?: boolean } = {}
+  ): Promise<boolean> {
+    if (group.host_public_jwk) {
+      const sig = req.headers['x-marge-sig'];
+      if (typeof sig !== 'string' || !sig) {
+        sendJson(res, 401, { error: 'Missing host signature' });
+        return false;
+      }
+      if (!(await verifyHostSignature(group.host_public_jwk, body, sig))) {
+        sendJson(res, 403, { error: 'Invalid host signature' });
+        return false;
+      }
+    } else {
+      const sessionUser = userFromRequest(req);
+      if (sessionUser) {
+        if (sessionUser.id !== group.host_user_id) {
+          sendJson(res, 403, { error: 'Only the Circle host can do that', code: 'HOST_ONLY' });
+          return false;
+        }
+      } else if (options.failClosed || requireAuth) {
+        sendJson(res, 401, { error: 'Sign in as the Circle host to continue', code: 'AUTH_REQUIRED' });
+        return false;
+      }
+      // Dev-only legacy path (requireAuth=false, no JWK, no session): allowed.
+    }
+    if (options.editorial) {
+      const entitlements = repo.resolveGroupEntitlements(group.id);
+      if (!entitlements || !entitlements.editorialAllowed) {
+        sendJson(res, 403, {
+          error: 'An active Author Pass is required for Editorial Beta Studio actions',
+          code: 'UPGRADE_REQUIRED',
+        });
+        return false;
+      }
+    }
+    return true;
   }
 
   function sessionCookie(token: string): string {
@@ -2068,8 +2152,9 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           category: isPublic ? category : null,
           description: isPublic ? description : null,
         });
+        if (group.author_epub_key) repo.claimBlobKey(group.author_epub_key, group.id);
 
-        sendJson(res, 201, { ...group, ...groupAccessFields(group.id) });
+        sendJson(res, 201, { ...group, ...groupAccessFields(group.id, req) });
         return;
       }
 
@@ -2126,7 +2211,7 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           summary[groupId] = {
             ...stats,
             online_user_ids: onlineUserIds(groupId),
-            ...groupAccessFields(groupId),
+            ...groupAccessFields(groupId, req),
           };
         }
         sendJson(res, 200, summary);
@@ -2245,7 +2330,8 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           display_name: body.display_name ?? null,
           color: body.color ?? null,
         });
-        sendJson(res, 200, member);
+        const capability_token = repo.issueCapability(groupId, body.user_id);
+        sendJson(res, 200, { ...member, capability_token });
         return;
       }
 
@@ -2314,6 +2400,7 @@ export function createMargeServer(options: MargeServerOptions = {}) {
             (url.searchParams.get('ban') ?? '').toLowerCase()
           );
         const removed = repo.removeMember(groupId, targetUserId, ban);
+        repo.revokeCapability(groupId, targetUserId);
         broadcastToGroup(groupId, null, {
           type: 'MEMBER_REMOVED',
           groupId,
@@ -2394,17 +2481,22 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           sendJson(res, 404, { error: 'Group not found' });
           return;
         }
+        // Auth mode: non-members get a preview only — never the manuscript blob
+        // key, invite token, or (for beta Circles) the text fingerprint.
+        const actorId = requestActorId(req, groupId);
+        const memberView = !requireAuth || isMemberActor(group, actorId);
         sendJson(res, 200, {
           id: group.id,
           title: group.title,
           mode: group.mode,
-          cts_hash: group.cts_hash,
-          shingle_signature: group.shingle_signature,
+          cts_hash: memberView ? group.cts_hash : group.mode === 'author_beta' ? null : group.cts_hash,
+          shingle_signature: memberView ? group.shingle_signature : [],
           host_user_id: group.host_user_id,
           plan_tier: group.plan_tier,
           plan_expires_at: group.plan_expires_at,
-          author_epub_key: group.author_epub_key,
-          invite_token: group.invite_token,
+          author_epub_key: memberView ? group.author_epub_key : null,
+          invite_token: memberView ? group.invite_token : null,
+          access_until: group.access_until,
           is_public: group.is_public,
           category: group.category,
           description: group.description,
@@ -2421,7 +2513,7 @@ export function createMargeServer(options: MargeServerOptions = {}) {
                 }
               : null;
           })(),
-          ...groupAccessFields(group.id),
+          ...groupAccessFields(group.id, req),
         });
         return;
       }
@@ -2580,6 +2672,8 @@ export function createMargeServer(options: MargeServerOptions = {}) {
             sendJson(res, 400, { error: fieldError });
             return;
           }
+          // Authenticated/capability actors cannot be spoofed via body user_id.
+          const effectiveUserId = requestActorId(req, groupId) ?? body.user_id;
           // Member upsert first so the returned snapshot carries the current name/color.
           // A progress ping must not become a back door past the Circle's seat cap,
           // an archived Circle, or a host's ban.
@@ -2587,13 +2681,13 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           if (
             progressGroup &&
             progressGroup.archived_at == null &&
-            !repo.isBannedFromGroup(groupId, body.user_id)
+            !repo.isBannedFromGroup(groupId, effectiveUserId)
           ) {
             const entitlements = repo.resolveGroupEntitlements(groupId);
             const members = repo.listMembers(groupId);
-            const alreadyMember = members.some((m) => m.user_id === body.user_id);
+            const alreadyMember = members.some((m) => m.user_id === effectiveUserId);
             if (!entitlements || alreadyMember || members.length < entitlements.maxMembers) {
-              repo.upsertMember(groupId, body.user_id, {
+              repo.upsertMember(groupId, effectiveUserId, {
                 display_name: body.display_name ?? null,
                 color: body.color ?? null,
               });
@@ -2601,7 +2695,7 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           }
           const snap = repo.upsertProgress(
             groupId,
-            body.user_id,
+            effectiveUserId,
             body.high_water_block,
             Math.max(1, body.total_blocks ?? 1),
             normalizeProgressPct(body.progress_pct),
@@ -2646,6 +2740,10 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           return;
         }
         if (method === 'GET') {
+          if (requireAuth && !isMemberActor(group, requestActorId(req, groupId))) {
+            sendJson(res, 403, { error: 'Only Circle members can list revisions', code: 'NOT_A_MEMBER' });
+            return;
+          }
           sendJson(res, 200, { revisions: repo.listRevisions(groupId) });
           return;
         }
@@ -2657,16 +2755,12 @@ export function createMargeServer(options: MargeServerOptions = {}) {
             author_epub_key?: string;
             label?: string | null;
           };
-          if (group.host_public_jwk) {
-            const sig = req.headers['x-marge-sig'];
-            if (typeof sig !== 'string' || !sig) {
-              sendJson(res, 401, { error: 'Missing host signature' });
-              return;
-            }
-            if (!(await verifyHostSignature(group.host_public_jwk, body, sig))) {
-              sendJson(res, 403, { error: 'Invalid host signature' });
-              return;
-            }
+          if (group.mode !== 'author_beta') {
+            sendJson(res, 403, { error: 'Revisions belong to Author Beta Circles only', code: 'NOT_AUTHOR_BETA' });
+            return;
+          }
+          if (!(await requireHostMutation(req, res, group, body, { editorial: true, failClosed: true }))) {
+            return;
           }
           if (!body.cts_hash || !Array.isArray(body.shingle_signature) || !body.author_epub_key) {
             sendJson(res, 400, { error: 'Missing cts_hash, shingle_signature, or author_epub_key' });
@@ -2679,6 +2773,7 @@ export function createMargeServer(options: MargeServerOptions = {}) {
             author_epub_key: body.author_epub_key,
             label: body.label ?? null,
           });
+          repo.claimBlobKey(body.author_epub_key, groupId);
           const actor = userFromRequest(req);
           for (const member of repo.listMembers(groupId)) {
             if (!member.user_id || member.user_id === group.host_user_id) continue;
@@ -2702,15 +2797,28 @@ export function createMargeServer(options: MargeServerOptions = {}) {
       const telMatch = pathname.match(/^\/api\/groups\/([^/]+)\/telemetry$/);
       if (telMatch) {
         const groupId = decodeURIComponent(telMatch[1]);
-        if (!repo.getGroup(groupId)) {
+        const telGroup = repo.getGroup(groupId);
+        if (!telGroup) {
           sendJson(res, 404, { error: 'Group not found' });
           return;
         }
         if (method === 'GET') {
+          if (requireAuth) {
+            const actorId = requestActorId(req, groupId);
+            const entitlements = repo.resolveGroupEntitlements(groupId);
+            if (!isHostActor(telGroup, actorId) || !entitlements?.editorialAllowed) {
+              sendJson(res, 403, { error: 'Reading-time aggregates are host/editorial only', code: 'UPGRADE_REQUIRED' });
+              return;
+            }
+          }
           sendJson(res, 200, { blocks: repo.listTelemetry(groupId) });
           return;
         }
         if (method === 'POST') {
+          if (requireAuth && !isMemberActor(telGroup, requestActorId(req, groupId))) {
+            sendJson(res, 403, { error: 'Only Circle members can share reading time', code: 'NOT_A_MEMBER' });
+            return;
+          }
           const raw = await readRawBody(req);
           const body = JSON.parse(raw.toString('utf8') || '{}') as {
             entries?: Array<{ block_index: number; dwell_ms: number; reread_count: number }>;
@@ -3111,8 +3219,37 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           sendJson(res, 400, { error: 'Missing user_id or choice' });
           return;
         }
-        repo.respondCheckpoint(cid, body.user_id, body.choice, body.note_text ?? null);
+        // Authenticated/capability actors cannot be spoofed via the body user_id.
+        const actorId = requestActorId(req, groupId);
+        const effectiveUserId = actorId ?? body.user_id;
+        repo.respondCheckpoint(cid, effectiveUserId, body.choice, body.note_text ?? null);
         sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      // GET /api/groups/:id/checkpoints/:cid/responses — host-only verbatim
+      // responses (incl. free-text notes). Generic checkpoint lists stay tallies-only.
+      const cpResponsesMatch = pathname.match(
+        /^\/api\/groups\/([^/]+)\/checkpoints\/([^/]+)\/responses$/
+      );
+      if (method === 'GET' && cpResponsesMatch) {
+        const groupId = decodeURIComponent(cpResponsesMatch[1]);
+        const cid = decodeURIComponent(cpResponsesMatch[2]);
+        const group = repo.getGroup(groupId);
+        if (!group) {
+          sendJson(res, 404, { error: 'Group not found' });
+          return;
+        }
+        if (requireAuth && !isHostActor(group, requestActorId(req, groupId))) {
+          sendJson(res, 403, { error: 'Only the Circle host can read responses', code: 'HOST_ONLY' });
+          return;
+        }
+        const checkpoints = repo.listCheckpoints(groupId);
+        if (!checkpoints.some((c) => c.id === cid)) {
+          sendJson(res, 404, { error: 'Checkpoint not found' });
+          return;
+        }
+        sendJson(res, 200, { responses: repo.listCheckpointResponses(groupId, cid) });
         return;
       }
 
@@ -3137,16 +3274,8 @@ export function createMargeServer(options: MargeServerOptions = {}) {
             prompt_text?: string;
             options?: string[];
           };
-          if (group.host_public_jwk) {
-            const sig = req.headers['x-marge-sig'];
-            if (typeof sig !== 'string' || !sig) {
-              sendJson(res, 401, { error: 'Missing host signature' });
-              return;
-            }
-            if (!(await verifyHostSignature(group.host_public_jwk, body, sig))) {
-              sendJson(res, 403, { error: 'Invalid host signature' });
-              return;
-            }
+          if (!(await requireHostMutation(req, res, group, body))) {
+            return;
           }
           if (typeof body.chapter_index !== 'number' || !body.prompt_text) {
             sendJson(res, 400, { error: 'Missing chapter_index or prompt_text' });
@@ -3199,12 +3328,13 @@ export function createMargeServer(options: MargeServerOptions = {}) {
                   description: club.description,
                   category: club.category,
                   mode: club.mode,
-                  cts_hash: club.cts_hash,
+                  // Author Beta listings are preview-tier: no fingerprint, no invite token.
+                  cts_hash: club.mode === 'author_beta' ? null : club.cts_hash,
                   host_name: hostDisplayName(club.id),
                   host_user_id: club.host_user_id,
                   member_count: repo.listMembers(club.id).length,
                   max_members: repo.resolveGroupEntitlements(club.id)?.maxMembers ?? 3,
-                  invite_token: club.invite_token,
+                  invite_token: club.mode === 'author_beta' ? null : club.invite_token,
                   created_at: club.created_at,
                 }));
 
@@ -3438,11 +3568,32 @@ export function createMargeServer(options: MargeServerOptions = {}) {
             (Array.isArray(contentTypeHeader) ? contentTypeHeader[0] : contentTypeHeader) ||
             'application/octet-stream';
           const groupIdHeader = req.headers['x-marge-group-id'];
-          const groupId =
+          const hintedGroupId =
             (Array.isArray(groupIdHeader) ? groupIdHeader[0] : groupIdHeader)?.trim() ||
             url.searchParams.get('groupId')?.trim() ||
             null;
+          // Server-authoritative attribution: a key already referenced by a
+          // Circle/revision belongs to that Circle regardless of client hints.
+          const resolvedGroups = repo.findGroupsByBlobKey(key);
+          const groupId = hintedGroupId ?? resolvedGroups[0] ?? null;
           const ownerUser = userFromRequest(req);
+
+          if (resolvedGroups.length > 0) {
+            sendJson(res, 409, { error: 'This blob key is already in use by a Circle manuscript', code: 'BLOB_KEY_IN_USE' });
+            return;
+          }
+          if (requireAuth) {
+            if (groupId) {
+              const group = repo.getGroup(groupId);
+              if (group && !isMemberActor(group, requestActorId(req, groupId))) {
+                sendJson(res, 403, { error: 'Only Circle members can upload to this Circle', code: 'NOT_A_MEMBER' });
+                return;
+              }
+            } else if (!ownerUser) {
+              sendJson(res, 401, { error: 'Sign in to upload', code: 'AUTH_REQUIRED' });
+              return;
+            }
+          }
 
           // Per-Circle storage quotas: Free 50 MB, Pro/Author Pass 500 MB.
           if (groupId) {
@@ -3530,6 +3681,26 @@ export function createMargeServer(options: MargeServerOptions = {}) {
                 price_kobo: paidEdition.price_kobo,
               });
               return;
+            }
+          }
+          // Manuscript blobs (live group key or any revision key) are member-only
+          // in auth mode — knowing the key is never sufficient.
+          if (requireAuth && !paidEdition) {
+            const resolvedGroups = repo
+              .findGroupsByBlobKey(key)
+              .map((id) => repo.getGroup(id))
+              .filter((g): g is NonNullable<typeof g> => g != null && g.mode === 'author_beta');
+            if (resolvedGroups.length > 0) {
+              const allowed = resolvedGroups.some((g) => {
+                const actorId = requestActorId(req, g.id);
+                if (!isMemberActor(g, actorId)) return false;
+                if (isHostActor(g, actorId)) return true;
+                return g.access_until == null || g.access_until > Date.now();
+              });
+              if (!allowed) {
+                sendJson(res, 404, { error: 'Not found' });
+                return;
+              }
             }
           }
           await serveBlob(key, res);

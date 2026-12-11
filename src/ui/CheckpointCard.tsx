@@ -16,24 +16,29 @@ export function CheckpointCard({
 }: CheckpointCardProps) {
   const [selected, setSelected] = useState<string | null>(null);
   const [note, setNote] = useState('');
+  const [savedNote, setSavedNote] = useState('');
   const [saving, setSaving] = useState(false);
   const [submitted, setSubmitted] = useState(false);
 
-  async function submit(choice: string) {
+  async function submit(choice: string, noteOverride?: string) {
     setSelected(choice);
     setSaving(true);
     try {
+      const noteText = (noteOverride ?? note).trim();
       await respondGroupCheckpoint(groupId, checkpoint.id, {
         user_id: userId,
         choice,
-        note_text: note.trim() || undefined,
+        note_text: noteText || undefined,
       });
+      setSavedNote(noteText);
       setSubmitted(true);
       onResponded?.(choice);
     } finally {
       setSaving(false);
     }
   }
+
+  const noteDirty = submitted && selected != null && note.trim() !== savedNote;
 
   return (
     <section
@@ -100,6 +105,17 @@ export function CheckpointCard({
         }}
         className="min-h-[38px] w-full rounded-xl border px-3 text-xs"
       />
+
+      {noteDirty && (
+        <button
+          type="button"
+          disabled={saving}
+          onClick={() => void submit(selected, note)}
+          className="min-h-[44px] w-full rounded-xl bg-stone-900 px-3 text-xs font-medium text-white active:scale-[0.98] cursor-pointer disabled:opacity-50"
+        >
+          {saving ? 'Saving…' : 'Save note'}
+        </button>
+      )}
     </section>
   );
 }

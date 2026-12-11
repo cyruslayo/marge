@@ -344,8 +344,50 @@ export class ApiError extends Error {
   }
 }
 
+const CAPABILITY_KEY_PREFIX = 'marge:capability:';
+
+/** Per-Circle guest capability issued by putMember; lets signed-out readers act as members. */
+export function storeCapability(groupId: string, token: string): void {
+  try {
+    window.localStorage.setItem(`${CAPABILITY_KEY_PREFIX}${groupId}`, token);
+  } catch {
+    // Storage unavailable; session-authenticated flows still work.
+  }
+}
+
+export function getCapability(groupId: string): string | null {
+  try {
+    return window.localStorage.getItem(`${CAPABILITY_KEY_PREFIX}${groupId}`);
+  } catch {
+    return null;
+  }
+}
+
+function capabilityHeadersFor(url: string, base?: HeadersInit): Record<string, string> {
+  const headers: Record<string, string> = {};
+  if (base instanceof Headers) {
+    base.forEach((value, key) => {
+      headers[key] = value;
+    });
+  } else if (Array.isArray(base)) {
+    for (const [key, value] of base) headers[key] = value;
+  } else if (base) {
+    Object.assign(headers, base);
+  }
+  const match = url.match(/^\/api\/groups\/([^/]+)\//);
+  if (match && !headers['x-marge-capability']) {
+    const token = getCapability(decodeURIComponent(match[1]));
+    if (token) headers['x-marge-capability'] = token;
+  }
+  return headers;
+}
+
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, init);
+  const headers = capabilityHeadersFor(url, init?.headers);
+  const res = await fetch(url, {
+    ...init,
+    ...(Object.keys(headers).length > 0 ? { headers } : {}),
+  });
   const data = (await res.json().catch(() => ({}))) as T & { error?: string; code?: string };
   if (!res.ok) {
     throw new ApiError(
@@ -866,26 +908,39 @@ export async function pushGroupAnnotation(
 export async function uploadBlob(
   key: string,
   data: ArrayBuffer | Uint8Array,
-  contentType = 'application/octet-stream'
+  contentType = 'application/octet-stream',
+  groupId?: string
 ): Promise<{ ok: boolean; key: string; url: string }> {
   const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
   const copy = new Uint8Array(bytes.byteLength);
   copy.set(bytes);
+  const headers: Record<string, string> = { 'Content-Type': contentType };
+  if (groupId) {
+    headers['x-marge-group-id'] = groupId;
+    const token = getCapability(groupId);
+    if (token) headers['x-marge-capability'] = token;
+  }
   return fetchJson<{ ok: boolean; key: string; url: string }>(
     `/api/blobs/${encodeURIComponent(key)}`,
     {
       method: 'PUT',
-      headers: { 'Content-Type': contentType },
+      headers,
+      credentials: 'include',
       body: copy.buffer,
     }
   );
 }
 
-export async function downloadBlob(urlOrKey: string): Promise<ArrayBuffer> {
+export async function downloadBlob(urlOrKey: string, groupId?: string): Promise<ArrayBuffer> {
   const url = urlOrKey.startsWith('/api/')
     ? urlOrKey
     : `/api/blobs/${encodeURIComponent(urlOrKey)}`;
-  const res = await fetch(url);
+  const headers: Record<string, string> = {};
+  if (groupId) {
+    const token = getCapability(groupId);
+    if (token) headers['x-marge-capability'] = token;
+  }
+  const res = await fetch(url, { headers, credentials: 'include' });
   if (!res.ok) {
     throw new Error(`Failed to fetch blob (${res.status})`);
   }
@@ -1009,6 +1064,25 @@ export async function respondGroupCheckpoint(
       body: JSON.stringify(input),
     }
   );
+}
+
+export interface CheckpointResponse {
+  user_id: string;
+  choice: string;
+  note_text: string | null;
+  created_at: number;
+}
+
+/** Host-only verbatim checkpoint responses (incl. free-text notes). */
+export async function listCheckpointResponses(
+  groupId: string,
+  checkpointId: string
+): Promise<CheckpointResponse[]> {
+  const res = await fetchJson<{ responses: CheckpointResponse[] }>(
+    `/api/groups/${encodeURIComponent(groupId)}/checkpoints/${encodeURIComponent(checkpointId)}/responses`,
+    { credentials: 'include' }
+  );
+  return Array.isArray(res.responses) ? res.responses : [];
 }
 
 /** A message in a Circle's spoiler-gated Chapter Lounge. */
@@ -1382,17 +1456,21 @@ export async function putMember(
   profile: ReaderProfile,
   inviteToken?: string | null
 ): Promise<void> {
-  await fetchJson(`/api/groups/${encodeURIComponent(groupId)}/members/me`, {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    credentials: 'include',
-    body: JSON.stringify({
-      user_id: userId,
-      display_name: profile.display_name,
-      color: profile.color,
-      ...(inviteToken ? { invite_token: inviteToken } : {}),
-    }),
-  });
+  const res = await fetchJson<{ capability_token?: string }>(
+    `/api/groups/${encodeURIComponent(groupId)}/members/me`,
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify({
+        user_id: userId,
+        display_name: profile.display_name,
+        color: profile.color,
+        ...(inviteToken ? { invite_token: inviteToken } : {}),
+      }),
+    }
+  );
+  if (res?.capability_token) storeCapability(groupId, res.capability_token);
 }
 
 /** Self-leave (own user id) or host kick of another member. */
