@@ -3299,7 +3299,7 @@ describe('Sprint 3A complete Circle management', () => {
     expect(created.archived_at).toBeNull();
 
     const detail = (await (
-      await fetch(`${opsBase}/api/groups/s3a-token-circle`)
+      await fetch(`${opsBase}/api/groups/s3a-token-circle`, { headers: bearer(host.token) })
     ).json()) as { invite_token: string; archived_at: number | null };
     expect(detail.invite_token).toBe(created.invite_token);
     expect(detail.archived_at).toBeNull();
