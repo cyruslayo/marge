@@ -940,7 +940,10 @@ export async function downloadBlob(urlOrKey: string, groupId?: string): Promise<
     const token = getCapability(groupId);
     if (token) headers['x-marge-capability'] = token;
   }
-  const res = await fetch(url, { headers, credentials: 'include' });
+  const res =
+    Object.keys(headers).length > 0
+      ? await fetch(url, { headers, credentials: 'include' })
+      : await fetch(url);
   if (!res.ok) {
     throw new Error(`Failed to fetch blob (${res.status})`);
   }
