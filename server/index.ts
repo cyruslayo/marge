@@ -2245,7 +2245,16 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           display_name?: string | null;
           color?: string | null;
           invite_token?: unknown;
+          role?: unknown;
+          confidentiality_ack_at?: unknown;
         };
+        const BETA_ROLES = ['reader', 'developmental', 'sensitivity', 'proof', 'target'];
+        const memberRole =
+          typeof body.role === 'string' && BETA_ROLES.includes(body.role) ? body.role : null;
+        const ackAt =
+          typeof body.confidentiality_ack_at === 'number' && body.confidentiality_ack_at > 0
+            ? Math.trunc(body.confidentiality_ack_at)
+            : null;
         if (typeof body.user_id !== 'string' || !body.user_id) {
           sendJson(res, 400, { error: 'Missing user_id' });
           return;
@@ -2284,6 +2293,15 @@ export function createMargeServer(options: MargeServerOptions = {}) {
         const isHost =
           body.user_id === group.host_user_id ||
           (sessionUser != null && sessionUser.id === group.host_user_id);
+        if (
+          !alreadyMember &&
+          !isHost &&
+          group.access_until != null &&
+          group.access_until <= Date.now()
+        ) {
+          sendJson(res, 403, { error: 'This beta cohort has closed', code: 'ACCESS_CLOSED' });
+          return;
+        }
         // A rotated invite link requires the token. A never-rotated link stays backward
         // compatible with older invitees who arrive without a token.
         if (!alreadyMember && !isHost && group.invite_token) {
@@ -2346,6 +2364,8 @@ export function createMargeServer(options: MargeServerOptions = {}) {
         const member = repo.upsertMember(groupId, body.user_id, {
           display_name: body.display_name ?? null,
           color: body.color ?? null,
+          role: memberRole,
+          confidentiality_ack_at: ackAt,
         });
         const capability_token = repo.issueCapability(groupId, body.user_id);
         sendJson(res, 200, { ...member, capability_token });
@@ -2370,6 +2390,8 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           progress_pct: m.progress_pct,
           high_water_block: m.high_water_block,
           total_blocks: m.total_blocks,
+          role: m.role,
+          confidentiality_ack_at: m.confidentiality_ack_at,
           online: online.has(m.user_id),
         }));
         sendJson(res, 200, members);
@@ -3347,6 +3369,135 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           })),
           testimonials,
         });
+        return;
+      }
+
+      // PATCH /api/groups/:id/settings — host: access window + member roles.
+      const settingsMatch = pathname.match(/^\/api\/groups\/([^/]+)\/settings$/);
+      if (method === 'PATCH' && settingsMatch) {
+        const groupId = decodeURIComponent(settingsMatch[1]);
+        const group = repo.getGroup(groupId);
+        if (!group) {
+          sendJson(res, 404, { error: 'Group not found' });
+          return;
+        }
+        const raw = await readRawBody(req);
+        const body = JSON.parse(raw.toString('utf8') || '{}') as {
+          access_until?: number | null;
+          member_roles?: Array<{ user_id: string; role: string }>;
+        };
+        if (!(await requireHostMutation(req, res, group, body, { editorial: group.mode === 'author_beta', failClosed: group.mode === 'author_beta' }))) {
+          return;
+        }
+        if (body.access_until !== undefined) {
+          repo.setAccessUntil(
+            groupId,
+            body.access_until == null ? null : Math.trunc(Number(body.access_until))
+          );
+        }
+        const BETA_ROLES = ['reader', 'developmental', 'sensitivity', 'proof', 'target'];
+        if (Array.isArray(body.member_roles)) {
+          for (const entry of body.member_roles) {
+            if (entry && typeof entry.user_id === 'string' && BETA_ROLES.includes(entry.role)) {
+              repo.setMemberRole(groupId, entry.user_id, entry.role);
+            }
+          }
+        }
+        sendJson(res, 200, { ok: true, access_until: repo.getGroup(groupId)?.access_until ?? null });
+        return;
+      }
+
+      // POST /api/groups/:id/nudge — host sends a spoiler-safe pacing nudge.
+      const nudgeMatch = pathname.match(/^\/api\/groups\/([^/]+)\/nudge$/);
+      if (method === 'POST' && nudgeMatch) {
+        const groupId = decodeURIComponent(nudgeMatch[1]);
+        const group = repo.getGroup(groupId);
+        if (!group) {
+          sendJson(res, 404, { error: 'Group not found' });
+          return;
+        }
+        if (requireAuth && !isHostActor(group, requestActorId(req, groupId))) {
+          sendJson(res, 403, { error: 'Only the Circle host can nudge readers', code: 'HOST_ONLY' });
+          return;
+        }
+        const raw = await readRawBody(req);
+        const body = JSON.parse(raw.toString('utf8') || '{}') as { user_id?: string };
+        const targetId = body.user_id?.trim();
+        if (!targetId || !repo.listMembers(groupId).some((m) => m.user_id === targetId)) {
+          sendJson(res, 404, { error: 'Reader not found in this Circle' });
+          return;
+        }
+        dispatchNotification(targetId, {
+          kind: 'nudge',
+          title: `A gentle nudge from ${group.title}`,
+          body: 'The host is checking in on reading pace. Tap to continue.',
+          url: `/#read/${encodeURIComponent(group.cts_hash)}`,
+          groupId,
+        });
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      // GET /api/groups/:id/retest — addressed notes awaiting reader verdicts.
+      const retestListMatch = pathname.match(/^\/api\/groups\/([^/]+)\/retest$/);
+      if (method === 'GET' && retestListMatch) {
+        const groupId = decodeURIComponent(retestListMatch[1]);
+        const group = repo.getGroup(groupId);
+        if (!group) {
+          sendJson(res, 404, { error: 'Group not found' });
+          return;
+        }
+        if (requireAuth && !isMemberActor(group, requestActorId(req, groupId))) {
+          sendJson(res, 403, { error: 'Only Circle members can retest passages', code: 'NOT_A_MEMBER' });
+          return;
+        }
+        const items = repo
+          .listAnnotationTriage(groupId)
+          .filter((i) => i.triage_status === 'addressed');
+        sendJson(res, 200, { items });
+        return;
+      }
+
+      // POST /api/groups/:id/annotations/:aid/retest — reader verdict; the
+      // author can never self-verify (editor rule).
+      const retestMatch = pathname.match(/^\/api\/groups\/([^/]+)\/annotations\/([^/]+)\/retest$/);
+      if (method === 'POST' && retestMatch) {
+        const groupId = decodeURIComponent(retestMatch[1]);
+        const annotationId = decodeURIComponent(retestMatch[2]);
+        const group = repo.getGroup(groupId);
+        if (!group) {
+          sendJson(res, 404, { error: 'Group not found' });
+          return;
+        }
+        const raw = await readRawBody(req);
+        const body = JSON.parse(raw.toString('utf8') || '{}') as {
+          user_id?: string;
+          verdict?: string;
+        };
+        const actorId = requestActorId(req, groupId) ?? body.user_id;
+        if (!actorId) {
+          sendJson(res, 400, { error: 'Missing user_id' });
+          return;
+        }
+        if (actorId === group.host_user_id) {
+          sendJson(res, 403, { error: 'The author cannot verify their own fix', code: 'HOST_CANNOT_VERIFY' });
+          return;
+        }
+        if (body.verdict !== 'fixed' && body.verdict !== 'still_broken') {
+          sendJson(res, 400, { error: "verdict must be 'fixed' or 'still_broken'" });
+          return;
+        }
+        const ok = repo.setAnnotationTriage(
+          groupId,
+          annotationId,
+          { status: body.verdict === 'fixed' ? 'verified' : 'still_broken' },
+          actorId
+        );
+        if (!ok) {
+          sendJson(res, 404, { error: 'Annotation not found in this Circle' });
+          return;
+        }
+        sendJson(res, 200, { ok: true });
         return;
       }
 

@@ -29,6 +29,10 @@ import {
   patchAnnotationTriage,
   deleteMyTelemetry,
   saveRevisionBlocks,
+  nudgeMember,
+  setCircleSettings,
+  listRetestItems,
+  submitRetestVerdict,
   BETA_CHAPTER_FORM_QUESTIONS,
   BETA_FINAL_FORM_QUESTIONS,
   type BetaDossier,
@@ -165,6 +169,7 @@ export function ChapterPulseSheet({
   const [betaForms, setBetaForms] = useState<BetaForm[]>([]);
   const [triageItems, setTriageItems] = useState<TriageItem[]>([]);
   const [openFormResponses, setOpenFormResponses] = useState<Record<string, string>>({});
+  const [retestItems, setRetestItems] = useState<TriageItem[]>([]);
   const [telemetryOptOut, setTelemetryOptOutState] = useState(() => isTelemetryOptedOut());
   const [checkpoints, setCheckpoints] = useState<GroupCheckpoint[]>([]);
   const [cpPrompt, setCpPrompt] = useState('');
@@ -285,6 +290,11 @@ export function ChapterPulseSheet({
       void listAnnotationTriage(groupId)
         .then((rows) => {
           if (active) setTriageItems(rows);
+        })
+        .catch(() => {});
+      void listRetestItems(groupId)
+        .then((rows) => {
+          if (active) setRetestItems(rows);
         })
         .catch(() => {});
     }
@@ -491,6 +501,19 @@ export function ChapterPulseSheet({
         t.annotation_id === item.annotation_id ? { ...t, triage_status: status, triage_note: note } : t
       )
     );
+  }
+
+  async function handleRetest(item: TriageItem, verdict: 'fixed' | 'still_broken') {
+    if (!viewerUserId) return;
+    await submitRetestVerdict(groupId, item.annotation_id, viewerUserId, verdict).catch(() => {});
+    setRetestItems((prev) => prev.filter((t) => t.annotation_id !== item.annotation_id));
+  }
+
+  async function handleToggleAccessWindow() {
+    const closeAt = Date.now() + 7 * 24 * 60 * 60 * 1000;
+    const payload = { access_until: closeAt };
+    const sig = await signHostBody(payload);
+    await setCircleSettings(groupId, payload, sig).catch(() => {});
   }
 
   function handleDownloadDossier() {
@@ -974,9 +997,28 @@ export function ChapterPulseSheet({
                   ) : (
                     progressRows.map((row, i) => (
                       <div key={i} className="space-y-1">
-                        <div className="flex justify-between text-xs">
+                        <div className="flex items-center justify-between gap-2 text-xs">
                           <span className="font-medium">{row.label}</span>
-                          <span className="font-mono" style={MUTED_STYLE}>{row.percent}%</span>
+                          <span className="flex items-center gap-2">
+                            {snapshots[i]?.updated_at ? (
+                              <span style={MUTED_STYLE}>
+                                active {new Date(snapshots[i].updated_at).toLocaleDateString()}
+                              </span>
+                            ) : null}
+                            <span className="font-mono" style={MUTED_STYLE}>{row.percent}%</span>
+                            {isHost && snapshots[i]?.user_id && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void nudgeMember(groupId, snapshots[i].user_id!).catch(() => {})
+                                }
+                                className="min-h-[40px] rounded-lg border px-2.5 font-medium cursor-pointer"
+                                style={{ borderColor: 'var(--reader-border)' }}
+                              >
+                                Nudge
+                              </button>
+                            )}
+                          </span>
                         </div>
                         <div
                           role="progressbar"
@@ -1202,6 +1244,67 @@ export function ChapterPulseSheet({
                             </div>
                           </div>
                         ))}
+                      </section>
+                    )}
+
+                    {retestItems.length > 0 && (
+                      <section className="space-y-2 rounded-2xl border p-3.5" style={CARD_STYLE}>
+                        <h3 className="text-xs font-semibold uppercase tracking-wider" style={MUTED_STYLE}>
+                          Re-check revised passages
+                        </h3>
+                        <p className="text-xs" style={MUTED_STYLE}>
+                          The author marked these notes addressed in the new draft. Did the fix land?
+                        </p>
+                        {retestItems.slice(0, 10).map((item) => {
+                          const blk =
+                            item.resolved_block_index != null
+                              ? doc?.blocks.find((b) => b.block_index === item.resolved_block_index)
+                              : undefined;
+                          return (
+                            <div key={item.annotation_id} className="space-y-1.5 text-xs">
+                              <p className="leading-relaxed">“{blk?.text.slice(0, 140) ?? 'Revised passage'}”</p>
+                              {!isHost && (
+                                <div className="flex gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleRetest(item, 'fixed')}
+                                    className="min-h-[44px] flex-1 rounded-xl bg-emerald-700 px-3 font-medium text-white cursor-pointer"
+                                  >
+                                    Fixed ✓
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleRetest(item, 'still_broken')}
+                                    className="min-h-[44px] flex-1 rounded-xl border px-3 font-medium cursor-pointer"
+                                    style={{ borderColor: 'var(--reader-border)' }}
+                                  >
+                                    Still broken
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </section>
+                    )}
+
+                    {isHost && (
+                      <section className="space-y-2 rounded-2xl border p-3.5" style={CARD_STYLE}>
+                        <h3 className="text-xs font-semibold uppercase tracking-wider" style={MUTED_STYLE}>
+                          Cohort access window
+                        </h3>
+                        <p className="text-xs" style={MUTED_STYLE}>
+                          Closing access stops new downloads and joins for readers. Copies already on
+                          their devices stay readable offline.
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => void handleToggleAccessWindow()}
+                          className="min-h-[44px] w-full rounded-xl border px-3 text-xs font-medium cursor-pointer"
+                          style={{ borderColor: 'var(--reader-border)' }}
+                        >
+                          Close access in 7 days
+                        </button>
                       </section>
                     )}
 

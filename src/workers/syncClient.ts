@@ -1685,7 +1685,11 @@ export interface GroupMember {
   high_water_block: number | null;
   total_blocks: number | null;
   online: boolean;
+  role?: string;
+  confidentiality_ack_at?: number | null;
 }
+
+export type BetaReaderRole = 'reader' | 'developmental' | 'sensitivity' | 'proof' | 'target';
 
 const SUMMARY_CHUNK_SIZE = 50;
 
@@ -1731,7 +1735,8 @@ export async function putMember(
   groupId: string,
   userId: string,
   profile: ReaderProfile,
-  inviteToken?: string | null
+  inviteToken?: string | null,
+  extras?: { role?: BetaReaderRole; confidentiality_ack_at?: number }
 ): Promise<void> {
   const res = await fetchJson<{ capability_token?: string }>(
     `/api/groups/${encodeURIComponent(groupId)}/members/me`,
@@ -1744,10 +1749,66 @@ export async function putMember(
         display_name: profile.display_name,
         color: profile.color,
         ...(inviteToken ? { invite_token: inviteToken } : {}),
+        ...(extras?.role ? { role: extras.role } : {}),
+        ...(extras?.confidentiality_ack_at
+          ? { confidentiality_ack_at: extras.confidentiality_ack_at }
+          : {}),
       }),
     }
   );
   if (res?.capability_token) storeCapability(groupId, res.capability_token);
+}
+
+export async function setCircleSettings(
+  groupId: string,
+  patch: {
+    access_until?: number | null;
+    member_roles?: Array<{ user_id: string; role: BetaReaderRole }>;
+  },
+  signature?: string | null
+): Promise<void> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (signature) headers['x-marge-sig'] = signature;
+  await fetchJson(`/api/groups/${encodeURIComponent(groupId)}/settings`, {
+    method: 'PATCH',
+    headers,
+    credentials: 'include',
+    body: JSON.stringify(patch),
+  });
+}
+
+export async function nudgeMember(groupId: string, userId: string): Promise<void> {
+  await fetchJson(`/api/groups/${encodeURIComponent(groupId)}/nudge`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+    body: JSON.stringify({ user_id: userId }),
+  });
+}
+
+export async function listRetestItems(groupId: string): Promise<TriageItem[]> {
+  const res = await fetchJson<{ items: TriageItem[] }>(
+    `/api/groups/${encodeURIComponent(groupId)}/retest`,
+    { credentials: 'include' }
+  );
+  return Array.isArray(res.items) ? res.items : [];
+}
+
+export async function submitRetestVerdict(
+  groupId: string,
+  annotationId: string,
+  userId: string,
+  verdict: 'fixed' | 'still_broken'
+): Promise<void> {
+  await fetchJson(
+    `/api/groups/${encodeURIComponent(groupId)}/annotations/${encodeURIComponent(annotationId)}/retest`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify({ user_id: userId, verdict }),
+    }
+  );
 }
 
 /** Self-leave (own user id) or host kick of another member. */

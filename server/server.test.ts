@@ -5364,4 +5364,99 @@ describe('Author Beta S1 auth, blob gate & responses', () => {
     });
     expect(readerView.status).toBe(403);
   });
+
+  it('stores beta roles + confidentiality ack, closes access, nudges, blocks author self-verify (P2)', async () => {
+    const host = account('s1-p2-host@example.com');
+    const reader = account('s1-p2-reader@example.com');
+    const group = betaGroup(host.id);
+
+    const ackAt = Date.now();
+    const joined = await fetch(`${s1Base}/api/groups/${group.id}/members/me`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', ...bearer(reader.token) },
+      body: JSON.stringify({
+        user_id: reader.id,
+        display_name: 'Beta Reader',
+        role: 'developmental',
+        confidentiality_ack_at: ackAt,
+      }),
+    });
+    expect(joined.status).toBe(200);
+    const members = s1Server.repo.listMembers(group.id);
+    const me = members.find((m) => m.user_id === reader.id);
+    expect(me?.role).toBe('developmental');
+    expect(me?.confidentiality_ack_at).toBe(ackAt);
+
+    // Nudge: non-host denied, host ok and a notification lands in the reader inbox.
+    const badNudge = await fetch(`${s1Base}/api/groups/${group.id}/nudge`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...bearer(reader.token) },
+      body: JSON.stringify({ user_id: reader.id }),
+    });
+    expect(badNudge.status).toBe(403);
+    const goodNudge = await fetch(`${s1Base}/api/groups/${group.id}/nudge`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...bearer(host.token) },
+      body: JSON.stringify({ user_id: reader.id }),
+    });
+    expect(goodNudge.status).toBe(200);
+    const inbox = s1Server.repo.listNotifications(reader.id);
+    expect(inbox.notifications.some((n) => n.kind === 'nudge')).toBe(true);
+
+    // Retest: seed an addressed annotation, host verdict is refused, reader's sticks.
+    s1Server.repo.upsertAnnotation(
+      group.id,
+      group.cts_hash,
+      reader.id,
+      's1-p2-ann',
+      { id: 's1-p2-ann', body_text: 'draggy here' },
+      Date.now()
+    );
+    s1Server.repo.setAnnotationTriage(group.id, 's1-p2-ann', { status: 'addressed' }, host.id);
+
+    const hostVerdict = await fetch(
+      `${s1Base}/api/groups/${group.id}/annotations/s1-p2-ann/retest`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...bearer(host.token) },
+        body: JSON.stringify({ user_id: host.id, verdict: 'fixed' }),
+      }
+    );
+    expect(hostVerdict.status).toBe(403);
+
+    const readerVerdict = await fetch(
+      `${s1Base}/api/groups/${group.id}/annotations/s1-p2-ann/retest`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...bearer(reader.token) },
+        body: JSON.stringify({ user_id: reader.id, verdict: 'fixed' }),
+      }
+    );
+    expect(readerVerdict.status).toBe(200);
+    expect(s1Server.repo.listAnnotationTriage(group.id)[0]?.triage_status).toBe('verified');
+
+    // Access window: closing it blocks new joins but existing members still resolve.
+    const closed = await fetch(`${s1Base}/api/groups/${group.id}/settings`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', ...bearer(host.token) },
+      body: JSON.stringify({ access_until: Date.now() - 1000 }),
+    });
+    expect(closed.status).toBe(200);
+
+    const lateJoin = await fetch(`${s1Base}/api/groups/${group.id}/members/me`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ user_id: 'late-reader', display_name: 'Late' }),
+    });
+    expect(lateJoin.status).toBe(403);
+    expect(await lateJoin.json()).toMatchObject({ code: 'ACCESS_CLOSED' });
+
+    const reopened = await fetch(`${s1Base}/api/groups/${group.id}/settings`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', ...bearer(host.token) },
+      body: JSON.stringify({ access_until: null }),
+    });
+    expect(reopened.status).toBe(200);
+    expect(s1Server.repo.getGroup(group.id)?.access_until).toBeNull();
+  });
 });

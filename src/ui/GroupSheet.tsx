@@ -119,6 +119,8 @@ export function GroupSheet({
   const [joinMemberCount, setJoinMemberCount] = useState<number | null>(null);
   const [joinLoading, setJoinLoading] = useState(false);
   const [joining, setJoining] = useState(false);
+  const [betaAck, setBetaAck] = useState(false);
+  const [betaRole, setBetaRole] = useState<'reader' | 'developmental' | 'sensitivity' | 'proof' | 'target'>('target');
   const [dragActive, setDragActive] = useState(false);
   const [joinFull, setJoinFull] = useState<{
     memberCount: number;
@@ -346,7 +348,18 @@ export function GroupSheet({
   async function reserveSeat(): Promise<boolean> {
     if (!joinMeta || !profile) return false;
     try {
-      await putMember(joinMeta.id, userId, profile, urlInviteToken);
+      await putMember(
+        joinMeta.id,
+        userId,
+        profile,
+        urlInviteToken,
+        joinMeta.mode === 'author_beta'
+          ? {
+              role: betaRole,
+              ...(betaAck ? { confidentiality_ack_at: Date.now() } : {}),
+            }
+          : undefined
+      );
       return true;
     } catch (err) {
       if (err instanceof ApiError && err.code === 'CIRCLE_FULL') {
@@ -788,9 +801,38 @@ export function GroupSheet({
                   The author shared this beta manuscript directly with you. Download it to your
                   local device to read and leave margin notes.
                 </p>
+                <label className="block text-xs font-medium text-stone-700">
+                  I am joining as
+                  <select
+                    value={betaRole}
+                    onChange={(e) =>
+                      setBetaRole(e.target.value as typeof betaRole)
+                    }
+                    className="mt-1 min-h-[44px] w-full rounded-xl border border-stone-300 bg-white px-3 text-base text-stone-900"
+                  >
+                    <option value="target">Target-genre reader</option>
+                    <option value="developmental">Developmental (plot & pacing)</option>
+                    <option value="sensitivity">Sensitivity reader</option>
+                    <option value="proof">Proofreader</option>
+                    <option value="reader">General beta reader</option>
+                  </select>
+                </label>
+                <label className="flex items-start gap-2.5 text-xs leading-relaxed text-stone-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={betaAck}
+                    onChange={(e) => setBetaAck(e.target.checked)}
+                    className="mt-0.5 h-4 w-4 shrink-0 accent-amber-700"
+                  />
+                  <span>
+                    I won’t pass this manuscript outside this Circle. Marge can’t stop
+                    screenshots or saving a downloaded file — this is a request between
+                    readers, not a lock.
+                  </span>
+                </label>
                 <button
                   type="button"
-                  disabled={joining || !profile}
+                  disabled={joining || !profile || !betaAck}
                   onClick={() => void handleJoinAuthorBeta()}
                   className="min-h-[44px] w-full rounded-xl bg-stone-900 px-4 text-sm font-medium text-white transition-transform duration-100 active:scale-[0.98] disabled:opacity-50 cursor-pointer"
                 >

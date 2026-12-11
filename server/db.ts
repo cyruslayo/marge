@@ -172,11 +172,17 @@ export interface MemberRecord {
   total_blocks: number | null;
   /** Highest chapter index the reader has reached, when the client has reported one. */
   high_water_chapter: number | null;
+  /** Beta reader role: reader|developmental|sensitivity|proof|target. Defaults to reader. */
+  role: string;
+  /** Epoch ms of the confidentiality acknowledgement at join, when taken. */
+  confidentiality_ack_at: number | null;
 }
 
 export interface MemberUpsertInput {
   display_name?: string | null;
   color?: string | null;
+  role?: string | null;
+  confidentiality_ack_at?: number | null;
 }
 
 export interface GroupSummaryRecord {
@@ -607,6 +613,8 @@ export interface ServerRepository {
   ): Array<{ user_id: string; answers: unknown; created_at: number }>;
   listProgress(groupId: string): ProgressSnapshotRecord[];
   upsertMember(groupId: string, userId: string, input?: MemberUpsertInput): MemberRecord;
+  setAccessUntil(groupId: string, accessUntil: number | null): GroupRecord | null;
+  setMemberRole(groupId: string, userId: string, role: string): boolean;
   listMembers(groupId: string): MemberRecord[];
   summarizeGroup(groupId: string, since: number, excludeAuthors?: string[]): GroupSummaryRecord;
   listGroupMessages(
@@ -830,6 +838,8 @@ CREATE TABLE IF NOT EXISTS group_members (
   user_id TEXT NOT NULL,
   display_name TEXT,
   color TEXT,
+  role TEXT NOT NULL DEFAULT 'reader',
+  confidentiality_ack_at INTEGER,
   joined_at INTEGER NOT NULL,
   last_seen_at INTEGER NOT NULL,
   PRIMARY KEY (group_id, user_id)
@@ -1490,6 +1500,14 @@ export function createServerRepository(
   }
   db.exec('CREATE INDEX IF NOT EXISTS idx_synced_annotations_seq ON synced_annotations(group_id, seq)');
 
+  const memberCols = db.prepare('PRAGMA table_info(group_members)').all() as Array<{ name: string }>;
+  if (!memberCols.some((c) => c.name === 'role')) {
+    db.exec("ALTER TABLE group_members ADD COLUMN role TEXT NOT NULL DEFAULT 'reader'");
+  }
+  if (!memberCols.some((c) => c.name === 'confidentiality_ack_at')) {
+    db.exec('ALTER TABLE group_members ADD COLUMN confidentiality_ack_at INTEGER');
+  }
+
   const editionCols = db.prepare('PRAGMA table_info(published_editions)').all() as Array<{
     name: string;
   }>;
@@ -1624,11 +1642,13 @@ export function createServerRepository(
   const stmtGetProgress = db.prepare(`${progressSelectSql} WHERE p.group_id = ? AND p.user_id = ?`);
   const stmtUpsertMember = db.prepare(`
     INSERT INTO group_members (
-      group_id, user_id, display_name, color, joined_at, last_seen_at
-    ) VALUES (?, ?, ?, ?, ?, ?)
+      group_id, user_id, display_name, color, role, confidentiality_ack_at, joined_at, last_seen_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(group_id, user_id) DO UPDATE SET
       display_name = COALESCE(excluded.display_name, group_members.display_name),
       color = COALESCE(excluded.color, group_members.color),
+      role = COALESCE(excluded.role, group_members.role),
+      confidentiality_ack_at = COALESCE(excluded.confidentiality_ack_at, group_members.confidentiality_ack_at),
       last_seen_at = excluded.last_seen_at
   `);
   const stmtGetMember = db.prepare(
@@ -1804,6 +1824,8 @@ export function createServerRepository(
       high_water_block: null,
       total_blocks: null,
       high_water_chapter: null,
+      role: typeof row.role === 'string' && row.role ? String(row.role) : 'reader',
+      confidentiality_ack_at: numOrNull(row.confidentiality_ack_at),
     };
   }
 
@@ -1910,6 +1932,18 @@ export function createServerRepository(
     updateGroupPlan(id, planTier, paystackReference = null, planExpiresAt = null) {
       stmtUpdatePlan.run(planTier, planExpiresAt, paystackReference, id);
       return this.getGroup(id);
+    },
+
+    setAccessUntil(groupId, accessUntil) {
+      db.prepare('UPDATE groups SET access_until = ? WHERE id = ?').run(accessUntil, groupId);
+      return this.getGroup(groupId);
+    },
+
+    setMemberRole(groupId, userId, role) {
+      const res = db
+        .prepare('UPDATE group_members SET role = ? WHERE group_id = ? AND user_id = ?')
+        .run(role, groupId, userId);
+      return Number(res.changes ?? 0) > 0;
     },
 
     resolveGroupEntitlements(groupId, now = Date.now()) {
@@ -2156,11 +2190,18 @@ export function createServerRepository(
 
     upsertMember(groupId, userId, input = {}) {
       const now = Date.now();
+      // role is NOT NULL: resolve input -> existing -> 'reader' (never clobbers).
+      const existing = stmtGetMember.get(groupId, userId) as Record<string, unknown> | undefined;
+      const effectiveRole =
+        input.role ??
+        (existing && typeof existing.role === 'string' && existing.role ? String(existing.role) : 'reader');
       stmtUpsertMember.run(
         groupId,
         userId,
         input.display_name ?? null,
         input.color ?? null,
+        effectiveRole,
+        input.confidentiality_ack_at ?? null,
         now,
         now
       );
@@ -2190,6 +2231,8 @@ export function createServerRepository(
           high_water_block: null,
           total_blocks: null,
           high_water_chapter: null,
+          role: 'reader',
+          confidentiality_ack_at: null,
         });
       }
 
