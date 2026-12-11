@@ -5227,4 +5227,141 @@ describe('Author Beta S1 auth, blob gate & responses', () => {
     const fetchedJson = (await fetched.json()) as { migration: { summary: unknown } | null };
     expect(fetchedJson.migration?.summary).toMatchObject({ edited: 1 });
   });
+
+  it('deduplicates telemetry v2 batches and computes dossier medians (P1)', async () => {
+    const host = account('s1-v2-host@example.com');
+    const group = betaGroup(host.id);
+    const readers = [
+      account('s1-v2-r1@example.com'),
+      account('s1-v2-r2@example.com'),
+      account('s1-v2-r3@example.com'),
+    ];
+    for (const r of readers) {
+      s1Server.repo.upsertMember(group.id, r.id, { display_name: r.id.slice(0, 6) });
+    }
+
+    const blocksSave = await fetch(`${s1Base}/api/groups/${group.id}/revision-blocks`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...bearer(host.token) },
+      body: JSON.stringify({
+        cts_hash: group.cts_hash,
+        blocks: [{ block_index: 5, chapter_index: 0, word_count: 100, block_hash: 'abc' }],
+      }),
+    });
+    expect(blocksSave.status).toBe(200);
+
+    const dwells = [100_000, 50_000, 5_000]; // 100w blocks -> 100, 50, 5 s/100w; median 50
+    for (let i = 0; i < readers.length; i++) {
+      const batchId = `batch-${i}`;
+      const body = {
+        cts_hash: group.cts_hash,
+        batch_id: batchId,
+        session_id: `sess-${i}`,
+        install_id: `inst-${i}`,
+        entries: [
+          { block_index: 5, chapter_index: 0, word_count: 100, dwell_ms: dwells[i], reread_count: i === 0 ? 2 : 0 },
+        ],
+      };
+      const first = await fetch(`${s1Base}/api/groups/${group.id}/telemetry`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...bearer(readers[i].token) },
+        body: JSON.stringify(body),
+      });
+      expect(first.status).toBe(200);
+      expect(await first.json()).toMatchObject({ applied: true });
+
+      const replay = await fetch(`${s1Base}/api/groups/${group.id}/telemetry`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...bearer(readers[i].token) },
+        body: JSON.stringify(body),
+      });
+      expect(await replay.json()).toMatchObject({ applied: false });
+    }
+
+    // Progress for the funnel (current revision only).
+    for (const r of readers) {
+      await fetch(`${s1Base}/api/groups/${group.id}/progress`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...bearer(r.token) },
+        body: JSON.stringify({
+          user_id: r.id,
+          cts_hash: group.cts_hash,
+          high_water_block: 9,
+          total_blocks: 10,
+          progress_pct: 95,
+        }),
+      });
+    }
+
+    const dossierRes = await fetch(`${s1Base}/api/groups/${group.id}/dossier`, {
+      headers: bearer(host.token),
+    });
+    expect(dossierRes.status).toBe(200);
+    const dossier = (await dossierRes.json()) as {
+      funnel: Record<string, number>;
+      blocks: Array<{ block_index: number; readers: number; median_sec_per_100w: number | null; reread_share: number | null }>;
+      chapters: Array<{ chapter_index: number; readers: number; suppressed: boolean }>;
+    };
+    expect(dossier.funnel.joined).toBe(3);
+    expect(dossier.funnel.started).toBe(3);
+    expect(dossier.funnel.reached_end).toBe(0);
+    const block5 = dossier.blocks.find((b) => b.block_index === 5);
+    expect(block5?.readers).toBe(3);
+    expect(block5?.median_sec_per_100w).toBeCloseTo(50, 5);
+    expect(block5?.reread_share).toBeCloseTo(1 / 3, 5);
+    // Only 100 exposed words in chapter 0 per reader -> chapter needs >=100: exactly 100 qualifies.
+    expect(dossier.chapters[0]?.readers).toBe(3);
+
+    const memberDossier = await fetch(`${s1Base}/api/groups/${group.id}/dossier`, {
+      headers: bearer(readers[0].token),
+    });
+    expect(memberDossier.status).toBe(403);
+  });
+
+  it('stores structured form responses host-only (P1)', async () => {
+    const host = account('s1-form-host@example.com');
+    const reader = account('s1-form-reader@example.com');
+    const group = betaGroup(host.id);
+    s1Server.repo.upsertMember(group.id, reader.id, { display_name: 'Reader' });
+
+    const created = await fetch(`${s1Base}/api/groups/${group.id}/forms`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...bearer(host.token) },
+      body: JSON.stringify({
+        kind: 'chapter',
+        chapter_index: 0,
+        title: 'Chapter 1 feedback',
+        questions: [
+          { id: 'never_lost', label: 'I never felt lost', type: 'scale', required: true },
+          { id: 'carrying_question', label: 'What are you wondering now?', type: 'text' },
+        ],
+      }),
+    });
+    expect(created.status).toBe(201);
+    const form = (await created.json()) as { id: string };
+
+    const responded = await fetch(`${s1Base}/api/groups/${group.id}/forms/${form.id}/respond`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...bearer(reader.token) },
+      body: JSON.stringify({
+        user_id: reader.id,
+        answers: { never_lost: 4, carrying_question: 'Who sent the letter?' },
+      }),
+    });
+    expect(responded.status).toBe(200);
+
+    const hostView = await fetch(`${s1Base}/api/groups/${group.id}/forms/${form.id}/responses`, {
+      headers: bearer(host.token),
+    });
+    expect(hostView.status).toBe(200);
+    const hostJson = (await hostView.json()) as {
+      responses: Array<{ user_id: string; answers: Record<string, unknown> }>;
+    };
+    expect(hostJson.responses[0]?.answers).toMatchObject({ never_lost: 4 });
+
+    const readerView = await fetch(`${s1Base}/api/groups/${group.id}/forms/${form.id}/responses`, {
+      headers: bearer(reader.token),
+    });
+    expect(readerView.status).toBe(403);
+  });
 });

@@ -1078,6 +1078,21 @@ export function createMargeServer(options: MargeServerOptions = {}) {
     };
   }
 
+  /** Pseudonymous per-reader telemetry key (never the raw user id). */
+  function telemetryReaderKey(req: http.IncomingMessage, groupId: string, installId?: string): string {
+    const pepper = process.env.MARGE_TELEMETRY_PEPPER ?? 'marge-beta-telemetry-pepper-v1';
+    const actorId = requestActorId(req, groupId);
+    const subject = actorId ?? (installId ? `install:${installId}` : 'dev-anon');
+    return crypto.createHash('sha256').update(`${pepper}|${groupId}|${subject}`).digest('hex').slice(0, 32);
+  }
+
+  function medianValue(values: number[]): number | null {
+    if (values.length === 0) return null;
+    const sorted = [...values].sort((a, b) => a - b);
+    const mid = Math.floor(sorted.length / 2);
+    return sorted.length % 2 === 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid];
+  }
+
   function hostDisplayName(groupId: string): string {
     const group = repo.getGroup(groupId);
     if (!group) return 'the host';
@@ -2701,7 +2716,10 @@ export function createMargeServer(options: MargeServerOptions = {}) {
             body.high_water_block,
             Math.max(1, body.total_blocks ?? 1),
             normalizeProgressPct(body.progress_pct),
-            chapterIndex
+            chapterIndex,
+            typeof (body as { cts_hash?: unknown }).cts_hash === 'string'
+              ? ((body as { cts_hash?: string }).cts_hash as string)
+              : null
           );
           sendJson(res, 200, snap);
           return;
@@ -2946,16 +2964,390 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           }
           const raw = await readRawBody(req);
           const body = JSON.parse(raw.toString('utf8') || '{}') as {
-            entries?: Array<{ block_index: number; dwell_ms: number; reread_count: number }>;
+            entries?: Array<{
+              block_index: number;
+              chapter_index?: number;
+              word_count?: number;
+              dwell_ms: number;
+              reread_count: number;
+            }>;
+            cts_hash?: string;
+            batch_id?: string;
+            session_id?: string;
+            install_id?: string;
           };
           if (!Array.isArray(body.entries)) {
             sendJson(res, 400, { error: 'Missing telemetry entries' });
+            return;
+          }
+          if (body.batch_id && body.cts_hash) {
+            const readerKey = telemetryReaderKey(req, groupId, body.install_id);
+            const sessionKey = crypto
+              .createHash('sha256')
+              .update(`${readerKey}|${body.session_id ?? body.batch_id}`)
+              .digest('hex')
+              .slice(0, 32);
+            const applied = repo.upsertTelemetryV2({
+              group_id: groupId,
+              reader_key: readerKey,
+              batch_id: body.batch_id,
+              session_key: sessionKey,
+              day_key: new Date().toISOString().slice(0, 10),
+              cts_hash: body.cts_hash,
+              entries: body.entries
+                .filter((e) => Number.isFinite(e.block_index) && e.block_index >= 0)
+                .map((e) => ({
+                  block_index: Math.trunc(e.block_index),
+                  chapter_index: Math.max(0, Math.trunc(e.chapter_index ?? 0)),
+                  word_count: Math.max(0, Math.trunc(e.word_count ?? 0)),
+                  dwell_ms: Math.min(900_000, Math.max(0, Math.trunc(e.dwell_ms || 0))),
+                  reread_count: Math.min(100, Math.max(0, Math.trunc(e.reread_count || 0))),
+                })),
+            });
+            sendJson(res, 200, { ok: true, applied });
             return;
           }
           repo.upsertTelemetry(groupId, body.entries);
           sendJson(res, 200, { ok: true });
           return;
         }
+      }
+
+      // DELETE /api/groups/:id/telemetry/me — purge this reader's v2 rows (opt-out).
+      const telMeMatch = pathname.match(/^\/api\/groups\/([^/]+)\/telemetry\/me$/);
+      if (method === 'DELETE' && telMeMatch) {
+        const groupId = decodeURIComponent(telMeMatch[1]);
+        if (!repo.getGroup(groupId)) {
+          sendJson(res, 404, { error: 'Group not found' });
+          return;
+        }
+        const readerKey = telemetryReaderKey(req, groupId);
+        repo.deleteTelemetryForReader(groupId, readerKey);
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      // POST/GET /api/groups/:id/revision-blocks — host-uploaded block map
+      // (chapter + word counts + hashes only; never manuscript text).
+      const revBlocksMatch = pathname.match(/^\/api\/groups\/([^/]+)\/revision-blocks$/);
+      if (revBlocksMatch) {
+        const groupId = decodeURIComponent(revBlocksMatch[1]);
+        const group = repo.getGroup(groupId);
+        if (!group) {
+          sendJson(res, 404, { error: 'Group not found' });
+          return;
+        }
+        if (method === 'GET') {
+          const ctsHash = url.searchParams.get('cts_hash') ?? group.cts_hash;
+          sendJson(res, 200, { blocks: repo.listRevisionBlocks(groupId, ctsHash) });
+          return;
+        }
+        if (method === 'POST') {
+          const raw = await readRawBody(req);
+          const body = JSON.parse(raw.toString('utf8') || '{}') as {
+            cts_hash?: string;
+            blocks?: Array<{
+              block_index: number;
+              chapter_index: number;
+              word_count: number;
+              block_hash?: string | null;
+            }>;
+          };
+          if (!(await requireHostMutation(req, res, group, body, { editorial: true, failClosed: true }))) {
+            return;
+          }
+          if (!body.cts_hash || !Array.isArray(body.blocks)) {
+            sendJson(res, 400, { error: 'Missing cts_hash or blocks' });
+            return;
+          }
+          const saved = repo.saveRevisionBlocks(groupId, body.cts_hash, body.blocks);
+          sendJson(res, 200, { ok: true, saved });
+          return;
+        }
+      }
+
+      // GET /api/groups/:id/triage — host editorial list of migrated/triaged notes.
+      const triageListMatch = pathname.match(/^\/api\/groups\/([^/]+)\/triage$/);
+      if (method === 'GET' && triageListMatch) {
+        const groupId = decodeURIComponent(triageListMatch[1]);
+        const group = repo.getGroup(groupId);
+        if (!group) {
+          sendJson(res, 404, { error: 'Group not found' });
+          return;
+        }
+        if (requireAuth && !isHostActor(group, requestActorId(req, groupId))) {
+          sendJson(res, 403, { error: 'Only the Circle host can triage notes', code: 'HOST_ONLY' });
+          return;
+        }
+        sendJson(res, 200, { items: repo.listAnnotationTriage(groupId) });
+        return;
+      }
+
+      // GET /api/groups/:id/forms + POST (host) — structured beta feedback forms.
+      const formsMatch = pathname.match(/^\/api\/groups\/([^/]+)\/forms$/);
+      if (formsMatch) {
+        const groupId = decodeURIComponent(formsMatch[1]);
+        const group = repo.getGroup(groupId);
+        if (!group) {
+          sendJson(res, 404, { error: 'Group not found' });
+          return;
+        }
+        if (method === 'GET') {
+          if (requireAuth && !isMemberActor(group, requestActorId(req, groupId))) {
+            sendJson(res, 403, { error: 'Only Circle members can list forms', code: 'NOT_A_MEMBER' });
+            return;
+          }
+          sendJson(res, 200, { forms: repo.listForms(groupId) });
+          return;
+        }
+        if (method === 'POST') {
+          const raw = await readRawBody(req);
+          const body = JSON.parse(raw.toString('utf8') || '{}') as {
+            id?: string;
+            kind?: string;
+            chapter_index?: number | null;
+            title?: string | null;
+            questions?: unknown;
+          };
+          if (!(await requireHostMutation(req, res, group, body, { editorial: group.mode === 'author_beta', failClosed: group.mode === 'author_beta' }))) {
+            return;
+          }
+          const kind = body.kind === 'final' ? 'final' : body.kind === 'chapter' ? 'chapter' : 'custom';
+          if (!Array.isArray(body.questions) || body.questions.length === 0) {
+            sendJson(res, 400, { error: 'A form needs at least one question' });
+            return;
+          }
+          const created = repo.createForm({
+            id: body.id?.trim() || crypto.randomUUID().slice(0, 12),
+            group_id: groupId,
+            kind,
+            chapter_index:
+              typeof body.chapter_index === 'number' ? Math.max(0, Math.trunc(body.chapter_index)) : null,
+            title: typeof body.title === 'string' ? body.title.slice(0, 160) : null,
+            schema: { questions: body.questions },
+          });
+          sendJson(res, 201, created);
+          return;
+        }
+      }
+
+      // POST /api/groups/:id/forms/:fid/respond + GET responses (host).
+      const formRespondMatch = pathname.match(/^\/api\/groups\/([^/]+)\/forms\/([^/]+)\/respond$/);
+      const formResponsesMatch = pathname.match(/^\/api\/groups\/([^/]+)\/forms\/([^/]+)\/responses$/);
+      if (formRespondMatch && method === 'POST') {
+        const groupId = decodeURIComponent(formRespondMatch[1]);
+        const formId = decodeURIComponent(formRespondMatch[2]);
+        const group = repo.getGroup(groupId);
+        if (!group || !repo.listForms(groupId).some((f) => f.id === formId)) {
+          sendJson(res, 404, { error: 'Form not found' });
+          return;
+        }
+        const raw = await readRawBody(req);
+        const body = JSON.parse(raw.toString('utf8') || '{}') as {
+          user_id?: string;
+          answers?: unknown;
+        };
+        const actorId = requestActorId(req, groupId);
+        const effectiveUserId = actorId ?? body.user_id;
+        if (!effectiveUserId) {
+          sendJson(res, 400, { error: 'Missing user_id' });
+          return;
+        }
+        repo.respondForm(formId, effectiveUserId, body.answers ?? {});
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+      if (formResponsesMatch && method === 'GET') {
+        const groupId = decodeURIComponent(formResponsesMatch[1]);
+        const formId = decodeURIComponent(formResponsesMatch[2]);
+        const group = repo.getGroup(groupId);
+        if (!group) {
+          sendJson(res, 404, { error: 'Group not found' });
+          return;
+        }
+        if (requireAuth && !isHostActor(group, requestActorId(req, groupId))) {
+          sendJson(res, 403, { error: 'Only the Circle host can read form responses', code: 'HOST_ONLY' });
+          return;
+        }
+        sendJson(res, 200, { responses: repo.listFormResponses(groupId, formId) });
+        return;
+      }
+
+      // GET /api/groups/:id/dossier — host editorial aggregation (funnel,
+      // chapter friction from v2 telemetry, checkpoints, triage, migration).
+      const dossierMatch = pathname.match(/^\/api\/groups\/([^/]+)\/dossier$/);
+      if (method === 'GET' && dossierMatch) {
+        const groupId = decodeURIComponent(dossierMatch[1]);
+        const group = repo.getGroup(groupId);
+        if (!group) {
+          sendJson(res, 404, { error: 'Group not found' });
+          return;
+        }
+        if (requireAuth) {
+          const actorId = requestActorId(req, groupId);
+          const entitlements = repo.resolveGroupEntitlements(groupId);
+          if (!isHostActor(group, actorId) || !entitlements?.editorialAllowed) {
+            sendJson(res, 403, { error: 'The dossier is a host/editorial surface', code: 'UPGRADE_REQUIRED' });
+            return;
+          }
+        }
+        const ctsHash = group.cts_hash;
+        const revBlocks = repo.listRevisionBlocks(groupId, ctsHash);
+        const blockMeta = new Map(revBlocks.map((b) => [b.block_index, b]));
+        const telRows = repo.listTelemetryV2(groupId, ctsHash);
+        // Per-block per-reader totals (sessions/days summed into the reader).
+        const byBlock = new Map<number, Map<string, { dwell: number; rereads: number; chapter: number; words: number }>>();
+        for (const row of telRows) {
+          const meta = blockMeta.get(row.block_index);
+          const chapter = meta?.chapter_index ?? row.chapter_index;
+          const words = meta?.word_count ?? row.word_count;
+          let perReader = byBlock.get(row.block_index);
+          if (!perReader) {
+            perReader = new Map();
+            byBlock.set(row.block_index, perReader);
+          }
+          const cur = perReader.get(row.reader_key) ?? { dwell: 0, rereads: 0, chapter, words };
+          cur.dwell += row.dwell_ms;
+          cur.rereads += row.reread_count;
+          cur.chapter = chapter;
+          if (words > 0) cur.words = words;
+          perReader.set(row.reader_key, cur);
+        }
+        interface BlockStat {
+          block_index: number;
+          chapter_index: number;
+          word_count: number;
+          readers: number;
+          median_sec_per_100w: number | null;
+          reread_share: number | null;
+          suppressed: boolean;
+          flag: 'lengthened' | 'quick' | 'reread' | null;
+        }
+        const blockStats: BlockStat[] = [];
+        const blockMedians: Array<{ block: number; median: number }> = [];
+        for (const [blockIndex, perReader] of [...byBlock.entries()].sort((a, b) => a[0] - b[0])) {
+          const readers = [...perReader.values()];
+          const words = readers[0]?.words ?? 0;
+          const chapter = readers[0]?.chapter ?? 0;
+          const n = readers.length;
+          const perReaderRates = words > 0 ? readers.map((r) => (r.dwell / 1000 / words) * 100) : [];
+          const median = medianValue(perReaderRates);
+          const rereadShare = n > 0 ? readers.filter((r) => r.rereads >= 1).length / n : null;
+          if (n >= 3 && words >= 20 && median != null) blockMedians.push({ block: blockIndex, median });
+          blockStats.push({
+            block_index: blockIndex,
+            chapter_index: chapter,
+            word_count: words,
+            readers: n,
+            median_sec_per_100w: n >= 3 ? median : null,
+            reread_share: n >= 3 ? rereadShare : null,
+            suppressed: n < 3,
+            flag: null,
+          });
+        }
+        const baseline = medianValue(blockMedians.map((b) => b.median));
+        for (const stat of blockStats) {
+          if (stat.readers < 5 || stat.word_count < 20 || baseline == null || stat.median_sec_per_100w == null) continue;
+          if (stat.median_sec_per_100w >= 1.75 * baseline && stat.median_sec_per_100w >= baseline + 10) stat.flag = 'lengthened';
+          else if (stat.median_sec_per_100w <= 0.4 * baseline && baseline - stat.median_sec_per_100w >= 8) stat.flag = 'quick';
+          else if (stat.reread_share != null && stat.reread_share >= 1 / 3) stat.flag = 'reread';
+        }
+        // Chapter friction: per-reader rates over chapters with >=100 exposed words.
+        const byChapterReader = new Map<string, { chapter: number; dwell: number; words: Set<number>; rereads: number }>();
+        for (const row of telRows) {
+          const meta = blockMeta.get(row.block_index);
+          const chapter = meta?.chapter_index ?? row.chapter_index;
+          const key = `${row.reader_key}|${chapter}`;
+          const cur = byChapterReader.get(key) ?? { chapter, dwell: 0, words: new Set<number>(), rereads: 0 };
+          cur.dwell += row.dwell_ms;
+          cur.rereads += row.reread_count;
+          cur.words.add(meta?.word_count ?? row.word_count);
+          byChapterReader.set(key, cur);
+        }
+        const chapterReaderWords = new Map<string, number>();
+        for (const [key, v] of byChapterReader) {
+          let total = 0;
+          for (const w of v.words) total += w;
+          chapterReaderWords.set(key, total);
+        }
+        const chapterStats = new Map<number, { rates: number[]; rereads: number; exposedWords: number }>();
+        for (const [key, v] of byChapterReader) {
+          const exposed = chapterReaderWords.get(key) ?? 0;
+          if (exposed < 100) continue;
+          const entry = chapterStats.get(v.chapter) ?? { rates: [], rereads: 0, exposedWords: 0 };
+          entry.rates.push(v.dwell / 1000 / exposed * 100);
+          entry.rereads += v.rereads;
+          entry.exposedWords += exposed;
+          chapterStats.set(v.chapter, entry);
+        }
+        const chapters = [...chapterStats.entries()]
+          .sort((a, b) => a[0] - b[0])
+          .map(([chapterIndex, s]) => ({
+            chapter_index: chapterIndex,
+            readers: s.rates.length,
+            median_sec_per_100w: s.rates.length >= 3 ? medianValue(s.rates) : null,
+            rereads_per_1k_words:
+              s.rates.length >= 3 && s.exposedWords > 0 ? (s.rereads / s.exposedWords) * 1000 : null,
+            suppressed: s.rates.length < 3,
+          }));
+        // Funnel (joined excludes the host; started/reached require current-revision rows).
+        const members = repo.listMembers(groupId).filter((m) => m.user_id !== group.host_user_id);
+        const progress = repo
+          .listProgress(groupId)
+          .filter((p) => p.user_id !== group.host_user_id && p.cts_hash === ctsHash);
+        const pctOf = (p: (typeof progress)[number]) =>
+          p.progress_pct ?? Math.min(100, ((p.high_water_block + 1) / Math.max(1, p.total_blocks)) * 100);
+        const funnel = {
+          joined: members.length,
+          started: progress.length,
+          reached_25: progress.filter((p) => pctOf(p) >= 25).length,
+          reached_50: progress.filter((p) => pctOf(p) >= 50).length,
+          reached_75: progress.filter((p) => pctOf(p) >= 75).length,
+          reached_end: progress.filter((p) => pctOf(p) >= 99.5).length,
+        };
+        const triageItems = repo.listAnnotationTriage(groupId);
+        const triageCounts: Record<string, number> = {};
+        for (const item of triageItems) {
+          const key = item.triage_status ?? 'open';
+          triageCounts[key] = (triageCounts[key] ?? 0) + 1;
+        }
+        const currentRevision = repo.getCurrentRevision(groupId);
+        const testimonials: Array<{ quote: string; form_id: string }> = [];
+        for (const form of repo.listForms(groupId)) {
+          if (form.kind !== 'final') continue;
+          for (const resp of repo.listFormResponses(groupId, form.id)) {
+            const answers = resp.answers as Record<string, unknown>;
+            const perm = answers?.testimonial_permission;
+            const quote = answers?.testimonial_quote;
+            if ((perm === true || perm === 'yes') && typeof quote === 'string' && quote.trim()) {
+              testimonials.push({ quote: quote.trim(), form_id: form.id });
+            }
+          }
+        }
+        sendJson(res, 200, {
+          group_id: groupId,
+          mode: group.mode,
+          title: group.title,
+          cts_hash: ctsHash,
+          current_revision: currentRevision
+            ? { id: currentRevision.id, revision_number: currentRevision.revision_number, label: currentRevision.label }
+            : null,
+          funnel,
+          chapters,
+          blocks: blockStats,
+          baseline_sec_per_100w: baseline,
+          checkpoints: repo.listCheckpoints(groupId),
+          triage: { total: triageItems.length, by_status: triageCounts },
+          migration: currentRevision ? repo.getRevisionMigration(groupId, currentRevision.id) : null,
+          progress: progress.map((p) => ({
+            user_id: p.user_id,
+            display_name: p.display_name,
+            percent: pctOf(p),
+            updated_at: p.updated_at,
+          })),
+          testimonials,
+        });
+        return;
       }
 
       // GET/POST /api/groups/:id/milestones — reading goals and Circle pacing.

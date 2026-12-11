@@ -39,10 +39,11 @@ const PRO_BENEFITS = [
 ];
 
 const AUTHOR_BENEFITS = [
-  'Author-hosted EPUB for up to 50 beta readers',
+  'Author-hosted manuscript for up to 50 beta readers',
   'Unlimited voice memos and Live Stage',
-  'Editorial Beta Studio',
-  'Author Commentary publishing',
+  'Editorial Beta Studio: progress, friction analytics & dossier',
+  'Structured chapter + final feedback forms',
+  'Draft revision migration across editions',
   '90-day beta cohort',
 ];
 

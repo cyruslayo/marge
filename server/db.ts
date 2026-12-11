@@ -149,6 +149,7 @@ export interface SyncedAnnotationRecord {
 export interface ProgressSnapshotRecord {
   group_id: string;
   user_id: string;
+  cts_hash: string | null;
   high_water_block: number;
   total_blocks: number;
   progress_pct: number | null;
@@ -524,8 +525,86 @@ export interface ServerRepository {
     highWaterBlock: number,
     totalBlocks: number,
     progressPct?: number | null,
-    chapterIndex?: number | null
+    chapterIndex?: number | null,
+    ctsHash?: string | null
   ): ProgressSnapshotRecord;
+  upsertTelemetryV2(input: {
+    group_id: string;
+    reader_key: string;
+    batch_id: string;
+    session_key: string;
+    day_key: string;
+    cts_hash: string;
+    entries: Array<{
+      block_index: number;
+      chapter_index: number;
+      word_count: number;
+      dwell_ms: number;
+      reread_count: number;
+    }>;
+  }): boolean;
+  listTelemetryV2(
+    groupId: string,
+    ctsHash: string
+  ): Array<{
+    reader_key: string;
+    block_index: number;
+    chapter_index: number;
+    word_count: number;
+    dwell_ms: number;
+    reread_count: number;
+  }>;
+  deleteTelemetryForReader(groupId: string, readerKey: string): void;
+  saveRevisionBlocks(
+    groupId: string,
+    ctsHash: string,
+    blocks: Array<{
+      block_index: number;
+      chapter_index: number;
+      word_count: number;
+      block_hash?: string | null;
+    }>
+  ): number;
+  listRevisionBlocks(
+    groupId: string,
+    ctsHash: string
+  ): Array<{
+    block_index: number;
+    chapter_index: number;
+    word_count: number;
+    block_hash: string | null;
+  }>;
+  createForm(input: {
+    id: string;
+    group_id: string;
+    kind: string;
+    chapter_index: number | null;
+    title: string | null;
+    schema: unknown;
+  }): {
+    id: string;
+    group_id: string;
+    kind: string;
+    chapter_index: number | null;
+    title: string | null;
+    schema: unknown;
+    created_at: number;
+  };
+  listForms(groupId: string): Array<{
+    id: string;
+    group_id: string;
+    kind: string;
+    chapter_index: number | null;
+    title: string | null;
+    schema: unknown;
+    created_at: number;
+    response_count: number;
+  }>;
+  respondForm(formId: string, userId: string, answers: unknown): void;
+  listFormResponses(
+    groupId: string,
+    formId: string
+  ): Array<{ user_id: string; answers: unknown; created_at: number }>;
   listProgress(groupId: string): ProgressSnapshotRecord[];
   upsertMember(groupId: string, userId: string, input?: MemberUpsertInput): MemberRecord;
   listMembers(groupId: string): MemberRecord[];
@@ -737,6 +816,7 @@ CREATE INDEX IF NOT EXISTS idx_synced_annotations_group
 CREATE TABLE IF NOT EXISTS reading_progress_snapshots (
   group_id TEXT NOT NULL,
   user_id TEXT NOT NULL,
+  cts_hash TEXT,
   high_water_block INTEGER NOT NULL,
   total_blocks INTEGER NOT NULL,
   progress_pct REAL,
@@ -793,6 +873,59 @@ CREATE TABLE IF NOT EXISTS revision_migrations (
 
 CREATE INDEX IF NOT EXISTS idx_revision_migrations_group
   ON revision_migrations(group_id, to_revision_id);
+
+CREATE TABLE IF NOT EXISTS reading_telemetry_reader_block (
+  group_id TEXT NOT NULL,
+  cts_hash TEXT NOT NULL,
+  reader_key TEXT NOT NULL,
+  session_key TEXT NOT NULL,
+  day_key TEXT NOT NULL,
+  block_index INTEGER NOT NULL,
+  chapter_index INTEGER NOT NULL DEFAULT 0,
+  word_count INTEGER NOT NULL DEFAULT 0,
+  dwell_ms INTEGER NOT NULL DEFAULT 0,
+  reread_count INTEGER NOT NULL DEFAULT 0,
+  flush_count INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (group_id, cts_hash, reader_key, session_key, day_key, block_index)
+);
+
+CREATE TABLE IF NOT EXISTS reading_telemetry_batches (
+  batch_id TEXT PRIMARY KEY,
+  group_id TEXT NOT NULL,
+  reader_key TEXT NOT NULL,
+  received_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS revision_blocks (
+  group_id TEXT NOT NULL,
+  cts_hash TEXT NOT NULL,
+  block_index INTEGER NOT NULL,
+  chapter_index INTEGER NOT NULL DEFAULT 0,
+  word_count INTEGER NOT NULL DEFAULT 0,
+  block_hash TEXT,
+  PRIMARY KEY (group_id, cts_hash, block_index)
+);
+
+CREATE TABLE IF NOT EXISTS group_forms (
+  id TEXT PRIMARY KEY,
+  group_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  chapter_index INTEGER,
+  title TEXT,
+  schema_json TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_group_forms_group ON group_forms(group_id, created_at);
+
+CREATE TABLE IF NOT EXISTS group_form_responses (
+  form_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  answers_json TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (form_id, user_id)
+);
 
 CREATE TABLE IF NOT EXISTS reading_telemetry_agg (
   group_id TEXT NOT NULL,
@@ -1321,6 +1454,9 @@ export function createServerRepository(
   if (!progressCols.some((c) => c.name === 'high_water_chapter')) {
     db.exec('ALTER TABLE reading_progress_snapshots ADD COLUMN high_water_chapter INTEGER');
   }
+  if (!progressCols.some((c) => c.name === 'cts_hash')) {
+    db.exec('ALTER TABLE reading_progress_snapshots ADD COLUMN cts_hash TEXT');
+  }
 
   const annCols = db.prepare('PRAGMA table_info(synced_annotations)').all() as Array<{
     name: string;
@@ -1456,9 +1592,10 @@ export function createServerRepository(
   `);
   const stmtUpsertProgress = db.prepare(`
     INSERT INTO reading_progress_snapshots (
-      group_id, user_id, high_water_block, total_blocks, progress_pct, high_water_chapter, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      group_id, user_id, cts_hash, high_water_block, total_blocks, progress_pct, high_water_chapter, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(group_id, user_id) DO UPDATE SET
+      cts_hash = COALESCE(excluded.cts_hash, reading_progress_snapshots.cts_hash),
       high_water_block = MAX(reading_progress_snapshots.high_water_block, excluded.high_water_block),
       total_blocks = excluded.total_blocks,
       progress_pct = CASE
@@ -1474,7 +1611,7 @@ export function createServerRepository(
       updated_at = excluded.updated_at
   `);
   const progressSelectSql = `
-    SELECT p.group_id, p.user_id, p.high_water_block, p.total_blocks, p.progress_pct,
+    SELECT p.group_id, p.user_id, p.cts_hash, p.high_water_block, p.total_blocks, p.progress_pct,
            p.high_water_chapter, p.updated_at, m.display_name, m.color
     FROM reading_progress_snapshots p
     LEFT JOIN group_members m ON m.group_id = p.group_id AND m.user_id = p.user_id
@@ -1974,11 +2111,12 @@ export function createServerRepository(
       };
     },
 
-    upsertProgress(groupId, userId, highWaterBlock, totalBlocks, progressPct = null, chapterIndex = null) {
+    upsertProgress(groupId, userId, highWaterBlock, totalBlocks, progressPct = null, chapterIndex = null, ctsHash = null) {
       const updatedAt = Date.now();
       stmtUpsertProgress.run(
         groupId,
         userId,
+        ctsHash,
         highWaterBlock,
         totalBlocks,
         progressPct,
@@ -1989,6 +2127,7 @@ export function createServerRepository(
       return {
         group_id: groupId,
         user_id: userId,
+        cts_hash: row ? strOrNull(row.cts_hash) : ctsHash,
         high_water_block: row ? Number(row.high_water_block) : highWaterBlock,
         total_blocks: row ? Number(row.total_blocks) : totalBlocks,
         progress_pct: row ? numOrNull(row.progress_pct) : progressPct,
@@ -2004,6 +2143,7 @@ export function createServerRepository(
       return rows.map((row) => ({
         group_id: String(row.group_id),
         user_id: String(row.user_id),
+        cts_hash: strOrNull(row.cts_hash),
         high_water_block: Number(row.high_water_block),
         total_blocks: Number(row.total_blocks),
         progress_pct: numOrNull(row.progress_pct),
@@ -2334,6 +2474,198 @@ export function createServerRepository(
         total_dwell_ms: Number(r.total_dwell_ms),
         total_rereads: Number(r.total_rereads),
         sample_count: Number(r.sample_count),
+      }));
+    },
+
+    upsertTelemetryV2(input) {
+      let applied = false;
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const insert = db
+          .prepare(
+            `INSERT INTO reading_telemetry_batches (batch_id, group_id, reader_key, received_at)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(batch_id) DO NOTHING`
+          )
+          .run(input.batch_id, input.group_id, input.reader_key, Date.now());
+        applied = Number(insert.changes ?? 0) > 0;
+        if (applied) {
+          const stmt = db.prepare(`
+            INSERT INTO reading_telemetry_reader_block (
+              group_id, cts_hash, reader_key, session_key, day_key,
+              block_index, chapter_index, word_count, dwell_ms, reread_count, flush_count, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+            ON CONFLICT(group_id, cts_hash, reader_key, session_key, day_key, block_index) DO UPDATE SET
+              dwell_ms = reading_telemetry_reader_block.dwell_ms + excluded.dwell_ms,
+              reread_count = reading_telemetry_reader_block.reread_count + excluded.reread_count,
+              chapter_index = excluded.chapter_index,
+              word_count = excluded.word_count,
+              flush_count = reading_telemetry_reader_block.flush_count + 1,
+              updated_at = excluded.updated_at
+          `);
+          const now = Date.now();
+          for (const e of input.entries) {
+            stmt.run(
+              input.group_id,
+              input.cts_hash,
+              input.reader_key,
+              input.session_key,
+              input.day_key,
+              Math.trunc(e.block_index),
+              Math.max(0, Math.trunc(e.chapter_index)),
+              Math.max(0, Math.trunc(e.word_count)),
+              Math.min(900_000, Math.max(0, Math.trunc(e.dwell_ms))),
+              Math.min(100, Math.max(0, Math.trunc(e.reread_count))),
+              now
+            );
+          }
+        }
+        db.exec('COMMIT');
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
+      return applied;
+    },
+
+    listTelemetryV2(groupId, ctsHash) {
+      const rows = db
+        .prepare(
+          `SELECT reader_key, block_index, chapter_index, word_count, dwell_ms, reread_count
+           FROM reading_telemetry_reader_block
+           WHERE group_id = ? AND cts_hash = ?`
+        )
+        .all(groupId, ctsHash) as Array<Record<string, unknown>>;
+      return rows.map((r) => ({
+        reader_key: String(r.reader_key),
+        block_index: Number(r.block_index),
+        chapter_index: Number(r.chapter_index),
+        word_count: Number(r.word_count),
+        dwell_ms: Number(r.dwell_ms),
+        reread_count: Number(r.reread_count),
+      }));
+    },
+
+    deleteTelemetryForReader(groupId, readerKey) {
+      db.prepare('DELETE FROM reading_telemetry_reader_block WHERE group_id = ? AND reader_key = ?').run(
+        groupId,
+        readerKey
+      );
+      db.prepare('DELETE FROM reading_telemetry_batches WHERE group_id = ? AND reader_key = ?').run(
+        groupId,
+        readerKey
+      );
+    },
+
+    saveRevisionBlocks(groupId, ctsHash, blocks) {
+      const stmt = db.prepare(`
+        INSERT INTO revision_blocks (group_id, cts_hash, block_index, chapter_index, word_count, block_hash)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(group_id, cts_hash, block_index) DO UPDATE SET
+          chapter_index = excluded.chapter_index,
+          word_count = excluded.word_count,
+          block_hash = excluded.block_hash
+      `);
+      let saved = 0;
+      for (const b of blocks) {
+        const res = stmt.run(
+          groupId,
+          ctsHash,
+          Math.trunc(b.block_index),
+          Math.max(0, Math.trunc(b.chapter_index)),
+          Math.max(0, Math.trunc(b.word_count)),
+          b.block_hash ?? null
+        );
+        saved += Number(res.changes ?? 0);
+      }
+      return saved;
+    },
+
+    listRevisionBlocks(groupId, ctsHash) {
+      const rows = db
+        .prepare(
+          `SELECT block_index, chapter_index, word_count, block_hash
+           FROM revision_blocks WHERE group_id = ? AND cts_hash = ?
+           ORDER BY block_index ASC`
+        )
+        .all(groupId, ctsHash) as Array<Record<string, unknown>>;
+      return rows.map((r) => ({
+        block_index: Number(r.block_index),
+        chapter_index: Number(r.chapter_index),
+        word_count: Number(r.word_count),
+        block_hash: strOrNull(r.block_hash),
+      }));
+    },
+
+    createForm(input) {
+      const createdAt = Date.now();
+      db.prepare(
+        `INSERT INTO group_forms (id, group_id, kind, chapter_index, title, schema_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        input.id,
+        input.group_id,
+        input.kind,
+        input.chapter_index,
+        input.title,
+        JSON.stringify(input.schema),
+        createdAt
+      );
+      return {
+        id: input.id,
+        group_id: input.group_id,
+        kind: input.kind,
+        chapter_index: input.chapter_index,
+        title: input.title,
+        schema: input.schema,
+        created_at: createdAt,
+      };
+    },
+
+    listForms(groupId) {
+      const rows = db
+        .prepare(
+          `SELECT f.id, f.group_id, f.kind, f.chapter_index, f.title, f.schema_json, f.created_at,
+                  (SELECT COUNT(*) FROM group_form_responses r WHERE r.form_id = f.id) AS response_count
+           FROM group_forms f WHERE f.group_id = ? ORDER BY f.created_at ASC`
+        )
+        .all(groupId) as Array<Record<string, unknown>>;
+      return rows.map((r) => ({
+        id: String(r.id),
+        group_id: String(r.group_id),
+        kind: String(r.kind),
+        chapter_index: numOrNull(r.chapter_index),
+        title: strOrNull(r.title),
+        schema: JSON.parse(String(r.schema_json || '{}')),
+        created_at: Number(r.created_at),
+        response_count: Number(r.response_count ?? 0),
+      }));
+    },
+
+    respondForm(formId, userId, answers) {
+      db.prepare(
+        `INSERT INTO group_form_responses (form_id, user_id, answers_json, created_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(form_id, user_id) DO UPDATE SET
+           answers_json = excluded.answers_json,
+           created_at = excluded.created_at`
+      ).run(formId, userId, JSON.stringify(answers), Date.now());
+    },
+
+    listFormResponses(groupId, formId) {
+      const rows = db
+        .prepare(
+          `SELECT r.user_id, r.answers_json, r.created_at
+           FROM group_form_responses r
+           JOIN group_forms f ON f.id = r.form_id
+           WHERE f.group_id = ? AND r.form_id = ?
+           ORDER BY r.created_at ASC`
+        )
+        .all(groupId, formId) as Array<Record<string, unknown>>;
+      return rows.map((r) => ({
+        user_id: String(r.user_id),
+        answers: JSON.parse(String(r.answers_json || '{}')),
+        created_at: Number(r.created_at),
       }));
     },
 

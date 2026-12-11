@@ -1,0 +1,174 @@
+import { useState } from 'react';
+import {
+  respondBetaForm,
+  type BetaForm,
+} from '../workers/syncClient';
+
+/**
+ * Structured beta feedback form (chapter or final). Scales are 1–5 fully
+ * anchored by their labels; free text stays optional unless required.
+ */
+interface BetaFormCardProps {
+  groupId: string;
+  userId: string;
+  form: BetaForm;
+  onResponded?: () => void;
+  onDismiss?: () => void;
+}
+
+export function BetaFormCard({ groupId, userId, form, onResponded, onDismiss }: BetaFormCardProps) {
+  const questions = form.schema?.questions ?? [];
+  const [answers, setAnswers] = useState<Record<string, unknown>>({});
+  const [saving, setSaving] = useState(false);
+  const [saved, setSaved] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const missingRequired = questions.some(
+    (q) =>
+      q.required &&
+      (answers[q.id] === undefined ||
+        answers[q.id] === '' ||
+        (Array.isArray(answers[q.id]) && (answers[q.id] as unknown[]).length === 0))
+  );
+
+  async function submit() {
+    if (missingRequired || saving) return;
+    setSaving(true);
+    setError(null);
+    try {
+      await respondBetaForm(groupId, form.id, userId, answers);
+      setSaved(true);
+      onResponded?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not save your feedback');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <section
+      data-interactive="true"
+      aria-label={form.title ?? 'Beta feedback'}
+      style={{
+        backgroundColor: 'var(--reader-surface, #FFFFFF)',
+        borderColor: 'var(--reader-border, #E7E5E4)',
+        color: 'var(--reader-text, #1C1917)',
+      }}
+      className="max-h-[62dvh] overflow-y-auto rounded-2xl border p-4 shadow-xs space-y-4"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <span
+          style={{ color: 'var(--reader-muted, #78716C)' }}
+          className="text-[11px] font-semibold uppercase tracking-wider"
+        >
+          Beta feedback{form.kind === 'final' ? ' — final' : ''}
+        </span>
+        {onDismiss && !saved && (
+          <button
+            type="button"
+            onClick={onDismiss}
+            aria-label="Dismiss form for now"
+            className="min-h-[44px] min-w-[44px] rounded-xl text-xs opacity-70 cursor-pointer"
+          >
+            ✕
+          </button>
+        )}
+      </div>
+
+      <p className="text-sm font-medium leading-snug">
+        {form.title ?? (form.kind === 'final' ? 'How did the whole book land?' : 'A few questions on this chapter')}
+      </p>
+
+      {saved ? (
+        <p role="status" className="text-xs font-medium text-emerald-700">
+          Thanks — your feedback is saved.
+        </p>
+      ) : (
+        <>
+          {questions.map((q) => (
+            <div key={q.id} className="space-y-2">
+              <p className="text-xs font-medium">{q.label}</p>
+              {q.type === 'scale' && (
+                <div className="flex gap-1.5" role="radiogroup" aria-label={q.label}>
+                  {[1, 2, 3, 4, 5].map((n) => (
+                    <button
+                      key={n}
+                      type="button"
+                      role="radio"
+                      aria-checked={answers[q.id] === n}
+                      onClick={() => setAnswers((a) => ({ ...a, [q.id]: n }))}
+                      className={`min-h-[44px] flex-1 rounded-xl border text-sm font-semibold cursor-pointer ${
+                        answers[q.id] === n
+                          ? 'border-amber-700 bg-amber-700 text-white'
+                          : 'border-stone-300'
+                      }`}
+                    >
+                      {n}
+                    </button>
+                  ))}
+                </div>
+              )}
+              {(q.type === 'choice' || q.type === 'multi') &&
+                (q.options ?? []).map((opt) => {
+                  const current = answers[q.id];
+                  const active =
+                    q.type === 'multi'
+                      ? Array.isArray(current) && current.includes(opt)
+                      : current === opt;
+                  return (
+                    <button
+                      key={opt}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() =>
+                        setAnswers((a) => {
+                          if (q.type === 'multi') {
+                            const arr = Array.isArray(a[q.id]) ? [...(a[q.id] as string[])] : [];
+                            return {
+                              ...a,
+                              [q.id]: arr.includes(opt) ? arr.filter((x) => x !== opt) : [...arr, opt],
+                            };
+                          }
+                          return { ...a, [q.id]: opt };
+                        })
+                      }
+                      className={`min-h-[44px] w-full rounded-xl border px-3 text-left text-xs font-medium cursor-pointer ${
+                        active ? 'border-amber-700 bg-amber-50' : 'border-stone-300'
+                      }`}
+                    >
+                      {opt}
+                    </button>
+                  );
+                })}
+              {q.type === 'text' && (
+                <input
+                  type="text"
+                  value={typeof answers[q.id] === 'string' ? (answers[q.id] as string) : ''}
+                  onChange={(e) => setAnswers((a) => ({ ...a, [q.id]: e.target.value }))}
+                  style={{ backgroundColor: 'var(--reader-bg, #FAF8F5)' }}
+                  className="min-h-[44px] w-full rounded-xl border px-3 text-base"
+                />
+              )}
+            </div>
+          ))}
+
+          {error && (
+            <p role="alert" className="text-xs text-rose-700">
+              {error}
+            </p>
+          )}
+
+          <button
+            type="button"
+            disabled={missingRequired || saving}
+            onClick={() => void submit()}
+            className="min-h-[44px] w-full rounded-xl bg-stone-900 px-3 text-sm font-medium text-white active:scale-[0.98] cursor-pointer disabled:opacity-50"
+          >
+            {saving ? 'Saving…' : 'Send feedback'}
+          </button>
+        </>
+      )}
+    </section>
+  );
+}

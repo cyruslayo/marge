@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { DISCOVER_CATEGORIES } from '../core/discover';
 import { extractKeyFromHash, generateGroupKey, stripKeyFromHash } from '../core/e2ee';
-import { generateSigningKeyPair } from '../core/signing';
+import { generateSigningKeyPair, signPayload } from '../core/signing';
 import { jaccardSimilarity } from '../core/textNormalize';
 import type { StorageMode, StoredDocumentWithProgress } from '../workers/rpcTypes';
 import {
@@ -21,6 +21,7 @@ import {
   type ReaderProfile,
   removeGroupMember,
   rotateGroupInvite,
+  saveRevisionBlocks,
   setSavedGroupForDoc,
   uploadBlob,
 } from '../workers/syncClient';
@@ -257,6 +258,7 @@ export function GroupSheet({
       }
 
       let hostPublicJwk: string | null = null;
+      let hostPrivateJwk: unknown = null;
       if (typeof storageClient.getDeviceIdentity === 'function') {
         try {
           let identity = await storageClient.getDeviceIdentity();
@@ -273,6 +275,7 @@ export function GroupSheet({
           }
           if (identity) {
             hostPublicJwk = JSON.stringify(identity.public_jwk);
+            hostPrivateJwk = identity.private_jwk;
           }
         } catch {
           // Proceed without host signing key if WebCrypto/storage is unavailable
@@ -301,6 +304,31 @@ export function GroupSheet({
         setCreatedKeyB64(null);
       }
       setSavedGroupForDoc(targetDoc.cts_hash, group.id);
+      if (mode === 'author_beta') {
+        // Upload the block map (chapter + word counts + hashes, no text) so
+        // telemetry v2/dossier can attribute reading friction per revision.
+        try {
+          const canonical = await mediaClient.readCanonicalDocument(targetDoc.opfs_cts_path);
+          const blocks = canonical.blocks.map((b) => {
+            let hash = 5381;
+            for (let i = 0; i < b.text.length; i++) hash = ((hash << 5) + hash + b.text.charCodeAt(i)) >>> 0;
+            return {
+              block_index: b.block_index,
+              chapter_index: b.chapter_index,
+              word_count: b.text.trim() ? b.text.trim().split(/\s+/).length : 0,
+              block_hash: hash.toString(16),
+            };
+          });
+          const payload = { cts_hash: targetDoc.cts_hash, blocks };
+          const sig =
+            hostPrivateJwk != null
+              ? await signPayload(hostPrivateJwk as Parameters<typeof signPayload>[0], payload).catch(() => null)
+              : null;
+          await saveRevisionBlocks(group.id, targetDoc.cts_hash, blocks, sig);
+        } catch {
+          // Block map is best-effort; telemetry still records client-side meta.
+        }
+      }
       setCreatedGroup(group);
       onGroupCreated?.(group);
       // Pick up the new Circle's entitlements and any demand-pull requests.

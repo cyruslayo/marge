@@ -1050,15 +1050,242 @@ export interface TelemetryAggBlock {
   sample_count: number;
 }
 
+export interface TelemetryV2Entry {
+  block_index: number;
+  chapter_index: number;
+  word_count: number;
+  dwell_ms: number;
+  reread_count: number;
+}
+
 export async function pushGroupTelemetry(
   groupId: string,
-  entries: Array<{ block_index: number; dwell_ms: number; reread_count: number }>
+  entries: Array<{ block_index: number; dwell_ms: number; reread_count: number }>,
+  v2?: { cts_hash: string; batch_id: string; session_id: string; install_id: string; entries: TelemetryV2Entry[] }
 ): Promise<void> {
   await fetchJson(`/api/groups/${encodeURIComponent(groupId)}/telemetry`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ entries }),
+    credentials: 'include',
+    body: JSON.stringify(
+      v2
+        ? {
+            cts_hash: v2.cts_hash,
+            batch_id: v2.batch_id,
+            session_id: v2.session_id,
+            install_id: v2.install_id,
+            entries: v2.entries,
+          }
+        : { entries }
+    ),
   });
+}
+
+/** Purges this reader's server-side v2 telemetry rows (opt-out). */
+export async function deleteMyTelemetry(groupId: string): Promise<void> {
+  await fetchJson(`/api/groups/${encodeURIComponent(groupId)}/telemetry/me`, {
+    method: 'DELETE',
+    credentials: 'include',
+  });
+}
+
+export async function saveRevisionBlocks(
+  groupId: string,
+  ctsHash: string,
+  blocks: Array<{ block_index: number; chapter_index: number; word_count: number; block_hash?: string | null }>,
+  signature?: string | null
+): Promise<void> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (signature) headers['x-marge-sig'] = signature;
+  await fetchJson(`/api/groups/${encodeURIComponent(groupId)}/revision-blocks`, {
+    method: 'POST',
+    headers,
+    credentials: 'include',
+    body: JSON.stringify({ cts_hash: ctsHash, blocks }),
+  });
+}
+
+export interface BetaDossier {
+  group_id: string;
+  mode: GroupMode;
+  title: string;
+  cts_hash: string;
+  current_revision: { id: number; revision_number: number; label: string | null } | null;
+  funnel: {
+    joined: number;
+    started: number;
+    reached_25: number;
+    reached_50: number;
+    reached_75: number;
+    reached_end: number;
+  };
+  chapters: Array<{
+    chapter_index: number;
+    readers: number;
+    median_sec_per_100w: number | null;
+    rereads_per_1k_words: number | null;
+    suppressed: boolean;
+  }>;
+  blocks: Array<{
+    block_index: number;
+    chapter_index: number;
+    word_count: number;
+    readers: number;
+    median_sec_per_100w: number | null;
+    reread_share: number | null;
+    suppressed: boolean;
+    flag: 'lengthened' | 'quick' | 'reread' | null;
+  }>;
+  baseline_sec_per_100w: number | null;
+  checkpoints: GroupCheckpoint[];
+  triage: { total: number; by_status: Record<string, number> };
+  migration: unknown;
+  progress: Array<{ user_id: string; display_name: string | null; percent: number; updated_at: number }>;
+  testimonials: Array<{ quote: string; form_id: string }>;
+}
+
+export async function getBetaDossier(groupId: string): Promise<BetaDossier> {
+  return fetchJson<BetaDossier>(`/api/groups/${encodeURIComponent(groupId)}/dossier`, {
+    credentials: 'include',
+  });
+}
+
+export interface BetaFormQuestion {
+  id: string;
+  label: string;
+  type: 'scale' | 'choice' | 'multi' | 'text';
+  options?: string[];
+  required?: boolean;
+}
+
+export interface BetaForm {
+  id: string;
+  group_id: string;
+  kind: string;
+  chapter_index: number | null;
+  title: string | null;
+  schema: { questions: BetaFormQuestion[] };
+  created_at: number;
+  response_count: number;
+}
+
+export const BETA_CHAPTER_FORM_QUESTIONS: BetaFormQuestion[] = [
+  { id: 'never_lost', label: 'I never felt lost or confused', type: 'scale', required: true },
+  { id: 'read_on', label: 'I wanted to read on immediately', type: 'scale', required: true },
+  { id: 'chapter_job', label: 'This chapter did what it needed to do', type: 'scale', required: true },
+  {
+    id: 'friction',
+    label: 'What slowed you down? (pick any)',
+    type: 'multi',
+    options: ['Pacing sag', 'Unclear motivation', 'Implausible moment', 'POV confusion', 'Repetition', 'Dialogue hard to tell apart', 'None'],
+  },
+  { id: 'carrying_question', label: 'What are you wondering now?', type: 'text' },
+];
+
+export const BETA_FINAL_FORM_QUESTIONS: BetaFormQuestion[] = [
+  { id: 'genre_promise', label: 'The book delivered on its genre promise', type: 'scale', required: true },
+  { id: 'ending', label: 'The ending satisfied me', type: 'scale', required: true },
+  { id: 'weakest_chapters', label: 'Weakest chapters (and why)', type: 'text' },
+  { id: 'must_not_cut', label: 'The one strength the author must not cut', type: 'text' },
+  { id: 'unclear_want', label: 'A character whose want stayed unclear', type: 'text' },
+  { id: 'who_for', label: 'Who is this for? Who should not pick it up?', type: 'text' },
+  { id: 'recommend_intention', label: 'Would you finish/buy the published version or follow the author?', type: 'text' },
+  {
+    id: 'testimonial_permission',
+    label: 'May the author quote you? (yes/no)',
+    type: 'choice',
+    options: ['yes', 'no'],
+  },
+  { id: 'testimonial_quote', label: 'If yes, the exact quote we may use', type: 'text' },
+];
+
+export async function createBetaForm(
+  groupId: string,
+  input: { kind: 'chapter' | 'final' | 'custom'; chapter_index?: number | null; title?: string | null; questions: BetaFormQuestion[] },
+  signature?: string | null
+): Promise<BetaForm> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (signature) headers['x-marge-sig'] = signature;
+  return fetchJson<BetaForm>(`/api/groups/${encodeURIComponent(groupId)}/forms`, {
+    method: 'POST',
+    headers,
+    credentials: 'include',
+    body: JSON.stringify(input),
+  });
+}
+
+export async function listBetaForms(groupId: string): Promise<BetaForm[]> {
+  const res = await fetchJson<{ forms: BetaForm[] }>(
+    `/api/groups/${encodeURIComponent(groupId)}/forms`,
+    { credentials: 'include' }
+  );
+  return Array.isArray(res.forms) ? res.forms : [];
+}
+
+export async function respondBetaForm(
+  groupId: string,
+  formId: string,
+  userId: string,
+  answers: Record<string, unknown>
+): Promise<void> {
+  await fetchJson(`/api/groups/${encodeURIComponent(groupId)}/forms/${encodeURIComponent(formId)}/respond`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+    body: JSON.stringify({ user_id: userId, answers }),
+  });
+}
+
+export async function listBetaFormResponses(
+  groupId: string,
+  formId: string
+): Promise<Array<{ user_id: string; answers: Record<string, unknown>; created_at: number }>> {
+  const res = await fetchJson<{
+    responses: Array<{ user_id: string; answers: Record<string, unknown>; created_at: number }>;
+  }>(`/api/groups/${encodeURIComponent(groupId)}/forms/${encodeURIComponent(formId)}/responses`, {
+    credentials: 'include',
+  });
+  return Array.isArray(res.responses) ? res.responses : [];
+}
+
+export interface TriageItem {
+  annotation_id: string;
+  author_id: string;
+  doc_hash: string;
+  migration_status: string | null;
+  target_revision_id: number | null;
+  resolved_block_index: number | null;
+  triage_status: string | null;
+  triage_note: string | null;
+  triaged_by: string | null;
+  triaged_at: number | null;
+}
+
+export async function listAnnotationTriage(groupId: string): Promise<TriageItem[]> {
+  const res = await fetchJson<{ items: TriageItem[] }>(
+    `/api/groups/${encodeURIComponent(groupId)}/triage`,
+    { credentials: 'include' }
+  );
+  return Array.isArray(res.items) ? res.items : [];
+}
+
+export async function patchAnnotationTriage(
+  groupId: string,
+  annotationId: string,
+  patch: { status?: string | null; note?: string | null },
+  signature?: string | null
+): Promise<void> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (signature) headers['x-marge-sig'] = signature;
+  await fetchJson(
+    `/api/groups/${encodeURIComponent(groupId)}/annotations/${encodeURIComponent(annotationId)}/triage`,
+    {
+      method: 'PATCH',
+      headers,
+      credentials: 'include',
+      body: JSON.stringify(patch),
+    }
+  );
 }
 
 export async function getGroupTelemetry(groupId: string): Promise<TelemetryAggBlock[]> {
@@ -1406,6 +1633,7 @@ export async function downloadEditionBlob(editionId: string): Promise<ArrayBuffe
 export interface ProgressExtras {
   progress_pct?: number;
   chapter_index?: number;
+  cts_hash?: string;
   display_name?: string;
   color?: string;
 }

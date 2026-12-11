@@ -13,8 +13,10 @@ import {
   getClientUserId,
   getOwnUserIds,
   getProfile,
+  type BetaForm,
   type GroupCheckpoint,
   type LaserHighlightPayload,
+  listBetaForms,
   listGroupCheckpoints,
   type MeResponse,
   type StageControlPayload,
@@ -22,6 +24,7 @@ import {
 } from '../workers/syncClient';
 import { ActionDock } from './ActionDock';
 import { CheckpointCard } from './CheckpointCard';
+import { BetaFormCard } from './BetaFormCard';
 import { HostJumpToast } from './HostJumpToast';
 import { ImageLightbox } from './ImageLightbox';
 import { RosterContext, ThreadActionsContext } from './InlineThread';
@@ -365,19 +368,36 @@ export function ReaderView({
     groupId: activeGroupId,
     groupMode: groupMeta?.mode,
     activeBlockIndex: position?.blockIndex ?? highWaterBlock,
+    blockMeta: (blockIndex) => {
+      const blk = doc?.blocks.find((b) => b.block_index === blockIndex);
+      if (!blk) return undefined;
+      return {
+        chapter_index: blk.chapter_index,
+        word_count: blk.text.trim() ? blk.text.trim().split(/\s+/).length : 0,
+      };
+    },
   });
 
   const [checkpoints, setCheckpoints] = useState<GroupCheckpoint[]>([]);
   const [dismissedCheckpoints, setDismissedCheckpoints] = useState<Set<string>>(() => new Set());
+  const [betaForms, setBetaForms] = useState<BetaForm[]>([]);
+  const [dismissedForms, setDismissedForms] = useState<Set<string>>(() => new Set());
+  const [showFinalForm, setShowFinalForm] = useState(false);
   useEffect(() => {
     if (!isSyncedGroup) {
       setCheckpoints([]);
+      setBetaForms([]);
       return;
     }
     let active = true;
     void listGroupCheckpoints(activeGroupId)
       .then((list) => {
         if (active) setCheckpoints(list);
+      })
+      .catch(() => {});
+    void listBetaForms(activeGroupId)
+      .then((list) => {
+        if (active) setBetaForms(list);
       })
       .catch(() => {});
     return () => {
@@ -391,6 +411,20 @@ export function ReaderView({
       ? checkpoints.find(
           (cp) => cp.chapter_index === activeChapterIndex && !dismissedCheckpoints.has(cp.id)
         ) ?? null
+      : null;
+  // Card queue: forms take precedence over polls at the same chapter end.
+  const activeForm =
+    isSyncedGroup
+      ? betaForms.find(
+          (f) =>
+            f.kind === 'chapter' &&
+            f.chapter_index === activeChapterIndex &&
+            !dismissedForms.has(f.id)
+        ) ?? null
+      : null;
+  const finalForm =
+    isSyncedGroup && groupMeta?.mode === 'author_beta'
+      ? betaForms.find((f) => f.kind === 'final' && !dismissedForms.has(f.id)) ?? null
       : null;
   const isHost =
     groupMeta?.host_user_id != null &&
@@ -1082,7 +1116,23 @@ export function ReaderView({
         onStay={shieldGuard.stayLocal}
       />
 
-      {activeCheckpoint && (
+      {activeForm && !showFinalForm && (
+        <div className="fixed bottom-16 left-1/2 z-30 w-[calc(100%-2rem)] max-w-lg -translate-x-1/2">
+          <BetaFormCard
+            groupId={activeGroupId}
+            userId={userId}
+            form={activeForm}
+            onResponded={() =>
+              setDismissedForms((prev) => new Set(prev).add(activeForm.id))
+            }
+            onDismiss={() =>
+              setDismissedForms((prev) => new Set(prev).add(activeForm.id))
+            }
+          />
+        </div>
+      )}
+
+      {!activeForm && activeCheckpoint && !showFinalForm && (
         <div className="fixed bottom-16 left-1/2 z-30 w-[calc(100%-2rem)] max-w-lg -translate-x-1/2">
           <CheckpointCard
             groupId={activeGroupId}
@@ -1091,6 +1141,24 @@ export function ReaderView({
             onResponded={() =>
               setDismissedCheckpoints((prev) => new Set(prev).add(activeCheckpoint.id))
             }
+          />
+        </div>
+      )}
+
+      {showFinalForm && finalForm && (
+        <div className="fixed bottom-16 left-1/2 z-40 w-[calc(100%-2rem)] max-w-lg -translate-x-1/2">
+          <BetaFormCard
+            groupId={activeGroupId}
+            userId={userId}
+            form={finalForm}
+            onResponded={() => {
+              setDismissedForms((prev) => new Set(prev).add(finalForm.id));
+              setShowFinalForm(false);
+            }}
+            onDismiss={() => {
+              setDismissedForms((prev) => new Set(prev).add(finalForm.id));
+              setShowFinalForm(false);
+            }}
           />
         </div>
       )}
@@ -1271,7 +1339,7 @@ export function ReaderView({
         </div>
       )}
 
-      {finishedBanner && (
+      {finishedBanner && !showFinalForm && (
         <div
           role="status"
           aria-live="polite"
@@ -1286,6 +1354,15 @@ export function ReaderView({
             <p className="font-semibold">You finished {bookTitle}!</p>
             <p className="opacity-80">Share your reading card</p>
           </div>
+          {finalForm && (
+            <button
+              type="button"
+              onClick={() => setShowFinalForm(true)}
+              className="min-h-[44px] shrink-0 rounded-xl border px-3 text-xs font-semibold cursor-pointer"
+            >
+              Beta feedback
+            </button>
+          )}
           <button
             type="button"
             onClick={() => {

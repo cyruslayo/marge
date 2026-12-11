@@ -21,6 +21,19 @@ import {
   listGroupMilestones,
   listGroupRevisions,
   saveRevisionMigration,
+  getBetaDossier,
+  listBetaForms,
+  createBetaForm,
+  listBetaFormResponses,
+  listAnnotationTriage,
+  patchAnnotationTriage,
+  deleteMyTelemetry,
+  saveRevisionBlocks,
+  BETA_CHAPTER_FORM_QUESTIONS,
+  BETA_FINAL_FORM_QUESTIONS,
+  type BetaDossier,
+  type BetaForm,
+  type TriageItem,
   type GroupRevision,
   type ProgressSnapshot,
   type Roster,
@@ -148,6 +161,10 @@ export function ChapterPulseSheet({
   const [progressError, setProgressError] = useState<string | null>(null);
   const [anonymize, setAnonymize] = useState(false);
   const [telemetryBlocks, setTelemetryBlocks] = useState<TelemetryAggBlock[]>([]);
+  const [dossier, setDossier] = useState<BetaDossier | null>(null);
+  const [betaForms, setBetaForms] = useState<BetaForm[]>([]);
+  const [triageItems, setTriageItems] = useState<TriageItem[]>([]);
+  const [openFormResponses, setOpenFormResponses] = useState<Record<string, string>>({});
   const [telemetryOptOut, setTelemetryOptOutState] = useState(() => isTelemetryOptedOut());
   const [checkpoints, setCheckpoints] = useState<GroupCheckpoint[]>([]);
   const [cpPrompt, setCpPrompt] = useState('');
@@ -255,6 +272,21 @@ export function ChapterPulseSheet({
           if (active) setRevisions(rows);
         })
         .catch(() => {});
+      void getBetaDossier(groupId)
+        .then((rows) => {
+          if (active) setDossier(rows);
+        })
+        .catch(() => {});
+      void listBetaForms(groupId)
+        .then((rows) => {
+          if (active) setBetaForms(rows);
+        })
+        .catch(() => {});
+      void listAnnotationTriage(groupId)
+        .then((rows) => {
+          if (active) setTriageItems(rows);
+        })
+        .catch(() => {});
     }
 
     return () => {
@@ -356,6 +388,23 @@ export function ChapterPulseSheet({
     };
     const sig = await signHostBody(revPayload);
     const revision = await createGroupRevision(groupId, revPayload, sig);
+    try {
+      const blocks = newDoc.blocks.map((b) => {
+        let hash = 5381;
+        for (let i = 0; i < b.text.length; i++) hash = ((hash << 5) + hash + b.text.charCodeAt(i)) >>> 0;
+        return {
+          block_index: b.block_index,
+          chapter_index: b.chapter_index,
+          word_count: b.text.trim() ? b.text.trim().split(/\s+/).length : 0,
+          block_hash: hash.toString(16),
+        };
+      });
+      const blocksPayload = { cts_hash: ingested.cts_hash, blocks };
+      const blocksSig = await signHostBody(blocksPayload);
+      await saveRevisionBlocks(groupId, ingested.cts_hash, blocks, blocksSig);
+    } catch {
+      // Best-effort block map; client telemetry still carries chapter/word meta.
+    }
     const prior = await storageClient.getVisibleAnnotations({
       local_doc_hash: doc.cts_hash,
       group_id: groupId,
@@ -396,6 +445,106 @@ export function ChapterPulseSheet({
     } catch {
       // Ephemeral summary above still shows; persistence retries next upload.
     }
+  }
+
+  async function handleCreateBetaForm(kind: 'chapter' | 'final') {
+    const questions = kind === 'chapter' ? BETA_CHAPTER_FORM_QUESTIONS : BETA_FINAL_FORM_QUESTIONS;
+    const payload = {
+      kind,
+      chapter_index: kind === 'chapter' ? chapterIndex : null,
+      title: kind === 'chapter' ? `Chapter ${chapterIndex + 1} feedback` : 'Final feedback',
+      questions,
+    };
+    const sig = await signHostBody(payload);
+    const created = await createBetaForm(groupId, payload, sig);
+    setBetaForms((prev) => [...prev, created]);
+  }
+
+  async function handleFormResponses(form: BetaForm) {
+    if (openFormResponses[form.id]) {
+      setOpenFormResponses((prev) => ({ ...prev, [form.id]: '' }));
+      return;
+    }
+    const rows = await listBetaFormResponses(groupId, form.id).catch(() => []);
+    const text = rows
+      .map((r) => {
+        const parts = Object.entries(r.answers)
+          .map(([k, v]) => `${k}: ${Array.isArray(v) ? v.join(', ') : String(v ?? '')}`)
+          .filter((line) => !line.endsWith(': '));
+        return parts.length > 0 ? parts.join(' · ') : '(empty)';
+      })
+      .join('\n');
+    setOpenFormResponses((prev) => ({ ...prev, [form.id]: text || 'No responses yet.' }));
+  }
+
+  async function handleTriage(item: TriageItem, status: string) {
+    let note: string | null = null;
+    if (status === 'intentional') {
+      note = window.prompt('Why is this intentional? (shown to the reader)')?.trim() || null;
+      if (!note) return;
+    }
+    const payload = { status, note };
+    const sig = await signHostBody(payload);
+    await patchAnnotationTriage(groupId, item.annotation_id, payload, sig).catch(() => {});
+    setTriageItems((prev) =>
+      prev.map((t) =>
+        t.annotation_id === item.annotation_id ? { ...t, triage_status: status, triage_note: note } : t
+      )
+    );
+  }
+
+  function handleDownloadDossier() {
+    if (!dossier) return;
+    const lines: string[] = [
+      `# Beta Dossier — ${dossier.title}`,
+      '',
+      `Revision: ${dossier.current_revision ? dossier.current_revision.revision_number : 'original'} · Generated: ${new Date().toISOString()}`,
+      '',
+      '## Completion funnel',
+      `- Joined: ${dossier.funnel.joined}`,
+      `- Started: ${dossier.funnel.started}`,
+      `- Reached 50%: ${dossier.funnel.reached_50}`,
+      `- Reached end: ${dossier.funnel.reached_end}`,
+      '',
+      '## Chapter friction (median seconds per 100 words)',
+      ...(dossier.chapters.length === 0
+        ? ['- No telemetry v2 data yet.']
+        : dossier.chapters.map(
+            (c) =>
+              `- Chapter ${c.chapter_index + 1}: ${
+                c.suppressed || c.median_sec_per_100w == null
+                  ? `suppressed (${c.readers} reader(s))`
+                  : `${c.median_sec_per_100w.toFixed(1)}s/100w (${c.readers} readers)`
+              }`
+          )),
+      '',
+      '## Flagged passages',
+      ...(dossier.blocks.filter((b) => b.flag).length === 0
+        ? ['- None flagged.']
+        : dossier.blocks
+            .filter((b) => b.flag)
+            .map((b) => {
+              const blk = doc?.blocks.find((x) => x.block_index === b.block_index);
+              const excerpt = blk ? blk.text.slice(0, 160) : '';
+              return `- Block ${b.block_index + 1} (${b.flag}, ${b.readers} readers): “${excerpt}”`;
+            })),
+      '',
+      '## Checkpoints',
+      ...(dossier.checkpoints.length === 0
+        ? ['- None.']
+        : dossier.checkpoints.map(
+            (cp) =>
+              `- Ch ${cp.chapter_index + 1} “${cp.prompt_text}” — ${cp.total_responses} response(s): ${Object.entries(cp.tallies)
+                .map(([k, v]) => `${k} ×${v}`)
+                .join(', ')}`
+          )),
+      '',
+      '## Testimonials (permission granted)',
+      ...(dossier.testimonials.length === 0
+        ? ['- None yet.']
+        : dossier.testimonials.map((t) => `- “${t.quote}”`)),
+    ];
+    downloadMarkdown(`beta-dossier-${dossier.group_id}.md`, lines.join('\n'));
   }
 
   const passages = useMemo(() => buildPulsePassages(doc, hotspots), [doc, hotspots]);
@@ -780,7 +929,7 @@ export function ChapterPulseSheet({
                 <p className="text-xs leading-relaxed" style={MUTED_STYLE}>
                   {entitlements?.isExpired
                     ? 'Existing members can still read and discuss this Circle. Renew the Author Pass to open the Editorial tab again.'
-                    : 'Author Pass unlocks Author-hosted EPUB for up to 50 beta readers, reader progress, checkpoints, draft migration, and Author Commentary publishing.'}
+                    : 'Author Pass unlocks the Editorial Beta Studio for this Circle: cohort progress, reading-friction analytics, structured feedback forms, draft migration, and the beta dossier.'}
                 </p>
                 <button
                   type="button"
@@ -868,6 +1017,7 @@ export function ChapterPulseSheet({
                               const nextOptOut = !e.target.checked;
                               setTelemetryOptOut(nextOptOut);
                               setTelemetryOptOutState(nextOptOut);
+                              if (nextOptOut) void deleteMyTelemetry(groupId).catch(() => {});
                             }}
                             className="h-3.5 w-3.5 accent-amber-700"
                           />
@@ -900,6 +1050,160 @@ export function ChapterPulseSheet({
                         </div>
                       )}
                     </section>
+
+                    {dossier && (
+                      <section className="space-y-2 rounded-2xl border p-3.5" style={CARD_STYLE}>
+                        <div className="flex items-center justify-between gap-2">
+                          <h3 className="text-xs font-semibold uppercase tracking-wider" style={MUTED_STYLE}>
+                            Beta dossier
+                          </h3>
+                          <button
+                            type="button"
+                            onClick={handleDownloadDossier}
+                            className="min-h-[40px] rounded-xl bg-stone-900 px-3 text-xs font-medium text-white cursor-pointer"
+                          >
+                            Download (.md)
+                          </button>
+                        </div>
+                        <p className="text-xs" style={MUTED_STYLE}>
+                          Joined {dossier.funnel.joined} · started {dossier.funnel.started} · reached end{' '}
+                          {dossier.funnel.reached_end}
+                          {dossier.baseline_sec_per_100w != null
+                            ? ` · book baseline ${dossier.baseline_sec_per_100w.toFixed(1)}s/100w`
+                            : ''}
+                        </p>
+                        {dossier.chapters.map((c) => (
+                          <div key={c.chapter_index} className="flex items-center justify-between gap-2 text-xs">
+                            <span className="font-medium">Chapter {c.chapter_index + 1}</span>
+                            <span className="font-mono text-[11px]" style={MUTED_STYLE}>
+                              {c.suppressed || c.median_sec_per_100w == null
+                                ? `suppressed (${c.readers})`
+                                : `${c.median_sec_per_100w.toFixed(1)}s/100w · ${c.readers} readers`}
+                            </span>
+                          </div>
+                        ))}
+                        {dossier.blocks
+                          .filter((b) => b.flag)
+                          .slice(0, 5)
+                          .map((b) => {
+                            const blk = doc?.blocks.find((x) => x.block_index === b.block_index);
+                            return (
+                              <button
+                                key={b.block_index}
+                                type="button"
+                                onClick={() => onZoomForContext(b.block_index, blk?.text)}
+                                className="w-full rounded-xl border p-2.5 text-left cursor-pointer"
+                                style={{ borderColor: 'var(--reader-border)' }}
+                              >
+                                <span className="block truncate text-xs">
+                                  {b.flag === 'lengthened' ? 'Readers spent longer' : b.flag === 'quick' ? 'Passed quickly' : 'Many jumped back'} — “{blk?.text.slice(0, 90) ?? `Block ${b.block_index + 1}`}”
+                                </span>
+                                <span className="text-[11px]" style={MUTED_STYLE}>
+                                  {b.median_sec_per_100w?.toFixed(1) ?? '—'}s/100w · {b.readers} readers
+                                </span>
+                              </button>
+                            );
+                          })}
+                      </section>
+                    )}
+
+                    <section className="space-y-2 rounded-2xl border p-3.5" style={CARD_STYLE}>
+                      <h3 className="text-xs font-semibold uppercase tracking-wider" style={MUTED_STYLE}>
+                        Beta feedback forms
+                      </h3>
+                      {isHost && (
+                        <div className="flex flex-wrap gap-2">
+                          <button
+                            type="button"
+                            onClick={() => void handleCreateBetaForm('chapter')}
+                            className="min-h-[40px] rounded-xl border px-3 text-xs font-medium cursor-pointer"
+                            style={{ borderColor: 'var(--reader-border)' }}
+                          >
+                            Add chapter-{chapterIndex + 1} form
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleCreateBetaForm('final')}
+                            className="min-h-[40px] rounded-xl border px-3 text-xs font-medium cursor-pointer"
+                            style={{ borderColor: 'var(--reader-border)' }}
+                          >
+                            Add final survey
+                          </button>
+                        </div>
+                      )}
+                      {betaForms.length === 0 ? (
+                        <p className="text-xs" style={MUTED_STYLE}>
+                          No forms yet in this Circle.
+                        </p>
+                      ) : (
+                        betaForms.map((form) => (
+                          <div key={form.id} className="space-y-1.5 text-xs">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-medium">
+                                {form.title ?? form.kind} · {form.response_count} response(s)
+                              </span>
+                              {isHost && (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleFormResponses(form)}
+                                  className="min-h-[40px] rounded-lg border px-2.5 font-medium cursor-pointer"
+                                  style={{ borderColor: 'var(--reader-border)' }}
+                                >
+                                  {openFormResponses[form.id] ? 'Hide' : 'Responses'}
+                                </button>
+                              )}
+                            </div>
+                            {openFormResponses[form.id] && (
+                              <pre className="whitespace-pre-wrap rounded-xl bg-stone-50 p-2.5 text-[11px] leading-relaxed">
+                                {openFormResponses[form.id]}
+                              </pre>
+                            )}
+                          </div>
+                        ))
+                      )}
+                    </section>
+
+                    {isHost && triageItems.length > 0 && (
+                      <section className="space-y-2 rounded-2xl border p-3.5" style={CARD_STYLE}>
+                        <h3 className="text-xs font-semibold uppercase tracking-wider" style={MUTED_STYLE}>
+                          Note triage
+                        </h3>
+                        {triageItems.slice(0, 10).map((item) => (
+                          <div key={item.annotation_id} className="space-y-1.5 text-xs">
+                            <p style={MUTED_STYLE}>
+                              Migration: {item.migration_status ?? '—'} · Triage: {item.triage_status ?? 'open'}
+                              {item.triage_note ? ` · “${item.triage_note}”` : ''}
+                            </p>
+                            <div className="flex flex-wrap gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => void handleTriage(item, 'addressed')}
+                                className="min-h-[40px] rounded-lg border px-2.5 font-medium cursor-pointer"
+                                style={{ borderColor: 'var(--reader-border)' }}
+                              >
+                                Addressed
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleTriage(item, 'intentional')}
+                                className="min-h-[40px] rounded-lg border px-2.5 font-medium cursor-pointer"
+                                style={{ borderColor: 'var(--reader-border)' }}
+                              >
+                                Intentional
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleTriage(item, 'open')}
+                                className="min-h-[40px] rounded-lg border px-2.5 font-medium cursor-pointer"
+                                style={{ borderColor: 'var(--reader-border)' }}
+                              >
+                                Reopen
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </section>
+                    )}
 
                     <section className="space-y-2 rounded-2xl border p-3.5" style={CARD_STYLE}>
                       <h3 className="text-xs font-semibold uppercase tracking-wider" style={MUTED_STYLE}>

@@ -599,6 +599,7 @@ export function useGroupSync({
       void pushProgress(groupId, userId, highWaterBlock, doc.total_blocks, {
         progress_pct: progressPctRef?.current ?? undefined,
         chapter_index: chapterIndex,
+        cts_hash: doc.cts_hash,
         display_name: profile?.display_name,
         color: profile?.color,
       }).catch(() => {});
