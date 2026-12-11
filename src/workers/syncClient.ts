@@ -34,6 +34,16 @@ export interface GroupMeta {
   invite_token?: string | null;
   /** Epoch ms when the host archived the Circle. */
   archived_at?: number | null;
+  /** Live manuscript revision for author_beta Circles; null for legacy/byo_epub. */
+  current_revision?: {
+    id: number;
+    revision_number: number;
+    cts_hash: string;
+    label: string | null;
+    created_at: number;
+  } | null;
+  /** Epoch ms when non-host manuscript access closes; null = open-ended. */
+  access_until?: number | null;
   /** True when the Circle is listed in Discover as an Open Book Club. */
   is_public?: boolean;
   category?: string | null;

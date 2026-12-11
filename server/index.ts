@@ -2409,6 +2409,18 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           category: group.category,
           description: group.description,
           created_at: group.created_at,
+          current_revision: (() => {
+            const rev = repo.getCurrentRevision(group.id);
+            return rev
+              ? {
+                  id: rev.id,
+                  revision_number: rev.revision_number,
+                  cts_hash: rev.cts_hash,
+                  label: rev.label,
+                  created_at: rev.created_at,
+                }
+              : null;
+          })(),
           ...groupAccessFields(group.id),
         });
         return;
@@ -2677,7 +2689,7 @@ export function createMargeServer(options: MargeServerOptions = {}) {
               body: body.label?.trim()
                 ? body.label.trim()
                 : 'A new revision is ready to read.',
-              url: `/#read/${encodeURIComponent(group.cts_hash)}`,
+              url: `/#read/${encodeURIComponent(created.cts_hash)}`,
               groupId,
             });
           }

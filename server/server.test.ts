@@ -6,6 +6,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
 import { generateSigningKeyPair, signPayload } from '../src/core/signing';
 import { createMargeServer, type GoogleIdentity, type PushPayload } from './index';
+import { createServerRepository } from './db';
 
 interface TestFrame {
   type: string;
@@ -826,6 +827,141 @@ describe('Marge Sync, Blob & Paystack Server', () => {
       total_responses: 1,
       tallies: { 'Landed well': 1 },
     });
+  });
+
+  it('moves the live revision pointer and mirror when a revision is posted (S0)', async () => {
+    const gid = 'beta-pointer-1';
+    const jsonHeaders = { 'Content-Type': 'application/json' };
+    await fetch(`${baseUrl}/api/groups`, {
+      method: 'POST',
+      headers: jsonHeaders,
+      body: JSON.stringify({
+        id: gid,
+        mode: 'author_beta',
+        title: 'Pointer Novel',
+        cts_hash: 'draft-1-hash',
+        shingle_signature: [1, 1, 1],
+        host_user_id: 'author-ptr',
+        author_epub_key: 'ptr-draft1.epub',
+      }),
+    });
+
+    const before = (await (await fetch(`${baseUrl}/api/groups/${gid}`)).json()) as Record<
+      string,
+      unknown
+    >;
+    expect(before.cts_hash).toBe('draft-1-hash');
+    expect(before.current_revision).toBeNull();
+
+    const rev1 = await fetch(`${baseUrl}/api/groups/${gid}/revisions`, {
+      method: 'POST',
+      headers: jsonHeaders,
+      body: JSON.stringify({
+        cts_hash: 'draft-2-hash',
+        shingle_signature: [1, 2, 4],
+        author_epub_key: 'ptr-draft2.epub',
+        label: 'Draft 2',
+      }),
+    });
+    expect(rev1.status).toBe(201);
+    const rev1Json = (await rev1.json()) as { id: number; revision_number: number };
+    expect(rev1Json.revision_number).toBe(1);
+
+    const after1 = (await (await fetch(`${baseUrl}/api/groups/${gid}`)).json()) as Record<
+      string,
+      unknown
+    >;
+    // Join/Discover/notifications read the mirror; current_revision is the truth.
+    expect(after1.cts_hash).toBe('draft-2-hash');
+    expect(after1.author_epub_key).toBe('ptr-draft2.epub');
+    expect(after1.shingle_signature).toEqual([1, 2, 4]);
+    expect(after1.current_revision).toMatchObject({
+      id: rev1Json.id,
+      revision_number: 1,
+      cts_hash: 'draft-2-hash',
+      label: 'Draft 2',
+    });
+
+    const rev2Res = await fetch(`${baseUrl}/api/groups/${gid}/revisions`, {
+      method: 'POST',
+      headers: jsonHeaders,
+      body: JSON.stringify({
+        cts_hash: 'draft-3-hash',
+        shingle_signature: [9, 9],
+        author_epub_key: 'ptr-draft3.epub',
+        label: 'Draft 3',
+      }),
+    });
+    expect(rev2Res.status).toBe(201);
+    const rev2Json = (await rev2Res.json()) as { revision_number: number };
+    expect(rev2Json.revision_number).toBe(2);
+
+    const after2 = (await (await fetch(`${baseUrl}/api/groups/${gid}`)).json()) as Record<
+      string,
+      unknown
+    >;
+    expect(after2.current_revision).toMatchObject({
+      revision_number: 2,
+      cts_hash: 'draft-3-hash',
+    });
+    expect(after2.cts_hash).toBe('draft-3-hash');
+  });
+
+  it('upgrades a pre-pointer database and backfills current_revision_id (S0)', async () => {
+    const dbPath = path.join(tmpDir, 'legacy-schema.db');
+    const { DatabaseSync } = await import('node:sqlite');
+    const legacy = new DatabaseSync(dbPath);
+    legacy.exec(`
+      CREATE TABLE groups (
+        id TEXT PRIMARY KEY,
+        mode TEXT NOT NULL,
+        title TEXT NOT NULL,
+        cts_hash TEXT NOT NULL,
+        shingle_signature TEXT NOT NULL,
+        host_user_id TEXT NOT NULL,
+        author_epub_key TEXT,
+        plan_tier TEXT NOT NULL DEFAULT 'free',
+        paystack_reference TEXT,
+        created_at INTEGER NOT NULL
+      );
+      CREATE TABLE group_revisions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        group_id TEXT NOT NULL,
+        revision_number INTEGER NOT NULL,
+        cts_hash TEXT NOT NULL,
+        shingle_signature TEXT NOT NULL,
+        author_epub_key TEXT NOT NULL,
+        label TEXT,
+        created_at INTEGER NOT NULL
+      );
+    `);
+    legacy
+      .prepare(
+        `INSERT INTO groups (id, mode, title, cts_hash, shingle_signature, host_user_id, author_epub_key, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run('legacy-beta', 'author_beta', 'Legacy Novel', 'stale-hash', '[0]', 'host-legacy', 'stale.epub', 1000);
+    legacy
+      .prepare(
+        `INSERT INTO group_revisions (group_id, revision_number, cts_hash, shingle_signature, author_epub_key, label, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run('legacy-beta', 1, 'legacy-draft2', '[7, 8]', 'legacy2.epub', 'Draft 2', 2000);
+    legacy.close();
+
+    const repo = createServerRepository(dbPath);
+    try {
+      const group = repo.getGroup('legacy-beta');
+      expect(group?.current_revision_id).not.toBeNull();
+      expect(group?.cts_hash).toBe('legacy-draft2');
+      expect(group?.author_epub_key).toBe('legacy2.epub');
+      expect(group?.shingle_signature).toEqual([7, 8]);
+      const current = repo.getCurrentRevision('legacy-beta');
+      expect(current?.revision_number).toBe(1);
+      expect(current?.cts_hash).toBe('legacy-draft2');
+    } finally {
+      repo.close();
+    }
   });
 
   it('stores and delta-pulls encrypted personal vault ops', async () => {

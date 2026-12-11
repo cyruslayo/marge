@@ -83,6 +83,10 @@ export interface GroupRecord {
   category: string | null;
   /** One-line public pitch shown in Discover. */
   description: string | null;
+  /** Pointer to the live revision row. Null = legacy group; the groups row itself is the current document. */
+  current_revision_id: number | null;
+  /** Epoch ms when non-host manuscript access closes for this Circle (P2). Null = open-ended. */
+  access_until: number | null;
   created_at: number;
 }
 
@@ -515,6 +519,7 @@ export interface ServerRepository {
     label?: string | null;
   }): GroupRevisionRecord;
   listRevisions(groupId: string): GroupRevisionRecord[];
+  getCurrentRevision(groupId: string): GroupRevisionRecord | null;
   upsertTelemetry(
     groupId: string,
     entries: Array<{ block_index: number; dwell_ms: number; reread_count: number }>
@@ -642,6 +647,8 @@ CREATE TABLE IF NOT EXISTS groups (
   is_public INTEGER NOT NULL DEFAULT 0,
   category TEXT,
   description TEXT,
+  current_revision_id INTEGER,
+  access_until INTEGER,
   created_at INTEGER NOT NULL
 );
 
@@ -700,6 +707,13 @@ CREATE TABLE IF NOT EXISTS group_revisions (
   label TEXT,
   created_at INTEGER NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_group_revisions_group
+  ON group_revisions(group_id, revision_number);
+CREATE INDEX IF NOT EXISTS idx_group_revisions_author_epub_key
+  ON group_revisions(author_epub_key);
+CREATE INDEX IF NOT EXISTS idx_groups_author_epub_key
+  ON groups(author_epub_key);
 
 CREATE TABLE IF NOT EXISTS reading_telemetry_agg (
   group_id TEXT NOT NULL,
@@ -968,6 +982,8 @@ function mapGroupRow(row: Record<string, unknown>): GroupRecord {
     is_public: Number(row.is_public ?? 0) !== 0,
     category: strOrNull(row.category),
     description: strOrNull(row.description),
+    current_revision_id: numOrNull(row.current_revision_id),
+    access_until: numOrNull(row.access_until),
     created_at: Number(row.created_at),
   };
 }
@@ -1160,6 +1176,40 @@ export function createServerRepository(
   if (!groupCols.some((c) => c.name === 'description')) {
     db.exec('ALTER TABLE groups ADD COLUMN description TEXT');
   }
+  if (!groupCols.some((c) => c.name === 'current_revision_id')) {
+    db.exec('ALTER TABLE groups ADD COLUMN current_revision_id INTEGER');
+  }
+  if (!groupCols.some((c) => c.name === 'access_until')) {
+    db.exec('ALTER TABLE groups ADD COLUMN access_until INTEGER');
+  }
+  // Author Beta: backfill the live-revision pointer (and its denormalised mirror)
+  // for Circles that already have revision rows but no pointer yet.
+  db.exec(`
+    UPDATE groups
+    SET
+      current_revision_id = (
+        SELECT id FROM group_revisions r
+        WHERE r.group_id = groups.id
+        ORDER BY r.revision_number DESC LIMIT 1
+      ),
+      cts_hash = COALESCE((
+        SELECT cts_hash FROM group_revisions r
+        WHERE r.group_id = groups.id
+        ORDER BY r.revision_number DESC LIMIT 1
+      ), cts_hash),
+      shingle_signature = COALESCE((
+        SELECT shingle_signature FROM group_revisions r
+        WHERE r.group_id = groups.id
+        ORDER BY r.revision_number DESC LIMIT 1
+      ), shingle_signature),
+      author_epub_key = COALESCE((
+        SELECT author_epub_key FROM group_revisions r
+        WHERE r.group_id = groups.id
+        ORDER BY r.revision_number DESC LIMIT 1
+      ), author_epub_key)
+    WHERE current_revision_id IS NULL
+      AND EXISTS (SELECT 1 FROM group_revisions r WHERE r.group_id = groups.id)
+  `);
   // Older Circles predate invite tokens. Backfill one per row so every Circle has a sharable
   // link, while leaving invite_rotated_at null so legacy invitees can still join without it.
   const untokenedGroups = db
@@ -1937,29 +1987,86 @@ export function createServerRepository(
         .get(input.group_id) as { max_rev?: number } | undefined;
       const revNum = Number(maxRow?.max_rev ?? 0) + 1;
       const createdAt = Date.now();
-      const info = db
+      const shingleJson = JSON.stringify(input.shingle_signature);
+      let created: GroupRevisionRecord | null = null;
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const info = db
+          .prepare(
+            `INSERT INTO group_revisions (group_id, revision_number, cts_hash, shingle_signature, author_epub_key, label, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(
+            input.group_id,
+            revNum,
+            input.cts_hash,
+            shingleJson,
+            input.author_epub_key,
+            input.label ?? null,
+            createdAt
+          );
+        const revisionId = Number(info.lastInsertRowid);
+        // Live pointer + denormalised mirror: old clients, Discover, and join
+        // flows keep reading groups.* while current_revision_id is the truth.
+        db.prepare(
+          `UPDATE groups
+           SET current_revision_id = ?, cts_hash = ?, shingle_signature = ?, author_epub_key = ?
+           WHERE id = ?`
+        ).run(revisionId, input.cts_hash, shingleJson, input.author_epub_key, input.group_id);
+        created = {
+          id: revisionId,
+          group_id: input.group_id,
+          revision_number: revNum,
+          cts_hash: input.cts_hash,
+          shingle_signature: input.shingle_signature,
+          author_epub_key: input.author_epub_key,
+          label: input.label ?? null,
+          created_at: createdAt,
+        };
+        db.exec('COMMIT');
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
+      return created as GroupRevisionRecord;
+    },
+
+    getCurrentRevision(groupId) {
+      const group = this.getGroup(groupId);
+      if (!group) return null;
+      if (group.current_revision_id != null) {
+        const row = db
+          .prepare('SELECT * FROM group_revisions WHERE id = ?')
+          .get(group.current_revision_id) as Record<string, unknown> | undefined;
+        if (row) {
+          return {
+            id: Number(row.id),
+            group_id: String(row.group_id),
+            revision_number: Number(row.revision_number),
+            cts_hash: String(row.cts_hash),
+            shingle_signature: JSON.parse(String(row.shingle_signature || '[]')) as number[],
+            author_epub_key: String(row.author_epub_key),
+            label: strOrNull(row.label),
+            created_at: Number(row.created_at),
+          };
+        }
+      }
+      // Legacy fallback: latest revision row wins if the pointer was never set.
+      const latest = db
         .prepare(
-          `INSERT INTO group_revisions (group_id, revision_number, cts_hash, shingle_signature, author_epub_key, label, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?)`
+          'SELECT * FROM group_revisions WHERE group_id = ? ORDER BY revision_number DESC LIMIT 1'
         )
-        .run(
-          input.group_id,
-          revNum,
-          input.cts_hash,
-          JSON.stringify(input.shingle_signature),
-          input.author_epub_key,
-          input.label ?? null,
-          createdAt
-        );
+        .get(groupId) as Record<string, unknown> | undefined;
+      if (!latest) return null;
       return {
-        id: Number(info.lastInsertRowid),
-        group_id: input.group_id,
-        revision_number: revNum,
-        cts_hash: input.cts_hash,
-        shingle_signature: input.shingle_signature,
-        author_epub_key: input.author_epub_key,
-        label: input.label ?? null,
-        created_at: createdAt,
+        id: Number(latest.id),
+        group_id: String(latest.group_id),
+        revision_number: Number(latest.revision_number),
+        cts_hash: String(latest.cts_hash),
+        shingle_signature: JSON.parse(String(latest.shingle_signature || '[]')) as number[],
+        author_epub_key: String(latest.author_epub_key),
+        label: strOrNull(latest.label),
+        created_at: Number(latest.created_at),
       };
     },
 
