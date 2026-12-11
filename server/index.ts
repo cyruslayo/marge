@@ -19,6 +19,8 @@ import {
   type PlanTier,
   type PublishedEditionRecord,
   type PushSubscriptionRecord,
+  type RevisionMigrationItemInput,
+  type RevisionMigrationRecord,
   type ServerRepository,
   type UserRecord,
 } from './db';
@@ -2791,6 +2793,129 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           sendJson(res, 201, created);
           return;
         }
+      }
+
+      // POST/GET /api/groups/:id/revisions/:rev/migration — persisted Draft-N
+      // migration summary + per-annotation sidecars (statuses only; triage is
+      // a separate host action and is never auto-set here).
+      const revMigrationMatch = pathname.match(
+        /^\/api\/groups\/([^/]+)\/revisions\/(\d+)\/migration$/
+      );
+      if (revMigrationMatch) {
+        const groupId = decodeURIComponent(revMigrationMatch[1]);
+        const revisionId = Number(revMigrationMatch[2]);
+        const group = repo.getGroup(groupId);
+        if (!group) {
+          sendJson(res, 404, { error: 'Group not found' });
+          return;
+        }
+        const revision = repo.listRevisions(groupId).find((r) => r.id === revisionId);
+        if (!revision) {
+          sendJson(res, 404, { error: 'Revision not found' });
+          return;
+        }
+        if (method === 'GET') {
+          if (requireAuth) {
+            const actorId = requestActorId(req, groupId);
+            const entitlements = repo.resolveGroupEntitlements(groupId);
+            if (!isHostActor(group, actorId) || !entitlements?.editorialAllowed) {
+              sendJson(res, 403, { error: 'Migration summaries are host/editorial only', code: 'UPGRADE_REQUIRED' });
+              return;
+            }
+          }
+          sendJson(res, 200, { migration: repo.getRevisionMigration(groupId, revisionId) });
+          return;
+        }
+        if (method === 'POST') {
+          const raw = await readRawBody(req);
+          const body = JSON.parse(raw.toString('utf8') || '{}') as {
+            summary?: RevisionMigrationRecord['summary'];
+            items?: RevisionMigrationItemInput[];
+          };
+          if (!(await requireHostMutation(req, res, group, body, { editorial: true, failClosed: true }))) {
+            return;
+          }
+          if (!body.summary || !Array.isArray(body.items)) {
+            sendJson(res, 400, { error: 'Missing summary or items' });
+            return;
+          }
+          const result = repo.saveRevisionMigration({
+            group_id: groupId,
+            to_revision_id: revisionId,
+            summary: {
+              total: Number(body.summary.total ?? 0),
+              unchanged: Number(body.summary.unchanged ?? 0),
+              edited: Number(body.summary.edited ?? 0),
+              orphaned: Number(body.summary.orphaned ?? body.summary.resolved_or_removed ?? 0),
+              resolved_or_removed: Number(body.summary.resolved_or_removed ?? body.summary.orphaned ?? 0),
+            },
+            items: body.items.filter(
+              (i) =>
+                i &&
+                typeof i.annotation_id === 'string' &&
+                ['unchanged', 'edited', 'orphaned'].includes(i.status)
+            ),
+            created_by: userFromRequest(req)?.id ?? group.host_user_id,
+          });
+          sendJson(res, 201, result);
+          return;
+        }
+      }
+
+      // PATCH /api/groups/:id/annotations/:aid/triage — host triage sidecars.
+      const triageMatch = pathname.match(
+        /^\/api\/groups\/([^/]+)\/annotations\/([^/]+)\/triage$/
+      );
+      if (method === 'PATCH' && triageMatch) {
+        const groupId = decodeURIComponent(triageMatch[1]);
+        const annotationId = decodeURIComponent(triageMatch[2]);
+        const group = repo.getGroup(groupId);
+        if (!group) {
+          sendJson(res, 404, { error: 'Group not found' });
+          return;
+        }
+        const raw = await readRawBody(req);
+        const body = JSON.parse(raw.toString('utf8') || '{}') as {
+          status?: string | null;
+          note?: string | null;
+        };
+        const editorial = group.mode === 'author_beta';
+        if (
+          !(await requireHostMutation(req, res, group, body, {
+            editorial,
+            failClosed: editorial,
+          }))
+        ) {
+          return;
+        }
+        const allowed = ['open', 'discuss', 'addressed', 'verified', 'intentional'];
+        let status: string | null | undefined;
+        if (body.status !== undefined) {
+          if (body.status === null) status = null;
+          else if (typeof body.status === 'string' && allowed.includes(body.status.toLowerCase())) {
+            status = body.status.toLowerCase();
+          } else {
+            sendJson(res, 400, { error: `status must be one of ${allowed.join(', ')}` });
+            return;
+          }
+        }
+        // Intentional requires a reader-visible rationale (editor rule).
+        if (status === 'intentional' && !body.note?.trim()) {
+          sendJson(res, 400, { error: 'Intentional triage requires a note explaining why' });
+          return;
+        }
+        const ok = repo.setAnnotationTriage(
+          groupId,
+          annotationId,
+          { status, note: body.note ?? undefined },
+          userFromRequest(req)?.id ?? group.host_user_id
+        );
+        if (!ok) {
+          sendJson(res, 404, { error: 'Annotation not found in this Circle' });
+          return;
+        }
+        sendJson(res, 200, { ok: true });
+        return;
       }
 
       // GET/POST /api/groups/:id/telemetry

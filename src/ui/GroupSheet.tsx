@@ -392,15 +392,25 @@ export function GroupSheet({
   }
 
   async function handleJoinAuthorBeta() {
-    if (!joinMeta?.author_epub_key) return;
+    if (!joinMeta) return;
     setJoining(true);
     setError(null);
     try {
       if (!(await reserveSeat())) return;
-      const buf = await downloadBlob(joinMeta.author_epub_key, joinMeta.id);
+      // Preview payloads hide the manuscript key; after taking a seat the
+      // member view carries the LIVE revision key (capability/session attached).
+      const fresh = await getGroup(joinMeta.id).catch(() => joinMeta);
+      const manuscriptKey = fresh.author_epub_key ?? joinMeta.author_epub_key;
+      if (!manuscriptKey) {
+        throw new Error('This beta manuscript is not available yet. Ask the host to resend the invite.');
+      }
+      const buf = await downloadBlob(manuscriptKey, joinMeta.id);
       const bytes = new Uint8Array(buf);
-      const filename = joinMeta.author_epub_key.split('/').pop() || 'manuscript.epub';
+      const filename = manuscriptKey.split('/').pop() || 'manuscript.epub';
       const { doc } = await ingestBytesAndSave(bytes, filename);
+      if (fresh.cts_hash && doc.cts_hash !== fresh.cts_hash) {
+        throw new Error('Downloaded manuscript does not match the current draft. Please try again.');
+      }
       if (typeof window !== 'undefined') {
         const keyFromUrl = extractKeyFromHash(window.location.hash);
         if (keyFromUrl && typeof storageClient.saveGroupKey === 'function') {

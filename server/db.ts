@@ -195,6 +195,32 @@ export interface GroupRevisionRecord {
   created_at: number;
 }
 
+export type MigrationStatus = 'unchanged' | 'edited' | 'orphaned';
+
+export interface RevisionMigrationItemInput {
+  annotation_id: string;
+  status: MigrationStatus;
+  resolved_block_index: number | null;
+  resolved_start_offset?: number | null;
+  resolved_end_offset?: number | null;
+  score?: number | null;
+}
+
+export interface RevisionMigrationRecord {
+  id: number;
+  group_id: string;
+  to_revision_id: number;
+  summary: {
+    total: number;
+    unchanged: number;
+    edited: number;
+    orphaned: number;
+    resolved_or_removed?: number;
+  };
+  created_by: string | null;
+  created_at: number;
+}
+
 export interface TelemetryAggRecord {
   group_id: string;
   block_index: number;
@@ -520,6 +546,33 @@ export interface ServerRepository {
   }): GroupRevisionRecord;
   listRevisions(groupId: string): GroupRevisionRecord[];
   getCurrentRevision(groupId: string): GroupRevisionRecord | null;
+  saveRevisionMigration(input: {
+    group_id: string;
+    to_revision_id: number;
+    summary: RevisionMigrationRecord['summary'];
+    items: RevisionMigrationItemInput[];
+    created_by?: string | null;
+  }): { migration: RevisionMigrationRecord; saved_items: number };
+  getRevisionMigration(groupId: string, toRevisionId: number): RevisionMigrationRecord | null;
+  /** Host triage on one annotation (sidecars only). Returns false when not found in group. */
+  setAnnotationTriage(
+    groupId: string,
+    annotationId: string,
+    patch: { status?: string | null; note?: string | null },
+    actorId: string | null
+  ): boolean;
+  listAnnotationTriage(groupId: string): Array<{
+    annotation_id: string;
+    author_id: string;
+    doc_hash: string;
+    migration_status: string | null;
+    target_revision_id: number | null;
+    resolved_block_index: number | null;
+    triage_status: string | null;
+    triage_note: string | null;
+    triaged_by: string | null;
+    triaged_at: number | null;
+  }>;
   upsertTelemetry(
     groupId: string,
     entries: Array<{ block_index: number; dwell_ms: number; reread_count: number }>
@@ -728,6 +781,18 @@ CREATE INDEX IF NOT EXISTS idx_group_revisions_author_epub_key
   ON group_revisions(author_epub_key);
 CREATE INDEX IF NOT EXISTS idx_groups_author_epub_key
   ON groups(author_epub_key);
+
+CREATE TABLE IF NOT EXISTS revision_migrations (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  group_id TEXT NOT NULL,
+  to_revision_id INTEGER NOT NULL,
+  summary_json TEXT NOT NULL,
+  created_by TEXT,
+  created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_revision_migrations_group
+  ON revision_migrations(group_id, to_revision_id);
 
 CREATE TABLE IF NOT EXISTS reading_telemetry_agg (
   group_id TEXT NOT NULL,
@@ -1268,6 +1333,24 @@ export function createServerRepository(
   }
   if (!annCols.some((c) => c.name === 'updated_at')) {
     db.exec('ALTER TABLE synced_annotations ADD COLUMN updated_at INTEGER');
+  }
+  // Author Beta migration/triage sidecars (kept off payload_json so HLC-wins
+  // annotation sync can never clobber host triage state).
+  for (const [col, ddl] of [
+    ['target_revision_id', 'INTEGER'],
+    ['migration_status', 'TEXT'],
+    ['resolved_block_index', 'INTEGER'],
+    ['resolved_start_offset', 'INTEGER'],
+    ['resolved_end_offset', 'INTEGER'],
+    ['migration_score', 'REAL'],
+    ['triage_status', 'TEXT'],
+    ['triage_note', 'TEXT'],
+    ['triaged_by', 'TEXT'],
+    ['triaged_at', 'INTEGER'],
+  ] as const) {
+    if (!annCols.some((c) => c.name === col)) {
+      db.exec(`ALTER TABLE synced_annotations ADD COLUMN ${col} ${ddl}`);
+    }
   }
   db.exec('CREATE INDEX IF NOT EXISTS idx_synced_annotations_seq ON synced_annotations(group_id, seq)');
 
@@ -2106,6 +2189,122 @@ export function createServerRepository(
         author_epub_key: String(row.author_epub_key),
         label: strOrNull(row.label),
         created_at: Number(row.created_at),
+      }));
+    },
+
+    saveRevisionMigration(input) {
+      const createdAt = Date.now();
+      let migration: RevisionMigrationRecord | null = null;
+      let savedItems = 0;
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const info = db
+          .prepare(
+            `INSERT INTO revision_migrations (group_id, to_revision_id, summary_json, created_by, created_at)
+             VALUES (?, ?, ?, ?, ?)`
+          )
+          .run(
+            input.group_id,
+            input.to_revision_id,
+            JSON.stringify(input.summary),
+            input.created_by ?? null,
+            createdAt
+          );
+        const stmt = db.prepare(
+          `UPDATE synced_annotations
+           SET target_revision_id = ?, migration_status = ?, resolved_block_index = ?,
+               resolved_start_offset = ?, resolved_end_offset = ?, migration_score = ?
+           WHERE id = ? AND group_id = ?`
+        );
+        for (const item of input.items) {
+          const res = stmt.run(
+            input.to_revision_id,
+            item.status,
+            item.resolved_block_index,
+            item.resolved_start_offset ?? null,
+            item.resolved_end_offset ?? null,
+            item.score ?? null,
+            item.annotation_id,
+            input.group_id
+          );
+          if (Number(res.changes ?? 0) > 0) savedItems++;
+        }
+        migration = {
+          id: Number(info.lastInsertRowid),
+          group_id: input.group_id,
+          to_revision_id: input.to_revision_id,
+          summary: input.summary,
+          created_by: input.created_by ?? null,
+          created_at: createdAt,
+        };
+        db.exec('COMMIT');
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
+      return { migration: migration as RevisionMigrationRecord, saved_items: savedItems };
+    },
+
+    getRevisionMigration(groupId, toRevisionId) {
+      const row = db
+        .prepare(
+          `SELECT * FROM revision_migrations
+           WHERE group_id = ? AND to_revision_id = ?
+           ORDER BY id DESC LIMIT 1`
+        )
+        .get(groupId, toRevisionId) as Record<string, unknown> | undefined;
+      if (!row) return null;
+      return {
+        id: Number(row.id),
+        group_id: String(row.group_id),
+        to_revision_id: Number(row.to_revision_id),
+        summary: JSON.parse(String(row.summary_json || '{}')),
+        created_by: strOrNull(row.created_by),
+        created_at: Number(row.created_at),
+      };
+    },
+
+    setAnnotationTriage(groupId, annotationId, patch, actorId) {
+      const sets: string[] = [];
+      const values: unknown[] = [];
+      if (patch.status !== undefined) {
+        sets.push('triage_status = ?');
+        values.push(patch.status);
+      }
+      if (patch.note !== undefined) {
+        sets.push('triage_note = ?');
+        values.push(patch.note);
+      }
+      if (sets.length === 0) return false;
+      sets.push('triaged_by = ?', 'triaged_at = ?');
+      values.push(actorId, Date.now(), annotationId, groupId);
+      const res = db
+        .prepare(`UPDATE synced_annotations SET ${sets.join(', ')} WHERE id = ? AND group_id = ?`)
+        .run(...(values as never[]));
+      return Number(res.changes ?? 0) > 0;
+    },
+
+    listAnnotationTriage(groupId) {
+      const rows = db
+        .prepare(
+          `SELECT id, author_id, doc_hash, migration_status, target_revision_id,
+                  resolved_block_index, triage_status, triage_note, triaged_by, triaged_at
+           FROM synced_annotations
+           WHERE group_id = ? AND (migration_status IS NOT NULL OR triage_status IS NOT NULL)
+           ORDER BY created_at ASC`
+        )
+        .all(groupId) as Array<Record<string, unknown>>;
+      return rows.map((r) => ({
+        annotation_id: String(r.id),
+        author_id: String(r.author_id),
+        doc_hash: String(r.doc_hash),
+        migration_status: strOrNull(r.migration_status),
+        target_revision_id: numOrNull(r.target_revision_id),
+        resolved_block_index: numOrNull(r.resolved_block_index),
+        triage_status: strOrNull(r.triage_status),
+        triage_note: strOrNull(r.triage_note),
+        triaged_by: strOrNull(r.triaged_by),
+        triaged_at: numOrNull(r.triaged_at),
       }));
     },
 

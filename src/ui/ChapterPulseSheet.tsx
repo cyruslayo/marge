@@ -19,6 +19,9 @@ import {
   type GroupMode,
   listGroupCheckpoints,
   listGroupMilestones,
+  listGroupRevisions,
+  saveRevisionMigration,
+  type GroupRevision,
   type ProgressSnapshot,
   type Roster,
   type SocketStatus,
@@ -156,6 +159,7 @@ export function ChapterPulseSheet({
   const [goalDue, setGoalDue] = useState(defaultGoalDate);
   const [goalSaving, setGoalSaving] = useState(false);
   const [migrationSummary, setMigrationSummary] = useState<RevisionMigrationSummary | null>(null);
+  const [revisions, setRevisions] = useState<GroupRevision[]>([]);
   const [draft2Doc, setDraft2Doc] = useState<CanonicalDocument | null>(null);
   const draftInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -246,6 +250,11 @@ export function ChapterPulseSheet({
           if (active) setTelemetryBlocks(rows.slice(0, 5));
         })
         .catch(() => {});
+      void listGroupRevisions(groupId)
+        .then((rows) => {
+          if (active) setRevisions(rows);
+        })
+        .catch(() => {});
     }
 
     return () => {
@@ -325,10 +334,20 @@ export function ChapterPulseSheet({
   async function handleDraftUpload(file: File) {
     if (!doc) return;
     const rawBytes = new Uint8Array(await file.arrayBuffer());
-    const ingested = await mediaClient.ingestEpub(rawBytes.slice());
+    // Format parity with Draft 1: EPUB/PDF/DOCX/Markdown/TXT all ingest here.
+    const ingested = await mediaClient.ingestDocument(rawBytes.slice(), file.name);
     const newDoc = await mediaClient.readCanonicalDocument(ingested.opfs_cts_path);
-    const epubKey = `rev_${groupId}_${globalThis.crypto.randomUUID()}.epub`;
-    await uploadBlob(epubKey, rawBytes, 'application/epub+zip', groupId);
+    const ext = file.name.split('.').pop()?.toLowerCase() || 'epub';
+    const epubKey = `rev_${groupId}_${globalThis.crypto.randomUUID()}.${ext}`;
+    const mimeByExt: Record<string, string> = {
+      epub: 'application/epub+zip',
+      pdf: 'application/pdf',
+      docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      md: 'text/markdown',
+      markdown: 'text/markdown',
+      txt: 'text/plain',
+    };
+    await uploadBlob(epubKey, rawBytes, mimeByExt[ext] ?? 'application/octet-stream', groupId);
     const revPayload = {
       cts_hash: ingested.cts_hash,
       shingle_signature: ingested.shingle_signature,
@@ -336,7 +355,7 @@ export function ChapterPulseSheet({
       label: file.name,
     };
     const sig = await signHostBody(revPayload);
-    await createGroupRevision(groupId, revPayload, sig);
+    const revision = await createGroupRevision(groupId, revPayload, sig);
     const prior = await storageClient.getVisibleAnnotations({
       local_doc_hash: doc.cts_hash,
       group_id: groupId,
@@ -345,8 +364,38 @@ export function ChapterPulseSheet({
       end_block: doc.total_blocks,
       debrief_mode: true,
     });
+    const summary = migrateAnnotationsToDraft(prior, newDoc);
     setDraft2Doc(newDoc);
-    setMigrationSummary(migrateAnnotationsToDraft(prior, newDoc));
+    setMigrationSummary(summary);
+    setRevisions((prev) =>
+      prev.some((r) => r.id === revision.id) ? prev : [...prev, revision]
+    );
+    // Persist classification server-side (sidecars only; never auto-addressed).
+    try {
+      const migPayload = {
+        summary: {
+          total: summary.total,
+          unchanged: summary.unchanged,
+          edited: summary.edited,
+          orphaned: summary.resolved_or_removed,
+          resolved_or_removed: summary.resolved_or_removed,
+        },
+        items: summary.items.map((item) => ({
+          annotation_id: item.annotation.id,
+          status:
+            (item.classification === 'resolved_or_removed'
+              ? 'orphaned'
+              : item.classification) as 'unchanged' | 'edited' | 'orphaned',
+          resolved_block_index: item.resolved.block_index,
+          resolved_start_offset: item.resolved.start_offset,
+          resolved_end_offset: item.resolved.end_offset,
+        })),
+      };
+      const migSig = await signHostBody(migPayload);
+      await saveRevisionMigration(groupId, revision.id, migPayload, migSig);
+    } catch {
+      // Ephemeral summary above still shows; persistence retries next upload.
+    }
   }
 
   const passages = useMemo(() => buildPulsePassages(doc, hotspots), [doc, hotspots]);
@@ -859,7 +908,7 @@ export function ChapterPulseSheet({
                       <input
                         ref={draftInputRef}
                         type="file"
-                        accept=".epub,application/epub+zip"
+                        accept=".epub,.pdf,.docx,.md,.txt,application/epub+zip,application/pdf,application/octet-stream"
                         className="hidden"
                         onChange={(e) => {
                           const file = e.target.files?.[0];
@@ -873,8 +922,22 @@ export function ChapterPulseSheet({
                         className="min-h-[40px] w-full rounded-xl border px-3 text-xs font-medium cursor-pointer"
                         style={{ borderColor: 'var(--reader-border)' }}
                       >
-                        Upload Draft 2 EPUB & migrate notes
+                        Upload Draft 2 & migrate notes
                       </button>
+                      {revisions.length > 0 && (
+                        <ul className="space-y-1 text-xs" style={MUTED_STYLE}>
+                          {revisions.map((rev, idx) => (
+                            <li key={rev.id} className="flex items-center justify-between gap-2">
+                              <span>
+                                Revision {rev.revision_number}
+                                {rev.label ? ` — ${rev.label}` : ''}
+                                {idx === revisions.length - 1 ? ' · live' : ''}
+                              </span>
+                              <span>{new Date(rev.created_at).toLocaleDateString()}</span>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
                       {migrationSummary && (
                         <div className="space-y-2">
                           <p className="text-xs" style={MUTED_STYLE}>

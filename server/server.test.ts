@@ -5129,4 +5129,102 @@ describe('Author Beta S1 auth, blob gate & responses', () => {
     });
     expect(telPost.status).toBe(403);
   });
+
+  it('persists revision migration sidecars and applies host triage rules (S2)', async () => {
+    const host = account('s1-mig-host@example.com');
+    const member = account('s1-mig-member@example.com');
+    const group = betaGroup(host.id);
+    s1Server.repo.upsertMember(group.id, host.id, { display_name: 'Host' });
+    s1Server.repo.upsertMember(group.id, member.id, { display_name: 'Member' });
+
+    const ann = await fetch(`${s1Base}/api/groups/${group.id}/annotations`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...bearer(member.token) },
+      body: JSON.stringify({
+        id: 's1-ann-1',
+        doc_hash: group.cts_hash,
+        author_id: member.id,
+        type: 'comment',
+        body_text: 'This passage drags',
+        anchor: { block_index: 3, start_offset: 0, end_offset: 5, exact: 'This ' },
+        created_at: Date.now(),
+      }),
+    });
+    expect(ann.status).toBe(200);
+
+    const revRes = await fetch(`${s1Base}/api/groups/${group.id}/revisions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...bearer(host.token) },
+      body: JSON.stringify({
+        cts_hash: 's1-draft2',
+        shingle_signature: [7],
+        author_epub_key: 's1-draft2.epub',
+        label: 'Draft 2',
+      }),
+    });
+    expect(revRes.status).toBe(201);
+    const revision = (await revRes.json()) as { id: number };
+
+    const migRes = await fetch(
+      `${s1Base}/api/groups/${group.id}/revisions/${revision.id}/migration`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...bearer(host.token) },
+        body: JSON.stringify({
+          summary: { total: 2, unchanged: 1, edited: 1, orphaned: 0 },
+          items: [
+            { annotation_id: 's1-ann-1', status: 'edited', resolved_block_index: 4 },
+            { annotation_id: 'does-not-exist', status: 'unchanged', resolved_block_index: 0 },
+          ],
+        }),
+      }
+    );
+    expect(migRes.status).toBe(201);
+    expect(await migRes.json()).toMatchObject({ saved_items: 1 });
+
+    const triage = s1Server.repo.listAnnotationTriage(group.id);
+    expect(triage).toHaveLength(1);
+    expect(triage[0]).toMatchObject({
+      annotation_id: 's1-ann-1',
+      migration_status: 'edited',
+      resolved_block_index: 4,
+      triage_status: null,
+    });
+
+    const intentionalNoNote = await fetch(
+      `${s1Base}/api/groups/${group.id}/annotations/s1-ann-1/triage`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', ...bearer(host.token) },
+        body: JSON.stringify({ status: 'intentional' }),
+      }
+    );
+    expect(intentionalNoNote.status).toBe(400);
+
+    const addressed = await fetch(`${s1Base}/api/groups/${group.id}/annotations/s1-ann-1/triage`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', ...bearer(host.token) },
+      body: JSON.stringify({ status: 'addressed' }),
+    });
+    expect(addressed.status).toBe(200);
+    expect(s1Server.repo.listAnnotationTriage(group.id)[0].triage_status).toBe('addressed');
+
+    const memberTriage = await fetch(
+      `${s1Base}/api/groups/${group.id}/annotations/s1-ann-1/triage`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', ...bearer(member.token) },
+        body: JSON.stringify({ status: 'open' }),
+      }
+    );
+    expect(memberTriage.status).toBe(403);
+
+    const fetched = await fetch(
+      `${s1Base}/api/groups/${group.id}/revisions/${revision.id}/migration`,
+      { headers: bearer(host.token) }
+    );
+    expect(fetched.status).toBe(200);
+    const fetchedJson = (await fetched.json()) as { migration: { summary: unknown } | null };
+    expect(fetchedJson.migration?.summary).toMatchObject({ edited: 1 });
+  });
 });

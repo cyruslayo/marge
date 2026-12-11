@@ -993,6 +993,55 @@ export async function createGroupRevision(
   });
 }
 
+export interface RevisionMigrationItem {
+  annotation_id: string;
+  status: 'unchanged' | 'edited' | 'orphaned';
+  resolved_block_index: number | null;
+  resolved_start_offset?: number | null;
+  resolved_end_offset?: number | null;
+  score?: number | null;
+}
+
+export interface RevisionMigrationSummaryWire {
+  total: number;
+  unchanged: number;
+  edited: number;
+  orphaned: number;
+  resolved_or_removed?: number;
+}
+
+/** Persists the Draft-N migration classification computed on the host device. */
+export async function saveRevisionMigration(
+  groupId: string,
+  revisionId: number,
+  input: { summary: RevisionMigrationSummaryWire; items: RevisionMigrationItem[] },
+  signature?: string | null
+): Promise<{ saved_items: number }> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (signature) headers['x-marge-sig'] = signature;
+  return fetchJson<{ saved_items: number }>(
+    `/api/groups/${encodeURIComponent(groupId)}/revisions/${revisionId}/migration`,
+    { method: 'POST', headers, body: JSON.stringify(input) }
+  );
+}
+
+export async function getRevisionMigration(
+  groupId: string,
+  revisionId: number
+): Promise<{
+  id: number;
+  summary: RevisionMigrationSummaryWire;
+  created_at: number;
+} | null> {
+  const res = await fetchJson<{
+    migration: { id: number; summary: RevisionMigrationSummaryWire; created_at: number } | null;
+  }>(
+    `/api/groups/${encodeURIComponent(groupId)}/revisions/${revisionId}/migration`,
+    { credentials: 'include' }
+  );
+  return res.migration;
+}
+
 export interface TelemetryAggBlock {
   group_id: string;
   block_index: number;
