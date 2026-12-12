@@ -78,6 +78,8 @@ afterEach(async () => {
 });
 
 async function openApp() {
+  // Landing is the front door since the marketing page shipped; deep-link to the shelf.
+  window.history.replaceState(null, '', '#shelf');
   const root = createRoot(document.body.appendChild(document.createElement('div')));
   await act(async () => root.render(createElement(StrictMode, null, createElement(App))));
   unmount = () => act(async () => root.unmount());
