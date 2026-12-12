@@ -1,8 +1,14 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createHlcState, tickHlc } from '../core/hlc';
 import { countWords, estimateReadingMinutes, toLocalDayKey } from '../core/readingStats';
-import { type Annotation, type CanonicalBlock, CTS_SCHEMA_VERSION } from '../core/types';
-import { storageClient } from '../workers/workerClient';
+import {
+  type Annotation,
+  type CanonicalBlock,
+  type CanonicalDocument,
+  CTS_SCHEMA_VERSION,
+} from '../core/types';
+import { migrateAnnotationsToDraft, type RevisionMigrationSummary } from '../core/revisionMigrator';
+import { mediaClient, storageClient } from '../workers/workerClient';
 import type {
   Bookmark,
   StorageMode,
@@ -10,6 +16,7 @@ import type {
   VisibleAnnotation,
 } from '../workers/rpcTypes';
 import {
+  downloadBlob,
   getClientUserId,
   getOwnUserIds,
   getProfile,
@@ -19,6 +26,7 @@ import {
   listBetaForms,
   listGroupCheckpoints,
   type MeResponse,
+  setSavedGroupForDoc,
   type StageControlPayload,
   type WebRtcSignalPayload,
 } from '../workers/syncClient';
@@ -382,6 +390,96 @@ export function ReaderView({
   const [dismissedCheckpoints, setDismissedCheckpoints] = useState<Set<string>>(() => new Set());
   const [betaForms, setBetaForms] = useState<BetaForm[]>([]);
   const [dismissedForms, setDismissedForms] = useState<Set<string>>(() => new Set());
+  // Draft-2 update flow (author_beta): staged download -> preview -> switch.
+  const [draftStage, setDraftStage] = useState<'idle' | 'staging' | 'preview'>('idle');
+  const [draftError, setDraftError] = useState<string | null>(null);
+  const [draftPreview, setDraftPreview] = useState<{
+    newDoc: CanonicalDocument;
+    ingested: Awaited<ReturnType<typeof mediaClient.ingestDocument>>;
+    summary: RevisionMigrationSummary;
+  } | null>(null);
+  const [dismissedDraftRevision, setDismissedDraftRevision] = useState<number | null>(null);
+
+  const pendingDraftRevision =
+    isSyncedGroup &&
+    groupMeta?.mode === 'author_beta' &&
+    groupMeta.current_revision &&
+    doc &&
+    groupMeta.current_revision.cts_hash !== doc.cts_hash &&
+    dismissedDraftRevision !== groupMeta.current_revision.revision_number
+      ? groupMeta.current_revision
+      : null;
+
+  async function stageDraftUpdate() {
+    if (!doc || !groupMeta?.current_revision || !groupMeta.author_epub_key) return;
+    setDraftStage('staging');
+    setDraftError(null);
+    try {
+      const buf = await downloadBlob(groupMeta.author_epub_key, activeGroupId);
+      const filename = groupMeta.author_epub_key.split('/').pop() || 'manuscript.epub';
+      const ingested = await mediaClient.ingestDocument(new Uint8Array(buf), filename);
+      if (ingested.cts_hash !== groupMeta.current_revision.cts_hash) {
+        throw new Error('Downloaded manuscript does not match the current draft.');
+      }
+      const newDoc = await mediaClient.readCanonicalDocument(ingested.opfs_cts_path);
+      const prior = await storageClient.getVisibleAnnotations({
+        local_doc_hash: doc.cts_hash,
+        group_id: activeGroupId,
+        current_user_id: userId,
+        start_block: 0,
+        end_block: doc.total_blocks,
+        debrief_mode: true,
+      });
+      const summary = migrateAnnotationsToDraft(prior, newDoc);
+      setDraftPreview({ newDoc, ingested, summary });
+      setDraftStage('preview');
+    } catch (err) {
+      setDraftError(
+        err instanceof Error ? err.message : 'Could not download the new draft — your current draft is untouched.'
+      );
+      setDraftStage('idle');
+    }
+  }
+
+  async function applyDraftUpdate() {
+    if (!doc || !draftPreview || !groupMeta) return;
+    setDraftError(null);
+    try {
+      const { ingested, summary } = draftPreview;
+      await storageClient.upsertDocument({
+        cts_hash: ingested.cts_hash,
+        title: ingested.title,
+        opfs_cts_path: ingested.opfs_cts_path,
+        total_blocks: ingested.total_blocks,
+        shingle_signature: ingested.shingle_signature,
+      });
+      await storageClient.upsertDocumentMeta({
+        cts_hash: ingested.cts_hash,
+        author: ingested.author ?? null,
+        language: ingested.language ?? null,
+        cover_asset_id: ingested.cover_asset_id ?? null,
+      });
+      // Carry own notes onto the new draft where their anchor still resolves.
+      for (const item of summary.items) {
+        if (item.classification === 'resolved_or_removed') continue;
+        await storageClient.saveAnnotation({
+          ...item.annotation,
+          local_doc_hash: ingested.cts_hash,
+          local_block_index: item.resolved.block_index,
+          local_start_offset: item.resolved.start_offset,
+          local_end_offset: item.resolved.end_offset,
+          resolution_status: item.resolved.status,
+          sync_status: 'local',
+        });
+      }
+      setSavedGroupForDoc(ingested.cts_hash, activeGroupId);
+      window.location.hash = `#read/${encodeURIComponent(ingested.cts_hash)}`;
+    } catch (err) {
+      setDraftError(
+        err instanceof Error ? err.message : 'Could not switch drafts — your current draft is untouched.'
+      );
+    }
+  }
   const [showFinalForm, setShowFinalForm] = useState(false);
   useEffect(() => {
     if (!isSyncedGroup) {
@@ -1119,7 +1217,84 @@ export function ReaderView({
         onStay={shieldGuard.stayLocal}
       />
 
-      {activeForm && !showFinalForm && chapterFraction >= 0.8 && (
+      {pendingDraftRevision && !showFinalForm && (
+        <div className="fixed bottom-16 left-1/2 z-30 w-[calc(100%-2rem)] max-w-lg -translate-x-1/2">
+          <section
+            data-interactive="true"
+            aria-label="New beta draft available"
+            style={{
+              backgroundColor: 'var(--reader-surface, #FFFFFF)',
+              borderColor: 'var(--reader-border, #E7E5E4)',
+              color: 'var(--reader-text, #1C1917)',
+            }}
+            className="rounded-2xl border p-4 shadow-xs space-y-3"
+          >
+            <p className="text-sm font-medium">
+              Draft {pendingDraftRevision.revision_number} is ready
+              {pendingDraftRevision.label ? ` — ${pendingDraftRevision.label}` : ''}
+            </p>
+            <p className="text-xs leading-relaxed opacity-80">
+              Nobody is switched automatically. Switching downloads the new draft and carries
+              your notes over where they still match the text.
+            </p>
+            {draftStage === 'preview' && draftPreview && (
+              <p role="status" className="text-xs">
+                Your notes in the new draft: {draftPreview.summary.unchanged} unchanged,{' '}
+                {draftPreview.summary.edited} on revised passages,{' '}
+                {draftPreview.summary.resolved_or_removed} couldn’t be placed (they stay on this draft).
+              </p>
+            )}
+            {draftError && (
+              <p role="alert" className="text-xs text-rose-700">
+                {draftError}
+              </p>
+            )}
+            <div className="flex gap-2">
+              {draftStage === 'preview' ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => void applyDraftUpdate()}
+                    className="min-h-[44px] flex-1 rounded-xl bg-stone-900 px-3 text-sm font-medium text-white cursor-pointer"
+                  >
+                    Switch to Draft {pendingDraftRevision.revision_number}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDraftStage('idle');
+                      setDraftPreview(null);
+                    }}
+                    className="min-h-[44px] rounded-xl border px-3 text-xs font-medium cursor-pointer"
+                  >
+                    Keep reading this draft
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    disabled={draftStage === 'staging'}
+                    onClick={() => void stageDraftUpdate()}
+                    className="min-h-[44px] flex-1 rounded-xl bg-stone-900 px-3 text-sm font-medium text-white cursor-pointer disabled:opacity-50"
+                  >
+                    {draftStage === 'staging' ? 'Preparing…' : draftError ? 'Retry download' : 'Review the new draft'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDismissedDraftRevision(pendingDraftRevision.revision_number)}
+                    className="min-h-[44px] rounded-xl border px-3 text-xs font-medium cursor-pointer"
+                  >
+                    Later
+                  </button>
+                </>
+              )}
+            </div>
+          </section>
+        </div>
+      )}
+
+      {activeForm && !showFinalForm && !pendingDraftRevision && chapterFraction >= 0.8 && (
         <div className="fixed bottom-16 left-1/2 z-30 w-[calc(100%-2rem)] max-w-lg -translate-x-1/2">
           <BetaFormCard
             key={activeForm.id}
@@ -1136,7 +1311,7 @@ export function ReaderView({
         </div>
       )}
 
-      {!activeForm && activeCheckpoint && !showFinalForm && (
+      {!activeForm && !pendingDraftRevision && activeCheckpoint && !showFinalForm && (
         <div className="fixed bottom-16 left-1/2 z-30 w-[calc(100%-2rem)] max-w-lg -translate-x-1/2">
           <CheckpointCard
             groupId={activeGroupId}

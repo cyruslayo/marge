@@ -1291,7 +1291,9 @@ export function GroupSheet({
                 className="mt-0.5 h-4 w-4 accent-amber-700"
               />
               <span>
-                End-to-end encrypted Circle (the key travels only in the invite link)
+                End-to-end encrypted Circle (the key travels only in the invite link;
+                margin notes are encrypted — the manuscript download and any shared
+                reading time are not)
               </span>
             </label>
 
