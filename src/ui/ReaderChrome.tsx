@@ -203,9 +203,12 @@ export function ReaderChrome({
                 className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl px-2 transition-transform duration-100 ease-out hover:opacity-80 active:scale-95 disabled:opacity-40 cursor-pointer"
               >
                 <svg viewBox="0 0 20 20" className="h-4.5 w-4.5 stroke-current" fill="none" strokeWidth="1.7">
-                  <path d="M4 12V9.5a6 6 0 0 1 12 0V12" strokeLinecap="round" />
-                  <rect x="3" y="11.5" width="3.2" height="5" rx="1.4" />
-                  <rect x="13.8" y="11.5" width="3.2" height="5" rx="1.4" />
+                  <path
+                    d="M3.5 8.2h2.8l3.9-3.4v10.4l-3.9-3.4H3.5a.8.8 0 0 1-.8-.8V9a.8.8 0 0 1 .8-.8z"
+                    strokeLinejoin="round"
+                  />
+                  <path d="M13 7.4a3.6 3.6 0 0 1 0 5.2" strokeLinecap="round" />
+                  <path d="M15.2 5.4a6.4 6.4 0 0 1 0 9.2" strokeLinecap="round" />
                 </svg>
               </button>
             )}
@@ -215,6 +218,11 @@ export function ReaderChrome({
                 onClick={onToggleCommentary}
                 aria-pressed={commentaryEnabled}
                 aria-label="Director's Commentary mode"
+                title={
+                  commentaryEnabled
+                    ? "Close Director's Commentary"
+                    : "Director's Commentary & Live Stage"
+                }
                 style={
                   commentaryEnabled
                     ? {

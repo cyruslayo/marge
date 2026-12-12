@@ -94,7 +94,7 @@ function SortMenu({ value, onChange }: SortMenuProps) {
           role="menu"
           aria-label="Sort books"
           onKeyDown={moveFocus}
-          className="absolute right-0 z-30 mt-1 min-w-[11rem] rounded-xl border border-stone-200 bg-white p-1 shadow-lg"
+          className="absolute left-0 sm:left-auto sm:right-0 z-30 mt-1 min-w-[11rem] rounded-xl border border-stone-200 bg-white p-1 shadow-lg"
         >
           {SORT_OPTIONS.map((option) => {
             const checked = option.value === value;
@@ -176,7 +176,7 @@ export function LibraryToolbar({
 }: LibraryToolbarProps) {
   return (
     <div className="space-y-3">
-      <div className="flex items-center gap-2">
+      <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
         <div className="relative min-w-0 flex-1">
           <input
             ref={searchRef}
@@ -208,45 +208,47 @@ export function LibraryToolbar({
           )}
         </div>
 
-        <SortMenu value={sort} onChange={onSortChange} />
+        <div className="flex items-center justify-between gap-2 sm:justify-end">
+          <SortMenu value={sort} onChange={onSortChange} />
 
-        <div role="group" aria-label="View" className="flex shrink-0 rounded-xl border border-stone-200 bg-white p-0.5">
+          <div role="group" aria-label="View" className="flex shrink-0 rounded-xl border border-stone-200 bg-white p-0.5">
+            <button
+              type="button"
+              aria-label="Grid view"
+              aria-pressed={view === 'grid'}
+              onClick={() => onViewChange('grid')}
+              className={`flex h-9 w-9 items-center justify-center rounded-lg cursor-pointer ${FOCUS_RING} ${
+                view === 'grid' ? 'bg-stone-900 text-white' : 'text-stone-600 hover:bg-stone-100'
+              }`}
+            >
+              <GridIcon />
+            </button>
+            <button
+              type="button"
+              aria-label="List view"
+              aria-pressed={view === 'list'}
+              onClick={() => onViewChange('list')}
+              className={`flex h-9 w-9 items-center justify-center rounded-lg cursor-pointer ${FOCUS_RING} ${
+                view === 'list' ? 'bg-stone-900 text-white' : 'text-stone-600 hover:bg-stone-100'
+              }`}
+            >
+              <ListIcon />
+            </button>
+          </div>
+
           <button
             type="button"
-            aria-label="Grid view"
-            aria-pressed={view === 'grid'}
-            onClick={() => onViewChange('grid')}
-            className={`flex h-9 w-9 items-center justify-center rounded-lg cursor-pointer ${FOCUS_RING} ${
-              view === 'grid' ? 'bg-stone-900 text-white' : 'text-stone-600 hover:bg-stone-100'
+            aria-pressed={selecting}
+            onClick={onToggleSelecting}
+            className={`min-h-[40px] shrink-0 rounded-xl border px-3 text-sm font-medium cursor-pointer ${FOCUS_RING} ${
+              selecting
+                ? 'border-amber-700 bg-amber-50 text-amber-900'
+                : 'border-stone-200 bg-white text-stone-800 hover:bg-stone-50'
             }`}
           >
-            <GridIcon />
-          </button>
-          <button
-            type="button"
-            aria-label="List view"
-            aria-pressed={view === 'list'}
-            onClick={() => onViewChange('list')}
-            className={`flex h-9 w-9 items-center justify-center rounded-lg cursor-pointer ${FOCUS_RING} ${
-              view === 'list' ? 'bg-stone-900 text-white' : 'text-stone-600 hover:bg-stone-100'
-            }`}
-          >
-            <ListIcon />
+            Select
           </button>
         </div>
-
-        <button
-          type="button"
-          aria-pressed={selecting}
-          onClick={onToggleSelecting}
-          className={`min-h-[40px] shrink-0 rounded-xl border px-3 text-sm font-medium cursor-pointer ${FOCUS_RING} ${
-            selecting
-              ? 'border-amber-700 bg-amber-50 text-amber-900'
-              : 'border-stone-200 bg-white text-stone-800 hover:bg-stone-50'
-          }`}
-        >
-          Select
-        </button>
       </div>
 
       <div
