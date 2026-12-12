@@ -113,6 +113,8 @@ interface LibraryShelfProps {
     groupId?: string | null,
     tier?: 'book_club_pro' | 'author_pass'
   ) => void;
+  /** Open the marketing landing page from the shelf header. */
+  onOpenLanding?: () => void;
   /** Re-read the account after a renewal or promo redemption. */
   onRefreshMe?: () => void;
 }
@@ -150,6 +152,7 @@ export function LibraryShelf({
   me,
   onOpenAccount,
   onRequireUpgrade,
+  onOpenLanding,
   onRefreshMe,
 }: LibraryShelfProps) {
   const [ingesting, setIngesting] = useState(false);
@@ -784,9 +787,20 @@ export function LibraryShelf({
         )}
         <div className="mx-auto flex h-14 max-w-3xl items-center justify-between gap-3 px-4 sm:px-6">
           <div className="flex items-center gap-2.5">
-            <h1 className="marge-serif text-2xl font-semibold tracking-tight text-stone-900">
-              Marge
-            </h1>
+            {onOpenLanding ? (
+              <button
+                type="button"
+                onClick={onOpenLanding}
+                aria-label="Back to the Marge landing page"
+                className="marge-serif text-2xl font-semibold tracking-tight text-stone-900 transition-colors hover:text-amber-900 cursor-pointer"
+              >
+                Marge
+              </button>
+            ) : (
+              <h1 className="marge-serif text-2xl font-semibold tracking-tight text-stone-900">
+                Marge
+              </h1>
+            )}
           </div>
 
           <div className="flex items-center gap-1.5">
@@ -1224,7 +1238,7 @@ export function LibraryShelf({
                   Continue Reading
                 </h2>
                 <div className="group flex w-full flex-col justify-between rounded-2xl border border-stone-200 bg-white p-5 text-left shadow-xs transition-all duration-100 ease-out hover:border-stone-300 hover:shadow-md">
-                  <div className="flex items-start justify-between gap-3">
+                  <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
                     <div className="flex min-w-0 flex-1 items-start gap-4">
                       <BookCover
                         ctsHash={heroDoc.cts_hash}
@@ -1249,7 +1263,7 @@ export function LibraryShelf({
                         </p>
                       </button>
                     </div>
-                    <div className="flex shrink-0 items-center gap-1.5">
+                    <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5 sm:justify-start">
                       <CircleIndicator circle={circles.get(heroDoc.cts_hash)} />
                       <button
                         type="button"
@@ -1383,39 +1397,6 @@ export function LibraryShelf({
               <path d="M4 4.5h4.5v11H4zM8.5 4.5h3v11h-3zM12 5l4 10.5" strokeLinejoin="round" strokeLinecap="round" />
             </svg>
             <span>Shelf</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setInfoOpen(false);
-              setEditionsOpen(true);
-            }}
-            className="flex min-h-[44px] w-full items-center justify-center rounded-xl border border-stone-300 bg-white px-4 text-sm font-medium text-stone-800 hover:bg-stone-50 cursor-pointer"
-          >
-            Commentary Tracks (Living Editions)
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setInfoOpen(false);
-              setCommonplaceOpen(true);
-            }}
-            className="flex min-h-[44px] w-full items-center justify-center rounded-xl border border-stone-300 bg-white px-4 text-sm font-medium text-stone-800 hover:bg-stone-50 cursor-pointer"
-          >
-            Commonplace Graph
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setInfoOpen(false);
-              setVaultOpen(true);
-            }}
-            className="flex min-h-[44px] w-full items-center justify-center rounded-xl border border-stone-300 bg-white px-4 text-sm font-medium text-stone-800 hover:bg-stone-50 cursor-pointer"
-          >
-            Sync My Devices (QR Vault)
           </button>
 
           <button

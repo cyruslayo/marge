@@ -321,8 +321,36 @@
   animation: fade-in 160ms ease-out both;
 }
 
+/* Landing page parallax planes: promoted layers, isolated from layout/paint below. */
+.marge-parallax-plane {
+  will-change: transform;
+  backface-visibility: hidden;
+}
+
+.marge-gpu-isolated {
+  transform: translateZ(0);
+  contain: layout paint;
+  backface-visibility: hidden;
+}
+
+.marge-blur-veil {
+  transform: translateZ(0);
+  contain: paint;
+  backface-visibility: hidden;
+  will-change: opacity;
+}
+
 /* One switch for all CSS motion: bar fades and slides, sheets, pulses, page turns. */
 @media (prefers-reduced-motion: reduce) {
+  .marge-parallax-plane {
+    transform: none !important;
+    will-change: auto;
+  }
+
+  .marge-blur-veil {
+    will-change: auto;
+  }
+
   *,
   *::before,
   *::after {

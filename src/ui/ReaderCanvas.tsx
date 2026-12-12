@@ -408,6 +408,22 @@ export function ReaderCanvas({
         blockIndex: Number(first.dataset.blockIndex),
         chapterRatio: max > 0 ? Math.max(0, Math.min(1, window.scrollY / max)) : 1,
       });
+
+      // Scrolling reaches blocks the same way page turns do: once a block's
+      // top crosses the reading line it has been read, so ahead-of-page
+      // notes there unlock.
+      let reached = -1;
+      articleRef.current
+        ?.querySelectorAll<HTMLElement>('[data-block-index]')
+        .forEach((el) => {
+          if (el.getBoundingClientRect().top < SCROLL_TOP_OFFSET_PX) {
+            const idx = Number(el.dataset.blockIndex);
+            if (Number.isFinite(idx) && idx > reached) reached = idx;
+          }
+        });
+      if (reached >= 0) {
+        onAdvanceProgress(reached);
+      }
     };
     const schedule = () => {
       if (!frame) frame = requestAnimationFrame(report);
@@ -420,7 +436,15 @@ export function ReaderCanvas({
       window.removeEventListener('scroll', schedule);
       window.removeEventListener('resize', schedule);
     };
-  }, [isPaginated, loading, hasDoc, activeChapterIndex, chapterBlocks, onPositionChange]);
+  }, [
+    isPaginated,
+    loading,
+    hasDoc,
+    activeChapterIndex,
+    chapterBlocks,
+    onPositionChange,
+    onAdvanceProgress,
+  ]);
 
   useEffect(() => {
     if (!isPaginated || !keyboardEnabled) return;

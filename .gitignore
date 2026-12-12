@@ -12,3 +12,10 @@ server/*.db-*
 
 # Wrangler local state
 .wrangler/
+
+# Test and mutation artifacts
+reports/
+.stryker-tmp/
+
+# Landing-page capture sources (regenerable via scripts/capture-landing-videos.mjs)
+reference/

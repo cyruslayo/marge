@@ -1,5 +1,10 @@
 import type { CanonicalBlock, CanonicalDocument, SyncedAnnotationAnchor } from '../core/types';
-import type { Roster } from '../workers/syncClient';
+import {
+  getClientUserId,
+  getOwnUserIds,
+  getProfile,
+  type Roster,
+} from '../workers/syncClient';
 
 export const DEFAULT_GROUP_ID = 'local-circle';
 export const CURRENT_USER_ID = 'reader-you';
@@ -75,6 +80,27 @@ export function getAuthorMeta(authorId: string, roster?: Roster): AuthorMeta {
     hash = (hash * 31 + authorId.charCodeAt(i)) | 0;
   }
   const palette = FALLBACK_COLORS[Math.abs(hash) % FALLBACK_COLORS.length];
+
+  // A reader's own notes should use their chosen profile name/colour, not the
+  // generated device id or an older anonymous id.
+  const ownIds = new Set(getOwnUserIds());
+  ownIds.add(getClientUserId());
+  if (ownIds.has(authorId)) {
+    const profile = getProfile();
+    const color = profile?.color ?? '#B45309';
+    return {
+      id: authorId,
+      name: profile?.display_name ?? 'You',
+      ...palette,
+      underlineColor: hexToRgba(color, 0.65) ?? palette.underlineColor,
+      color,
+      badgeStyle: {
+        backgroundColor: hexToRgba(color, 0.12) ?? 'transparent',
+        color,
+        borderColor: hexToRgba(color, 0.35) ?? 'transparent',
+      },
+    };
+  }
 
   const entry = roster?.[authorId];
   const rosterName = entry?.display_name?.trim();

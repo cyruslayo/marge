@@ -245,4 +245,42 @@ export async function seedSampleAnnotations(doc: CanonicalDocument): Promise<voi
       created_at: now - 3600_000,
     });
   }
+
+  // Filled highlights (not threads) make the Spoiler Shield reveal legible in
+  // the landing demo: they are hidden until the reader's page reaches them.
+  const anchorSkyHighlight = findPhraseAnchor(
+    doc,
+    0,
+    'the double reflection on the horizon'
+  );
+  if (anchorSkyHighlight) {
+    await storageClient.saveAnnotation({
+      id: `sample-${doc.cts_hash.slice(0, 8)}-ch1-highlight-sky`,
+      doc_hash: doc.cts_hash,
+      group_id: DEFAULT_GROUP_ID,
+      author_id: 'friend-marcus',
+      type: 'highlight',
+      highlight_color: 'sky',
+      anchor: anchorSkyHighlight,
+      created_at: now - 3600_000 * 4,
+    });
+  }
+
+  const anchorRoseHighlight = findPhraseAnchor(
+    doc,
+    0,
+    'a rumor from another century'
+  );
+  if (anchorRoseHighlight) {
+    await storageClient.saveAnnotation({
+      id: `sample-${doc.cts_hash.slice(0, 8)}-ch1-highlight-rose`,
+      doc_hash: doc.cts_hash,
+      group_id: DEFAULT_GROUP_ID,
+      author_id: 'friend-clara',
+      type: 'highlight',
+      highlight_color: 'rose',
+      anchor: anchorRoseHighlight,
+      created_at: now - 3600_000 * 2,
+    });
+  }
 }

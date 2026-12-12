@@ -124,4 +124,14 @@ describe('getAuthorMeta', () => {
     expect(unknown.accentClass).toMatch(/^text-(violet|rose)-900$/);
     expect(getAuthorMeta('reader-unknown1', roster)).toEqual(unknown);
   });
+
+  it('shows the local profile for the reader\u2019s own note ids', () => {
+    window.localStorage.clear();
+    const id = getClientUserId();
+    setProfile({ display_name: 'Maya Lin', color: PROFILE_COLORS[0] });
+    const meta = getAuthorMeta(id);
+    expect(meta.name).toBe('Maya Lin');
+    expect(meta.color).toBe(PROFILE_COLORS[0]);
+    expect(meta.badgeStyle?.color).toBe(PROFILE_COLORS[0]);
+  });
 });

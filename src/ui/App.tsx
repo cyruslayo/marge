@@ -13,10 +13,14 @@ import {
 import { onBookDeleted, storageClient } from '../workers/workerClient';
 import { LibraryShelf } from './LibraryShelf';
 import type { PendingJump } from './ReaderView';
+import { loadSampleBook } from './sampleBook';
 
 const AllNotes = lazy(() => import('./AllNotes').then((m) => ({ default: m.AllNotes })));
 const AuthSheet = lazy(() => import('./AuthSheet').then((m) => ({ default: m.AuthSheet })));
 const GroupSheet = lazy(() => import('./GroupSheet').then((m) => ({ default: m.GroupSheet })));
+const LandingPage = lazy(() =>
+  import('./LandingPage').then((m) => ({ default: m.LandingPage }))
+);
 const Notebook = lazy(() => import('./Notebook').then((m) => ({ default: m.Notebook })));
 const ReaderView = lazy(() => import('./ReaderView').then((m) => ({ default: m.ReaderView })));
 const UpgradeSheet = lazy(() =>
@@ -24,8 +28,26 @@ const UpgradeSheet = lazy(() =>
 );
 
 interface HistoryState {
-  view?: 'shelf' | 'reader' | 'notes' | 'allnotes';
+  view?: 'landing' | 'shelf' | 'reader' | 'notes' | 'allnotes';
   cts_hash?: string;
+  fromLanding?: boolean;
+}
+
+/** The marketing page is the front door unless a deep link asks for a specific view. */
+function shouldStartOnLanding(): boolean {
+  if (typeof window === 'undefined') return true;
+  const params = new URLSearchParams(window.location.search);
+  if (params.get('join') || params.get('autostart') === '1') return false;
+  const hash = window.location.hash;
+  if (
+    hash === '#shelf' ||
+    hash.startsWith('#read/') ||
+    hash === '#notes' ||
+    hash.startsWith('#notes/')
+  ) {
+    return false;
+  }
+  return true;
 }
 
 /** The notebook on screen: one book (by hash) or every book. */
@@ -48,6 +70,7 @@ export default function App() {
     return new URLSearchParams(window.location.search).get('join');
   });
   const [notesView, setNotesView] = useState<NotesView | null>(null);
+  const [showLanding, setShowLanding] = useState<boolean>(() => shouldStartOnLanding());
   // A notebook entry asked the reader to jump to this block once the book is open.
   const [pendingJump, setPendingJump] = useState<PendingJump | null>(null);
   const [bannerMessage, setBannerMessage] = useState<string | null>(null);
@@ -225,7 +248,7 @@ export default function App() {
     }
     const ctsHash = decodeURIComponent(hash.slice('#notes/'.length));
     if (!docs.some((d) => d.cts_hash === ctsHash)) {
-      window.history.replaceState({ view: 'shelf' } satisfies HistoryState, '', '#');
+      window.history.replaceState({ view: 'shelf' } satisfies HistoryState, '', '#shelf');
       return;
     }
     window.history.replaceState(
@@ -258,9 +281,35 @@ export default function App() {
       return;
     }
     if (window.location.hash.startsWith('#notes')) {
-      window.history.replaceState({ view: 'shelf' } satisfies HistoryState, '', '#');
+      window.history.replaceState({ view: 'shelf' } satisfies HistoryState, '', '#shelf');
     }
     setNotesView(null);
+  }, []);
+
+  /** Transitions from the landing page into the Library Shelf. */
+  const openLibrary = useCallback(() => {
+    setShowLanding(false);
+    setNotesView(null);
+    setActiveBook(null);
+    if (window.location.hash !== '#shelf') {
+      window.history.pushState({ view: 'shelf' } satisfies HistoryState, '', '#shelf');
+    } else {
+      window.history.replaceState({ view: 'shelf' } satisfies HistoryState, '', '#shelf');
+    }
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  }, []);
+
+  /** Returns to the editorial landing page from the Library Shelf. */
+  const openLanding = useCallback(() => {
+    setActiveBook(null);
+    setNotesView(null);
+    setShowLanding(true);
+    if (window.location.hash !== '' && window.location.hash !== '#') {
+      window.history.pushState({ view: 'landing' } satisfies HistoryState, '', '#');
+    } else {
+      window.history.replaceState({ view: 'landing' } satisfies HistoryState, '', '#');
+    }
+    window.scrollTo({ top: 0, behavior: 'auto' });
   }, []);
 
   /** Follows storage changing hands after startup. */
@@ -290,38 +339,60 @@ export default function App() {
     }
   }
 
-  const openBook = useCallback((doc: StoredDocumentWithProgress, explicitGroupId?: string) => {
-    const resolvedGroupId = explicitGroupId ?? getSavedGroupForDoc(doc.cts_hash);
-    if (explicitGroupId) {
-      setSavedGroupForDoc(doc.cts_hash, explicitGroupId);
-    }
-    setActiveGroupId(resolvedGroupId);
+  const openBook = useCallback(
+    (
+      doc: StoredDocumentWithProgress,
+      explicitGroupId?: string,
+      options?: { fromLanding?: boolean }
+    ) => {
+      const resolvedGroupId = explicitGroupId ?? getSavedGroupForDoc(doc.cts_hash);
+      if (explicitGroupId) {
+        setSavedGroupForDoc(doc.cts_hash, explicitGroupId);
+      }
+      setActiveGroupId(resolvedGroupId);
+      setShowLanding(false);
 
-    const targetHash = '#read/' + encodeURIComponent(doc.cts_hash);
-    if (window.location.hash !== targetHash) {
-      window.history.pushState(
-        { view: 'reader', cts_hash: doc.cts_hash } satisfies HistoryState,
-        '',
-        targetHash
-      );
-    } else {
-      window.history.replaceState(
-        { view: 'reader', cts_hash: doc.cts_hash } satisfies HistoryState,
-        '',
-        targetHash
-      );
+      const targetHash = '#read/' + encodeURIComponent(doc.cts_hash);
+      const nextState: HistoryState = {
+        view: 'reader',
+        cts_hash: doc.cts_hash,
+        fromLanding: options?.fromLanding,
+      };
+      if (window.location.hash !== targetHash) {
+        window.history.pushState(nextState, '', targetHash);
+      } else {
+        window.history.replaceState(nextState, '', targetHash);
+      }
+      setActiveBook(doc);
+    },
+    []
+  );
+
+  /** Loads the sample book from the landing page and opens it, or falls back to the shelf. */
+  const trySampleBook = useCallback(async () => {
+    if (storageRef.current?.storageMode === 'memory') {
+      openLibrary();
+      return;
     }
-    setActiveBook(doc);
-  }, []);
+    const hash = await loadSampleBook();
+    const list = await refreshDocuments();
+    const matched = list.find((d) => d.cts_hash === hash);
+    if (matched) {
+      openBook(matched, undefined, { fromLanding: true });
+    } else {
+      openLibrary();
+    }
+  }, [openBook, openLibrary, refreshDocuments]);
 
   const closeBook = useCallback(() => {
+    setShowLanding(false);
     const state = window.history.state as HistoryState | null;
-    if (state?.view === 'reader') {
+    if (state?.view === 'reader' && !state.fromLanding) {
       window.history.back();
       return;
     }
     if (window.location.hash.startsWith('#read/')) {
-      window.history.replaceState({ view: 'shelf' } satisfies HistoryState, '', '#');
+      window.history.replaceState({ view: 'shelf' } satisfies HistoryState, '', '#shelf');
     }
     setActiveBook(null);
     void refreshDocuments();
@@ -401,29 +472,41 @@ export default function App() {
       if (state?.view === 'reader' && state.cts_hash) {
         const matched = documentsRef.current.find((d) => d.cts_hash === state.cts_hash);
         if (matched) {
+          setShowLanding(false);
           setActiveGroupId(getSavedGroupForDoc(matched.cts_hash));
           setActiveBook(matched);
           return;
         }
       }
       if (state?.view === 'notes' && state.cts_hash) {
+        setShowLanding(false);
         setNotesView({ kind: 'book', ctsHash: state.cts_hash });
         setActiveBook(null);
         return;
       }
       if (state?.view === 'allnotes') {
+        setShowLanding(false);
         setNotesView({ kind: 'all' });
         setActiveBook(null);
         return;
       }
+      if (state?.view === 'shelf' || window.location.hash === '#shelf') {
+        setShowLanding(false);
+        setNotesView(null);
+        setActiveBook(null);
+        void refreshDocuments();
+        return;
+      }
       // A hand-typed or pasted #notes address carries no history state.
       if (!state && window.location.hash.startsWith('#notes')) {
+        setShowLanding(false);
         setActiveBook(null);
         openNotesFromHash(documentsRef.current);
         return;
       }
       setNotesView(null);
       setActiveBook(null);
+      setShowLanding(shouldStartOnLanding());
       void refreshDocuments();
     };
 
@@ -574,6 +657,18 @@ export default function App() {
     }
   }
 
+  if (showLanding && !joinGroupId) {
+    return (
+      <Suspense fallback={null}>
+        <LandingPage
+          bookCount={documents.length}
+          onOpenLibrary={openLibrary}
+          onTrySampleBook={trySampleBook}
+        />
+      </Suspense>
+    );
+  }
+
   return (
     <>
       <LibraryShelf
@@ -588,6 +683,7 @@ export default function App() {
         onOpenNotes={openNotes}
         onShareBook={requestShare}
         onJoinClub={(groupId) => setJoinGroupId(groupId)}
+        onOpenLanding={openLanding}
         onDocumentsChanged={refreshDocuments}
         bannerMessage={bannerMessage}
         onDismissBanner={() => setBannerMessage(null)}
