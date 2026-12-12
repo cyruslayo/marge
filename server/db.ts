@@ -596,7 +596,10 @@ export interface ServerRepository {
     schema: unknown;
     created_at: number;
   };
-  listForms(groupId: string): Array<{
+  listForms(
+    groupId: string,
+    viewerId?: string | null
+  ): Array<{
     id: string;
     group_id: string;
     kind: string;
@@ -605,6 +608,7 @@ export interface ServerRepository {
     schema: unknown;
     created_at: number;
     response_count: number;
+    responded: boolean;
   }>;
   respondForm(formId: string, userId: string, answers: unknown): void;
   listFormResponses(
@@ -2736,14 +2740,17 @@ export function createServerRepository(
       };
     },
 
-    listForms(groupId) {
+    listForms(groupId, viewerId = null) {
       const rows = db
         .prepare(
           `SELECT f.id, f.group_id, f.kind, f.chapter_index, f.title, f.schema_json, f.created_at,
-                  (SELECT COUNT(*) FROM group_form_responses r WHERE r.form_id = f.id) AS response_count
+                  (SELECT COUNT(*) FROM group_form_responses r WHERE r.form_id = f.id) AS response_count,
+                  CASE WHEN ? IS NOT NULL AND EXISTS (
+                    SELECT 1 FROM group_form_responses r WHERE r.form_id = f.id AND r.user_id = ?
+                  ) THEN 1 ELSE 0 END AS responded
            FROM group_forms f WHERE f.group_id = ? ORDER BY f.created_at ASC`
         )
-        .all(groupId) as Array<Record<string, unknown>>;
+        .all(viewerId, viewerId, groupId) as Array<Record<string, unknown>>;
       return rows.map((r) => ({
         id: String(r.id),
         group_id: String(r.group_id),
@@ -2753,6 +2760,7 @@ export function createServerRepository(
         schema: JSON.parse(String(r.schema_json || '{}')),
         created_at: Number(r.created_at),
         response_count: Number(r.response_count ?? 0),
+        responded: Number(r.responded ?? 0) !== 0,
       }));
     },
 

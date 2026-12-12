@@ -57,13 +57,17 @@ describe('BetaFormCard', () => {
     await act(async () => {
       root.render(<BetaFormCard groupId="g1" userId="u1" form={FORM} />);
     });
-    const send = buttonByText('Send feedback');
-    expect(send.disabled).toBe(true);
-
+    // Stepped wizard: required scale gates Continue on step 1.
+    expect(buttonByText('Continue').disabled).toBe(true);
     await act(async () => {
       buttonByText('4').click();
     });
-    expect(buttonByText('Send feedback').disabled).toBe(false);
+    expect(buttonByText('Continue').disabled).toBe(false);
+
+    await act(async () => {
+      buttonByText('Continue').click();
+    });
+    expect(container.textContent).toContain('Question 2 of 2');
 
     await act(async () => {
       buttonByText('Send feedback').click();
@@ -76,6 +80,12 @@ describe('BetaFormCard', () => {
   it('autosaves text drafts to localStorage', async () => {
     await act(async () => {
       root.render(<BetaFormCard groupId="g1" userId="u1" form={FORM} />);
+    });
+    await act(async () => {
+      buttonByText('4').click();
+    });
+    await act(async () => {
+      buttonByText('Continue').click();
     });
     const textarea = container.querySelector('textarea') as HTMLTextAreaElement;
     await act(async () => {

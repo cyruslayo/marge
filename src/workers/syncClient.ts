@@ -1173,6 +1173,7 @@ export interface BetaForm {
   schema: { questions: BetaFormQuestion[] };
   created_at: number;
   response_count: number;
+  responded?: boolean;
 }
 
 export const BETA_CHAPTER_FORM_QUESTIONS: BetaFormQuestion[] = [

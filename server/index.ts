@@ -3179,7 +3179,9 @@ export function createMargeServer(options: MargeServerOptions = {}) {
             sendJson(res, 403, { error: 'Only Circle members can list forms', code: 'NOT_A_MEMBER' });
             return;
           }
-          sendJson(res, 200, { forms: repo.listForms(groupId) });
+          sendJson(res, 200, {
+            forms: repo.listForms(groupId, requestActorId(req, groupId)),
+          });
           return;
         }
         if (method === 'POST') {

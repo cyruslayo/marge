@@ -93,6 +93,7 @@ async function renderSheet(overrides: Partial<ComponentProps<typeof ChapterPulse
     chapterEndBlock: 2,
     onZoomForContext,
     onOpenGroupSheet,
+    isHost: true,
     ...overrides,
   };
   await act(async () => {
@@ -406,5 +407,14 @@ describe('no AI, synthesis, or billing copy', () => {
     expectClean(container.textContent ?? '');
     expect(backend.storage.getChapterHotspots).not.toHaveBeenCalled();
     expect(backend.progress).not.toHaveBeenCalled();
+  });
+
+  it('shows members their own beta queue instead of host sections', async () => {
+    await renderSheet({ isHost: false, groupMode: 'author_beta', viewerUserId: 'reader-1' });
+    await clickEl(tabNamed('Editorial'));
+    expect(container.textContent).toContain('Your beta');
+    expect(container.textContent).toContain('Feedback waiting for you');
+    expect(container.textContent).not.toContain('Whole-Book Progress');
+    expect(container.textContent).not.toContain('Beta dossier');
   });
 });

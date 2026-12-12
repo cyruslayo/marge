@@ -55,6 +55,7 @@ import {
   reportFilename,
 } from './chapterPulse';
 import { ChapterLoungeSheet } from './ChapterLoungeSheet';
+import { BetaFormCard, isBetaFormDone } from './BetaFormCard';
 import { downloadMarkdown } from './downloadFile';
 import { isTelemetryConsented, setTelemetryConsent } from './useReadingTelemetry';
 
@@ -172,6 +173,7 @@ export function ChapterPulseSheet({
   const [openFormResponses, setOpenFormResponses] = useState<Record<string, string>>({});
   const [retestItems, setRetestItems] = useState<TriageItem[]>([]);
   const [editorialError, setEditorialError] = useState<string | null>(null);
+  const [openYourBetaFormId, setOpenYourBetaFormId] = useState<string | null>(null);
   const [checkpointResponses, setCheckpointResponses] = useState<
     Record<string, Array<{ user_id: string; choice: string; note_text: string | null }>>
   >({});
@@ -675,6 +677,134 @@ export function ChapterPulseSheet({
     </ol>
   );
 
+  // Member-facing Editorial state: own progress, pending forms, own retests,
+  // and the reading-time consent toggle. Host-only sections never render here.
+  const yourBetaPanel = (
+    <div className="space-y-3">
+      {editorialError && (
+        <p role="alert" className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
+          {editorialError}
+        </p>
+      )}
+      <section className="space-y-2 rounded-2xl border p-3.5" style={CARD_STYLE}>
+        <h3 className="text-xs font-semibold uppercase tracking-wider" style={MUTED_STYLE}>
+          Your beta
+        </h3>
+        {(() => {
+          const own = snapshots.find((s) => s.user_id === viewerUserId);
+          return (
+            <p className="text-xs" style={MUTED_STYLE}>
+              {own
+                ? `Your progress: ${Math.round(own.percent)}% through the book.`
+                : 'Your progress will appear here once reading syncs.'}
+            </p>
+          );
+        })()}
+        <label className="flex min-h-[44px] items-center gap-2 text-xs cursor-pointer" style={MUTED_STYLE}>
+          <input
+            type="checkbox"
+            checked={!telemetryOptOut}
+            onChange={(e) => {
+              const nextOptOut = !e.target.checked;
+              setTelemetryConsent(!nextOptOut);
+              setTelemetryOptOutState(nextOptOut);
+              if (nextOptOut) void deleteMyTelemetry(groupId).catch(() => {});
+            }}
+            className="h-4 w-4 accent-amber-700"
+          />
+          Share reading time (counts time per passage and re-reads, aggregated for the author)
+        </label>
+      </section>
+
+      <section className="space-y-2 rounded-2xl border p-3.5" style={CARD_STYLE}>
+        <h3 className="text-xs font-semibold uppercase tracking-wider" style={MUTED_STYLE}>
+          Feedback waiting for you
+        </h3>
+        {betaForms.filter(
+          (f) => !f.responded && !(viewerUserId && isBetaFormDone(f.id, viewerUserId))
+        ).length === 0 ? (
+          <p className="text-xs" style={MUTED_STYLE}>
+            Nothing waiting — new chapter and final forms will appear here.
+          </p>
+        ) : (
+          betaForms
+            .filter((f) => !f.responded && !(viewerUserId && isBetaFormDone(f.id, viewerUserId)))
+            .map((form) => (
+              <div key={form.id} className="space-y-2">
+                {openYourBetaFormId === form.id && viewerUserId ? (
+                  <BetaFormCard
+                    key={form.id}
+                    groupId={groupId}
+                    userId={viewerUserId}
+                    form={form}
+                    onResponded={() => {
+                      setOpenYourBetaFormId(null);
+                      void listBetaForms(groupId)
+                        .then(setBetaForms)
+                        .catch(() => {});
+                    }}
+                    onDismiss={() => setOpenYourBetaFormId(null)}
+                  />
+                ) : (
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="font-medium">
+                      {form.title ?? (form.kind === 'final' ? 'Final feedback' : 'Chapter feedback')}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setOpenYourBetaFormId(form.id)}
+                      className="min-h-[44px] rounded-xl bg-stone-900 px-3 font-medium text-white cursor-pointer"
+                    >
+                      Answer
+                    </button>
+                  </div>
+                )}
+              </div>
+            ))
+        )}
+      </section>
+
+      {retestItems.some((i) => i.author_id === viewerUserId) && (
+        <section className="space-y-2 rounded-2xl border p-3.5" style={CARD_STYLE}>
+          <h3 className="text-xs font-semibold uppercase tracking-wider" style={MUTED_STYLE}>
+            Re-check your revised passages
+          </h3>
+          {retestItems
+            .filter((i) => i.author_id === viewerUserId)
+            .slice(0, 10)
+            .map((item) => {
+              const blk =
+                item.resolved_block_index != null
+                  ? doc?.blocks.find((b) => b.block_index === item.resolved_block_index)
+                  : undefined;
+              return (
+                <div key={item.annotation_id} className="space-y-1.5 text-xs">
+                  <p className="leading-relaxed">“{blk?.text.slice(0, 140) ?? 'Revised passage'}”</p>
+                  <div className="flex gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => void handleRetest(item, 'fixed')}
+                      className="min-h-[44px] flex-1 rounded-xl bg-emerald-700 px-3 font-medium text-white cursor-pointer"
+                    >
+                      Fixed ✓
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleRetest(item, 'still_broken')}
+                      className="min-h-[44px] flex-1 rounded-xl border px-3 font-medium cursor-pointer"
+                      style={{ borderColor: 'var(--reader-border)' }}
+                    >
+                      Still broken
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+        </section>
+      )}
+    </div>
+  );
+
   return (
     <BottomSheet
       open={open}
@@ -1018,7 +1148,7 @@ export function ChapterPulseSheet({
                 connectionStatus={connectionStatus}
                 onRequireAuth={onRequireAuth}
               />
-            ) : editorialLocked ? (
+            ) : editorialLocked && isHost ? (
               <div className="space-y-3 rounded-2xl border p-4" style={CARD_STYLE}>
                 <h3 className="marge-serif text-base font-semibold">
                   {entitlements?.isExpired
@@ -1052,6 +1182,8 @@ export function ChapterPulseSheet({
                   </p>
                 )}
               </div>
+            ) : !isHost ? (
+              yourBetaPanel
             ) : (
               <div className="space-y-3">
                 {editorialError && (
