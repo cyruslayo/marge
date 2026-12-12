@@ -51,6 +51,7 @@ npx wrangler secret put TURN_URLS
 npx wrangler secret put TURN_USERNAME
 npx wrangler secret put TURN_CREDENTIAL
 npx wrangler secret put OPENAI_API_KEY
+npx wrangler secret put MARGE_TELEMETRY_PEPPER   # optional; set before first Author Beta v2 telemetry, never rotate casually
 ```
 
 Set `VITE_GOOGLE_CLIENT_ID` in your local `.env` before deploying so Vite bakes

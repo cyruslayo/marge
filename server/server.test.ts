@@ -3679,6 +3679,7 @@ describe('Sprint 3B reading milestones & club chapter polls', () => {
     const host = account('s3b-poll-host@example.com');
     const reader = account('s3b-poll-reader@example.com');
     const group = groupFor(host.id, 'Yejide & Akin');
+    msServer.repo.upsertMember(group.id, reader.id, { display_name: 'Reader' });
 
     const created = await fetch(`${msBase}/api/groups/${group.id}/checkpoints`, {
       method: 'POST',
@@ -3697,7 +3698,7 @@ describe('Sprint 3B reading milestones & club chapter polls', () => {
       `${msBase}/api/groups/${group.id}/checkpoints/${poll.id}/respond`,
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...bearer(reader.token) },
         body: JSON.stringify({ user_id: reader.id, choice: 'Shocked', note_text: 'That twist!' }),
       }
     );
@@ -5458,5 +5459,217 @@ describe('Author Beta S1 auth, blob gate & responses', () => {
     });
     expect(reopened.status).toBe(200);
     expect(s1Server.repo.getGroup(group.id)?.access_until).toBeNull();
+  });
+
+  it('does not mint a host capability for an unauthenticated host claim (R1)', async () => {
+    const host = account('s1-imp-host@example.com');
+    const group = betaGroup(host.id);
+
+    const claimed = await fetch(`${s1Base}/api/groups/${group.id}/members/me`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ user_id: host.id, display_name: 'Definitely The Host' }),
+    });
+    expect(claimed.status).toBe(200);
+    const claimedJson = (await claimed.json()) as { capability_token?: string };
+    expect(claimedJson.capability_token).toBeUndefined();
+
+    // Guest e2e: new guest member -> capability -> bare GET group carries the key.
+    const guestJoin = await fetch(`${s1Base}/api/groups/${group.id}/members/me`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ user_id: 's1-guest-e2e', display_name: 'Guest E2E' }),
+    });
+    expect(guestJoin.status).toBe(200);
+    const guestJson = (await guestJoin.json()) as { capability_token?: string };
+    expect(guestJson.capability_token).toBeTruthy();
+
+    const bareGroup = (await (
+      await fetch(`${s1Base}/api/groups/${group.id}`, {
+        headers: { 'x-marge-capability': guestJson.capability_token! },
+      })
+    ).json()) as Record<string, unknown>;
+    expect(bareGroup.author_epub_key).toBe(group.author_epub_key);
+    expect(bareGroup.cts_hash).toBe(group.cts_hash);
+
+    // The capability alone never grants host powers (dossier stays session-only).
+    const dossierWithCap = await fetch(`${s1Base}/api/groups/${group.id}/dossier`, {
+      headers: { 'x-marge-capability': guestJson.capability_token! },
+    });
+    expect(dossierWithCap.status).toBe(403);
+  });
+
+  it('rejects outsider form/checkpoint responses and retest abuse (R1)', async () => {
+    const host = account('s1-neg-host@example.com');
+    const reader = account('s1-neg-reader@example.com');
+    const outsider = account('s1-neg-outsider@example.com');
+    const group = betaGroup(host.id);
+    s1Server.repo.upsertMember(group.id, reader.id, { display_name: 'Reader' });
+
+    const formRes = await fetch(`${s1Base}/api/groups/${group.id}/forms`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...bearer(host.token) },
+      body: JSON.stringify({
+        kind: 'chapter',
+        chapter_index: 0,
+        questions: [{ id: 'q1', label: 'Q', type: 'text' }],
+      }),
+    });
+    const form = (await formRes.json()) as { id: string };
+    const outsiderForm = await fetch(
+      `${s1Base}/api/groups/${group.id}/forms/${form.id}/respond`,
+      {
+        method: 'POST',
+        headers: bearer(outsider.token),
+        body: JSON.stringify({ user_id: reader.id, answers: { q1: 'forged' } }),
+      }
+    );
+    expect(outsiderForm.status).toBe(403);
+
+    const cpRes = await fetch(`${s1Base}/api/groups/${group.id}/checkpoints`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...bearer(host.token) },
+      body: JSON.stringify({ chapter_index: 0, prompt_text: 'Hook?' }),
+    });
+    const poll = (await cpRes.json()) as { id: string };
+    const crossGroup = await fetch(
+      `${s1Base}/api/groups/${group.id}/checkpoints/nope/respond`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...bearer(reader.token) },
+        body: JSON.stringify({ user_id: reader.id, choice: 'x' }),
+      }
+    );
+    expect(crossGroup.status).toBe(404);
+    const outsiderCp = await fetch(
+      `${s1Base}/api/groups/${group.id}/checkpoints/${poll.id}/respond`,
+      {
+        method: 'POST',
+        headers: bearer(outsider.token),
+        body: JSON.stringify({ user_id: reader.id, choice: 'x' }),
+      }
+    );
+    expect(outsiderCp.status).toBe(403);
+
+    // Retest on a note that was never addressed -> 409, no state change.
+    s1Server.repo.upsertAnnotation(
+      group.id,
+      group.cts_hash,
+      reader.id,
+      's1-neg-ann',
+      { id: 's1-neg-ann', body_text: 'note' },
+      Date.now()
+    );
+    const migRev = s1Server.repo.createRevision({
+      group_id: group.id,
+      cts_hash: 's1-neg-draft2',
+      shingle_signature: [2],
+      author_epub_key: 's1-neg-draft2.epub',
+      label: 'Draft 2',
+    });
+    s1Server.repo.saveRevisionMigration({
+      group_id: group.id,
+      to_revision_id: migRev.id,
+      summary: { total: 1, unchanged: 0, edited: 1, orphaned: 0 },
+      items: [{ annotation_id: 's1-neg-ann', status: 'edited', resolved_block_index: 1 }],
+      created_by: host.id,
+    });
+    const retestEarly = await fetch(
+      `${s1Base}/api/groups/${group.id}/annotations/s1-neg-ann/retest`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...bearer(reader.token) },
+        body: JSON.stringify({ user_id: reader.id, verdict: 'fixed' }),
+      }
+    );
+    expect(retestEarly.status).toBe(409);
+  });
+
+  it('rejects edition-key overwrites and shadow-group manuscript keys (R1)', async () => {
+    const host = account('s1-blob-host@example.com');
+    const group = betaGroup(host.id);
+
+    const edition = s1Server.repo.publishEdition({
+      id: 's1-edition-1',
+      cts_hash: 'ed-hash',
+      title: 'Book',
+      shingle_signature: [1],
+      creator_name: 'Creator',
+      edition_title: 'Commentary',
+      description: null,
+      track_kind: 'commentary',
+      blob_key: 'edition-owned-key.zip',
+      annotation_count: 1,
+    });
+    expect(edition.id).toBeTruthy();
+    const overwrite = await fetch(`${s1Base}/api/blobs/edition-owned-key.zip`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/zip', ...bearer(host.token) },
+      body: new Uint8Array([1, 2, 3]),
+    });
+    expect(overwrite.status).toBe(409);
+
+    const shadow = await fetch(`${s1Base}/api/groups`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...bearer(host.token) },
+      body: JSON.stringify({
+        mode: 'author_beta',
+        title: 'Shadow',
+        cts_hash: 'shadow-hash',
+        shingle_signature: [1],
+        host_user_id: host.id,
+        author_epub_key: group.author_epub_key,
+      }),
+    });
+    expect(shadow.status).toBe(409);
+  });
+
+  it('counts duplicate word-count blocks separately in chapter exposure (R1)', async () => {
+    const host = account('s1-dup-host@example.com');
+    const group = betaGroup(host.id);
+    const readers = [
+      account('s1-dup-r1@example.com'),
+      account('s1-dup-r2@example.com'),
+      account('s1-dup-r3@example.com'),
+    ];
+    for (const r of readers) s1Server.repo.upsertMember(group.id, r.id, { display_name: 'R' });
+
+    await fetch(`${s1Base}/api/groups/${group.id}/revision-blocks`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...bearer(host.token) },
+      body: JSON.stringify({
+        cts_hash: group.cts_hash,
+        blocks: [
+          { block_index: 0, chapter_index: 0, word_count: 60 },
+          { block_index: 1, chapter_index: 0, word_count: 60 },
+        ],
+      }),
+    });
+
+    for (let i = 0; i < readers.length; i++) {
+      const res = await fetch(`${s1Base}/api/groups/${group.id}/telemetry`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...bearer(readers[i].token) },
+        body: JSON.stringify({
+          cts_hash: group.cts_hash,
+          batch_id: `dup-batch-${i}`,
+          session_id: `dup-sess-${i}`,
+          install_id: `dup-inst-${i}`,
+          entries: [
+            { block_index: 0, chapter_index: 0, word_count: 60, dwell_ms: 60_000, reread_count: 0 },
+            { block_index: 1, chapter_index: 0, word_count: 60, dwell_ms: 60_000, reread_count: 0 },
+          ],
+        }),
+      });
+      expect(res.status).toBe(200);
+    }
+
+    const dossier = (await (
+      await fetch(`${s1Base}/api/groups/${group.id}/dossier`, { headers: bearer(host.token) })
+    ).json()) as { chapters: Array<{ chapter_index: number; readers: number; median_sec_per_100w: number | null }> };
+    // 60+60=120 exposed words per reader (>=100 threshold): median (120s/120w*100)=100.
+    expect(dossier.chapters).toHaveLength(1);
+    expect(dossier.chapters[0]?.readers).toBe(3);
+    expect(dossier.chapters[0]?.median_sec_per_100w).toBeCloseTo(100, 5);
   });
 });

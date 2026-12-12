@@ -739,7 +739,18 @@ export interface ServerRepository {
   /** Backfills blob_objects.group_id for a pre-creation upload now claimed by a Circle. */
   claimBlobKey(key: string, groupId: string): void;
   /** Issues/rotates a member capability token; returns the plaintext token once. */
-  issueCapability(groupId: string, userId: string): string;
+  issueCapability(groupId: string, userId: string, deviceId?: string): string;
+  revokeAllCapabilities(groupId: string): void;
+  isMember(groupId: string, userId: string): boolean;
+  telemetryPepper(): string;
+  getBlobObject(key: string): BlobObjectRecord | null;
+  applyCircleSettings(
+    groupId: string,
+    patch: {
+      access_until?: number | null;
+      member_roles?: Array<{ user_id: string; role: string }>;
+    }
+  ): { access_until: number | null; roles_applied: number; roles_rejected: number };
   /** Resolves a capability token (header) to a user_id, or null when invalid/revoked. */
   verifyCapability(groupId: string, token: string): string | null;
   revokeCapability(groupId: string, userId: string): void;
@@ -958,10 +969,16 @@ CREATE TABLE IF NOT EXISTS group_checkpoints (
 CREATE TABLE IF NOT EXISTS member_capabilities (
   group_id TEXT NOT NULL,
   user_id TEXT NOT NULL,
+  device_id TEXT NOT NULL DEFAULT 'default',
   token_hash TEXT NOT NULL,
   created_at INTEGER NOT NULL,
   revoked_at INTEGER,
-  PRIMARY KEY (group_id, user_id)
+  PRIMARY KEY (group_id, user_id, device_id)
+);
+
+CREATE TABLE IF NOT EXISTS app_meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS checkpoint_responses (
@@ -1441,6 +1458,15 @@ export function createServerRepository(
     WHERE current_revision_id IS NULL
       AND EXISTS (SELECT 1 FROM group_revisions r WHERE r.group_id = groups.id)
   `);
+  // Unique (group, revision_number) backstop — guarded so a legacy DB with
+  // duplicate rows cannot crash-loop the container at boot.
+  try {
+    db.exec(
+      'CREATE UNIQUE INDEX IF NOT EXISTS idx_group_revisions_unique ON group_revisions(group_id, revision_number)'
+    );
+  } catch (err) {
+    console.error('[marge-db] could not create unique revision index', err);
+  }
   // Older Circles predate invite tokens. Backfill one per row so every Circle has a sharable
   // link, while leaving invite_rotated_at null so legacy invitees can still join without it.
   const untokenedGroups = db
@@ -1581,9 +1607,18 @@ export function createServerRepository(
     'SELECT COALESCE(MAX(seq), 0) AS max_seq FROM synced_annotations WHERE group_id = ?'
   );
   const stmtUpsertAnnotation = db.prepare(`
-    INSERT OR REPLACE INTO synced_annotations (
+    INSERT INTO synced_annotations (
       id, group_id, doc_hash, author_id, payload_json, created_at, seq, hlc, updated_at
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      group_id = excluded.group_id,
+      doc_hash = excluded.doc_hash,
+      author_id = excluded.author_id,
+      payload_json = excluded.payload_json,
+      created_at = excluded.created_at,
+      seq = excluded.seq,
+      hlc = excluded.hlc,
+      updated_at = excluded.updated_at
   `);
   const stmtListAnnotations = db.prepare(`
     SELECT id, group_id, doc_hash, author_id, payload_json, created_at, seq, hlc, updated_at
@@ -2271,15 +2306,34 @@ export function createServerRepository(
     },
 
     createRevision(input) {
-      const maxRow = db
-        .prepare('SELECT COALESCE(MAX(revision_number), 0) AS max_rev FROM group_revisions WHERE group_id = ?')
-        .get(input.group_id) as { max_rev?: number } | undefined;
-      const revNum = Number(maxRow?.max_rev ?? 0) + 1;
       const createdAt = Date.now();
       const shingleJson = JSON.stringify(input.shingle_signature);
       let created: GroupRevisionRecord | null = null;
       db.exec('BEGIN IMMEDIATE');
       try {
+        // Idempotent by (group, cts_hash): a client retry after a lost response
+        // returns the existing revision instead of minting a duplicate.
+        const existing = db
+          .prepare('SELECT * FROM group_revisions WHERE group_id = ? AND cts_hash = ?')
+          .get(input.group_id, input.cts_hash) as Record<string, unknown> | undefined;
+        if (existing) {
+          created = {
+            id: Number(existing.id),
+            group_id: String(existing.group_id),
+            revision_number: Number(existing.revision_number),
+            cts_hash: String(existing.cts_hash),
+            shingle_signature: JSON.parse(String(existing.shingle_signature || '[]')) as number[],
+            author_epub_key: String(existing.author_epub_key),
+            label: strOrNull(existing.label),
+            created_at: Number(existing.created_at),
+          };
+          db.exec('COMMIT');
+          return created;
+        }
+        const maxRow = db
+          .prepare('SELECT COALESCE(MAX(revision_number), 0) AS max_rev FROM group_revisions WHERE group_id = ?')
+          .get(input.group_id) as { max_rev?: number } | undefined;
+        const revNum = Number(maxRow?.max_rev ?? 0) + 1;
         const info = db
           .prepare(
             `INSERT INTO group_revisions (group_id, revision_number, cts_hash, shingle_signature, author_epub_key, label, created_at)
@@ -2381,6 +2435,11 @@ export function createServerRepository(
       let savedItems = 0;
       db.exec('BEGIN IMMEDIATE');
       try {
+        // Idempotent replace: a retry after a lost response must not duplicate summaries.
+        db.prepare('DELETE FROM revision_migrations WHERE group_id = ? AND to_revision_id = ?').run(
+          input.group_id,
+          input.to_revision_id
+        );
         const info = db
           .prepare(
             `INSERT INTO revision_migrations (group_id, to_revision_id, summary_json, created_by, created_at)
@@ -2501,7 +2560,13 @@ export function createServerRepository(
           sample_count = reading_telemetry_agg.sample_count + 1
       `);
       for (const e of entries) {
-        stmt.run(groupId, e.block_index, Math.max(0, e.dwell_ms), Math.max(0, e.reread_count));
+        if (!e || !Number.isFinite(e.block_index)) continue;
+        stmt.run(
+          groupId,
+          Math.min(1_000_000, Math.max(0, Math.trunc(e.block_index))),
+          Math.min(900_000, Math.max(0, Math.trunc(e.dwell_ms || 0))),
+          Math.min(100, Math.max(0, Math.trunc(e.reread_count || 0)))
+        );
       }
     },
 
@@ -2530,7 +2595,9 @@ export function createServerRepository(
              VALUES (?, ?, ?, ?)
              ON CONFLICT(batch_id) DO NOTHING`
           )
-          .run(input.batch_id, input.group_id, input.reader_key, Date.now());
+          // Scope the batch id to (group, reader): a client-chosen id from one
+          // Circle/reader can never suppress another's batch.
+          .run(`${input.group_id}|${input.reader_key}|${input.batch_id}`, input.group_id, input.reader_key, Date.now());
         applied = Number(insert.changes ?? 0) > 0;
         if (applied) {
           const stmt = db.prepare(`
@@ -2554,9 +2621,9 @@ export function createServerRepository(
               input.reader_key,
               input.session_key,
               input.day_key,
-              Math.trunc(e.block_index),
-              Math.max(0, Math.trunc(e.chapter_index)),
-              Math.max(0, Math.trunc(e.word_count)),
+              Math.min(1_000_000, Math.max(0, Math.trunc(e.block_index))),
+              Math.min(10_000, Math.max(0, Math.trunc(e.chapter_index))),
+              Math.min(100_000, Math.max(0, Math.trunc(e.word_count))),
               Math.min(900_000, Math.max(0, Math.trunc(e.dwell_ms))),
               Math.min(100, Math.max(0, Math.trunc(e.reread_count))),
               now
@@ -2572,11 +2639,15 @@ export function createServerRepository(
     },
 
     listTelemetryV2(groupId, ctsHash) {
+      // Collapse (session, day) multiplicity in SQL: one row per reader+block.
       const rows = db
         .prepare(
-          `SELECT reader_key, block_index, chapter_index, word_count, dwell_ms, reread_count
+          `SELECT reader_key, block_index,
+                  MAX(chapter_index) AS chapter_index, MAX(word_count) AS word_count,
+                  SUM(dwell_ms) AS dwell_ms, SUM(reread_count) AS reread_count
            FROM reading_telemetry_reader_block
-           WHERE group_id = ? AND cts_hash = ?`
+           WHERE group_id = ? AND cts_hash = ?
+           GROUP BY reader_key, block_index`
         )
         .all(groupId, ctsHash) as Array<Record<string, unknown>>;
       return rows.map((r) => ({
@@ -3234,16 +3305,16 @@ export function createServerRepository(
       );
     },
 
-    issueCapability(groupId, userId) {
+    issueCapability(groupId, userId, deviceId = 'default') {
       const token = crypto.randomBytes(32).toString('base64url');
       db.prepare(
-        `INSERT INTO member_capabilities (group_id, user_id, token_hash, created_at, revoked_at)
-         VALUES (?, ?, ?, ?, NULL)
-         ON CONFLICT(group_id, user_id) DO UPDATE SET
+        `INSERT INTO member_capabilities (group_id, user_id, device_id, token_hash, created_at, revoked_at)
+         VALUES (?, ?, ?, ?, ?, NULL)
+         ON CONFLICT(group_id, user_id, device_id) DO UPDATE SET
            token_hash = excluded.token_hash,
            created_at = excluded.created_at,
            revoked_at = NULL`
-      ).run(groupId, userId, hashOtpCode(token), Date.now());
+      ).run(groupId, userId, deviceId, hashOtpCode(token), Date.now());
       return token;
     },
 
@@ -3251,16 +3322,91 @@ export function createServerRepository(
       if (!token) return null;
       const row = db
         .prepare(
-          'SELECT user_id FROM member_capabilities WHERE group_id = ? AND token_hash = ? AND revoked_at IS NULL'
+          'SELECT user_id, created_at FROM member_capabilities WHERE group_id = ? AND token_hash = ? AND revoked_at IS NULL'
         )
-        .get(groupId, hashOtpCode(token)) as { user_id: string } | undefined;
-      return row ? String(row.user_id) : null;
+        .get(groupId, hashOtpCode(token)) as { user_id: string; created_at: number } | undefined;
+      if (!row) return null;
+      // 90-day TTL; putMember re-issue on the same device refreshes it.
+      if (Date.now() - Number(row.created_at) > 90 * 24 * 60 * 60 * 1000) return null;
+      return String(row.user_id);
     },
 
     revokeCapability(groupId, userId) {
       db.prepare(
         'UPDATE member_capabilities SET revoked_at = ? WHERE group_id = ? AND user_id = ?'
       ).run(Date.now(), groupId, userId);
+    },
+
+    revokeAllCapabilities(groupId) {
+      db.prepare(
+        'UPDATE member_capabilities SET revoked_at = ? WHERE group_id = ? AND revoked_at IS NULL'
+      ).run(Date.now(), groupId);
+    },
+
+    isMember(groupId, userId) {
+      if (!userId) return false;
+      const row = stmtGetMember.get(groupId, userId);
+      return row != null;
+    },
+
+    telemetryPepper() {
+      const row = db.prepare('SELECT value FROM app_meta WHERE key = ?').get('telemetry_pepper') as
+        | { value: string }
+        | undefined;
+      if (row) return String(row.value);
+      const generated = crypto.randomBytes(32).toString('hex');
+      db.prepare('INSERT OR IGNORE INTO app_meta (key, value) VALUES (?, ?)').run(
+        'telemetry_pepper',
+        generated
+      );
+      const stored = db.prepare('SELECT value FROM app_meta WHERE key = ?').get('telemetry_pepper') as
+        | { value: string }
+        | undefined;
+      return stored ? String(stored.value) : generated;
+    },
+
+    getBlobObject(key) {
+      const row = stmtGetBlobObject.get(key) as Record<string, unknown> | undefined;
+      if (!row) return null;
+      return {
+        key: String(row.key),
+        group_id: strOrNull(row.group_id),
+        owner_user_id: strOrNull(row.owner_user_id),
+        bytes: Number(row.bytes),
+        content_type: strOrNull(row.content_type),
+        created_at: Number(row.created_at),
+      };
+    },
+
+    applyCircleSettings(groupId, patch) {
+      let rolesApplied = 0;
+      let rolesRejected = 0;
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        if (patch.access_until !== undefined) {
+          db.prepare('UPDATE groups SET access_until = ? WHERE id = ?').run(
+            patch.access_until,
+            groupId
+          );
+        }
+        const stmt = db.prepare(
+          'UPDATE group_members SET role = ? WHERE group_id = ? AND user_id = ?'
+        );
+        for (const entry of patch.member_roles ?? []) {
+          const res = stmt.run(entry.role, groupId, entry.user_id);
+          if (Number(res.changes ?? 0) > 0) rolesApplied++;
+          else rolesRejected++;
+        }
+        db.exec('COMMIT');
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
+      return {
+        access_until: this.getGroup(groupId)?.access_until ?? null,
+        roles_applied: rolesApplied,
+        roles_rejected: rolesRejected,
+      };
     },
 
     listCheckpointResponses(groupId, checkpointId) {

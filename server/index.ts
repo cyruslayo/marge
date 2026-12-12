@@ -1080,7 +1080,7 @@ export function createMargeServer(options: MargeServerOptions = {}) {
 
   /** Pseudonymous per-reader telemetry key (never the raw user id). */
   function telemetryReaderKey(req: http.IncomingMessage, groupId: string, installId?: string): string {
-    const pepper = process.env.MARGE_TELEMETRY_PEPPER ?? 'marge-beta-telemetry-pepper-v1';
+    const pepper = process.env.MARGE_TELEMETRY_PEPPER ?? repo.telemetryPepper();
     const actorId = requestActorId(req, groupId);
     const subject = actorId ?? (installId ? `install:${installId}` : 'dev-anon');
     return crypto.createHash('sha256').update(`${pepper}|${groupId}|${subject}`).digest('hex').slice(0, 32);
@@ -1469,10 +1469,17 @@ export function createMargeServer(options: MargeServerOptions = {}) {
     return actorId != null && actorId === group.host_user_id;
   }
 
+  /** Session-only actor. Host/editorial gates must use this, never a capability. */
+  function sessionActorId(req: http.IncomingMessage): string | null {
+    return userFromRequest(req)?.id ?? null;
+  }
+
   function isMemberActor(group: GroupRecord, actorId: string | null): boolean {
     if (!actorId) return false;
     if (actorId === group.host_user_id) return true;
-    return repo.listMembers(group.id).some((m) => m.user_id === actorId);
+    if (group.archived_at != null) return false;
+    if (group.access_until != null && group.access_until <= Date.now()) return false;
+    return repo.isMember(group.id, actorId);
   }
 
   /**
@@ -2115,6 +2122,14 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           sendJson(res, 400, { error: 'author_beta group requires author_epub_key' });
           return;
         }
+        if (
+          body.mode === 'author_beta' &&
+          body.author_epub_key &&
+          repo.findGroupsByBlobKey(body.author_epub_key).length > 0
+        ) {
+          sendJson(res, 409, { error: 'This manuscript key is already in use by another Circle', code: 'BLOB_KEY_IN_USE' });
+          return;
+        }
 
         const categoryError = validateDiscoverCategory(body.category);
         if (categoryError) {
@@ -2247,7 +2262,12 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           invite_token?: unknown;
           role?: unknown;
           confidentiality_ack_at?: unknown;
+          device_id?: unknown;
         };
+        const deviceId =
+          typeof body.device_id === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(body.device_id)
+            ? body.device_id
+            : 'default';
         const BETA_ROLES = ['reader', 'developmental', 'sensitivity', 'proof', 'target'];
         const memberRole =
           typeof body.role === 'string' && BETA_ROLES.includes(body.role) ? body.role : null;
@@ -2367,8 +2387,21 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           role: memberRole,
           confidentiality_ack_at: ackAt,
         });
-        const capability_token = repo.issueCapability(groupId, body.user_id);
-        sendJson(res, 200, { ...member, capability_token });
+        // Capability issuance is proof-bound: session self, a brand-new member
+        // row, or a valid prior capability for the same identity. Claiming the
+        // host identity (or an existing member) without proof mints nothing —
+        // and host powers additionally require a session (see sessionActorId).
+        const claimedUserId = body.user_id as string;
+        const sessionId = sessionUser?.id ?? null;
+        const priorCapabilityUser = capabilityUserId(req, groupId);
+        const claimingHost = claimedUserId === group.host_user_id && sessionId !== group.host_user_id;
+        const canIssueCapability =
+          !claimingHost &&
+          (sessionId === claimedUserId || !alreadyMember || priorCapabilityUser === claimedUserId);
+        const capability_token = canIssueCapability
+          ? repo.issueCapability(groupId, claimedUserId, deviceId)
+          : null;
+        sendJson(res, 200, capability_token ? { ...member, capability_token } : member);
         return;
       }
 
@@ -2541,6 +2574,7 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           description: group.description,
           created_at: group.created_at,
           current_revision: (() => {
+            if (!memberView) return null;
             const rev = repo.getCurrentRevision(group.id);
             return rev
               ? {
@@ -2575,6 +2609,7 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           return;
         }
         const archived = repo.archiveGroup(groupId);
+        repo.revokeAllCapabilities(groupId);
         disconnectRoom(groupId, {
           type: 'ERROR',
           code: 'CIRCLE_ARCHIVED',
@@ -2808,6 +2843,14 @@ export function createMargeServer(options: MargeServerOptions = {}) {
             sendJson(res, 400, { error: 'Missing cts_hash, shingle_signature, or author_epub_key' });
             return;
           }
+          // Fresh keys only — unless this is an idempotent retry of the same draft.
+          const sameDraftRetry = repo
+            .listRevisions(groupId)
+            .some((r) => r.cts_hash === body.cts_hash);
+          if (!sameDraftRetry && repo.findGroupsByBlobKey(body.author_epub_key).length > 0) {
+            sendJson(res, 409, { error: 'This manuscript key is already in use', code: 'BLOB_KEY_IN_USE' });
+            return;
+          }
           const created = repo.createRevision({
             group_id: groupId,
             cts_hash: body.cts_hash,
@@ -2856,7 +2899,7 @@ export function createMargeServer(options: MargeServerOptions = {}) {
         }
         if (method === 'GET') {
           if (requireAuth) {
-            const actorId = requestActorId(req, groupId);
+            const actorId = sessionActorId(req);
             const entitlements = repo.resolveGroupEntitlements(groupId);
             if (!isHostActor(group, actorId) || !entitlements?.editorialAllowed) {
               sendJson(res, 403, { error: 'Migration summaries are host/editorial only', code: 'UPGRADE_REQUIRED' });
@@ -2928,7 +2971,7 @@ export function createMargeServer(options: MargeServerOptions = {}) {
         ) {
           return;
         }
-        const allowed = ['open', 'discuss', 'addressed', 'verified', 'intentional'];
+        const allowed = ['open', 'discuss', 'addressed', 'verified', 'still_broken', 'intentional'];
         let status: string | null | undefined;
         if (body.status !== undefined) {
           if (body.status === null) status = null;
@@ -2969,7 +3012,7 @@ export function createMargeServer(options: MargeServerOptions = {}) {
         }
         if (method === 'GET') {
           if (requireAuth) {
-            const actorId = requestActorId(req, groupId);
+            const actorId = sessionActorId(req);
             const entitlements = repo.resolveGroupEntitlements(groupId);
             if (!isHostActor(telGroup, actorId) || !entitlements?.editorialAllowed) {
               sendJson(res, 403, { error: 'Reading-time aggregates are host/editorial only', code: 'UPGRADE_REQUIRED' });
@@ -3017,15 +3060,26 @@ export function createMargeServer(options: MargeServerOptions = {}) {
               day_key: new Date().toISOString().slice(0, 10),
               cts_hash: body.cts_hash,
               entries: body.entries
-                .filter((e) => Number.isFinite(e.block_index) && e.block_index >= 0)
+                .filter(
+                  (e) =>
+                    e != null &&
+                    Number.isFinite(e.block_index) &&
+                    e.block_index >= 0 &&
+                    e.block_index <= 1_000_000
+                )
+                .slice(0, 5000)
                 .map((e) => ({
                   block_index: Math.trunc(e.block_index),
-                  chapter_index: Math.max(0, Math.trunc(e.chapter_index ?? 0)),
-                  word_count: Math.max(0, Math.trunc(e.word_count ?? 0)),
+                  chapter_index: Math.min(10_000, Math.max(0, Math.trunc(e.chapter_index ?? 0) || 0)),
+                  word_count: Math.min(100_000, Math.max(0, Math.trunc(e.word_count ?? 0) || 0)),
                   dwell_ms: Math.min(900_000, Math.max(0, Math.trunc(e.dwell_ms || 0))),
                   reread_count: Math.min(100, Math.max(0, Math.trunc(e.reread_count || 0))),
                 })),
             });
+            if (applied) {
+              // Dual-write the legacy aggregate so older pulse views keep working.
+              repo.upsertTelemetry(groupId, body.entries);
+            }
             sendJson(res, 200, { ok: true, applied });
             return;
           }
@@ -3060,6 +3114,10 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           return;
         }
         if (method === 'GET') {
+          if (requireAuth && !isMemberActor(group, requestActorId(req, groupId))) {
+            sendJson(res, 403, { error: 'Only Circle members can read the block map', code: 'NOT_A_MEMBER' });
+            return;
+          }
           const ctsHash = url.searchParams.get('cts_hash') ?? group.cts_hash;
           sendJson(res, 200, { blocks: repo.listRevisionBlocks(groupId, ctsHash) });
           return;
@@ -3097,7 +3155,7 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           sendJson(res, 404, { error: 'Group not found' });
           return;
         }
-        if (requireAuth && !isHostActor(group, requestActorId(req, groupId))) {
+        if (requireAuth && !isHostActor(group, sessionActorId(req))) {
           sendJson(res, 403, { error: 'Only the Circle host can triage notes', code: 'HOST_ONLY' });
           return;
         }
@@ -3170,6 +3228,10 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           answers?: unknown;
         };
         const actorId = requestActorId(req, groupId);
+        if (requireAuth && !isMemberActor(group, actorId)) {
+          sendJson(res, 403, { error: 'Only Circle members can answer forms', code: 'NOT_A_MEMBER' });
+          return;
+        }
         const effectiveUserId = actorId ?? body.user_id;
         if (!effectiveUserId) {
           sendJson(res, 400, { error: 'Missing user_id' });
@@ -3187,7 +3249,7 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           sendJson(res, 404, { error: 'Group not found' });
           return;
         }
-        if (requireAuth && !isHostActor(group, requestActorId(req, groupId))) {
+        if (requireAuth && !isHostActor(group, sessionActorId(req))) {
           sendJson(res, 403, { error: 'Only the Circle host can read form responses', code: 'HOST_ONLY' });
           return;
         }
@@ -3206,7 +3268,7 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           return;
         }
         if (requireAuth) {
-          const actorId = requestActorId(req, groupId);
+          const actorId = sessionActorId(req);
           const entitlements = repo.resolveGroupEntitlements(groupId);
           if (!isHostActor(group, actorId) || !entitlements?.editorialAllowed) {
             sendJson(res, 403, { error: 'The dossier is a host/editorial surface', code: 'UPGRADE_REQUIRED' });
@@ -3275,21 +3337,22 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           else if (stat.reread_share != null && stat.reread_share >= 1 / 3) stat.flag = 'reread';
         }
         // Chapter friction: per-reader rates over chapters with >=100 exposed words.
-        const byChapterReader = new Map<string, { chapter: number; dwell: number; words: Set<number>; rereads: number }>();
+        const byChapterReader = new Map<string, { chapter: number; dwell: number; words: Map<number, number>; rereads: number }>();
         for (const row of telRows) {
           const meta = blockMeta.get(row.block_index);
           const chapter = meta?.chapter_index ?? row.chapter_index;
           const key = `${row.reader_key}|${chapter}`;
-          const cur = byChapterReader.get(key) ?? { chapter, dwell: 0, words: new Set<number>(), rereads: 0 };
+          const cur = byChapterReader.get(key) ?? { chapter, dwell: 0, words: new Map<number, number>(), rereads: 0 };
           cur.dwell += row.dwell_ms;
           cur.rereads += row.reread_count;
-          cur.words.add(meta?.word_count ?? row.word_count);
+          // Dedupe by BLOCK (not word count): two 100w blocks are 200 exposed words.
+          cur.words.set(row.block_index, meta?.word_count ?? row.word_count);
           byChapterReader.set(key, cur);
         }
         const chapterReaderWords = new Map<string, number>();
         for (const [key, v] of byChapterReader) {
           let total = 0;
-          for (const w of v.words) total += w;
+          for (const w of v.words.values()) total += w;
           chapterReaderWords.set(key, total);
         }
         const chapterStats = new Map<number, { rates: number[]; rereads: number; exposedWords: number }>();
@@ -3351,6 +3414,7 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           mode: group.mode,
           title: group.title,
           cts_hash: ctsHash,
+          access_until: group.access_until,
           current_revision: currentRevision
             ? { id: currentRevision.id, revision_number: currentRevision.revision_number, label: currentRevision.label }
             : null,
@@ -3389,21 +3453,27 @@ export function createMargeServer(options: MargeServerOptions = {}) {
         if (!(await requireHostMutation(req, res, group, body, { editorial: group.mode === 'author_beta', failClosed: group.mode === 'author_beta' }))) {
           return;
         }
-        if (body.access_until !== undefined) {
-          repo.setAccessUntil(
-            groupId,
-            body.access_until == null ? null : Math.trunc(Number(body.access_until))
-          );
-        }
         const BETA_ROLES = ['reader', 'developmental', 'sensitivity', 'proof', 'target'];
-        if (Array.isArray(body.member_roles)) {
-          for (const entry of body.member_roles) {
-            if (entry && typeof entry.user_id === 'string' && BETA_ROLES.includes(entry.role)) {
-              repo.setMemberRole(groupId, entry.user_id, entry.role);
-            }
-          }
+        const validRoles = (Array.isArray(body.member_roles) ? body.member_roles : []).filter(
+          (entry) =>
+            entry &&
+            typeof entry.user_id === 'string' &&
+            typeof entry.role === 'string' &&
+            BETA_ROLES.includes(entry.role)
+        );
+        const applied = repo.applyCircleSettings(groupId, {
+          ...(body.access_until !== undefined
+            ? { access_until: body.access_until == null ? null : Math.trunc(Number(body.access_until)) }
+            : {}),
+          member_roles: validRoles,
+        });
+        if (
+          applied.access_until != null &&
+          applied.access_until <= Date.now()
+        ) {
+          repo.revokeAllCapabilities(groupId);
         }
-        sendJson(res, 200, { ok: true, access_until: repo.getGroup(groupId)?.access_until ?? null });
+        sendJson(res, 200, { ok: true, ...applied });
         return;
       }
 
@@ -3416,7 +3486,7 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           sendJson(res, 404, { error: 'Group not found' });
           return;
         }
-        if (requireAuth && !isHostActor(group, requestActorId(req, groupId))) {
+        if (requireAuth && !isHostActor(group, sessionActorId(req))) {
           sendJson(res, 403, { error: 'Only the Circle host can nudge readers', code: 'HOST_ONLY' });
           return;
         }
@@ -3474,13 +3544,28 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           user_id?: string;
           verdict?: string;
         };
-        const actorId = requestActorId(req, groupId) ?? body.user_id;
+        const actorId = requestActorId(req, groupId) ?? (requireAuth ? null : body.user_id);
         if (!actorId) {
           sendJson(res, 400, { error: 'Missing user_id' });
           return;
         }
+        if (requireAuth && !isMemberActor(group, actorId)) {
+          sendJson(res, 403, { error: 'Only Circle members can retest passages', code: 'NOT_A_MEMBER' });
+          return;
+        }
         if (actorId === group.host_user_id) {
           sendJson(res, 403, { error: 'The author cannot verify their own fix', code: 'HOST_CANNOT_VERIFY' });
+          return;
+        }
+        const currentItem = repo
+          .listAnnotationTriage(groupId)
+          .find((i) => i.annotation_id === annotationId);
+        if (!currentItem) {
+          sendJson(res, 404, { error: 'Annotation not found in this Circle' });
+          return;
+        }
+        if (currentItem.triage_status !== 'addressed') {
+          sendJson(res, 409, { error: 'Only addressed notes can be retested', code: 'NOT_ADDRESSED' });
           return;
         }
         if (body.verdict !== 'fixed' && body.verdict !== 'still_broken') {
@@ -3873,8 +3958,13 @@ export function createMargeServer(options: MargeServerOptions = {}) {
       if (method === 'POST' && cpRespondMatch) {
         const groupId = decodeURIComponent(cpRespondMatch[1]);
         const cid = decodeURIComponent(cpRespondMatch[2]);
-        if (!repo.getGroup(groupId)) {
+        const cpGroup = repo.getGroup(groupId);
+        if (!cpGroup) {
           sendJson(res, 404, { error: 'Group not found' });
+          return;
+        }
+        if (!repo.listCheckpoints(groupId).some((c) => c.id === cid)) {
+          sendJson(res, 404, { error: 'Checkpoint not found in this Circle' });
           return;
         }
         const raw = await readRawBody(req);
@@ -3887,8 +3977,12 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           sendJson(res, 400, { error: 'Missing user_id or choice' });
           return;
         }
-        // Authenticated/capability actors cannot be spoofed via the body user_id.
+        // Auth mode: member actor only (session or capability); body id is ignored.
         const actorId = requestActorId(req, groupId);
+        if (requireAuth && !isMemberActor(cpGroup, actorId)) {
+          sendJson(res, 403, { error: 'Only Circle members can answer checkpoints', code: 'NOT_A_MEMBER' });
+          return;
+        }
         const effectiveUserId = actorId ?? body.user_id;
         repo.respondCheckpoint(cid, effectiveUserId, body.choice, body.note_text ?? null);
         sendJson(res, 200, { ok: true });
@@ -3908,7 +4002,7 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           sendJson(res, 404, { error: 'Group not found' });
           return;
         }
-        if (requireAuth && !isHostActor(group, requestActorId(req, groupId))) {
+        if (requireAuth && !isHostActor(group, sessionActorId(req))) {
           sendJson(res, 403, { error: 'Only the Circle host can read responses', code: 'HOST_ONLY' });
           return;
         }
@@ -4230,11 +4324,19 @@ export function createMargeServer(options: MargeServerOptions = {}) {
         const r2Url = options.r2BucketUrl ?? process.env.R2_BUCKET_URL;
 
         if (method === 'PUT') {
-          const buf = await readRawBody(req, LARGE_BODY_MAX_BYTES);
-          const contentTypeHeader = req.headers['content-type'];
-          const contentType =
-            (Array.isArray(contentTypeHeader) ? contentTypeHeader[0] : contentTypeHeader) ||
-            'application/octet-stream';
+          // Validate the key and authorize from headers BEFORE reading the body,
+          // so claimed keys don't leak via 409s and oversized bodies from
+          // unauthorized callers are never buffered.
+          let decodedKey = key;
+          try {
+            decodedKey = decodeURIComponent(blobMatch[1]);
+          } catch {
+            decodedKey = key;
+          }
+          if (decodedKey !== key) {
+            sendJson(res, 400, { error: 'Invalid blob key', code: 'INVALID_BLOB_KEY' });
+            return;
+          }
           const groupIdHeader = req.headers['x-marge-group-id'];
           const hintedGroupId =
             (Array.isArray(groupIdHeader) ? groupIdHeader[0] : groupIdHeader)?.trim() ||
@@ -4246,10 +4348,6 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           const groupId = hintedGroupId ?? resolvedGroups[0] ?? null;
           const ownerUser = userFromRequest(req);
 
-          if (resolvedGroups.length > 0) {
-            sendJson(res, 409, { error: 'This blob key is already in use by a Circle manuscript', code: 'BLOB_KEY_IN_USE' });
-            return;
-          }
           if (requireAuth) {
             if (groupId) {
               const group = repo.getGroup(groupId);
@@ -4262,6 +4360,17 @@ export function createMargeServer(options: MargeServerOptions = {}) {
               return;
             }
           }
+          const editionOwnsKey = repo.listEditions().some((e) => e.blob_key === key);
+          if (resolvedGroups.length > 0 || editionOwnsKey) {
+            sendJson(res, 409, { error: 'This blob key is already in use', code: 'BLOB_KEY_IN_USE' });
+            return;
+          }
+
+          const buf = await readRawBody(req, LARGE_BODY_MAX_BYTES);
+          const contentTypeHeader = req.headers['content-type'];
+          const contentType =
+            (Array.isArray(contentTypeHeader) ? contentTypeHeader[0] : contentTypeHeader) ||
+            'application/octet-stream';
 
           // Per-Circle storage quotas: Free 50 MB, Pro/Author Pass 500 MB.
           if (groupId) {
@@ -4362,10 +4471,23 @@ export function createMargeServer(options: MargeServerOptions = {}) {
               const allowed = resolvedGroups.some((g) => {
                 const actorId = requestActorId(req, g.id);
                 if (!isMemberActor(g, actorId)) return false;
-                if (isHostActor(g, actorId)) return true;
+                if (isHostActor(g, sessionActorId(req))) return true;
                 return g.access_until == null || g.access_until > Date.now();
               });
               if (!allowed) {
+                sendJson(res, 404, { error: 'Not found' });
+                return;
+              }
+            }
+            // Any other Circle-claimed blob (e.g. voice memos attributed at PUT)
+            // is likewise member-only in auth mode.
+            const claimed = repo.getBlobObject(key);
+            if (claimed?.group_id) {
+              const claimedGroup = repo.getGroup(claimed.group_id);
+              if (
+                claimedGroup &&
+                !isMemberActor(claimedGroup, requestActorId(req, claimedGroup.id))
+              ) {
                 sendJson(res, 404, { error: 'Not found' });
                 return;
               }
@@ -4963,6 +5085,7 @@ export function createMargeServer(options: MargeServerOptions = {}) {
 
       sendJson(res, 404, { error: 'Not found' });
     } catch (err) {
+      console.error('[marge-server] request failed', method, pathname, err);
       const statusCode = err instanceof HttpError ? err.statusCode : 500;
       sendJson(res, statusCode, {
         error: err instanceof Error ? err.message : 'Internal server error',

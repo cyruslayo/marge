@@ -24,6 +24,7 @@ export interface Env {
   R2_BUCKET?: string;
   R2_ACCESS_KEY_ID?: string;
   R2_SECRET_ACCESS_KEY?: string;
+  MARGE_TELEMETRY_PEPPER?: string;
   TURN_URLS?: string;
   TURN_USERNAME?: string;
   TURN_CREDENTIAL?: string;
@@ -49,6 +50,7 @@ export function containerEnv(env: Env): Record<string, string> {
     'TURN_USERNAME',
     'TURN_CREDENTIAL',
     'OPENAI_API_KEY',
+    'MARGE_TELEMETRY_PEPPER',
   ] as const;
 
   const vars: Record<string, string> = {
