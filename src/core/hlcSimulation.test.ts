@@ -83,8 +83,10 @@ describe('HLC under clock skew and a lossy network', () => {
         }),
         fc.array(actionArb, { minLength: 1, maxLength: 40 }),
         (skews, actions) => {
-          const nodes: Node[] = skews.map((skewMs) => {
-            const clock = createHlcState('node', BASE_TIME + skewMs);
+          // Distinct node ids per device: HLCs are a total order only because
+          // the id suffix breaks ties (two devices can share wallMs+counter).
+          const nodes: Node[] = skews.map((skewMs, index) => {
+            const clock = createHlcState(`node-${index}`, BASE_TIME + skewMs);
             return {
               clock,
               lastHlc: formatHlc(clock),
