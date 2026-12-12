@@ -119,4 +119,31 @@ describe('multiTabRpc leader election & proxy', () => {
     expect(workerSpawns).toBe(2);
     tab2.terminate?.();
   });
+
+  it('replays RPCs sent before async navigator.locks grants leadership on cold boot', async () => {
+    const createChannel = createMemoryBus();
+    const delayedLocks: LockManagerLike = {
+      async request(_name, callback) {
+        await new Promise((r) => setTimeout(r, 15));
+        await callback();
+      },
+    };
+
+    const tab = createMultiTabStorageProxy({
+      createWorker: () => createEchoWorker(),
+      locks: delayedLocks,
+      createChannel,
+      tabId: 'cold-boot-tab',
+    });
+
+    const res = await new Promise<RpcResponse>((resolve) => {
+      tab.addEventListener('message', (ev) => resolve((ev as MessageEvent<RpcResponse>).data));
+      // Sent synchronously before delayedLocks grants leadership
+      tab.postMessage({ id: 'boot-req', method: 'init', params: undefined });
+    });
+
+    expect(res.id).toBe('boot-req');
+    expect(res.ok).toBe(true);
+    tab.terminate?.();
+  });
 });

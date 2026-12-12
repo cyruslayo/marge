@@ -49,6 +49,7 @@ export function createMultiTabStorageProxy({
 
   const leaderPendingToFollower = new Map<string, string>(); // req.id -> follower tabId
   const localPendingIds = new Set<string>();
+  const pendingFollowerReqs = new Map<string, { message: unknown; transfer?: Transferable[] }>();
 
   function emitLocalMessage(res: RpcResponse): void {
     const ev = { data: res } as MessageEvent<unknown>;
@@ -82,6 +83,15 @@ export function createMultiTabStorageProxy({
     return w;
   }
 
+  function flushPendingToLeader(): void {
+    if (pendingFollowerReqs.size === 0) return;
+    const worker = startLeaderWorker();
+    for (const entry of pendingFollowerReqs.values()) {
+      worker.postMessage(entry.message, entry.transfer);
+    }
+    pendingFollowerReqs.clear();
+  }
+
   // Acquire leader lock in background; if another tab holds it, stay follower until it releases.
   void locks
     .request(
@@ -95,6 +105,7 @@ export function createMultiTabStorageProxy({
           isLeader = true;
           releaseLock = resolve;
           startLeaderWorker();
+          flushPendingToLeader();
         })
     )
     .catch(() => {
@@ -102,6 +113,7 @@ export function createMultiTabStorageProxy({
       if (!disposed) {
         isLeader = true;
         startLeaderWorker();
+        flushPendingToLeader();
       }
     });
 
@@ -113,6 +125,7 @@ export function createMultiTabStorageProxy({
       startLeaderWorker().postMessage(msg.req);
     } else if (msg.kind === 'rpc-res' && msg.to === tabId) {
       localPendingIds.delete(msg.res.id);
+      pendingFollowerReqs.delete(msg.res.id);
       emitLocalMessage(msg.res);
     }
   };
@@ -132,6 +145,9 @@ export function createMultiTabStorageProxy({
       if (isLeader) {
         startLeaderWorker().postMessage(message, transfer);
       } else {
+        if (req && typeof req.id === 'string') {
+          pendingFollowerReqs.set(req.id, { message, transfer });
+        }
         channel.postMessage({ kind: 'rpc-req', from: tabId, req } satisfies ProxyWireMsg);
       }
     },
@@ -152,6 +168,7 @@ export function createMultiTabStorageProxy({
     terminate() {
       disposed = true;
       isLeader = false;
+      pendingFollowerReqs.clear();
       leaderWorker?.terminate?.();
       leaderWorker = null;
       releaseLock?.();
