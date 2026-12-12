@@ -79,18 +79,17 @@ describe('BetaFormCard', () => {
     });
     const textarea = container.querySelector('textarea') as HTMLTextAreaElement;
     await act(async () => {
-      textarea.value = 'Who sent the letter?';
+      const setter = Object.getOwnPropertyDescriptor(
+        window.HTMLTextAreaElement.prototype,
+        'value'
+      )?.set;
+      setter?.call(textarea, 'Who sent the letter?');
       textarea.dispatchEvent(new Event('input', { bubbles: true }));
-      // React controlled inputs need the native setter path used by fireEvent-free tests:
-      textarea.dispatchEvent(new Event('change', { bubbles: true }));
     });
-    // The draft effect persists on state change; assert the key exists after a tick.
-    await act(async () => {});
     const raw = window.localStorage.getItem('marge:beta-form:form-1:u1');
-    // happy-dom controlled-component input simulation may not drive React state;
-    // when it does, the answer is persisted. Either way the key must not corrupt.
-    if (raw != null) {
-      expect(() => JSON.parse(raw)).not.toThrow();
-    }
+    expect(raw).not.toBeNull();
+    expect(JSON.parse(raw as string)).toMatchObject({
+      carrying_question: 'Who sent the letter?',
+    });
   });
 });

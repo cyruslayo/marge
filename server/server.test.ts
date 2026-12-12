@@ -5622,6 +5622,21 @@ describe('Author Beta S1 auth, blob gate & responses', () => {
       }),
     });
     expect(shadow.status).toBe(409);
+
+    // Revision-level shadow: reusing another Circle's manuscript key on a
+    // revision POST is also rejected (different cts_hash, so no retry excuse).
+    const other = betaGroup(host.id);
+    const shadowRev = await fetch(`${s1Base}/api/groups/${group.id}/revisions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...bearer(host.token) },
+      body: JSON.stringify({
+        cts_hash: 'shadow-rev-hash',
+        shingle_signature: [3],
+        author_epub_key: other.author_epub_key,
+        label: 'Shadow rev',
+      }),
+    });
+    expect(shadowRev.status).toBe(409);
   });
 
   it('counts duplicate word-count blocks separately in chapter exposure (R1)', async () => {

@@ -2846,7 +2846,9 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           // Fresh keys only — unless this is an idempotent retry of the same draft.
           const sameDraftRetry = repo
             .listRevisions(groupId)
-            .some((r) => r.cts_hash === body.cts_hash);
+            .some(
+              (r) => r.cts_hash === body.cts_hash && r.author_epub_key === body.author_epub_key
+            );
           if (!sameDraftRetry && repo.findGroupsByBlobKey(body.author_epub_key).length > 0) {
             sendJson(res, 409, { error: 'This manuscript key is already in use', code: 'BLOB_KEY_IN_USE' });
             return;
@@ -4346,12 +4348,16 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           // Circle/revision belongs to that Circle regardless of client hints.
           const resolvedGroups = repo.findGroupsByBlobKey(key);
           const groupId = hintedGroupId ?? resolvedGroups[0] ?? null;
+          // Authorize against the OWNING group when the key is already claimed,
+          // never the caller-hinted group (else unrelated members learn the
+          // key-conflict state for someone else's manuscript).
+          const authzGroupId = resolvedGroups[0] ?? hintedGroupId;
           const ownerUser = userFromRequest(req);
 
           if (requireAuth) {
-            if (groupId) {
-              const group = repo.getGroup(groupId);
-              if (group && !isMemberActor(group, requestActorId(req, groupId))) {
+            if (authzGroupId) {
+              const group = repo.getGroup(authzGroupId);
+              if (group && !isMemberActor(group, requestActorId(req, authzGroupId))) {
                 sendJson(res, 403, { error: 'Only Circle members can upload to this Circle', code: 'NOT_A_MEMBER' });
                 return;
               }
