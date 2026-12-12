@@ -1,0 +1,40 @@
+name: Restore drill
+
+# Quarterly proof that the R2 replica can be restored and is usable. The script
+# restores into a throwaway directory and never touches the live database.
+on:
+  schedule:
+    # 04:00 on 1 Jan/Apr/Jul/Oct.
+    - cron: '0 4 1 1,4,7,10 *'
+  workflow_dispatch:
+
+jobs:
+  drill:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      R2_BUCKET: ${{ secrets.R2_BUCKET }}
+      R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      DRILL_EXPECT_DATA: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Install Litestream
+        run: |
+          curl -fsSL https://github.com/benbjohnson/litestream/releases/download/v0.3.13/litestream-v0.3.13-linux-amd64.tar.gz \
+            -o /tmp/litestream.tar.gz
+          sudo tar -xzf /tmp/litestream.tar.gz -C /usr/local/bin litestream
+          litestream version
+      - run: npm ci
+      - run: node scripts/restore-drill.mjs
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: restore-drill-evidence
+          path: reports/restore-drill.json
+          if-no-files-found: ignore

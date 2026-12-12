@@ -1,0 +1,30 @@
+name: PBT deep
+
+# Property tests are sampled. A single pinned seed is fast but can miss an
+# input; this job spends more runs across several seeds so the corpus keeps
+# moving without slowing pull requests.
+on:
+  schedule:
+    - cron: '17 2 * * *'
+  workflow_dispatch:
+
+jobs:
+  deep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        seed: [20260101, 424242, 8675309]
+    env:
+      PBT_SEED: ${{ matrix.seed }}
+      PBT_RUNS: '5000'
+      PBT_HEAVY_RUNS: '300'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: npm test

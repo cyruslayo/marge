@@ -59,6 +59,7 @@ export default defineConfig({
   },
   test: {
     include: ['src/**/*.test.ts', 'src/**/*.test.tsx', 'server/**/*.test.ts'],
+    setupFiles: ['./src/test/setup.ts'],
     environment: 'node',
     // Heavy DOM + SQLite suites run in parallel; 5s starved a few of them.
     testTimeout: 20_000,

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import fc from 'fast-check';
 import { strToU8, zipSync } from 'fflate';
+import { PBT_HEAVY_OPTIONS, PBT_OPTIONS } from '../test/pbt';
 import { compileEpubToCTS, flattenInlineText } from './epubCompiler';
 import { resolveEditionAnchor } from './editionMatcher';
 import { partitionBlockIntervals } from './intervalPartitioner';
@@ -35,7 +36,7 @@ function makeAnchor(
 }
 
 describe('Core Engine Property-Based & Integration Tests', () => {
-  it('Property 1: Sweep-Line Losslessness (200 runs)', () => {
+  it('Property 1: Sweep-Line Losslessness', () => {
     const spanArb = fc.record({
       id: fc.stringOf(fc.constantFrom('a', 'b', 'c', 'd', 'e', 'f'), {
         minLength: 1,
@@ -82,11 +83,11 @@ describe('Core Engine Property-Based & Integration Tests', () => {
           }
         }
       ),
-      { numRuns: 200 }
+      PBT_OPTIONS
     );
   });
 
-  it('Property 2: Sweep-Line Order Independence (200 runs)', () => {
+  it('Property 2: Sweep-Line Order Independence', () => {
     const spanArb = fc.record({
       id: fc.stringOf(fc.constantFrom('x', 'y', 'z', 'w'), {
         minLength: 1,
@@ -116,11 +117,11 @@ describe('Core Engine Property-Based & Integration Tests', () => {
           expect(outA).toEqual(outB);
         }
       ),
-      { numRuns: 200 }
+      PBT_OPTIONS
     );
   });
 
-  it('Property 3: Edition-Drift Resilience (200 runs)', async () => {
+  it('Property 3: Edition-Drift Resilience', async () => {
     const wordArb = fc.stringOf(
       fc.constantFrom(...'abcdefghijklmnopqrstuvwxyz'.split('')),
       { minLength: 4, maxLength: 9 }
@@ -214,9 +215,9 @@ describe('Core Engine Property-Based & Integration Tests', () => {
           expect(resolved.end_offset).toBeGreaterThan(resolved.start_offset);
         }
       ),
-      { numRuns: 200 }
+      PBT_HEAVY_OPTIONS
     );
-  }, 60_000);
+  }, 180_000);
 
   it('Integration 4: EPUB Compiler produces valid CTS from in-memory zip', async () => {
     const containerXml = `<?xml version="1.0" encoding="UTF-8"?>

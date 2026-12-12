@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      # Pinned so a red build is reproducible from the log. Rotate the repo
+      # variable periodically; the nightly job also explores other seeds.
+      PBT_SEED: ${{ vars.PBT_SEED || '20260101' }}
+      PBT_RUNS: '2000'
+      PBT_HEAVY_RUNS: '200'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck:cloudflare
+      - run: npm test
+      - run: npm run build
