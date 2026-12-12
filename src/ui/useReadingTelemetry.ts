@@ -1,8 +1,10 @@
 import { useEffect, useRef } from 'react';
-import { pushGroupTelemetry, type GroupMode, type TelemetryV2Entry } from '../workers/syncClient';
+import { TelemetryBatcher } from '../core/telemetryBatcher';
+import { pushGroupTelemetry, type GroupMode } from '../workers/syncClient';
 import { storageClient } from '../workers/workerClient';
 
 export const TELEMETRY_OPT_OUT_KEY = 'marge:telemetry-opt-out';
+export const TELEMETRY_CONSENT_KEY = 'marge:telemetry-consent';
 
 export function isTelemetryOptedOut(): boolean {
   try {
@@ -12,12 +14,33 @@ export function isTelemetryOptedOut(): boolean {
   }
 }
 
-export function setTelemetryOptOut(optOut: boolean): void {
+/**
+ * Reading-time sharing is opt-in (panel decision): collection runs only after
+ * explicit consent at beta join or via the Editorial toggle. A legacy opt-out
+ * flag always wins. Turning consent off also records the opt-out.
+ */
+export function isTelemetryConsented(): boolean {
   try {
-    window.localStorage.setItem(TELEMETRY_OPT_OUT_KEY, optOut ? '1' : '0');
+    return (
+      window.localStorage.getItem(TELEMETRY_CONSENT_KEY) === '1' &&
+      window.localStorage.getItem(TELEMETRY_OPT_OUT_KEY) !== '1'
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function setTelemetryConsent(consented: boolean): void {
+  try {
+    window.localStorage.setItem(TELEMETRY_CONSENT_KEY, consented ? '1' : '0');
+    window.localStorage.setItem(TELEMETRY_OPT_OUT_KEY, consented ? '0' : '1');
   } catch {
     // Ignore storage errors
   }
+}
+
+export function setTelemetryOptOut(optOut: boolean): void {
+  setTelemetryConsent(!optOut);
 }
 
 const INSTALL_ID_KEY = 'marge:install-id';
@@ -58,17 +81,17 @@ export function useReadingTelemetry({
   activeBlockIndex,
   blockMeta,
 }: UseReadingTelemetryOptions) {
-  const pendingRef = useRef<Map<number, { dwell_ms: number; reread_count: number }>>(new Map());
+  const batcherRef = useRef<TelemetryBatcher | null>(null);
+  if (!batcherRef.current) batcherRef.current = new TelemetryBatcher();
   const lastBlockRef = useRef<number>(activeBlockIndex);
   const lastTickRef = useRef<number>(Date.now());
   const lastInteractionRef = useRef<number>(Date.now());
   const sessionIdRef = useRef<string>(globalThis.crypto.randomUUID());
-  const batchIdRef = useRef<string | null>(null);
   const flushingRef = useRef<boolean>(false);
   const blockMetaRef = useRef(blockMeta);
   blockMetaRef.current = blockMeta;
 
-  const enabled = Boolean(ctsHash && groupMode === 'author_beta' && !isTelemetryOptedOut());
+  const enabled = Boolean(ctsHash && groupMode === 'author_beta' && isTelemetryConsented());
 
   useEffect(() => {
     if (!enabled) return;
@@ -87,20 +110,17 @@ export function useReadingTelemetry({
 
   useEffect(() => {
     if (!enabled) return;
+    const batcher = batcherRef.current!;
     const now = Date.now();
     const prevBlock = lastBlockRef.current;
     const elapsed = Math.min(IDLE_CUTOFF_MS, Math.max(0, now - lastTickRef.current));
 
     if (!document.hidden && now - lastInteractionRef.current <= IDLE_CUTOFF_MS && elapsed > 0) {
-      const cur = pendingRef.current.get(prevBlock) ?? { dwell_ms: 0, reread_count: 0 };
-      cur.dwell_ms += elapsed;
-      pendingRef.current.set(prevBlock, cur);
+      batcher.add(prevBlock, elapsed, 0);
     }
 
     if (activeBlockIndex <= prevBlock - 2) {
-      const target = pendingRef.current.get(activeBlockIndex) ?? { dwell_ms: 0, reread_count: 0 };
-      target.reread_count += 1;
-      pendingRef.current.set(activeBlockIndex, target);
+      batcher.add(activeBlockIndex, 0, 1);
     }
 
     lastBlockRef.current = activeBlockIndex;
@@ -109,59 +129,30 @@ export function useReadingTelemetry({
 
   useEffect(() => {
     if (!enabled || !ctsHash) return;
+    const batcher = batcherRef.current!;
 
     const flush = async () => {
-      if (flushingRef.current || pendingRef.current.size === 0) return;
-      const snapshot = new Map(pendingRef.current);
-      const metaFor = (blockIndex: number) =>
-        blockMetaRef.current?.(blockIndex) ?? { chapter_index: 0, word_count: 0 };
-      const entries: TelemetryV2Entry[] = [];
-      for (const [block_index, stats] of snapshot.entries()) {
-        const dwell = Math.round(stats.dwell_ms);
-        if (dwell <= 0 && stats.reread_count <= 0) continue;
-        const meta = metaFor(block_index);
-        entries.push({
-          block_index,
-          chapter_index: meta.chapter_index,
-          word_count: meta.word_count,
-          dwell_ms: dwell,
-          reread_count: stats.reread_count,
-        });
-      }
-      if (entries.length === 0) return;
-      if (!batchIdRef.current) batchIdRef.current = globalThis.crypto.randomUUID();
-      const batchId = batchIdRef.current;
+      if (flushingRef.current) return;
+      const frozen = batcher.freeze(
+        (blockIndex) =>
+          blockMetaRef.current?.(blockIndex) ?? { chapter_index: 0, word_count: 0 }
+      );
+      if (!frozen) return;
       flushingRef.current = true;
       try {
-        await pushGroupTelemetry(groupId, entries, {
+        await pushGroupTelemetry(groupId, frozen.entries, {
           cts_hash: ctsHash,
-          batch_id: batchId,
+          batch_id: frozen.batch_id,
           session_id: sessionIdRef.current,
           install_id: getTelemetryInstallId(),
-          entries,
+          entries: frozen.entries,
         });
-        // Server acked (or deduped this batch): subtract exactly what was sent.
-        for (const entry of entries) {
-          const sent = snapshot.get(entry.block_index);
-          if (!sent) continue;
-          const current = pendingRef.current.get(entry.block_index);
-          if (!current) continue;
-          const remaining = {
-            dwell_ms: current.dwell_ms - sent.dwell_ms,
-            reread_count: current.reread_count - sent.reread_count,
-          };
-          if (remaining.dwell_ms > 0.5 || remaining.reread_count > 0) {
-            pendingRef.current.set(entry.block_index, remaining);
-          } else {
-            pendingRef.current.delete(entry.block_index);
-          }
-        }
-        batchIdRef.current = null;
+        batcher.ack(frozen.batch_id);
         if (typeof storageClient.upsertTelemetry === 'function') {
-          void storageClient.upsertTelemetry({ cts_hash: ctsHash, entries }).catch(() => {});
+          void storageClient.upsertTelemetry({ cts_hash: ctsHash, entries: frozen.entries }).catch(() => {});
         }
       } catch {
-        // Keep pending + the same batch id for the next attempt (idempotent retry).
+        batcher.fail();
       } finally {
         flushingRef.current = false;
       }

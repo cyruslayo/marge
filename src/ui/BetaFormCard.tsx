@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   respondBetaForm,
   type BetaForm,
@@ -16,12 +16,41 @@ interface BetaFormCardProps {
   onDismiss?: () => void;
 }
 
+const formDraftKey = (formId: string, userId: string) => `marge:beta-form:${formId}:${userId}`;
+const formDoneKey = (formId: string, userId: string) => `marge:beta-form-done:${formId}:${userId}`;
+
+/** True when this reader already submitted this form on this device. */
+export function isBetaFormDone(formId: string, userId: string): boolean {
+  try {
+    return window.localStorage.getItem(formDoneKey(formId, userId)) === '1';
+  } catch {
+    return false;
+  }
+}
+
 export function BetaFormCard({ groupId, userId, form, onResponded, onDismiss }: BetaFormCardProps) {
   const questions = form.schema?.questions ?? [];
-  const [answers, setAnswers] = useState<Record<string, unknown>>({});
+  const [answers, setAnswers] = useState<Record<string, unknown>>(() => {
+    try {
+      const raw = window.localStorage.getItem(formDraftKey(form.id, userId));
+      return raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+    } catch {
+      return {};
+    }
+  });
   const [saving, setSaving] = useState(false);
-  const [saved, setSaved] = useState(false);
+  const [saved, setSaved] = useState(() => isBetaFormDone(form.id, userId));
   const [error, setError] = useState<string | null>(null);
+
+  // Autosave drafts locally so dismissing/closing never loses answers.
+  useEffect(() => {
+    if (saved) return;
+    try {
+      window.localStorage.setItem(formDraftKey(form.id, userId), JSON.stringify(answers));
+    } catch {
+      // Best-effort autosave.
+    }
+  }, [answers, form.id, userId, saved]);
 
   const missingRequired = questions.some(
     (q) =>
@@ -37,6 +66,12 @@ export function BetaFormCard({ groupId, userId, form, onResponded, onDismiss }: 
     setError(null);
     try {
       await respondBetaForm(groupId, form.id, userId, answers);
+      try {
+        window.localStorage.setItem(formDoneKey(form.id, userId), '1');
+        window.localStorage.removeItem(formDraftKey(form.id, userId));
+      } catch {
+        // Best-effort done marker.
+      }
       setSaved(true);
       onResponded?.();
     } catch (err) {
@@ -90,24 +125,31 @@ export function BetaFormCard({ groupId, userId, form, onResponded, onDismiss }: 
             <div key={q.id} className="space-y-2">
               <p className="text-xs font-medium">{q.label}</p>
               {q.type === 'scale' && (
-                <div className="flex gap-1.5" role="radiogroup" aria-label={q.label}>
-                  {[1, 2, 3, 4, 5].map((n) => (
-                    <button
-                      key={n}
-                      type="button"
-                      role="radio"
-                      aria-checked={answers[q.id] === n}
-                      onClick={() => setAnswers((a) => ({ ...a, [q.id]: n }))}
-                      className={`min-h-[44px] flex-1 rounded-xl border text-sm font-semibold cursor-pointer ${
-                        answers[q.id] === n
-                          ? 'border-amber-700 bg-amber-700 text-white'
-                          : 'border-stone-300'
-                      }`}
-                    >
-                      {n}
-                    </button>
-                  ))}
-                </div>
+                <>
+                  <div className="flex gap-1.5" role="radiogroup" aria-label={q.label}>
+                    {[1, 2, 3, 4, 5].map((n) => (
+                      <button
+                        key={n}
+                        type="button"
+                        role="radio"
+                        aria-checked={answers[q.id] === n}
+                        aria-label={`${n} of 5`}
+                        onClick={() => setAnswers((a) => ({ ...a, [q.id]: n }))}
+                        className={`min-h-[44px] flex-1 rounded-xl border text-sm font-semibold cursor-pointer ${
+                          answers[q.id] === n
+                            ? 'border-amber-700 bg-amber-700 text-white'
+                            : 'border-stone-300'
+                        }`}
+                      >
+                        {n}
+                      </button>
+                    ))}
+                  </div>
+                  <p className="flex justify-between text-[10px]" style={{ color: 'var(--reader-muted, #78716C)' }}>
+                    <span>1 · Strongly disagree</span>
+                    <span>5 · Strongly agree</span>
+                  </p>
+                </>
               )}
               {(q.type === 'choice' || q.type === 'multi') &&
                 (q.options ?? []).map((opt) => {
@@ -142,12 +184,13 @@ export function BetaFormCard({ groupId, userId, form, onResponded, onDismiss }: 
                   );
                 })}
               {q.type === 'text' && (
-                <input
-                  type="text"
+                <textarea
                   value={typeof answers[q.id] === 'string' ? (answers[q.id] as string) : ''}
                   onChange={(e) => setAnswers((a) => ({ ...a, [q.id]: e.target.value }))}
+                  aria-label={q.label}
+                  rows={2}
                   style={{ backgroundColor: 'var(--reader-bg, #FAF8F5)' }}
-                  className="min-h-[44px] w-full rounded-xl border px-3 text-base"
+                  className="min-h-[44px] w-full rounded-xl border px-3 py-2 text-base"
                 />
               )}
             </div>

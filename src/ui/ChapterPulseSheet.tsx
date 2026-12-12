@@ -29,6 +29,7 @@ import {
   patchAnnotationTriage,
   deleteMyTelemetry,
   saveRevisionBlocks,
+  listCheckpointResponses,
   nudgeMember,
   setCircleSettings,
   listRetestItems,
@@ -55,7 +56,7 @@ import {
 } from './chapterPulse';
 import { ChapterLoungeSheet } from './ChapterLoungeSheet';
 import { downloadMarkdown } from './downloadFile';
-import { isTelemetryOptedOut, setTelemetryOptOut } from './useReadingTelemetry';
+import { isTelemetryConsented, setTelemetryConsent } from './useReadingTelemetry';
 
 interface ChapterPulseSheetProps {
   open: boolean;
@@ -170,7 +171,11 @@ export function ChapterPulseSheet({
   const [triageItems, setTriageItems] = useState<TriageItem[]>([]);
   const [openFormResponses, setOpenFormResponses] = useState<Record<string, string>>({});
   const [retestItems, setRetestItems] = useState<TriageItem[]>([]);
-  const [telemetryOptOut, setTelemetryOptOutState] = useState(() => isTelemetryOptedOut());
+  const [editorialError, setEditorialError] = useState<string | null>(null);
+  const [checkpointResponses, setCheckpointResponses] = useState<
+    Record<string, Array<{ user_id: string; choice: string; note_text: string | null }>>
+  >({});
+  const [telemetryOptOut, setTelemetryOptOutState] = useState(() => !isTelemetryConsented());
   const [checkpoints, setCheckpoints] = useState<GroupCheckpoint[]>([]);
   const [cpPrompt, setCpPrompt] = useState('');
   const [cpOptions, setCpOptions] = useState('');
@@ -375,6 +380,8 @@ export function ChapterPulseSheet({
 
   async function handleDraftUpload(file: File) {
     if (!doc) return;
+    setEditorialError(null);
+    try {
     const rawBytes = new Uint8Array(await file.arrayBuffer());
     // Format parity with Draft 1: EPUB/PDF/DOCX/Markdown/TXT all ingest here.
     const ingested = await mediaClient.ingestDocument(rawBytes.slice(), file.name);
@@ -390,6 +397,21 @@ export function ChapterPulseSheet({
       txt: 'text/plain',
     };
     await uploadBlob(epubKey, rawBytes, mimeByExt[ext] ?? 'application/octet-stream', groupId);
+    // Block map lands BEFORE the live pointer flips: if this fails, readers
+    // stay on the current draft instead of a half-published revision.
+    const blocks = newDoc.blocks.map((b) => {
+      let hash = 5381;
+      for (let i = 0; i < b.text.length; i++) hash = ((hash << 5) + hash + b.text.charCodeAt(i)) >>> 0;
+      return {
+        block_index: b.block_index,
+        chapter_index: b.chapter_index,
+        word_count: b.text.trim() ? b.text.trim().split(/\s+/).length : 0,
+        block_hash: hash.toString(16),
+      };
+    });
+    const blocksPayload = { cts_hash: ingested.cts_hash, blocks };
+    const blocksSig = await signHostBody(blocksPayload);
+    await saveRevisionBlocks(groupId, ingested.cts_hash, blocks, blocksSig);
     const revPayload = {
       cts_hash: ingested.cts_hash,
       shingle_signature: ingested.shingle_signature,
@@ -398,23 +420,6 @@ export function ChapterPulseSheet({
     };
     const sig = await signHostBody(revPayload);
     const revision = await createGroupRevision(groupId, revPayload, sig);
-    try {
-      const blocks = newDoc.blocks.map((b) => {
-        let hash = 5381;
-        for (let i = 0; i < b.text.length; i++) hash = ((hash << 5) + hash + b.text.charCodeAt(i)) >>> 0;
-        return {
-          block_index: b.block_index,
-          chapter_index: b.chapter_index,
-          word_count: b.text.trim() ? b.text.trim().split(/\s+/).length : 0,
-          block_hash: hash.toString(16),
-        };
-      });
-      const blocksPayload = { cts_hash: ingested.cts_hash, blocks };
-      const blocksSig = await signHostBody(blocksPayload);
-      await saveRevisionBlocks(groupId, ingested.cts_hash, blocks, blocksSig);
-    } catch {
-      // Best-effort block map; client telemetry still carries chapter/word meta.
-    }
     const prior = await storageClient.getVisibleAnnotations({
       local_doc_hash: doc.cts_hash,
       group_id: groupId,
@@ -452,12 +457,18 @@ export function ChapterPulseSheet({
       };
       const migSig = await signHostBody(migPayload);
       await saveRevisionMigration(groupId, revision.id, migPayload, migSig);
-    } catch {
-      // Ephemeral summary above still shows; persistence retries next upload.
+    } catch (err) {
+      setEditorialError(
+        `Draft ${revision.revision_number} is live, but saving its migration record failed (${err instanceof Error ? err.message : 'unknown error'}). The summary below is from this device only.`
+      );
+    }
+    } catch (err) {
+      setEditorialError(err instanceof Error ? err.message : 'Draft upload failed');
     }
   }
 
   async function handleCreateBetaForm(kind: 'chapter' | 'final') {
+    setEditorialError(null);
     const questions = kind === 'chapter' ? BETA_CHAPTER_FORM_QUESTIONS : BETA_FINAL_FORM_QUESTIONS;
     const payload = {
       kind,
@@ -465,9 +476,13 @@ export function ChapterPulseSheet({
       title: kind === 'chapter' ? `Chapter ${chapterIndex + 1} feedback` : 'Final feedback',
       questions,
     };
-    const sig = await signHostBody(payload);
-    const created = await createBetaForm(groupId, payload, sig);
-    setBetaForms((prev) => [...prev, created]);
+    try {
+      const sig = await signHostBody(payload);
+      const created = await createBetaForm(groupId, payload, sig);
+      setBetaForms((prev) => [...prev, created]);
+    } catch (err) {
+      setEditorialError(err instanceof Error ? err.message : 'Could not create the form');
+    }
   }
 
   async function handleFormResponses(form: BetaForm) {
@@ -494,8 +509,14 @@ export function ChapterPulseSheet({
       if (!note) return;
     }
     const payload = { status, note };
-    const sig = await signHostBody(payload);
-    await patchAnnotationTriage(groupId, item.annotation_id, payload, sig).catch(() => {});
+    setEditorialError(null);
+    try {
+      const sig = await signHostBody(payload);
+      await patchAnnotationTriage(groupId, item.annotation_id, payload, sig);
+    } catch (err) {
+      setEditorialError(err instanceof Error ? err.message : 'Could not update triage');
+      return;
+    }
     setTriageItems((prev) =>
       prev.map((t) =>
         t.annotation_id === item.annotation_id ? { ...t, triage_status: status, triage_note: note } : t
@@ -505,15 +526,31 @@ export function ChapterPulseSheet({
 
   async function handleRetest(item: TriageItem, verdict: 'fixed' | 'still_broken') {
     if (!viewerUserId) return;
-    await submitRetestVerdict(groupId, item.annotation_id, viewerUserId, verdict).catch(() => {});
+    setEditorialError(null);
+    try {
+      await submitRetestVerdict(groupId, item.annotation_id, viewerUserId, verdict);
+    } catch (err) {
+      setEditorialError(err instanceof Error ? err.message : 'Could not save your verdict');
+      return;
+    }
     setRetestItems((prev) => prev.filter((t) => t.annotation_id !== item.annotation_id));
   }
 
   async function handleToggleAccessWindow() {
-    const closeAt = Date.now() + 7 * 24 * 60 * 60 * 1000;
-    const payload = { access_until: closeAt };
-    const sig = await signHostBody(payload);
-    await setCircleSettings(groupId, payload, sig).catch(() => {});
+    setEditorialError(null);
+    const currentlyClosed =
+      dossier?.access_until != null && dossier.access_until > Date.now();
+    const payload = {
+      access_until: currentlyClosed ? null : Date.now() + 7 * 24 * 60 * 60 * 1000,
+    };
+    try {
+      const sig = await signHostBody(payload);
+      await setCircleSettings(groupId, payload, sig);
+      const fresh = await getBetaDossier(groupId).catch(() => null);
+      if (fresh) setDossier(fresh);
+    } catch (err) {
+      setEditorialError(err instanceof Error ? err.message : 'Could not update cohort access');
+    }
   }
 
   function handleDownloadDossier() {
@@ -915,6 +952,45 @@ export function ChapterPulseSheet({
                           <p className="text-[11px]" style={MUTED_STYLE}>
                             {cp.total_responses} response{cp.total_responses === 1 ? '' : 's'}
                           </p>
+                          {isHost && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (checkpointResponses[cp.id]) {
+                                  setCheckpointResponses((prev) => ({ ...prev, [cp.id]: undefined as never }));
+                                  return;
+                                }
+                                void listCheckpointResponses(groupId, cp.id)
+                                  .then((rows) =>
+                                    setCheckpointResponses((prev) => ({ ...prev, [cp.id]: rows }))
+                                  )
+                                  .catch(() => {});
+                              }}
+                              className="min-h-[40px] rounded-lg border px-2.5 font-medium cursor-pointer"
+                              style={{ borderColor: 'var(--reader-border)' }}
+                            >
+                              {checkpointResponses[cp.id] ? 'Hide responses' : 'Read responses'}
+                            </button>
+                          )}
+                          {checkpointResponses[cp.id] && (
+                            <ul className="space-y-1.5">
+                              {checkpointResponses[cp.id].length === 0 ? (
+                                <li style={MUTED_STYLE}>No responses yet.</li>
+                              ) : (
+                                checkpointResponses[cp.id].map((r) => (
+                                  <li key={r.user_id} className="leading-relaxed">
+                                    <span className="font-medium">
+                                      {roster?.[r.user_id]?.display_name ?? 'Reader'}
+                                    </span>{' '}
+                                    — {r.choice}
+                                    {r.note_text ? (
+                                      <span style={MUTED_STYLE}> · “{r.note_text}”</span>
+                                    ) : null}
+                                  </li>
+                                ))
+                              )}
+                            </ul>
+                          )}
                         </div>
                       );
                     })
@@ -954,24 +1030,35 @@ export function ChapterPulseSheet({
                     ? 'Existing members can still read and discuss this Circle. Renew the Author Pass to open the Editorial tab again.'
                     : 'Author Pass unlocks the Editorial Beta Studio for this Circle: cohort progress, reading-friction analytics, structured feedback forms, draft migration, and the beta dossier.'}
                 </p>
-                <button
-                  type="button"
-                  onClick={() =>
-                    onRequireUpgrade?.(
-                      entitlements?.isExpired
-                        ? 'Renew Author Pass to reopen the Editorial Beta Studio.'
-                        : 'Author Pass unlocks the Editorial Beta Studio for this Circle.',
-                      groupId,
-                      'author_pass'
-                    )
-                  }
-                  className="min-h-[44px] w-full rounded-xl bg-amber-700 px-4 text-sm font-medium text-white hover:bg-amber-800 cursor-pointer"
-                >
-                  {entitlements?.isExpired ? 'Renew Author Pass' : 'See Author Pass'}
-                </button>
+                {isHost ? (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onRequireUpgrade?.(
+                        entitlements?.isExpired
+                          ? 'Renew Author Pass to reopen the Editorial Beta Studio.'
+                          : 'Author Pass unlocks the Editorial Beta Studio for this Circle.',
+                        groupId,
+                        'author_pass'
+                      )
+                    }
+                    className="min-h-[44px] w-full rounded-xl bg-amber-700 px-4 text-sm font-medium text-white hover:bg-amber-800 cursor-pointer"
+                  >
+                    {entitlements?.isExpired ? 'Renew Author Pass' : 'See Author Pass'}
+                  </button>
+                ) : (
+                  <p className="text-xs leading-relaxed" style={MUTED_STYLE}>
+                    Editorial tools belong to the Circle host. Your reading and notes stay open.
+                  </p>
+                )}
               </div>
             ) : (
               <div className="space-y-3">
+                {editorialError && (
+                  <p role="alert" className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
+                    {editorialError}
+                  </p>
+                )}
                 <section className="space-y-2 rounded-2xl border p-3.5" style={CARD_STYLE}>
                   <div className="flex items-center justify-between gap-2">
                     <h3 className="text-xs font-semibold uppercase tracking-wider" style={MUTED_STYLE}>
@@ -1057,7 +1144,7 @@ export function ChapterPulseSheet({
                             checked={!telemetryOptOut}
                             onChange={(e) => {
                               const nextOptOut = !e.target.checked;
-                              setTelemetryOptOut(nextOptOut);
+                              setTelemetryConsent(!nextOptOut);
                               setTelemetryOptOutState(nextOptOut);
                               if (nextOptOut) void deleteMyTelemetry(groupId).catch(() => {});
                             }}
@@ -1210,8 +1297,25 @@ export function ChapterPulseSheet({
                         <h3 className="text-xs font-semibold uppercase tracking-wider" style={MUTED_STYLE}>
                           Note triage
                         </h3>
-                        {triageItems.slice(0, 10).map((item) => (
+                        {triageItems.slice(0, 10).map((item) => {
+                          const blk =
+                            item.resolved_block_index != null
+                              ? doc?.blocks.find((b) => b.block_index === item.resolved_block_index)
+                              : undefined;
+                          return (
                           <div key={item.annotation_id} className="space-y-1.5 text-xs">
+                            {blk && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onZoomForContext(blk.block_index, blk.text);
+                                  onClose();
+                                }}
+                                className="block w-full max-w-full truncate text-left leading-relaxed cursor-pointer hover:underline"
+                              >
+                                “{blk.text.slice(0, 120)}”
+                              </button>
+                            )}
                             <p style={MUTED_STYLE}>
                               Migration: {item.migration_status ?? '—'} · Triage: {item.triage_status ?? 'open'}
                               {item.triage_note ? ` · “${item.triage_note}”` : ''}
@@ -1243,7 +1347,8 @@ export function ChapterPulseSheet({
                               </button>
                             </div>
                           </div>
-                        ))}
+                          );
+                        })}
                       </section>
                     )}
 
@@ -1294,7 +1399,10 @@ export function ChapterPulseSheet({
                           Cohort access window
                         </h3>
                         <p className="text-xs" style={MUTED_STYLE}>
-                          Closing access stops new downloads and joins for readers. Copies already on
+                          {dossier?.access_until != null && dossier.access_until > Date.now()
+                            ? `Access closes ${new Date(dossier.access_until).toLocaleDateString()}. `
+                            : 'Access is open-ended. '}
+                          Closing stops new downloads and joins for readers. Copies already on
                           their devices stay readable offline.
                         </p>
                         <button
@@ -1303,7 +1411,9 @@ export function ChapterPulseSheet({
                           className="min-h-[44px] w-full rounded-xl border px-3 text-xs font-medium cursor-pointer"
                           style={{ borderColor: 'var(--reader-border)' }}
                         >
-                          Close access in 7 days
+                          {dossier?.access_until != null && dossier.access_until > Date.now()
+                            ? 'Reopen access'
+                            : 'Close access in 7 days'}
                         </button>
                       </section>
                     )}
@@ -1323,14 +1433,16 @@ export function ChapterPulseSheet({
                           e.target.value = '';
                         }}
                       />
-                      <button
-                        type="button"
-                        onClick={() => draftInputRef.current?.click()}
-                        className="min-h-[40px] w-full rounded-xl border px-3 text-xs font-medium cursor-pointer"
-                        style={{ borderColor: 'var(--reader-border)' }}
-                      >
-                        Upload Draft 2 & migrate notes
-                      </button>
+                      {isHost && (
+                        <button
+                          type="button"
+                          onClick={() => draftInputRef.current?.click()}
+                          className="min-h-[44px] w-full rounded-xl border px-3 text-xs font-medium cursor-pointer"
+                          style={{ borderColor: 'var(--reader-border)' }}
+                        >
+                          Upload Draft 2 & migrate notes
+                        </button>
+                      )}
                       {revisions.length > 0 && (
                         <ul className="space-y-1 text-xs" style={MUTED_STYLE}>
                           {revisions.map((rev, idx) => (

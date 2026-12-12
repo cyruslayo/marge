@@ -26,6 +26,7 @@ import {
   uploadBlob,
 } from '../workers/syncClient';
 import { mediaClient, storageClient } from '../workers/workerClient';
+import { setTelemetryConsent } from './useReadingTelemetry';
 import { BottomSheet } from './BottomSheet';
 import { ProfileEditor } from './ProfileEditor';
 
@@ -120,6 +121,7 @@ export function GroupSheet({
   const [joinLoading, setJoinLoading] = useState(false);
   const [joining, setJoining] = useState(false);
   const [betaAck, setBetaAck] = useState(false);
+  const [betaTelemetryConsent, setBetaTelemetryConsent] = useState(false);
   const [betaRole, setBetaRole] = useState<'reader' | 'developmental' | 'sensitivity' | 'proof' | 'target'>('target');
   const [dragActive, setDragActive] = useState(false);
   const [joinFull, setJoinFull] = useState<{
@@ -253,6 +255,11 @@ export function GroupSheet({
           throw new Error('Beta manuscripts must be EPUB, PDF, DOCX, Markdown, or TXT.');
         }
         const buf = await authorEpubFile.arrayBuffer();
+        // The attached manuscript must BE the imported book readers will open.
+        const probe = await mediaClient.ingestDocument(new Uint8Array(buf.slice(0)), authorEpubFile.name);
+        if (probe.cts_hash !== targetDoc.cts_hash) {
+          throw new Error('That manuscript does not match the book you imported. Beta readers would open a different text — attach the matching file.');
+        }
         const extension = manuscriptExtension(authorEpubFile.name);
         const key = `manuscript_${globalThis.crypto.randomUUID()}.${extension}`;
         await uploadBlob(key, buf, manuscriptMimeType(authorEpubFile.name));
@@ -348,6 +355,9 @@ export function GroupSheet({
   async function reserveSeat(): Promise<boolean> {
     if (!joinMeta || !profile) return false;
     try {
+      if (joinMeta.mode === 'author_beta' && betaTelemetryConsent) {
+        setTelemetryConsent(true);
+      }
       await putMember(
         joinMeta.id,
         userId,
@@ -828,6 +838,19 @@ export function GroupSheet({
                     I won’t pass this manuscript outside this Circle. Marge can’t stop
                     screenshots or saving a downloaded file — this is a request between
                     readers, not a lock.
+                  </span>
+                </label>
+                <label className="flex items-start gap-2.5 text-xs leading-relaxed text-stone-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={betaTelemetryConsent}
+                    onChange={(e) => setBetaTelemetryConsent(e.target.checked)}
+                    className="mt-0.5 h-4 w-4 shrink-0 accent-amber-700"
+                  />
+                  <span>
+                    Share reading time (optional): counts time per passage and re-reads,
+                    aggregated across readers, to show the author where people stumble.
+                    Change anytime in Chapter Pulse.
                   </span>
                 </label>
                 <button

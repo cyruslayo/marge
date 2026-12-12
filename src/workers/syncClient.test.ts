@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  capabilityHeadersFor,
   fetchGroupMembers,
   fetchGroupSummaries,
   getLastViewedNotesAt,
@@ -9,6 +10,7 @@ import {
   putMember,
   rosterFromMembers,
   setLastViewedNotesAt,
+  storeCapability,
 } from './syncClient';
 
 const EMPTY_SUMMARY: GroupSummary = {
@@ -29,6 +31,32 @@ function requestedIds(url: string): string[] {
   const params = new URL(url, 'http://localhost').searchParams;
   return (params.get('ids') ?? '').split(',').filter(Boolean);
 }
+
+describe('capabilityHeadersFor', () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+    storeCapability('circle-1', 'cap-token-1');
+  });
+
+  it('attaches the capability on the bare group path (guest join regression)', () => {
+    expect(capabilityHeadersFor('/api/groups/circle-1')).toEqual({
+      'x-marge-capability': 'cap-token-1',
+    });
+    expect(capabilityHeadersFor('/api/groups/circle-1/progress')).toEqual({
+      'x-marge-capability': 'cap-token-1',
+    });
+  });
+
+  it('does not override a caller-supplied capability header (any casing)', () => {
+    expect(
+      capabilityHeadersFor('/api/groups/circle-1', { 'X-Marge-Capability': 'caller-token' })
+    ).toEqual({ 'X-Marge-Capability': 'caller-token' });
+  });
+
+  it('leaves non-group URLs untouched', () => {
+    expect(capabilityHeadersFor('/api/blobs/some-key')).toEqual({});
+  });
+});
 
 describe('circle summary and member fetchers', () => {
   const fetchMock = vi.fn<(input: string, init?: RequestInit) => Promise<Response>>();
@@ -132,6 +160,7 @@ describe('circle summary and member fetchers', () => {
       user_id: 'u1',
       display_name: 'Ada',
       color: '#047857',
+      device_id: expect.any(String),
     });
   });
 

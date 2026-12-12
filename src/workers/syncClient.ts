@@ -363,7 +363,7 @@ export function getCapability(groupId: string): string | null {
   }
 }
 
-function capabilityHeadersFor(url: string, base?: HeadersInit): Record<string, string> {
+export function capabilityHeadersFor(url: string, base?: HeadersInit): Record<string, string> {
   const headers: Record<string, string> = {};
   if (base instanceof Headers) {
     base.forEach((value, key) => {
@@ -374,8 +374,10 @@ function capabilityHeadersFor(url: string, base?: HeadersInit): Record<string, s
   } else if (base) {
     Object.assign(headers, base);
   }
-  const match = url.match(/^\/api\/groups\/([^/]+)\//);
-  if (match && !headers['x-marge-capability']) {
+  const hasCapability = Object.keys(headers).some((k) => k.toLowerCase() === 'x-marge-capability');
+  // Bare /api/groups/<id> (getGroup) must match too, not only sub-paths.
+  const match = url.match(/^\/api\/groups\/([^/]+)(?:\/|$)/);
+  if (match && !hasCapability) {
     const token = getCapability(decodeURIComponent(match[1]));
     if (token) headers['x-marge-capability'] = token;
   }
@@ -1113,6 +1115,7 @@ export interface BetaDossier {
   mode: GroupMode;
   title: string;
   cts_hash: string;
+  access_until: number | null;
   current_revision: { id: number; revision_number: number; label: string | null } | null;
   funnel: {
     joined: number;
@@ -1751,6 +1754,7 @@ export async function putMember(
         user_id: userId,
         display_name: profile.display_name,
         color: profile.color,
+        device_id: getClientUserId(),
         ...(inviteToken ? { invite_token: inviteToken } : {}),
         ...(extras?.role ? { role: extras.role } : {}),
         ...(extras?.confidentiality_ack_at

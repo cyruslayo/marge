@@ -24,7 +24,7 @@ import {
 } from '../workers/syncClient';
 import { ActionDock } from './ActionDock';
 import { CheckpointCard } from './CheckpointCard';
-import { BetaFormCard } from './BetaFormCard';
+import { BetaFormCard, isBetaFormDone } from './BetaFormCard';
 import { HostJumpToast } from './HostJumpToast';
 import { ImageLightbox } from './ImageLightbox';
 import { RosterContext, ThreadActionsContext } from './InlineThread';
@@ -419,12 +419,15 @@ export function ReaderView({
           (f) =>
             f.kind === 'chapter' &&
             f.chapter_index === activeChapterIndex &&
-            !dismissedForms.has(f.id)
+            !dismissedForms.has(f.id) &&
+            !isBetaFormDone(f.id, userId)
         ) ?? null
       : null;
   const finalForm =
     isSyncedGroup && groupMeta?.mode === 'author_beta'
-      ? betaForms.find((f) => f.kind === 'final' && !dismissedForms.has(f.id)) ?? null
+      ? betaForms.find(
+          (f) => f.kind === 'final' && !dismissedForms.has(f.id) && !isBetaFormDone(f.id, userId)
+        ) ?? null
       : null;
   const isHost =
     groupMeta?.host_user_id != null &&
@@ -1116,9 +1119,10 @@ export function ReaderView({
         onStay={shieldGuard.stayLocal}
       />
 
-      {activeForm && !showFinalForm && (
+      {activeForm && !showFinalForm && chapterFraction >= 0.8 && (
         <div className="fixed bottom-16 left-1/2 z-30 w-[calc(100%-2rem)] max-w-lg -translate-x-1/2">
           <BetaFormCard
+            key={activeForm.id}
             groupId={activeGroupId}
             userId={userId}
             form={activeForm}
@@ -1148,6 +1152,7 @@ export function ReaderView({
       {showFinalForm && finalForm && (
         <div className="fixed bottom-16 left-1/2 z-40 w-[calc(100%-2rem)] max-w-lg -translate-x-1/2">
           <BetaFormCard
+            key={finalForm.id}
             groupId={activeGroupId}
             userId={userId}
             form={finalForm}
