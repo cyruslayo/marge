@@ -4357,7 +4357,11 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           if (requireAuth) {
             if (authzGroupId) {
               const group = repo.getGroup(authzGroupId);
-              if (group && !isMemberActor(group, requestActorId(req, authzGroupId))) {
+              if (!group) {
+                sendJson(res, 404, { error: 'Group not found' });
+                return;
+              }
+              if (!isMemberActor(group, requestActorId(req, authzGroupId))) {
                 sendJson(res, 403, { error: 'Only Circle members can upload to this Circle', code: 'NOT_A_MEMBER' });
                 return;
               }

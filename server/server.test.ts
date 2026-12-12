@@ -5637,6 +5637,21 @@ describe('Author Beta S1 auth, blob gate & responses', () => {
       }),
     });
     expect(shadowRev.status).toBe(409);
+
+    // Unrelated-group member hinting their OWN group must get 403 (authz against
+    // the owning group), never the claimed-key 409.
+    const outsider = account('s1-blob-outsider@example.com');
+    s1Server.repo.upsertMember(other.id, outsider.id, { display_name: 'Outsider' });
+    const hintedPut = await fetch(`${s1Base}/api/blobs/${group.author_epub_key}`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/epub+zip',
+        'x-marge-group-id': other.id,
+        ...bearer(outsider.token),
+      },
+      body: new Uint8Array([9, 9]),
+    });
+    expect(hintedPut.status).toBe(403);
   });
 
   it('counts duplicate word-count blocks separately in chapter exposure (R1)', async () => {
