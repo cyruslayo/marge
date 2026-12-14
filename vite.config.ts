@@ -36,6 +36,14 @@ function cloudflareAssetLimit(): Plugin {
   };
 }
 
+const pbtRuns = Number.parseInt(process.env.PBT_RUNS ?? '200', 10);
+const pbtHeavyRuns = Number.parseInt(process.env.PBT_HEAVY_RUNS ?? '60', 10);
+/**
+ * Nightly deep PBT (5,000/300) spends more than 20s per property; the PR and
+ * default budgets stay on the tighter timeout so a hung unit test fails fast.
+ */
+const deepPbt = pbtRuns >= 5000 || pbtHeavyRuns >= 300;
+
 export default defineConfig({
   plugins: [react(), tailwindcss(), cloudflareAssetLimit()],
   optimizeDeps: {
@@ -62,8 +70,9 @@ export default defineConfig({
     setupFiles: ['./src/test/setup.ts'],
     environment: 'node',
     // Heavy DOM + SQLite suites run in parallel; 5s starved a few of them.
-    testTimeout: 20_000,
-    hookTimeout: 20_000,
+    // Deep nightly PBT needs the larger budget; default/PR stays tight.
+    testTimeout: deepPbt ? 120_000 : 20_000,
+    hookTimeout: deepPbt ? 120_000 : 20_000,
     // Cap parallel files so the heaviest UI suites do not starve each other.
     maxWorkers: 2,
   },
