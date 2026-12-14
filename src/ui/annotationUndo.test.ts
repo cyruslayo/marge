@@ -5,6 +5,7 @@ import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { compileEpubToCTS } from '../core/epubCompiler';
+import { LOCAL_HLC_NODE_ID } from '../core/hlc';
 import type { CanonicalDocument } from '../core/types';
 import type { SaveAnnotationInput } from '../workers/rpcTypes';
 import {
@@ -339,6 +340,46 @@ describe('Cancel, Undo and Delete', () => {
     expect(toast()).toBe('');
     expect(rows()).toHaveLength(0);
     expect(audio.size).toBe(0);
+  });
+
+  it('stamps highlight, comment, and voice creations with the canonical local HLC', async () => {
+    await openReader();
+
+    await choosePassage();
+    await press('Highlight');
+    expect(rows()).toHaveLength(1);
+    expect(String(rows()[0].hlc).endsWith(`-${LOCAL_HLC_NODE_ID}`)).toBe(true);
+    await press('Undo');
+    expect(rows()).toHaveLength(0);
+
+    await writeNote('HLC thought');
+    expect(rows()).toHaveLength(1);
+    expect(String(rows()[0].hlc).endsWith(`-${LOCAL_HLC_NODE_ID}`)).toBe(true);
+    await press('Undo');
+    expect(rows()).toHaveLength(0);
+
+    await recordMemo();
+    await press('Stop');
+    await press('Save');
+    expect(rows()).toHaveLength(1);
+    expect(String(rows()[0].hlc).endsWith(`-${LOCAL_HLC_NODE_ID}`)).toBe(true);
+  });
+
+  it('persists a fresh, greater HLC locally on undo-restore', async () => {
+    await openReader();
+    await writeNote('Restore me');
+    const createdHlc = String(rows()[0].hlc);
+    expect(createdHlc).toBeTruthy();
+
+    await tapMark();
+    await press('Delete note');
+    expect(String(rows()[0].hlc)).toBe(createdHlc);
+
+    await press('Undo');
+    const restoredHlc = String(rows()[0].hlc);
+    expect(restoredHlc > createdHlc).toBe(true);
+    expect(restoredHlc.endsWith(`-${LOCAL_HLC_NODE_ID}`)).toBe(true);
+    expect(document.body.textContent).toContain('Restore me');
   });
 
   it('still loads a scribble left by an earlier version', async () => {

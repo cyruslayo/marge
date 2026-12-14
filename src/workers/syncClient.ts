@@ -344,6 +344,14 @@ export class ApiError extends Error {
   }
 }
 
+/**
+ * True only when the server refused the request for lack of sign-in
+ * (401). 403 (e.g. not a member) and 404 are not sign-in-fixable.
+ */
+export function isAuthRequiredError(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 401;
+}
+
 const CAPABILITY_KEY_PREFIX = 'marge:capability:';
 
 /** Per-Circle guest capability issued by putMember; lets signed-out readers act as members. */
@@ -746,6 +754,8 @@ export interface SubmitReportInput {
 const BLOCKED_USERS_KEY = 'marge:blocked-user-ids';
 /** Fired on `window` whenever the cached block list changes. */
 export const BLOCKED_USERS_CHANGED = 'marge:blocked-users-changed';
+/** Fired on `window` after a successful unblock resets the durable sync cursors to zero. */
+export const SYNC_CURSORS_RESET = 'marge:sync-cursors-reset';
 
 function readBlockedCache(): string[] {
   try {

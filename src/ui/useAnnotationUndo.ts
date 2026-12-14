@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { nextLocalHlcAbove } from '../core/hlc';
 import type { Annotation } from '../core/types';
 import { mediaClient, storageClient } from '../workers/workerClient';
 import { DEFAULT_GROUP_ID } from './readerHelpers';
@@ -121,8 +122,22 @@ export function useAnnotationUndo(options: UseAnnotationUndoOptions) {
       annotations.forEach(optionsRef.current.retract);
       offer(DELETED[annotations[0].type], {
         undo: async () => {
-          for (const ann of annotations) await storageClient.restoreAnnotation(ann.id);
-          annotations.forEach(optionsRef.current.publish);
+          for (const ann of annotations) {
+            await storageClient.restoreAnnotation(ann.id);
+            // Restoring is a new write, not a replay of the original: it carries a
+            // fresh HLC from the canonical local source (past the annotation's,
+            // and past the tombstone minted this session) or the server's LWW
+            // guard would treat it as stale against the deletion and drop the
+            // restore. Persist it locally first so local state matches the wire
+            // across a reload or a second tab.
+            const restored = {
+              ...ann,
+              hlc: nextLocalHlcAbove(ann.hlc),
+              sync_status: 'local' as const,
+            };
+            await storageClient.saveAnnotation(restored);
+            optionsRef.current.publish(restored);
+          }
         },
         finalize: () => purge(annotations),
       });

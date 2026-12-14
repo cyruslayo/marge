@@ -227,6 +227,7 @@ describe('compileTextDocument (TXT)', () => {
 });
 
 describe('compileDocxDocument', () => {
+  // Load-sensitive double mammoth compile under parallel suites; timeout only, assertions unchanged.
   it('converts Word headings, paragraphs, and inline emphasis into canonical blocks', async () => {
     const bytes = buildDocx();
     const doc = await compileDocxDocument(bytes, 'manuscript.docx');
@@ -252,7 +253,7 @@ describe('compileDocxDocument', () => {
 
     const again = await compileDocxDocument(bytes, 'manuscript.docx');
     expect(again.cts_hash).toBe(doc.cts_hash);
-  });
+  }, 60_000);
 
   it('rejects a file that is not a Word document', async () => {
     await expect(

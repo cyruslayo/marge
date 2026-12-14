@@ -6,7 +6,7 @@ import {
   generateGroupKey,
   importGroupKey,
 } from '../core/e2ee';
-import { createHlcState, tickHlc } from '../core/hlc';
+import { observeLocalHlc, tickLocalHlc } from '../core/hlc';
 import { buildVaultPairingUrl, encodeMatrix } from '../core/qrSvg';
 import type { Annotation } from '../core/types';
 import type { PassageLink, VaultConfig } from '../workers/rpcTypes';
@@ -132,7 +132,7 @@ export function VaultSyncSheet({
         updated_at: Date.now(),
       };
       const env = await encryptJson(key, snapshot);
-      const { hlc } = tickHlc(createHlcState(userId));
+      const hlc = tickLocalHlc();
       await pushVaultOp(config.vault_id, {
         op_id: `prog:${userId}`,
         hlc,
@@ -148,6 +148,7 @@ export function VaultSyncSheet({
         try {
           const parsedEnv = JSON.parse(op.ciphertext_json) as EncryptedEnvelope;
           const plain = await decryptJson<VaultSnapshotPayload>(key, parsedEnv);
+          observeLocalHlc(op.hlc);
           if (plain.kind === 'progress_snapshot') {
             for (const d of plain.documents) {
               await storageClient

@@ -8,6 +8,7 @@ import {
   isEncryptedEnvelope,
 } from '../core/e2ee';
 import { resolveEditionAnchor } from '../core/editionMatcher';
+import { hlcStrictlyAfter, nextLocalHlcAbove, observeLocalHlc } from '../core/hlc';
 import { generateSigningKeyPair, signPayload } from '../core/signing';
 import type { Annotation, CanonicalDocument } from '../core/types';
 import {
@@ -16,6 +17,7 @@ import {
   getGroup,
   getOwnUserIds,
   getProfile,
+  isAuthRequiredError,
   type GroupMessage,
   type GroupMeta,
   GroupSyncSocket,
@@ -23,6 +25,7 @@ import {
   type LaserHighlightPayload,
   listGroupAnnotations,
   listGroupAnnotationsDelta,
+  SYNC_CURSORS_RESET,
   type PresencePayload,
   pushGroupAnnotation,
   pushProgress,
@@ -70,6 +73,53 @@ interface UseGroupSyncOptions {
   progressPctRef?: RefObject<number | null>;
   /** This reader was removed from the Circle (kicked or banned) or it was archived. */
   onMemberRemoved?: (groupId: string) => void;
+  /** Server requires sign-in (401) to sync this Circle; prompt to sign in. */
+  onRequireAuth?: (reason?: string) => void;
+}
+
+/** Shown when annotation sync is refused for lack of a session/capability. */
+export const AUTH_REQUIRED_REASON =
+  'Sign in to sync this Circle. Notes stay on this device until you sign in or rejoin.';
+
+export interface AuthRequiredThrottle {
+  /**
+   * Call `onRequireAuth` (once per group until reset) when `error` is a 401
+   * sign-in refusal. Returns true when the prompt was shown. 403/404 and
+   * other errors never prompt.
+   */
+  notifyIfAuthRequired: (
+    error: unknown,
+    groupId: string,
+    onRequireAuth?: (reason?: string) => void,
+    reason?: string
+  ) => boolean;
+  /** Clear the throttle for one group (after a successful pull), or all groups. */
+  reset: (groupId?: string) => void;
+  hasNotified: (groupId: string) => boolean;
+}
+
+/**
+ * Once-per-group auth-prompt throttle: pull/drain retries must not spam the
+ * sign-in sheet, so a group prompts at most once until a pull succeeds.
+ */
+export function createAuthRequiredThrottle(): AuthRequiredThrottle {
+  const notifiedGroups = new Set<string>();
+  return {
+    notifyIfAuthRequired(error, groupId, onRequireAuth, reason = AUTH_REQUIRED_REASON) {
+      if (!isAuthRequiredError(error) || notifiedGroups.has(groupId)) return false;
+      // Mark before calling back so a re-entrant sync attempt cannot re-prompt.
+      notifiedGroups.add(groupId);
+      onRequireAuth?.(reason);
+      return true;
+    },
+    reset(groupId) {
+      if (groupId === undefined) notifiedGroups.clear();
+      else notifiedGroups.delete(groupId);
+    },
+    hasNotified(groupId) {
+      return notifiedGroups.has(groupId);
+    },
+  };
 }
 
 /** At most one unknown-reader roster refetch per group in this window; a trailing call catches up. */
@@ -89,8 +139,46 @@ export function toWireAnnotation(ann: Annotation): SyncedAnnotationWire {
   };
 }
 
-/** What other readers are told about a deletion: that it happened, not what it said. */
-export function toDeletionWire(ann: Annotation, now = Date.now()): SyncedAnnotationWire {
+export interface DeletionWireOptions {
+  /** Wall-clock time stamped on the tombstone as `deleted_at`. */
+  now?: number;
+  /**
+   * Explicit HLC generator for the deletion (e.g. the shared per-device source the
+   * caller already uses for annotation writes). Called with `now`.
+   */
+  nextHlc?: (nowMs: number) => string;
+  /** An explicit deletion HLC, when the caller already minted one. */
+  hlc?: string;
+}
+
+/**
+ * What other readers are told about a deletion: that it happened, not what it said.
+ *
+ * The tombstone carries a fresh HLC — never the annotation's original HLC and never
+ * one derived from `created_at` — from the one canonical local source, observed
+ * past the annotation's own HLC. The result is therefore strictly greater
+ * than the annotation's existing HLC, which is what makes the delete win LWW on the
+ * server and makes a stale retried upsert lose to the tombstone. An explicit
+ * `nextHlc`/`hlc` is honoured but still bumped past `ann.hlc` when it would not win.
+ */
+export function toDeletionWire(
+  ann: Annotation,
+  nowOrOptions: number | DeletionWireOptions = Date.now()
+): SyncedAnnotationWire {
+  const options: DeletionWireOptions =
+    typeof nowOrOptions === 'number' ? { now: nowOrOptions } : nowOrOptions;
+  const now = options.now ?? Date.now();
+  let hlc: string;
+  if (typeof options.nextHlc === 'function') {
+    hlc = options.nextHlc(now);
+  } else if (options.hlc) {
+    hlc = options.hlc;
+  } else {
+    hlc = nextLocalHlcAbove(ann.hlc, now);
+  }
+  if (ann.hlc && hlc <= ann.hlc) {
+    hlc = hlcStrictlyAfter(hlc, ann.hlc, now);
+  }
   return {
     id: ann.id,
     doc_hash: ann.doc_hash,
@@ -100,6 +188,7 @@ export function toDeletionWire(ann: Annotation, now = Date.now()): SyncedAnnotat
     anchor: ann.anchor,
     created_at: ann.created_at,
     deleted_at: now,
+    hlc,
   };
 }
 
@@ -110,8 +199,14 @@ export async function applyInboundAnnotation(
   groupId: string,
   ownIds: string[],
   storage: Pick<typeof storageClient, 'saveAnnotation' | 'deleteAnnotation' | 'restoreAnnotation'> &
-    Partial<Pick<typeof storageClient, 'mergeReactionOps'>>
+    Partial<Pick<typeof storageClient, 'mergeReactionOps'>> &
+    Partial<Pick<typeof storageClient, 'hasPendingDelete'>>
 ): Promise<void> {
+  // Advance this device's canonical clock past anything inbound, so a later
+  // local write (edit, delete, undo-restore) ticks strictly after what we saw.
+  if (wire.hlc) {
+    observeLocalHlc(wire.hlc);
+  }
   if (wire.deleted_at) {
     await storage.deleteAnnotation(wire.id);
     return;
@@ -149,8 +244,16 @@ export async function applyInboundAnnotation(
     await storage.mergeReactionOps({ ops: wire.reaction_ops });
   }
   // Another reader may have undone a deletion. A deletion made here stands even if
-  // the server never heard of it.
-  if (!ownIds.includes(wire.author_id)) await storage.restoreAnnotation(wire.id);
+  // the server never heard of it — including a delete still sitting in this
+  // device's outbox, which a cursor-reset replay (pull from zero) would
+  // otherwise resurrect until the delete drains. When hasPendingDelete is
+  // unavailable, preserve the previous behaviour and restore.
+  if (!ownIds.includes(wire.author_id)) {
+    const pending = storage.hasPendingDelete
+      ? await storage.hasPendingDelete({ annotation_id: wire.id }).catch(() => ({ pending: false }))
+      : undefined;
+    if (!pending?.pending) await storage.restoreAnnotation(wire.id);
+  }
 }
 
 /**
@@ -162,7 +265,8 @@ export async function pullGroupAnnotations(
   doc: CanonicalDocument,
   ownIds: string[],
   storage: Pick<typeof storageClient, 'saveAnnotation' | 'deleteAnnotation' | 'restoreAnnotation'> &
-    Partial<Pick<typeof storageClient, 'getSyncCursor' | 'setSyncCursor'>>,
+    Partial<Pick<typeof storageClient, 'getSyncCursor' | 'setSyncCursor'>> &
+    Partial<Pick<typeof storageClient, 'hasPendingDelete'>>,
   isCancelled: () => boolean = () => false,
   decryptWire?: (wire: SyncedAnnotationWire) => Promise<SyncedAnnotationWire>
 ): Promise<number> {
@@ -190,6 +294,129 @@ export async function pullGroupAnnotations(
   return applied;
 }
 
+export interface GroupSyncPullSequencerDeps {
+  /** One real delta pull (`pullGroupAnnotations` in the app). */
+  pullOnce: () => Promise<void>;
+  /**
+   * Zero the durable sync cursors (`storageClient.resetSyncCursors` in the
+   * app). Awaited at the loop boundary and guarded by the sequencer, so a
+   * rejection (worker unavailable) never blocks the pull that follows.
+   */
+  resetCursors: () => Promise<void>;
+  /** Runs before each pull (await the group key in the app). */
+  beforePull?: () => Promise<void> | void;
+  /** Runs after each successful pull (annotations-updated + voice prefetch in the app). */
+  afterPull?: () => Promise<void> | void;
+  isCancelled?: () => boolean;
+}
+
+export interface GroupSyncPullSequencer {
+  /** Run a pull now, or queue one trailing pull if a pull is already active. */
+  runPull: () => Promise<void>;
+  /**
+   * A cursors-reset arrived (an unblock zeroed the cursors and announced
+   * it): guarantee a reset is applied at the next loop boundary, after any
+   * in-flight pull's cursor write, and that a pull then starts from zero.
+   */
+  requestResetPull: () => Promise<void>;
+}
+
+/**
+ * Pull/reset sequencing for `useGroupSync`, extracted so the race below is
+ * unit-testable without mounting the React effect.
+ *
+ * The race: `removeBlockedUser` zeroes the durable cursors and dispatches
+ * `SYNC_CURSORS_RESET`. If a pull is already in flight, that pull had
+ * already read the old cursor (and fetched its filtered delta), so when it
+ * finishes it calls `setSyncCursor(oldLatest)` — landing *after* the
+ * reset and re-advancing the cursor past the filtered rows. A trailing
+ * pull queued by the event would then start from the advanced cursor and
+ * the blocked-author notes would still be lost. Preventing concurrent
+ * pulls alone does not fix this; the reset itself must be re-applied.
+ *
+ * So resets are generation-stamped: every `requestResetPull` increments
+ * the generation. The loop applies any unapplied generation by awaiting
+ * `resetCursors()` immediately before a pull — after the previous pull
+ * has fully settled, cursor write included. A reset arriving while idle
+ * therefore resets before the pull it triggers; a reset arriving mid-pull
+ * resets at the boundary and the trailing pull starts from zero. The
+ * `finally` re-check covers a reset requested in the window as the loop
+ * ends: it schedules another run instead of being lost. (The reset in
+ * `SafetyActions` remains the durable one for when no reader is open;
+ * this re-application only orders the in-reader replay.)
+ */
+export function createGroupSyncPullSequencer(
+  deps: GroupSyncPullSequencerDeps
+): GroupSyncPullSequencer {
+  let activePull: Promise<void> | null = null;
+  let pullQueued = false;
+  let resetGeneration = 0;
+  let appliedResetGeneration = 0;
+
+  const hasPendingReset = () => resetGeneration > appliedResetGeneration;
+  const isCancelled = () => deps.isCancelled?.() ?? false;
+
+  async function pullLoop(): Promise<void> {
+    try {
+      do {
+        pullQueued = false;
+        try {
+          if (deps.beforePull) await deps.beforePull();
+          if (isCancelled()) break;
+          if (hasPendingReset()) {
+            // Claim this generation before awaiting: a reset arriving
+            // during the await increments the generation again and is
+            // applied at the next boundary, after this pull's write.
+            appliedResetGeneration = resetGeneration;
+            try {
+              await deps.resetCursors();
+            } catch {
+              // Guarded: proceed to the pull from whatever cursor stands.
+            }
+            if (isCancelled()) break;
+          }
+          await deps.pullOnce();
+          if (isCancelled()) break;
+          if (deps.afterPull) await deps.afterPull();
+        } catch {
+          // Offline / server unavailable; local cache remains active
+        }
+      } while ((pullQueued || hasPendingReset()) && !isCancelled());
+    } finally {
+      activePull = null;
+      // A request that landed in the finally window (after the loop-exit
+      // check above) must schedule another run rather than be lost.
+      if ((pullQueued || hasPendingReset()) && !isCancelled()) {
+        void ensureStarted();
+      }
+    }
+  }
+
+  function ensureStarted(): Promise<void> {
+    if (activePull) return activePull;
+    activePull = pullLoop();
+    return activePull;
+  }
+
+  return {
+    runPull: () => {
+      if (activePull) {
+        pullQueued = true;
+        return activePull;
+      }
+      return ensureStarted();
+    },
+    requestResetPull: () => {
+      resetGeneration += 1;
+      if (activePull) {
+        pullQueued = true;
+        return activePull;
+      }
+      return ensureStarted();
+    },
+  };
+}
+
 export function useGroupSync({
   doc,
   groupId,
@@ -205,6 +432,7 @@ export function useGroupSync({
   onCircleFull,
   progressPctRef,
   onMemberRemoved,
+  onRequireAuth,
 }: UseGroupSyncOptions) {
   const [groupMeta, setGroupMeta] = useState<GroupMeta | null>(null);
   const [connectionStatus, setConnectionStatus] = useState<SocketStatus>('offline');
@@ -244,6 +472,15 @@ export function useGroupSync({
   onCircleFullRef.current = onCircleFull;
   const onMemberRemovedRef = useRef(onMemberRemoved);
   onMemberRemovedRef.current = onMemberRemoved;
+  const onRequireAuthRef = useRef(onRequireAuth);
+  onRequireAuthRef.current = onRequireAuth;
+  // Once per group until a pull succeeds, shared by the pull and drain paths
+  // so their retries cannot spam the sign-in sheet.
+  const authThrottleRef = useRef<AuthRequiredThrottle | null>(null);
+  if (!authThrottleRef.current) authThrottleRef.current = createAuthRequiredThrottle();
+  const notifyAuthRequired = useCallback((error: unknown, forGroupId: string) => {
+    authThrottleRef.current?.notifyIfAuthRequired(error, forGroupId, onRequireAuthRef.current);
+  }, []);
 
   const isSyncedGroup = Boolean(groupId && groupId !== DEFAULT_GROUP_ID);
 
@@ -397,7 +634,16 @@ export function useGroupSync({
       groupId,
       storage: storageClient,
       media: mediaClient,
-      pushAnnotation: pushGroupAnnotation,
+      pushAnnotation: async (pushGroupId, wire) => {
+        try {
+          return await pushGroupAnnotation(pushGroupId, wire);
+        } catch (error) {
+          // 401 only (403/404 are not sign-in-fixable); rethrow so the
+          // outbox backs off and retries as usual.
+          notifyAuthRequired(error, groupId);
+          throw error;
+        }
+      },
       uploadBlob,
       broadcast: (wire) => socketRef.current?.send('ANNOTATION_UPSERT', wire),
       encryptWire: key
@@ -416,6 +662,8 @@ export function useGroupSync({
                 suffix: '',
               },
               created_at: wire.created_at,
+              // The server guards LWW on the outer HLC; it cannot read the envelope.
+              ...(wire.hlc ? { hlc: wire.hlc } : {}),
               ...(wire.deleted_at ? { deleted_at: wire.deleted_at } : {}),
               e2ee: envelope,
             };
@@ -423,7 +671,7 @@ export function useGroupSync({
         : undefined,
       encryptBlob: key ? (buf) => encryptBytes(key, buf) : undefined,
     }).catch(() => {});
-  }, [groupId, isSyncedGroup]);
+  }, [groupId, isSyncedGroup, notifyAuthRequired]);
 
   useEffect(() => {
     if (!isSyncedGroup || typeof window === 'undefined') return;
@@ -465,31 +713,55 @@ export function useGroupSync({
         : Promise.resolve();
 
     void refreshGroupMeta();
-    void loadKey.then(() => {
-      if (cancelled) return;
-      void drainOutbox();
-      void pullGroupAnnotations(
-        groupId,
-        doc,
-        [userId, ...getOwnUserIds()],
-        storageClient,
-        () => cancelled,
-        cryptoKeyRef.current
-          ? async (rawWire) =>
-              rawWire.e2ee && isEncryptedEnvelope(rawWire.e2ee) && cryptoKeyRef.current
-                ? await decryptJson<SyncedAnnotationWire>(cryptoKeyRef.current, rawWire.e2ee)
-                : rawWire
-          : undefined
-      )
-        .then(async () => {
-          if (cancelled) return;
-          onAnnotationsUpdatedRef.current();
-          await runVoicePrefetch();
-        })
-        .catch(() => {
-          // Offline / server unavailable; local cache remains active
-        });
+
+    // One pull at a time, shared by the initial pull and the cursors-reset
+    // rerun below. The sequencer also re-applies a reset at the loop
+    // boundary: a reset arriving mid-pull is zeroed again after that
+    // pull's setSyncCursor lands, so the trailing pull starts from zero
+    // instead of from the cursor the in-flight pull just re-advanced.
+    const pullSequencer = createGroupSyncPullSequencer({
+      beforePull: async () => {
+        await loadKey;
+        if (cancelled) return;
+        void drainOutbox();
+      },
+      resetCursors: async () => {
+        if (typeof storageClient.resetSyncCursors === 'function') {
+          await storageClient.resetSyncCursors();
+        }
+      },
+      pullOnce: async () => {
+        try {
+          await pullGroupAnnotations(
+            groupId,
+            doc,
+            [userId, ...getOwnUserIds()],
+            storageClient,
+            () => cancelled,
+            cryptoKeyRef.current
+              ? async (rawWire) =>
+                  rawWire.e2ee && isEncryptedEnvelope(rawWire.e2ee) && cryptoKeyRef.current
+                    ? await decryptJson<SyncedAnnotationWire>(cryptoKeyRef.current, rawWire.e2ee)
+                    : rawWire
+              : undefined
+          );
+        } catch (error) {
+          // 401 only; rethrow so the pull sequencer keeps swallowing
+          // offline/server failures exactly as before.
+          notifyAuthRequired(error, groupId);
+          throw error;
+        }
+      },
+      afterPull: async () => {
+        // A pull just succeeded: a later 401 may prompt again.
+        authThrottleRef.current?.reset(groupId);
+        onAnnotationsUpdatedRef.current();
+        await runVoicePrefetch();
+      },
+      isCancelled: () => cancelled,
     });
+
+    void pullSequencer.runPull();
 
     const socket = new GroupSyncSocket(
       groupId,
@@ -568,8 +840,24 @@ export function useGroupSync({
     );
     socketRef.current = socket;
 
+    // An unblock resets the durable cursors to zero (see SafetyActions);
+    // rerun the delta pull from there for this doc/group — same ownIds,
+    // storage and decrypt path as the initial pull — without touching
+    // the socket. The sequencer re-applies the reset at the boundary if
+    // a pull is in flight (its cursor write would otherwise undo the
+    // zeroing); offline failures are swallowed by the sequencer.
+    const onSyncCursorsReset = () => {
+      void pullSequencer.requestResetPull();
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener(SYNC_CURSORS_RESET, onSyncCursorsReset);
+    }
+
     return () => {
       cancelled = true;
+      if (typeof window !== 'undefined') {
+        window.removeEventListener(SYNC_CURSORS_RESET, onSyncCursorsReset);
+      }
       socket.close();
       if (socketRef.current === socket) {
         socketRef.current = null;
@@ -626,7 +914,12 @@ export function useGroupSync({
     (ann: Annotation) => {
       if (!isSyncedGroup) return Promise.resolve();
       return inOrder(ann.id, async () => {
-        const wire = toDeletionWire({ ...ann, group_id: groupId });
+        // The canonical local source (same counter creation/replies/reactions
+        // tick), advanced past the annotation's HLC so the tombstone wins LWW.
+        const wire = toDeletionWire(
+          { ...ann, group_id: groupId },
+          { nextHlc: (nowMs) => nextLocalHlcAbove(ann.hlc, nowMs) }
+        );
         if (typeof storageClient.enqueueOutbox === 'function') {
           await storageClient.enqueueOutbox({
             id: `del:${ann.id}`,

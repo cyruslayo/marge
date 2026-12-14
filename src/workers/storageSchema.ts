@@ -185,7 +185,8 @@ CREATE TABLE IF NOT EXISTS sync_outbox (
   payload_json TEXT NOT NULL,
   attempts INTEGER NOT NULL DEFAULT 0,
   next_retry_at INTEGER NOT NULL DEFAULT 0,
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  enqueue_seq INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_sync_outbox_due
@@ -276,7 +277,7 @@ CREATE TABLE IF NOT EXISTS vault_config (
 );
 `;
 
-export const CURRENT_SCHEMA_VERSION = 6;
+export const CURRENT_SCHEMA_VERSION = 7;
 
 export interface MigrationDbLike {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -332,6 +333,32 @@ export function runSchemaMigrations(db: MigrationDbLike): void {
       db.exec(`ALTER TABLE annotations ADD COLUMN ${col.name} ${col.def}`);
     }
   }
+  // v7: monotonic outbox ordering. Ordering by created_at alone let same-ms
+  // entries reorder intents (`del:<id>` sorted before `upsert:<id>`), and a
+  // re-enqueued op kept its original position. enqueue_seq is assigned at every
+  // enqueue (see buildEnqueueOutboxSql) so the latest intent sorts last;
+  // created_at is retained for display only.
+  const outboxCols = db.exec({
+    sql: 'PRAGMA table_info(sync_outbox)',
+    rowMode: 'object',
+    returnValue: 'resultRows',
+  }) as Array<{ name?: string }>;
+  const outboxExisting = new Set(outboxCols.map((c) => String(c.name ?? '')));
+  if (!outboxExisting.has('enqueue_seq')) {
+    db.exec('ALTER TABLE sync_outbox ADD COLUMN enqueue_seq INTEGER NOT NULL DEFAULT 0');
+    // Backfill pre-existing rows in the old drain order (created_at, id) as the
+    // best available approximation of the order they were enqueued in.
+    db.exec(`
+      UPDATE sync_outbox SET enqueue_seq = (
+        SELECT COUNT(*) FROM sync_outbox AS prev
+        WHERE prev.created_at < sync_outbox.created_at
+           OR (prev.created_at = sync_outbox.created_at AND prev.id <= sync_outbox.id)
+      )
+    `);
+  }
+  db.exec(
+    'CREATE INDEX IF NOT EXISTS idx_sync_outbox_enqueue_seq ON sync_outbox(group_id, enqueue_seq)'
+  );
   if (currentVersion < CURRENT_SCHEMA_VERSION) {
     db.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION}`);
   }
@@ -1134,14 +1161,21 @@ export function buildEnqueueOutboxSql(
   now = Date.now()
 ): SqlQuery {
   return {
+    // enqueue_seq is a local monotonic counter (MAX+1, assigned in this same
+    // statement under the storage worker's single writer) so every enqueue —
+    // including a conflicting re-enqueue of the same op id — becomes the newest
+    // intent and sorts last in the drain order. The ON CONFLICT arm takes the
+    // freshly computed excluded.enqueue_seq rather than keeping the old slot.
     sql: `
-      INSERT INTO sync_outbox (id, group_id, annotation_id, op_type, payload_json, attempts, next_retry_at, created_at)
-      VALUES (?, ?, ?, ?, ?, 0, 0, ?)
+      INSERT INTO sync_outbox (id, group_id, annotation_id, op_type, payload_json, attempts, next_retry_at, created_at, enqueue_seq)
+      VALUES (?, ?, ?, ?, ?, 0, 0, ?, (SELECT COALESCE(MAX(enqueue_seq), 0) + 1 FROM sync_outbox))
       ON CONFLICT(id) DO UPDATE SET
         op_type = excluded.op_type,
         payload_json = excluded.payload_json,
         attempts = 0,
-        next_retry_at = 0
+        next_retry_at = 0,
+        created_at = excluded.created_at,
+        enqueue_seq = excluded.enqueue_seq
     `,
     params: [id, input.group_id, input.annotation_id, input.op_type, input.payload_json, input.created_at ?? now],
   };
@@ -1150,10 +1184,10 @@ export function buildEnqueueOutboxSql(
 export function buildListDueOutboxSql(groupId: string, now = Date.now()): SqlQuery {
   return {
     sql: `
-      SELECT id, group_id, annotation_id, op_type, payload_json, attempts, next_retry_at, created_at
+      SELECT id, group_id, annotation_id, op_type, payload_json, attempts, next_retry_at, created_at, enqueue_seq
       FROM sync_outbox
       WHERE group_id = ? AND next_retry_at <= ?
-      ORDER BY created_at ASC, id ASC
+      ORDER BY enqueue_seq ASC, created_at ASC, id ASC
     `,
     params: [groupId, now],
   };
@@ -1169,6 +1203,7 @@ export function mapRowToOutboxEntry(row: Record<string, unknown>): OutboxEntry {
     attempts: Number(row.attempts ?? 0),
     next_retry_at: Number(row.next_retry_at ?? 0),
     created_at: Number(row.created_at ?? 0),
+    enqueue_seq: Number(row.enqueue_seq ?? 0),
   };
 }
 
@@ -1190,6 +1225,18 @@ export function buildFailOutboxSql(id: string, nextRetryAt: number): SqlQuery {
   };
 }
 
+/**
+ * True when this device has a local delete for the annotation still waiting
+ * in the outbox. A cursor-reset replay must not restore such a note before
+ * the delete drains (see applyInboundAnnotation in useGroupSync.ts).
+ */
+export function buildHasPendingDeleteSql(annotationId: string): SqlQuery {
+  return {
+    sql: "SELECT 1 FROM sync_outbox WHERE annotation_id = ? AND op_type = 'delete' LIMIT 1",
+    params: [annotationId],
+  };
+}
+
 export function buildGetSyncCursorSql(groupId: string): SqlQuery {
   return {
     sql: 'SELECT last_seq FROM sync_cursors WHERE group_id = ?',
@@ -1207,6 +1254,20 @@ export function buildSetSyncCursorSql(groupId: string, lastSeq: number, now = Da
         updated_at = excluded.updated_at
     `,
     params: [groupId, lastSeq, now],
+  };
+}
+
+/**
+ * Reset every group's durable cursor to zero, so the next delta pull replays
+ * from the start. This deliberately bypasses the MAX guard in
+ * buildSetSyncCursorSql: it is the explicit escape hatch used on unblock,
+ * where notes filtered out while their author was blocked sit behind the
+ * cursor and can only be recovered by pulling from zero again.
+ */
+export function buildResetSyncCursorsSql(now = Date.now()): SqlQuery {
+  return {
+    sql: 'UPDATE sync_cursors SET last_seq = 0, updated_at = ?',
+    params: [now],
   };
 }
 

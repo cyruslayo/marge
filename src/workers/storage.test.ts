@@ -69,14 +69,17 @@ import {
   buildEnqueueOutboxSql,
   buildFailOutboxSql,
   buildGetSyncCursorSql,
+  buildHasPendingDeleteSql,
   buildInsertBlockFtsSql,
   buildInsertNoteFtsSql,
   buildListDueOutboxSql,
   buildMarkAnnotationSyncedSql,
+  mapRowToOutboxEntry,
   buildNewlyUnsealedPredictionsSql,
   buildSafeFtsQuery,
   buildSearchBlocksFtsSql,
   buildSearchNotesFtsSql,
+  buildResetSyncCursorsSql,
   buildSetSyncCursorSql,
   CURRENT_SCHEMA_VERSION,
   runSchemaMigrations,
@@ -628,6 +631,7 @@ describe('Deleted annotations across a group', () => {
       anchor: extractCtsAnchor(doc, block.block_index, 0, 12)!,
       body_text: 'A private thought',
       created_at: 1,
+      hlc: '000000000000001-0001-reader-them',
     };
     const range = {
       local_doc_hash: doc.cts_hash,
@@ -659,6 +663,10 @@ describe('Deleted annotations across a group', () => {
 
     const gone = toDeletionWire(wire);
     expect(gone.body_text).toBeUndefined();
+    // The tombstone must carry a fresh HLC strictly greater than the note's own,
+    // or the server's LWW guard cannot order the delete against stale retries.
+    expect(gone.hlc).toBeTypeOf('string');
+    expect(gone.hlc! > wire.hlc).toBe(true);
     await receive(gone);
     expect(visible()).toHaveLength(0);
     expect(hotspots()).toHaveLength(0);
@@ -1614,6 +1622,7 @@ describe('Phase 1 Local-First Core (Migrations, Outbox, Cursors, FTS5)', () => {
           attempts: Number(r.attempts),
           next_retry_at: Number(r.next_retry_at),
           created_at: Number(r.created_at),
+          enqueue_seq: Number(r.enqueue_seq ?? 0),
         }));
       },
       async ackOutbox(input: { id: string; annotation_id: string }) {
@@ -1655,6 +1664,142 @@ describe('Phase 1 Local-First Core (Migrations, Outbox, Cursors, FTS5)', () => {
       sync_status: string;
     };
     expect(row.sync_status).toBe('synced');
+  });
+
+  it('orders the outbox by enqueue_seq: re-enqueueing the same op moves it last', () => {
+    const db = new DatabaseSync(':memory:');
+    db.exec(SCHEMA_MIGRATION_SQL);
+    const enqueue = (id: string, op: 'upsert' | 'delete', at: number) =>
+      execQuery(
+        db,
+        buildEnqueueOutboxSql(
+          {
+            id,
+            group_id: 'grp-seq',
+            annotation_id: 'ann-seq',
+            op_type: op,
+            payload_json: JSON.stringify({ id: 'ann-seq', deleted_at: op === 'delete' ? at : undefined }),
+          },
+          id,
+          at
+        )
+      );
+    const due = () =>
+      allQuery(db, buildListDueOutboxSql('grp-seq', 10_000)).map(mapRowToOutboxEntry);
+
+    // All three intents share a created_at; enqueue order must decide.
+    enqueue('upsert:ann-seq', 'upsert', 1000);
+    enqueue('del:ann-seq', 'delete', 1000);
+    enqueue('upsert:ann-seq', 'upsert', 1000); // undo-restore re-enqueues the upsert
+
+    const rows = due();
+    expect(rows.map((r) => r.id)).toEqual(['del:ann-seq', 'upsert:ann-seq']);
+    expect(rows[0].enqueue_seq).toBeLessThan(rows[1].enqueue_seq);
+    expect(rows.every((r) => r.created_at === 1000)).toBe(true);
+  });
+
+  it('backfills enqueue_seq on a legacy sync_outbox without the column', () => {
+    const db = new DatabaseSync(':memory:');
+    db.exec(`
+      CREATE TABLE sync_outbox (
+        id TEXT PRIMARY KEY,
+        group_id TEXT NOT NULL,
+        annotation_id TEXT NOT NULL,
+        op_type TEXT CHECK(op_type IN ('upsert', 'delete')) NOT NULL,
+        payload_json TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        next_retry_at INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL
+      );
+      INSERT INTO sync_outbox (id, group_id, annotation_id, op_type, payload_json, attempts, next_retry_at, created_at) VALUES
+        ('upsert:ann-old', 'grp-old', 'ann-old', 'upsert', '{}', 0, 0, 1000),
+        ('del:ann-old', 'grp-old', 'ann-old', 'delete', '{}', 0, 0, 1000),
+        ('upsert:ann-two', 'grp-old', 'ann-two', 'upsert', '{}', 0, 0, 900);
+      PRAGMA user_version = 6;
+    `);
+
+    runSchemaMigrations({
+      exec(arg: unknown) {
+        if (typeof arg === 'string') {
+          db.exec(arg);
+          return db;
+        }
+        const opts = arg as { sql: string; bind?: unknown[]; returnValue?: string };
+        const stmt = db.prepare(opts.sql);
+        const params = (opts.bind ?? []) as never[];
+        if (opts.returnValue === 'resultRows') return stmt.all(...params);
+        stmt.run(...params);
+        return db;
+      },
+    });
+
+    const cols = db.prepare('PRAGMA table_info(sync_outbox)').all() as Array<{ name: string }>;
+    expect(cols.map((c) => c.name)).toContain('enqueue_seq');
+
+    const due = allQuery(db, buildListDueOutboxSql('grp-old', 10_000)).map(mapRowToOutboxEntry);
+    // Backfilled in the old (created_at, id) order, with distinct seqs:
+    // ann-two (900), del:ann-old (1000, id first), upsert:ann-old (1000).
+    expect(due.map((r) => r.id)).toEqual(['upsert:ann-two', 'del:ann-old', 'upsert:ann-old']);
+    expect(due.map((r) => r.enqueue_seq)).toEqual([1, 2, 3]);
+
+    // A fresh enqueue after migration sorts strictly after the backfilled rows.
+    execQuery(
+      db,
+      buildEnqueueOutboxSql(
+        {
+          id: 'del:ann-two',
+          group_id: 'grp-old',
+          annotation_id: 'ann-two',
+          op_type: 'delete',
+          payload_json: '{}',
+        },
+        'del:ann-two',
+        1000
+      )
+    );
+    const after = allQuery(db, buildListDueOutboxSql('grp-old', 10_000)).map(mapRowToOutboxEntry);
+    expect(after.map((r) => r.id)).toEqual([
+      'upsert:ann-two',
+      'del:ann-old',
+      'upsert:ann-old',
+      'del:ann-two',
+    ]);
+  });
+
+  it('detects a pending local delete for one annotation', () => {
+    const db = new DatabaseSync(':memory:');
+    db.exec(SCHEMA_MIGRATION_SQL);
+    execQuery(
+      db,
+      buildEnqueueOutboxSql(
+        {
+          id: 'del:ann-pending',
+          group_id: 'grp-pending',
+          annotation_id: 'ann-pending',
+          op_type: 'delete',
+          payload_json: '{}',
+        },
+        'del:ann-pending',
+        1000
+      )
+    );
+    execQuery(
+      db,
+      buildEnqueueOutboxSql(
+        {
+          id: 'upsert:ann-pending',
+          group_id: 'grp-pending',
+          annotation_id: 'ann-pending',
+          op_type: 'upsert',
+          payload_json: '{}',
+        },
+        'upsert:ann-pending',
+        1000
+      )
+    );
+    const q = buildHasPendingDeleteSql('ann-pending');
+    expect(allQuery(db, q).length).toBe(1);
+    expect(allQuery(db, buildHasPendingDeleteSql('ann-missing')).length).toBe(0);
   });
 
   it('persists monotonic sync cursors and indexes/searches FTS5 blocks and notes', () => {
@@ -1713,6 +1858,53 @@ describe('Phase 1 Local-First Core (Migrations, Outbox, Cursors, FTS5)', () => {
 
     execQuery(db, buildDeleteNoteFtsSql(ann.id));
     expect(allQuery(db, buildSearchNotesFtsSql(ftsQuery, ['me'], undefined, 10))).toHaveLength(0);
+  });
+
+  it('resetSyncCursors zeroes every populated cursor so pull-from-zero returns the full delta', () => {
+    const db = new DatabaseSync(':memory:');
+    db.exec(SCHEMA_MIGRATION_SQL);
+
+    execQuery(db, buildSetSyncCursorSql('grp-1', 5, 100));
+    execQuery(db, buildSetSyncCursorSql('grp-2', 7, 100));
+    const cursorOf = (groupId: string) =>
+      Number(allQuery(db, buildGetSyncCursorSql(groupId))[0]?.last_seq ?? 0);
+    expect(cursorOf('grp-1')).toBe(5);
+    expect(cursorOf('grp-2')).toBe(7);
+
+    // The monotonic setter alone cannot rewind (MAX guard): a stale writer
+    // asking for 0 loses, which is exactly why the reset needs its own SQL.
+    execQuery(db, buildSetSyncCursorSql('grp-1', 0, 200));
+    expect(cursorOf('grp-1')).toBe(5);
+
+    // The reset builder zeroes every group's row, unconditionally.
+    const resetQ = buildResetSyncCursorsSql(300);
+    expect(resetQ.sql).not.toContain('MAX');
+    execQuery(db, resetQ);
+    expect(cursorOf('grp-1')).toBe(0);
+    expect(cursorOf('grp-2')).toBe(0);
+    expect(
+      allQuery(db, { sql: 'SELECT last_seq, updated_at FROM sync_cursors WHERE group_id = ?', params: ['grp-1'] })
+    ).toEqual([{ last_seq: 0, updated_at: 300 }]);
+
+    // Pull-from-zero returns the full delta: with the cursor at 0, a delta
+    // query (`seq > cursor`) over the server rows returns every row, where
+    // the pre-reset cursor would have returned none.
+    db.exec('CREATE TABLE server_delta (seq INTEGER PRIMARY KEY, id TEXT NOT NULL)');
+    db.exec(
+      "INSERT INTO server_delta (seq, id) VALUES (1, 'ann-1'), (2, 'ann-2'), (3, 'ann-3'), (5, 'ann-5')"
+    );
+    const deltaSince = (since: number) =>
+      (
+        db.prepare('SELECT id FROM server_delta WHERE seq > ? ORDER BY seq ASC').all(since) as Array<{
+          id: string;
+        }>
+      ).map((r) => r.id);
+    expect(deltaSince(5)).toEqual([]);
+    expect(deltaSince(cursorOf('grp-1'))).toEqual(['ann-1', 'ann-2', 'ann-3', 'ann-5']);
+
+    // After the full pull the monotonic setter advances from zero again.
+    execQuery(db, buildSetSyncCursorSql('grp-1', 5, 400));
+    expect(cursorOf('grp-1')).toBe(5);
   });
 
   it('seals time-capsule predictions until reader high-water crosses unlock_at_block', () => {

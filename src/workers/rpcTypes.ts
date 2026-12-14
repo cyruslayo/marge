@@ -207,6 +207,8 @@ export interface OutboxEntry {
   attempts: number;
   next_retry_at: number;
   created_at: number;
+  /** Monotonic local enqueue order; the drainer orders by this, not created_at. */
+  enqueue_seq: number;
 }
 
 export interface EnqueueOutboxInput {
@@ -449,12 +451,20 @@ export interface StorageRpcMap {
     params: { id: string; next_retry_at: number };
     result: { ok: true };
   };
+  hasPendingDelete: {
+    params: { annotation_id: string };
+    result: { pending: boolean };
+  };
   getSyncCursor: {
     params: { group_id: string };
     result: number;
   };
   setSyncCursor: {
     params: { group_id: string; last_seq: number };
+    result: { ok: true };
+  };
+  resetSyncCursors: {
+    params: {};
     result: { ok: true };
   };
   indexDocumentBlocks: {

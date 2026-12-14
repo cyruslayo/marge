@@ -217,10 +217,13 @@ export function createStorageClient(
       storageRpc.call('ackOutbox', input),
     failOutbox: (input: StorageRpcMap['failOutbox']['params']) =>
       storageRpc.call('failOutbox', input),
+    hasPendingDelete: (input: StorageRpcMap['hasPendingDelete']['params']) =>
+      storageRpc.call('hasPendingDelete', input),
     getSyncCursor: (input: StorageRpcMap['getSyncCursor']['params']) =>
       storageRpc.call('getSyncCursor', input),
     setSyncCursor: (input: StorageRpcMap['setSyncCursor']['params']) =>
       storageRpc.call('setSyncCursor', input),
+    resetSyncCursors: () => storageRpc.call('resetSyncCursors', {}),
     indexDocumentBlocks: (input: StorageRpcMap['indexDocumentBlocks']['params']) =>
       storageRpc.call('indexDocumentBlocks', input),
     isDocumentIndexed: (input: StorageRpcMap['isDocumentIndexed']['params']) =>

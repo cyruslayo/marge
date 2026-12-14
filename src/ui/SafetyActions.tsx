@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BLOCKED_USERS_CHANGED,
+  SYNC_CURSORS_RESET,
   blockUser,
   getBlockedUsers,
   getCachedBlockedUserIds,
@@ -8,6 +9,7 @@ import {
   unblockUser,
   type ReportTargetKind,
 } from '../workers/syncClient';
+import { storageClient } from '../workers/workerClient';
 import { BottomSheet } from './BottomSheet';
 
 /** The concise reasons offered by every Report picker. */
@@ -276,9 +278,29 @@ export function ReportSheet({
   );
 }
 
-/** Small helper for the Settings sheet: remove a block and refresh the cache. */
+/**
+ * Small helper for the Settings sheet: remove a block and refresh the cache.
+ *
+ * A successful unblock is an explicit request to see that reader again, so
+ * also reset this device's durable sync cursors to zero and announce it:
+ * notes written while the author was blocked were filtered out of delta
+ * responses whose global `latest_seq` already advanced the cursor past
+ * them, and only a full pull from zero can recover them. The reset is
+ * best-effort (guarded for test/worker availability); if it fails the
+ * unblock still stands and a later successful reset/pull can recover.
+ */
 export async function removeBlockedUser(userId: string): Promise<void> {
   await unblockUser(userId);
+  try {
+    if (typeof storageClient.resetSyncCursors === 'function') {
+      await storageClient.resetSyncCursors();
+    }
+  } catch {
+    // Storage worker unavailable: keep the unblock, skip the cursor reset.
+  }
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new Event(SYNC_CURSORS_RESET));
+  }
 }
 
 /** Small helper used by the three safety menus. */

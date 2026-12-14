@@ -1,6 +1,20 @@
 import { describe, expect, it } from 'vitest';
 import fc from 'fast-check';
-import { compareHlc, createHlcState, parseHlc, receiveHlc, tickHlc } from './hlc';
+import {
+  LOCAL_HLC_NODE_ID,
+  compareHlc,
+  createHlcState,
+  getLocalHlcSource,
+  getSharedHlcSource,
+  hlcStrictlyAfter,
+  nextHlcAbove,
+  nextLocalHlcAbove,
+  observeLocalHlc,
+  parseHlc,
+  receiveHlc,
+  tickHlc,
+  tickLocalHlc,
+} from './hlc';
 
 describe('Hybrid Logical Clock (HLC)', () => {
   it('tickHlc is strictly monotonic even when physical clock regresses', () => {
@@ -46,6 +60,51 @@ describe('Hybrid Logical Clock (HLC)', () => {
         }
       )
     );
+  });
+
+  it('shared source is one monotonic counter per node id', () => {
+    const first = getSharedHlcSource('shared-node-test');
+    const again = getSharedHlcSource('shared-node-test');
+    expect(again).toBe(first);
+    const a = first.tick(1_700_000_000_000);
+    const b = again.tick(1_700_000_000_000);
+    expect(compareHlc(a, b)).toBe(-1);
+  });
+
+  it('nextHlcAbove is strictly greater than the given HLC, even from a skewed clock', () => {
+    const above = '009999999999999-00ff-future-node';
+    const hlc = nextHlcAbove('shared-node-test', above, 1_000);
+    expect(compareHlc(hlc, above)).toBe(1);
+    // And it keeps moving from there.
+    expect(compareHlc(nextHlcAbove('shared-node-test', undefined, 1_000), hlc)).toBe(1);
+  });
+
+  it('hlcStrictlyAfter bumps a stale candidate past the given HLC', () => {
+    const above = '001700000000000-0005-alice';
+    expect(hlcStrictlyAfter('001700000000000-0009-alice', above, 1_700_000_000_000)).toBe(
+      '001700000000000-0009-alice'
+    );
+    const bumped = hlcStrictlyAfter('001600000000000-0000-bob', above, 1_700_000_000_000);
+    expect(compareHlc(bumped, above)).toBe(1);
+    expect(compareHlc(bumped, '001600000000000-0000-bob')).toBe(1);
+  });
+
+  it('local HLC API is one canonical node counter for every local path', () => {
+    expect(getLocalHlcSource()).toBe(getLocalHlcSource());
+    const a = tickLocalHlc(1_700_000_100_000);
+    const b = tickLocalHlc(1_700_000_100_000);
+    expect(parseHlc(a)?.nodeId).toBe(LOCAL_HLC_NODE_ID);
+    expect(parseHlc(b)?.nodeId).toBe(LOCAL_HLC_NODE_ID);
+    expect(compareHlc(a, b)).toBe(-1);
+
+    // Observation and above-style minting stay on the same counter/node.
+    const future = '009999999999999-00ff-someone-else';
+    const observed = observeLocalHlc(future, 1_000);
+    expect(compareHlc(observed, future)).toBe(1);
+    expect(parseHlc(observed)?.nodeId).toBe(LOCAL_HLC_NODE_ID);
+    const after = nextLocalHlcAbove(observed, 1_000);
+    expect(compareHlc(after, observed)).toBe(1);
+    expect(parseHlc(after)?.nodeId).toBe(LOCAL_HLC_NODE_ID);
   });
 
   it('compareHlc defines a total order', () => {

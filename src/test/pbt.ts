@@ -36,7 +36,11 @@ function readSeed(): number {
 }
 
 export const PBT_RUNS = readPositiveInt('PBT_RUNS', DEFAULT_RUNS);
-/** Separately budgeted because each case builds a 260-block edition. */
+/**
+ * Separately budgeted for the heavy suites: the edition-drift property (each
+ * case builds a 260-block edition) and the sync-protocol model (each run
+ * builds two real client SQLite DBs plus the real server schema).
+ */
 export const PBT_HEAVY_RUNS = readPositiveInt('PBT_HEAVY_RUNS', 60);
 export const PBT_SEED = readSeed();
 

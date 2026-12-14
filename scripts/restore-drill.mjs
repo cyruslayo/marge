@@ -32,6 +32,9 @@ const REQUIRED_ENV = ['R2_BUCKET', 'R2_ENDPOINT', 'R2_ACCESS_KEY_ID', 'R2_SECRET
 const REQUIRED_TABLES = [
   'groups',
   'group_members',
+  'group_revisions',
+  'group_blob_keys',
+  'blob_objects',
   'synced_annotations',
   'users',
   'sessions',

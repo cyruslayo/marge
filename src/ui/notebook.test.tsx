@@ -3,6 +3,7 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { LOCAL_HLC_NODE_ID } from '../core/hlc';
 import type { NotebookAnnotation, StoredDocumentWithProgress, VisibleAnnotation } from '../workers/rpcTypes';
 import { AllNotes } from './AllNotes';
 import { Notebook } from './Notebook';
@@ -312,6 +313,42 @@ describe('VoicePill on-demand download', () => {
       audio_opfs_path: '/audio/voice.opus',
     });
     expect(play).toHaveBeenCalled();
+  });
+
+  it('stamps a transcript save with a fresh HLC greater than the memo HLC', async () => {
+    backend.storage.saveAnnotation = vi.fn(async () => ({ id: 'voice-3' }));
+    const oldHlc = '000000000100000-0001-friend-ann';
+    const voice = note('voice-3', {
+      type: 'voice',
+      group_id: 'circle-1',
+      author_id: ME,
+      hlc: oldHlc,
+      transcript_text: 'old transcript',
+      audio_opfs_path: '/audio/voice.opus',
+      body_text: JSON.stringify({ durationMs: 4000 }),
+    });
+    await act(async () => {
+      root.render(<VoicePill annotation={voice} />);
+    });
+    await click(buttonNamed('Show transcript'));
+    await click(buttonNamed('Edit'));
+    const field = document.querySelector<HTMLInputElement>('input[placeholder^="Type transcript"]');
+    expect(field, 'transcript editor').not.toBeNull();
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(
+        field,
+        'hello transcript'
+      );
+      field!.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await click(buttonNamed('Save'));
+
+    const saved = (
+      backend.storage.saveAnnotation as ReturnType<typeof vi.fn>
+    ).mock.calls[0]?.[0] as { hlc: string; transcript_text: string };
+    expect(saved.transcript_text).toBe('hello transcript');
+    expect(saved.hlc > oldHlc).toBe(true);
+    expect(saved.hlc.endsWith(`-${LOCAL_HLC_NODE_ID}`)).toBe(true);
   });
 
   it('shows an error when the download fails and no play is attempted', async () => {

@@ -1,12 +1,14 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  ApiError,
   capabilityHeadersFor,
   fetchGroupMembers,
   fetchGroupSummaries,
   getLastViewedNotesAt,
   type GroupMember,
   type GroupSummary,
+  isAuthRequiredError,
   putMember,
   rosterFromMembers,
   setLastViewedNotesAt,
@@ -31,6 +33,24 @@ function requestedIds(url: string): string[] {
   const params = new URL(url, 'http://localhost').searchParams;
   return (params.get('ids') ?? '').split(',').filter(Boolean);
 }
+
+describe('isAuthRequiredError', () => {
+  it('is true for a 401 ApiError', () => {
+    expect(isAuthRequiredError(new ApiError('x', 401))).toBe(true);
+  });
+
+  it('is false for a 403 ApiError', () => {
+    expect(isAuthRequiredError(new ApiError('x', 403))).toBe(false);
+  });
+
+  it('is false for a 404 ApiError', () => {
+    expect(isAuthRequiredError(new ApiError('x', 404))).toBe(false);
+  });
+
+  it('is false for a plain Error', () => {
+    expect(isAuthRequiredError(new Error('x'))).toBe(false);
+  });
+});
 
 describe('capabilityHeadersFor', () => {
   beforeEach(() => {

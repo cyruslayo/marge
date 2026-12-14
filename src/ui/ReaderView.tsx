@@ -1,5 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { createHlcState, tickHlc } from '../core/hlc';
+import { nextLocalHlcAbove, tickLocalHlc } from '../core/hlc';
 import { countWords, estimateReadingMinutes, toLocalDayKey } from '../core/readingStats';
 import {
   type Annotation,
@@ -354,6 +354,7 @@ export function ReaderView({
         'book_club_pro'
       ),
     onMemberRemoved: () => onGroupCleared?.(),
+    onRequireAuth,
     progressPctRef,
   });
 
@@ -785,8 +786,6 @@ export function ReaderView({
     [userId]
   );
 
-  const hlcRef = useRef(createHlcState(userId));
-
   const handleReply = useCallback(
     async (parent: VisibleAnnotation, bodyText: string) => {
       if (!doc) return;
@@ -795,8 +794,7 @@ export function ReaderView({
         return;
       }
       const now = Date.now();
-      const { next, hlc } = tickHlc(hlcRef.current, now);
-      hlcRef.current = next;
+      const hlc = tickLocalHlc(now);
       const reply: Annotation = {
         id: globalThis.crypto.randomUUID(),
         doc_hash: doc.cts_hash,
@@ -835,8 +833,8 @@ export function ReaderView({
         return;
       }
       const now = Date.now();
-      const { next, hlc } = tickHlc(hlcRef.current, now);
-      hlcRef.current = next;
+      // A reaction update must win LWW over the annotation's previous version.
+      const hlc = nextLocalHlcAbove(ann.hlc, now);
       const updated = await storageClient.toggleReaction({
         annotation_id: ann.id,
         user_id: userId,

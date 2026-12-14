@@ -31,6 +31,7 @@ import {
   buildGetPositionSql,
   buildGetSyncCursorSql,
   buildGetVaultConfigSql,
+  buildHasPendingDeleteSql,
   buildHiddenCountSql,
   buildInitProgressSql,
   buildInsertBlockFtsSql,
@@ -47,6 +48,7 @@ import {
   buildMarkSampleSql,
   buildNewlyUnsealedPredictionsSql,
   buildPurgeAnnotationSql,
+  buildResetSyncCursorsSql,
   buildPurgeDocumentSqls,
   buildReadingDayKeysSql,
   buildReadingStatsSql,
@@ -460,6 +462,14 @@ export async function handleStorageRpc<M extends keyof StorageRpcMap>(
       return { ok: true } as StorageRpcMap[M]['result'];
     }
 
+    case 'hasPendingDelete': {
+      const db = await ensureDb();
+      const { annotation_id } = params as StorageRpcMap['hasPendingDelete']['params'];
+      const q = buildHasPendingDeleteSql(annotation_id);
+      const rows = queryRows(db, q.sql, q.params);
+      return { pending: rows.length > 0 } as StorageRpcMap[M]['result'];
+    }
+
     case 'getSyncCursor': {
       const db = await ensureDb();
       const { group_id } = params as StorageRpcMap['getSyncCursor']['params'];
@@ -472,6 +482,13 @@ export async function handleStorageRpc<M extends keyof StorageRpcMap>(
       const db = await ensureDb();
       const input = params as StorageRpcMap['setSyncCursor']['params'];
       const q = buildSetSyncCursorSql(input.group_id, input.last_seq, Date.now());
+      runStatement(db, q.sql, q.params);
+      return { ok: true } as StorageRpcMap[M]['result'];
+    }
+
+    case 'resetSyncCursors': {
+      const db = await ensureDb();
+      const q = buildResetSyncCursorsSql(Date.now());
       runStatement(db, q.sql, q.params);
       return { ok: true } as StorageRpcMap[M]['result'];
     }

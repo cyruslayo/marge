@@ -20,8 +20,11 @@ retries, clock skew, and websocket reconnects.
 - `PBT_SEED` — integer seed. Defaults to a time-based value, which is always
   printed so the run can be replayed.
 - `PBT_RUNS` — runs per property. Defaults to 200 locally; CI pins 2,000.
-- `PBT_HEAVY_RUNS` — runs for the edition-drift property, which builds a
-  260-block edition per case. Defaults to 60; the nightly job uses 300.
+- `PBT_HEAVY_RUNS` — runs for the heavy properties: the edition-drift
+  property (each case builds a 260-block edition) and the sync-protocol model
+  in `src/workers/syncProtocol.model.test.ts` (each run builds two real client
+  SQLite databases plus the real server schema). Defaults to 60 locally; CI
+  pins 200 and the nightly job uses 300.
 
 A failing run prints:
 
@@ -61,15 +64,64 @@ drains (success, failure, response lost after delivery) and asserts:
 - after the network heals the outbox empties and the HLC-ordered server state
   matches the last edit per annotation.
 
-The fake storage mirrors `ORDER BY created_at ASC, id ASC` from
-`storageSchema.ts`. If the drainer or query starts reordering work, this test
-fails.
+The fake storage mirrors `ORDER BY enqueue_seq ASC, created_at ASC, id ASC`
+from `storageSchema.ts`. If the drainer or query starts reordering work, this
+test fails.
 
-Known gap: the query's tie-break is `id ASC`, so for two entries created in the
-same millisecond the `del:<id>` entry sorts before `upsert:<id>`. A delete that
-races an upsert can therefore be delivered first. The model test uses strictly
-increasing timestamps; the tie case is a candidate fix (order `upsert` before
-`delete` for equal `created_at`, so the tombstone wins).
+Ordering invariant: drain order is enqueue order. Every enqueue — including a
+re-enqueue that conflicts on the op id (`upsert:<id>` / `del:<id>`) — assigns a
+fresh `enqueue_seq` (`MAX(enqueue_seq) + 1` in the enqueue statement), so the
+latest intent for an annotation always sorts last, even when entries share a
+`created_at` millisecond (equal timestamps no longer let `del:<id>` jump ahead
+of `upsert:<id>` by id tie-break). `created_at` is kept for display only. The
+model test generates equal/regressing timestamps and builds deletion wires
+with the real `toDeletionWire` (a fresh HLC past the note's, from the same
+shared monotonic source the upserts tick), then asserts the last intent wins
+under the server's HLC rules — tombstone HLC included, equal HLCs resolving
+tombstone-wins, duplicate deliveries idempotent — across failures, lost
+responses, and lost acks.
+
+Remaining caveats: `enqueue_seq` is assigned under the storage worker's single
+writer; two writers racing outside that worker could mint the same value
+(the `created_at, id` tie-breaks then decide). All current client paths mint
+HLCs from the one canonical local source (`LOCAL_HLC_NODE_ID` in
+`src/core/hlc.ts`) — creation, updates, deletes, undo-restores, reactions,
+replies, vault ops — and the server rejects an HLC-less upsert against a
+tombstone. The one legacy allowance left is an HLC-less *delete* landing on an
+upsert by arrival order (preserving the greatest HLC stored); it cannot be
+ordered against a newer undo, and closes once such clients are gone.
+
+## Stateful sync protocol test
+
+`src/workers/syncProtocol.model.test.ts` connects the real client SQLite
+schema/outbox (`storageSchema.ts` builders over `node:sqlite`) to the real
+server repository (`createServerRepository` in `server/db.ts`), drives the
+real `drainGroupOutbox`, and pulls through the real `applyInboundAnnotation`,
+so the model cannot drift from the shipped SQL and LWW rules. It runs on the
+heavy budget (`PBT_HEAVY_RUNS`, see above) because each run builds three real
+SQLite databases.
+
+**Blocked-author cursor recovery on unblock.** The delta response filters
+out blocked-author rows but still returns the global `latest_seq`, and the
+client's durable sync cursor advances to that `latest_seq`, so notes a
+blocked author wrote while blocked sit behind the cursor. Unblocking is an
+explicit request to see that reader again, so a successful unblock
+(`removeBlockedUser` in `SafetyActions.tsx`) resets this device's durable
+group sync cursors to zero (the `resetSyncCursors` storage RPC) and
+announces it; `useGroupSync` then re-runs the delta pull for the active
+group from zero. If a pull is already in flight when the reset is
+announced, its closing cursor write can land after the zeroing and
+re-advance the cursor past the filtered rows, so the pull sequencer
+(`createGroupSyncPullSequencer` in `useGroupSync.ts`) re-applies the
+reset at the loop boundary — after that pull's cursor write, before the
+trailing pull — guaranteeing the trailing pull starts from zero;
+`src/ui/useGroupSync.pullSequencer.test.ts` pins that interleaving.
+Older notes written during the block are therefore
+recovered on the next pull and converge with the server — the focused test
+in `src/workers/syncProtocol.model.test.ts` proves the reset is what
+recovers them (unblock without a reset still misses them; unblock + reset +
+pull delivers them), and the stateful property requires convergence for
+every annotation with no lost-notes exemption.
 
 ## Fault injection
 
@@ -108,6 +160,19 @@ Interpretation:
 The `break` threshold starts at 40 so the first runs are informative. Ratchet it
 up (`thresholds.break` in `stryker.config.mjs`) as the score improves; never
 lower it to make a run pass.
+
+## Authorization gaps closed (matrix pins now strict denials)
+
+The previously ungated surfaces pinned in `server/authzMatrix.test.ts` are now closed in auth mode (`requireAuth: true`) and live in the main matrix as strict denials; the legacy `requireAuth: false` behaviour is unchanged:
+
+- Annotation POST/GET require a session or capability actor who is a Circle member (401 `AUTH_REQUIRED` signed-out, 403 `NOT_A_MEMBER` outsider, 404 for a missing Circle). POST to an archived Circle is 410 `CIRCLE_ARCHIVED` for members and the host alike. In auth mode the stored `author_id` is forced to the resolved actor — a spoofed body author is ignored — while blocked-author filtering and the voice-memo quota still apply behind the gate.
+- Telemetry `DELETE /telemetry/me` requires the same actor + membership (401/403); the reader key still derives from the actor.
+- The checkpoint list requires actor + membership (401/403); verbatim responses stay host-only and free-text `note_text` is never exposed in the list.
+- Superseded manuscript keys resolve through the durable `group_blob_keys` history, recorded when a group is created, when a revision publish displaces the old key (inside the revision transaction), and when a blob key is claimed. Startup backfills the table from `groups.author_epub_key`, `group_revisions.author_epub_key`, and claimed `blob_objects` rows. A superseded key therefore stays hidden (404) signed-out and readable (200) by members whether or not a claimed blob row exists.
+
+Remaining caveat: pre-migration superseded keys that left no trace in `groups`, `group_revisions`, or a claimed `blob_objects` row (displaced before the history table existed) cannot be recovered and remain readable by anyone who knows the key. There are no remaining probe-only authorization gaps in the matrix file.
+
+Rate limiting (429) is covered in the same file by a separate low-limit server instance (`rateLimitPerMinute: 2`).
 
 ## When a check fails
 

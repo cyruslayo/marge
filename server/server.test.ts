@@ -1950,9 +1950,16 @@ describe('Sprint 1B three-tier entitlements', () => {
   }
 
   function postVoice(groupId: string, id: string, authorId = 'voice-reader'): Promise<Response> {
+    // Auth mode requires a member/capability actor: seed the author as a
+    // guest member (as a guest join would) and present their capability, so
+    // the stored author is the capability actor rather than a body claim.
+    if (!tierServer.repo.isMember(groupId, authorId)) {
+      tierServer.repo.upsertMember(groupId, authorId, { display_name: authorId });
+    }
+    const capabilityToken = tierServer.repo.issueCapability(groupId, authorId);
     return fetch(`${tierBase}/api/groups/${groupId}/annotations`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'x-marge-capability': capabilityToken },
       body: JSON.stringify({
         id,
         doc_hash: `hash-${groupId}`,
@@ -2302,9 +2309,11 @@ describe('Sprint 1B three-tier entitlements', () => {
 
     // Existing members can still update their profile and read notes.
     expect((await putMember(expired.id, 'beta-one', 'Beta One Updated')).status).toBe(200);
+    // Auth mode: beta-one acts through the guest capability minted at join.
+    const betaCapability = tierServer.repo.issueCapability(expired.id, 'beta-one');
     const annotation = await fetch(`${tierBase}/api/groups/${expired.id}/annotations`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'x-marge-capability': betaCapability },
       body: JSON.stringify({
         id: 'expired-note',
         doc_hash: 'expired-hash',
@@ -2316,7 +2325,9 @@ describe('Sprint 1B three-tier entitlements', () => {
     });
     expect(annotation.status).toBe(200);
     const notes = (await (
-      await fetch(`${tierBase}/api/groups/${expired.id}/annotations`)
+      await fetch(`${tierBase}/api/groups/${expired.id}/annotations`, {
+        headers: { 'x-marge-capability': betaCapability },
+      })
     ).json()) as { annotations: Array<{ id: string }> };
     expect(notes.annotations.map((n) => n.id)).toContain('expired-note');
 
@@ -3041,7 +3052,7 @@ describe('Sprint 1D spoiler-safe web push & notifications', () => {
       },
       body_text: secret,
       created_at: Date.now(),
-    });
+    }, author.token);
     expect(posted.status).toBe(200);
 
     const safeInbox = await notificationList(safe.token);
@@ -3112,7 +3123,7 @@ describe('Sprint 1D spoiler-safe web push & notifications', () => {
           },
           body_text: 'What did you think of this line?',
           created_at: Date.now(),
-        })
+        }, parentAuthor.token)
       ).status
     ).toBe(200);
 
@@ -3138,7 +3149,7 @@ describe('Sprint 1D spoiler-safe web push & notifications', () => {
           },
           body_text: replySecret,
           created_at: Date.now(),
-        })
+        }, replier.token)
       ).status
     ).toBe(200);
 
@@ -3705,7 +3716,9 @@ describe('Sprint 3B reading milestones & club chapter polls', () => {
     expect(responded.status).toBe(200);
 
     const listed = (await (
-      await fetch(`${msBase}/api/groups/${group.id}/checkpoints`)
+      await fetch(`${msBase}/api/groups/${group.id}/checkpoints`, {
+        headers: bearer(reader.token),
+      })
     ).json()) as {
       checkpoints: Array<{
         id: string;
@@ -4058,7 +4071,7 @@ describe('Sprint 3C spoiler-gated Chapter Lounge & @mentions', () => {
     const secret = 'THE-SPOILER-SECRET-IS-THE-BUTLER';
     const posted = await fetch(`${loungeBase}/api/groups/${group.id}/annotations`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...bearer(host.token) },
       body: JSON.stringify({
         id: `ann-${crypto.randomUUID().slice(0, 8)}`,
         doc_hash: group.cts_hash,
@@ -5087,7 +5100,9 @@ describe('Author Beta S1 auth, blob gate & responses', () => {
     expect(responded.status).toBe(200);
 
     const generic = (await (
-      await fetch(`${s1Base}/api/groups/${group.id}/checkpoints`)
+      await fetch(`${s1Base}/api/groups/${group.id}/checkpoints`, {
+        headers: bearer(reader.token),
+      })
     ).json()) as { checkpoints: Array<Record<string, unknown>> };
     expect(JSON.stringify(generic)).not.toContain('stayed with me');
 

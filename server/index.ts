@@ -2630,6 +2630,22 @@ export function createMargeServer(options: MargeServerOptions = {}) {
       if (annMatch) {
         const groupId = decodeURIComponent(annMatch[1]);
         if (method === 'GET') {
+          if (requireAuth) {
+            const annGroup = repo.getGroup(groupId);
+            if (!annGroup) {
+              sendJson(res, 404, { error: 'Group not found' });
+              return;
+            }
+            const actorId = requestActorId(req, groupId);
+            if (!actorId) {
+              sendJson(res, 401, { error: 'Sign in to read this Circle’s notes', code: 'AUTH_REQUIRED' });
+              return;
+            }
+            if (!isMemberActor(annGroup, actorId)) {
+              sendJson(res, 403, { error: 'Only Circle members can read annotations', code: 'NOT_A_MEMBER' });
+              return;
+            }
+          }
           // A signed-in reader never receives margin notes from readers they blocked.
           const viewer = userFromRequest(req);
           const blockedAuthors = new Set(
@@ -2661,6 +2677,35 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           return;
         }
         if (method === 'POST') {
+          // Auth mode: member/capability actors only, archived Circles reject
+          // every write (host included), and the stored author is always the
+          // resolved actor — a body author_id is ignored. Legacy
+          // requireAuth:false flows keep the body-author behaviour.
+          let forcedAuthorId: string | null = null;
+          if (requireAuth) {
+            const annGroup = repo.getGroup(groupId);
+            if (!annGroup) {
+              sendJson(res, 404, { error: 'Group not found' });
+              return;
+            }
+            const actorId = requestActorId(req, groupId);
+            if (!actorId) {
+              sendJson(res, 401, { error: 'Sign in to post in this Circle', code: 'AUTH_REQUIRED' });
+              return;
+            }
+            if (annGroup.archived_at != null) {
+              sendJson(res, 410, {
+                error: 'This Circle has been archived',
+                code: 'CIRCLE_ARCHIVED',
+              });
+              return;
+            }
+            if (!isMemberActor(annGroup, actorId)) {
+              sendJson(res, 403, { error: 'Only Circle members can post annotations', code: 'NOT_A_MEMBER' });
+              return;
+            }
+            forcedAuthorId = actorId;
+          }
           const raw = await readRawBody(req);
           const payload = JSON.parse(raw.toString('utf8') || '{}') as {
             id?: string;
@@ -2670,6 +2715,9 @@ export function createMargeServer(options: MargeServerOptions = {}) {
             hlc?: string;
             updated_at?: number;
           };
+          if (forcedAuthorId) {
+            payload.author_id = forcedAuthorId;
+          }
           if (!payload.id || !payload.doc_hash || !payload.author_id) {
             sendJson(res, 400, { error: 'Annotation payload missing id, doc_hash, or author_id' });
             return;
@@ -3095,9 +3143,21 @@ export function createMargeServer(options: MargeServerOptions = {}) {
       const telMeMatch = pathname.match(/^\/api\/groups\/([^/]+)\/telemetry\/me$/);
       if (method === 'DELETE' && telMeMatch) {
         const groupId = decodeURIComponent(telMeMatch[1]);
-        if (!repo.getGroup(groupId)) {
+        const telMeGroup = repo.getGroup(groupId);
+        if (!telMeGroup) {
           sendJson(res, 404, { error: 'Group not found' });
           return;
+        }
+        if (requireAuth) {
+          const actorId = requestActorId(req, groupId);
+          if (!actorId) {
+            sendJson(res, 401, { error: 'Sign in to delete your reading time', code: 'AUTH_REQUIRED' });
+            return;
+          }
+          if (!isMemberActor(telMeGroup, actorId)) {
+            sendJson(res, 403, { error: 'Only Circle members can delete their telemetry', code: 'NOT_A_MEMBER' });
+            return;
+          }
         }
         const readerKey = telemetryReaderKey(req, groupId);
         repo.deleteTelemetryForReader(groupId, readerKey);
@@ -4029,6 +4089,17 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           return;
         }
         if (method === 'GET') {
+          if (requireAuth) {
+            const actorId = requestActorId(req, groupId);
+            if (!actorId) {
+              sendJson(res, 401, { error: 'Sign in to view this Circle’s checkpoints', code: 'AUTH_REQUIRED' });
+              return;
+            }
+            if (!isMemberActor(group, actorId)) {
+              sendJson(res, 403, { error: 'Only Circle members can list checkpoints', code: 'NOT_A_MEMBER' });
+              return;
+            }
+          }
           sendJson(res, 200, { checkpoints: repo.listCheckpoints(groupId) });
           return;
         }

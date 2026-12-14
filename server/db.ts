@@ -738,7 +738,7 @@ export interface ServerRepository {
   recordBlobObject(input: RecordBlobObjectInput): BlobObjectRecord;
   /** Total bytes stored for a Circle, used to enforce its storage quota. */
   sumBlobBytesForGroup(groupId: string): number;
-  /** Groups (if any) whose live manuscript or a revision references this blob key. */
+  /** Groups (if any) whose live manuscript, a revision, or the durable blob-key history references this key. */
   findGroupsByBlobKey(key: string): string[];
   /** Backfills blob_objects.group_id for a pre-creation upload now claimed by a Circle. */
   claimBlobKey(key: string, groupId: string): void;
@@ -886,6 +886,18 @@ CREATE INDEX IF NOT EXISTS idx_group_revisions_author_epub_key
   ON group_revisions(author_epub_key);
 CREATE INDEX IF NOT EXISTS idx_groups_author_epub_key
   ON groups(author_epub_key);
+
+-- Durable history of every manuscript blob key a Circle has ever pointed at,
+-- so a superseded key still resolves to its Circle (and stays member-only)
+-- after the live groups.author_epub_key pointer moves to a new revision.
+CREATE TABLE IF NOT EXISTS group_blob_keys (
+  key TEXT PRIMARY KEY,
+  group_id TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_group_blob_keys_group
+  ON group_blob_keys(group_id);
 
 CREATE TABLE IF NOT EXISTS revision_migrations (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1381,6 +1393,14 @@ function isTombstone(payloadJson: string): boolean {
   }
 }
 
+/** True when an incoming upsert payload (object or JSON string) is a deletion tombstone. */
+function payloadIsTombstone(payload: unknown): boolean {
+  if (payload && typeof payload === 'object') {
+    return Boolean((payload as { deleted_at?: unknown }).deleted_at);
+  }
+  return typeof payload === 'string' ? isTombstone(payload) : false;
+}
+
 /** 10-character URL-safe invite token. Rotation replaces it, invalidating old links. */
 export function generateInviteToken(): string {
   const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
@@ -1461,6 +1481,23 @@ export function createServerRepository(
       ), author_epub_key)
     WHERE current_revision_id IS NULL
       AND EXISTS (SELECT 1 FROM group_revisions r WHERE r.group_id = groups.id)
+  `);
+  // Backfill the durable manuscript-key history from every place a key may
+  // still be referenced: the live group pointer, every revision row, and
+  // claimed blob_objects rows (the upload-then-create flow claims the key at
+  // group creation). A pre-migration superseded key that left no trace in any
+  // of these — displaced before this table existed, never recorded as a
+  // revision, and unclaimed — cannot be recovered.
+  db.exec(`
+    INSERT OR IGNORE INTO group_blob_keys (key, group_id, created_at)
+    SELECT author_epub_key, id, created_at FROM groups
+    WHERE author_epub_key IS NOT NULL AND author_epub_key <> '';
+    INSERT OR IGNORE INTO group_blob_keys (key, group_id, created_at)
+    SELECT author_epub_key, group_id, created_at FROM group_revisions
+    WHERE author_epub_key IS NOT NULL AND author_epub_key <> '';
+    INSERT OR IGNORE INTO group_blob_keys (key, group_id, created_at)
+    SELECT key, group_id, created_at FROM blob_objects
+    WHERE group_id IS NOT NULL AND key <> '';
   `);
   // Unique (group, revision_number) backstop — guarded so a legacy DB with
   // duplicate rows cannot crash-loop the container at boot.
@@ -1558,6 +1595,10 @@ export function createServerRepository(
       host_public_jwk, invite_token, is_public, category, description, created_at
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
+  const stmtRecordGroupBlobKey = db.prepare(`
+    INSERT OR IGNORE INTO group_blob_keys (key, group_id, created_at)
+    VALUES (?, ?, ?)
+  `);
   const stmtGetGroup = db.prepare('SELECT * FROM groups WHERE id = ?');
   const stmtGetGroupByRef = db.prepare('SELECT * FROM groups WHERE paystack_reference = ?');
   const stmtCountHostedGroups = db.prepare(
@@ -1621,7 +1662,14 @@ export function createServerRepository(
       payload_json = excluded.payload_json,
       created_at = excluded.created_at,
       seq = excluded.seq,
-      hlc = excluded.hlc,
+      -- The tombstone HLC is the LWW version: never let a write (in particular a
+      -- delete carrying no HLC) erase or downgrade the greatest HLC seen.
+      hlc = CASE
+        WHEN excluded.hlc IS NULL THEN synced_annotations.hlc
+        WHEN synced_annotations.hlc IS NULL THEN excluded.hlc
+        WHEN excluded.hlc > synced_annotations.hlc THEN excluded.hlc
+        ELSE synced_annotations.hlc
+      END,
       updated_at = excluded.updated_at
   `);
   const stmtListAnnotations = db.prepare(`
@@ -1893,6 +1941,9 @@ export function createServerRepository(
         input.description ?? null,
         createdAt
       );
+      if (epubKey) {
+        stmtRecordGroupBlobKey.run(epubKey, input.id, createdAt);
+      }
       return this.getGroup(input.id)!;
     },
 
@@ -2110,18 +2161,56 @@ export function createServerRepository(
       updatedAt = null
     ) {
       const existing = stmtGetAnnotationById.get(id) as Record<string, unknown> | undefined;
-      if (existing && existing.hlc && hlc && String(existing.hlc) > hlc) {
-        return {
-          id: String(existing.id),
-          group_id: String(existing.group_id),
-          doc_hash: String(existing.doc_hash),
-          author_id: String(existing.author_id),
-          payload_json: String(existing.payload_json),
-          created_at: Number(existing.created_at),
-          seq: Number(existing.seq ?? 0),
-          hlc: strOrNull(existing.hlc),
-          updated_at: numOrNull(existing.updated_at),
-        };
+      const existingRecord = (): SyncedAnnotationRecord => ({
+        id: String(existing!.id),
+        group_id: String(existing!.group_id),
+        doc_hash: String(existing!.doc_hash),
+        author_id: String(existing!.author_id),
+        payload_json: String(existing!.payload_json),
+        created_at: Number(existing!.created_at),
+        seq: Number(existing!.seq ?? 0),
+        hlc: strOrNull(existing!.hlc),
+        updated_at: numOrNull(existing!.updated_at),
+      });
+
+      // LWW by HLC, with the tombstone HLC treated as the version of a deletion:
+      //  - incoming < existing: stale (a retried upsert after a delete, or a
+      //    replayed delete after a newer undo) — reject, no state or seq change.
+      //  - incoming == existing: tombstone wins the tie. An equal-HLC tombstone
+      //    replaces an upsert; an equal-HLC upsert never resurrects a tombstone.
+      //    Equal-HLC same-kind redelivery is a duplicate: keep the stored row.
+      //  - incoming > existing: accept.
+      // Writes carrying no HLC (older clients) carry no ordering information, so
+      // they still land by arrival — but they never erase the greatest HLC seen,
+      // so a later HLC-bearing stale retry is still rejected against it. One
+      // exception: a tombstone is authoritative against an HLC-less upsert. An
+      // HLC-less stale retry (e.g. an old client's queued upsert) must not
+      // resurrect a deleted note; an HLC-less *delete* on an upsert still lands
+      // by arrival, preserving the greatest HLC.
+      const existingHlc = existing ? strOrNull(existing.hlc) : null;
+      const incomingHlc = hlc ? String(hlc) : null;
+      const incomingTombstone = payloadIsTombstone(payload);
+      const existingTombstone = existing
+        ? isTombstone(String(existing.payload_json))
+        : false;
+      if (existing && !incomingHlc && !incomingTombstone && existingTombstone) {
+        return existingRecord();
+      }
+      const effectiveHlc =
+        existingHlc && incomingHlc
+          ? incomingHlc > existingHlc
+            ? incomingHlc
+            : existingHlc
+          : (incomingHlc ?? existingHlc);
+      if (existing && existingHlc && incomingHlc) {
+        if (incomingHlc < existingHlc) return existingRecord();
+        if (incomingHlc === existingHlc) {
+          if (incomingTombstone && !existingTombstone) {
+            // Tombstone wins the equal-HLC tie: fall through and store it.
+          } else {
+            return existingRecord();
+          }
+        }
       }
       const maxRow = stmtMaxGroupSeq.get(groupId) as { max_seq?: number } | undefined;
       const nextSeq = Number(maxRow?.max_seq ?? 0) + 1;
@@ -2134,7 +2223,7 @@ export function createServerRepository(
         payloadJson,
         createdAt,
         nextSeq,
-        hlc,
+        effectiveHlc,
         updatedAt
       );
       return {
@@ -2145,7 +2234,7 @@ export function createServerRepository(
         payload_json: payloadJson,
         created_at: createdAt,
         seq: nextSeq,
-        hlc,
+        hlc: effectiveHlc,
         updated_at: updatedAt,
       };
     },
@@ -2331,6 +2420,13 @@ export function createServerRepository(
             label: strOrNull(existing.label),
             created_at: Number(existing.created_at),
           };
+          if (existing.author_epub_key) {
+            stmtRecordGroupBlobKey.run(
+              String(existing.author_epub_key),
+              String(existing.group_id),
+              createdAt
+            );
+          }
           db.exec('COMMIT');
           return created;
         }
@@ -2353,6 +2449,22 @@ export function createServerRepository(
             createdAt
           );
         const revisionId = Number(info.lastInsertRowid);
+        // Durable key history (inside this transaction): the displaced current
+        // key and the new revision key must both keep resolving to this Circle
+        // after the live pointer below moves.
+        const supersededRow = db
+          .prepare('SELECT author_epub_key FROM groups WHERE id = ?')
+          .get(input.group_id) as { author_epub_key?: unknown } | undefined;
+        if (supersededRow?.author_epub_key) {
+          stmtRecordGroupBlobKey.run(
+            String(supersededRow.author_epub_key),
+            input.group_id,
+            createdAt
+          );
+        }
+        if (input.author_epub_key) {
+          stmtRecordGroupBlobKey.run(input.author_epub_key, input.group_id, createdAt);
+        }
         // Live pointer + denormalised mirror: old clients, Discover, and join
         // flows keep reading groups.* while current_revision_id is the truth.
         db.prepare(
@@ -3300,17 +3412,46 @@ export function createServerRepository(
         .prepare(
           `SELECT id FROM groups WHERE author_epub_key = ?
            UNION
-           SELECT group_id FROM group_revisions WHERE author_epub_key = ?`
+           SELECT group_id FROM group_revisions WHERE author_epub_key = ?
+           UNION
+           SELECT group_id FROM group_blob_keys WHERE key = ?
+           UNION
+           SELECT group_id FROM blob_objects WHERE key = ? AND group_id IS NOT NULL`
         )
-        .all(key, key) as Array<{ id: string }>;
+        .all(key, key, key, key) as Array<{ id: string }>;
       return rows.map((r) => String(r.id));
     },
 
     claimBlobKey(key, groupId) {
-      db.prepare('UPDATE blob_objects SET group_id = ? WHERE key = ? AND group_id IS NULL').run(
-        groupId,
-        key
-      );
+      if (!key) {
+        return;
+      }
+      const existing = db
+        .prepare('SELECT group_id FROM blob_objects WHERE key = ?')
+        .get(key) as { group_id: unknown } | undefined;
+      if (!existing) {
+        // Direct-seeded / unclaimed manuscript: no blob_objects row to claim,
+        // so the durable history is the only attribution record.
+        stmtRecordGroupBlobKey.run(key, groupId, Date.now());
+        return;
+      }
+      const existingGroupId = existing.group_id == null ? null : String(existing.group_id);
+      if (existingGroupId !== null && existingGroupId !== groupId) {
+        // Already claimed by another Circle: leave blob_objects and
+        // group_blob_keys with the existing owner. Recording this group
+        // would misattribute the key (first-wins history) and could grant
+        // this Circle's members read access to another Circle's manuscript.
+        return;
+      }
+      if (existingGroupId === null) {
+        const info = db
+          .prepare('UPDATE blob_objects SET group_id = ? WHERE key = ? AND group_id IS NULL')
+          .run(groupId, key);
+        if (Number(info.changes ?? 0) === 0) {
+          return;
+        }
+      }
+      stmtRecordGroupBlobKey.run(key, groupId, Date.now());
     },
 
     issueCapability(groupId, userId, deviceId = 'default') {

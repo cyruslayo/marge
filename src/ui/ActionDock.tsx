@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { nextLocalHlcAbove, tickLocalHlc } from '../core/hlc';
 import {
   DEFAULT_HIGHLIGHT_COLOR,
   HIGHLIGHT_COLORS,
@@ -218,6 +219,7 @@ export function ActionDock({
     setSaving(true);
     setError(null);
     try {
+      const now = Date.now();
       const annotation: Annotation = {
         id: globalThis.crypto.randomUUID(),
         doc_hash: selection.anchor.source_cts_hash,
@@ -226,7 +228,8 @@ export function ActionDock({
         type: 'highlight',
         highlight_color: color,
         anchor: selection.anchor,
-        created_at: Date.now(),
+        created_at: now,
+        hlc: tickLocalHlc(now),
       };
       await storageClient.saveAnnotation(annotation);
       onSaved(annotation);
@@ -263,6 +266,7 @@ export function ActionDock({
         sealChapterIdx !== ''
           ? chapters.find((c) => c.chapter_index === Number(sealChapterIdx))
           : undefined;
+      const now = Date.now();
       const annotation: Annotation = {
         id: globalThis.crypto.randomUUID(),
         doc_hash: selection.anchor.source_cts_hash,
@@ -272,7 +276,8 @@ export function ActionDock({
         highlight_color: highlightColor,
         anchor: selection.anchor,
         body_text: trimmed,
-        created_at: Date.now(),
+        created_at: now,
+        hlc: tickLocalHlc(now),
         ...(targetChapter
           ? {
               unlock_at_block: targetChapter.start_block,
@@ -298,6 +303,7 @@ export function ActionDock({
         annotationId,
         result.buffer.slice(0)
       );
+      const now = Date.now();
       const annotation: Annotation = {
         id: annotationId,
         doc_hash: selection.anchor.source_cts_hash,
@@ -311,7 +317,8 @@ export function ActionDock({
           mimeType: result.mimeType,
           durationMs: result.durationMs,
         }),
-        created_at: Date.now(),
+        created_at: now,
+        hlc: tickLocalHlc(now),
       };
       await storageClient.saveAnnotation(annotation);
       onSaved(annotation);
@@ -325,10 +332,13 @@ export function ActionDock({
         void transcribeAudio(audioCopy, result.mimeType)
           .then(async (res) => {
             if (!res.transcript) return;
+            const transcriptNow = Date.now();
             const withTranscript: Annotation = {
               ...annotation,
               transcript_text: res.transcript,
-              updated_at: Date.now(),
+              updated_at: transcriptNow,
+              // An update, not a replay: fresh HLC past the creation tick.
+              hlc: nextLocalHlcAbove(annotation.hlc, transcriptNow),
             };
             await storageClient.saveAnnotation(withTranscript);
             onSaved(withTranscript);

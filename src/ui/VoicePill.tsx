@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { nextLocalHlcAbove } from '../core/hlc';
 import type { VisibleAnnotation } from '../workers/rpcTypes';
 import { transcribeWithLocalWhisper } from '../workers/whisperClient';
 import { mediaClient, storageClient } from '../workers/workerClient';
@@ -87,12 +88,14 @@ export function VoicePill({ annotation }: VoicePillProps) {
         setSavedTranscript(text);
         setTranscriptDraft(text);
         setTranscriptOpen(true);
+        const now = Date.now();
         await storageClient
           .saveAnnotation({
             ...annotation,
             sync_status: 'local',
             transcript_text: text,
-            updated_at: Date.now(),
+            updated_at: now,
+            hlc: nextLocalHlcAbove(annotation.hlc, now),
           })
           .catch(() => {});
       }
@@ -114,12 +117,14 @@ export function VoicePill({ annotation }: VoicePillProps) {
     const trimmed = transcriptDraft.trim();
     setSavedTranscript(trimmed);
     setEditingTranscript(false);
+    const now = Date.now();
     await storageClient
       .saveAnnotation({
         ...annotation,
         sync_status: 'local',
         transcript_text: trimmed || undefined,
-        updated_at: Date.now(),
+        updated_at: now,
+        hlc: nextLocalHlcAbove(annotation.hlc, now),
       })
       .catch(() => {});
   }
