@@ -39,10 +39,12 @@ function connectSocket(
   wsBase: string,
   groupId: string,
   userId: string,
-  headers?: Record<string, string>
+  headers?: Record<string, string>,
+  protocols?: string[]
 ): Promise<TestSocket> {
   const ws = new WebSocket(
     `${wsBase}/ws?groupId=${encodeURIComponent(groupId)}&userId=${encodeURIComponent(userId)}`,
+    protocols,
     headers ? { headers } : undefined
   );
   const socket: TestSocket = { ws, frames: [] };
@@ -53,6 +55,11 @@ function connectSocket(
     ws.once('open', () => resolve(socket));
     ws.once('error', reject);
   });
+}
+
+/** Subprotocols a signed-out guest offers: the app protocol plus their Circle capability. */
+function guestProtocols(capabilityToken: string): string[] {
+  return ['marge.v1', `cap.${capabilityToken}`];
 }
 
 function closeSocket(socket: TestSocket): Promise<void> {
@@ -2083,7 +2090,9 @@ describe('Sprint 1B three-tier entitlements', () => {
     expect((await putMember(group.id, 'friend-two', 'Bola')).status).toBe(200);
 
     const wsBase = tierBase.replace(/^http/, 'ws');
-    const hostSocket = await connectSocket(wsBase, group.id, host.id);
+    const hostSocket = await connectSocket(wsBase, group.id, host.id, {
+      Authorization: `Bearer ${host.token}`,
+    });
     try {
       const fourth = await putMember(group.id, 'friend-four', 'Reader Four');
       expect(fourth.status).toBe(403);
@@ -2244,8 +2253,11 @@ describe('Sprint 1B three-tier entitlements', () => {
   it('ignores Live Stage frames on a Free Circle and tells the sender to upgrade', async () => {
     const group = createGroup({ id: 'free-live-stage' });
     const wsBase = tierBase.replace(/^http/, 'ws');
-    const alice = await connectSocket(wsBase, group.id, 'alice');
-    const bob = await connectSocket(wsBase, group.id, 'bob');
+    const capFor = async (userId: string) =>
+      ((await (await putMember(group.id, userId, userId)).json()) as { capability_token: string })
+        .capability_token;
+    const alice = await connectSocket(wsBase, group.id, 'alice', undefined, guestProtocols(await capFor('alice')));
+    const bob = await connectSocket(wsBase, group.id, 'bob', undefined, guestProtocols(await capFor('bob')));
     try {
       await waitForPresence(bob, 'bob', ['alice', 'bob']);
       alice.ws.send(
@@ -3339,7 +3351,8 @@ describe('Sprint 3A complete Circle management', () => {
     const bannedSocket = await connectSocket(
       opsBase.replace(/^http/, 'ws'),
       's3a-kick',
-      member.id
+      member.id,
+      { Authorization: `Bearer ${member.token}` }
     );
     try {
       const frame = await waitUntil(
@@ -3438,11 +3451,12 @@ describe('Sprint 3A complete Circle management', () => {
     ).json()) as { archived_at: number };
     expect(detail.archived_at).toBe(archived.archived_at);
 
-    // A socket that tries to join an archived Circle receives one CIRCLE_ARCHIVED frame.
+    // A member's socket that reconnects to an archived Circle receives one CIRCLE_ARCHIVED frame.
     const lateSocket = await connectSocket(
       opsBase.replace(/^http/, 'ws'),
       's3a-archive-first',
-      'late-reader'
+      host.id,
+      { Authorization: `Bearer ${host.token}` }
     );
     try {
       const frame = await waitUntil(
@@ -3971,7 +3985,15 @@ describe('Sprint 3C spoiler-gated Chapter Lounge & @mentions', () => {
     loungeServer.repo.upsertProgress(group.id, behind.id, 10, 100, 10, 1);
 
     const wsBase = loungeBase.replace(/^http/, 'ws');
-    const observer = await connectSocket(wsBase, group.id, 'lounge-observer');
+    loungeServer.repo.upsertMember(group.id, 'lounge-observer', { display_name: 'Observer' });
+    const observerCap = loungeServer.repo.issueCapability(group.id, 'lounge-observer', 'default');
+    const observer = await connectSocket(
+      wsBase,
+      group.id,
+      'lounge-observer',
+      undefined,
+      guestProtocols(observerCap)
+    );
     try {
       const secret = 'THE-END-IS-THE-BUTLER';
       const posted = await postMessage(
@@ -4408,8 +4430,17 @@ describe('Sprint 3D TURN ICE config & Live Stage host controls', () => {
     authStageServer.repo.createSession(hostUser.id, sha256Hex(hostToken));
     const wsBase = authStageBase.replace(/^http/, 'ws');
 
-    const observer = await connectSocket(wsBase, groupId, 'auth-observer');
-    // The attacker puts the host's id in the query string but carries their own session.
+    authStageServer.repo.upsertMember(groupId, 'auth-observer', { display_name: 'Observer' });
+    authStageServer.repo.upsertMember(groupId, attacker.id, { display_name: 'Attacker' });
+    const observerCap = authStageServer.repo.issueCapability(groupId, 'auth-observer', 'default');
+    const observer = await connectSocket(
+      wsBase,
+      groupId,
+      'auth-observer',
+      undefined,
+      guestProtocols(observerCap)
+    );
+    // The attacker (a member) puts the host's id in the query string but carries their own session.
     const attackerWs = await connectSocket(wsBase, groupId, hostUser.id, {
       Authorization: `Bearer ${attackerToken}`,
     });

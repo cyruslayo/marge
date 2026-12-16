@@ -1914,6 +1914,12 @@ export async function getGroupProgress(groupId: string): Promise<ProgressSnapsho
 
 export type SocketStatus = 'offline' | 'connecting' | 'connected';
 
+/** Must match the server's WS_PROTOCOL; it answers only this subprotocol. */
+const WS_PROTOCOL = 'marge.v1';
+/** Server close code for a socket refused for missing sign-in or membership. */
+export const WS_CLOSE_UNAUTHORIZED = 4401;
+const UNAUTHORIZED_RETRY_MS = 60_000;
+
 export class GroupSyncSocket {
   private ws: WebSocket | null = null;
   private closed = false;
@@ -1937,9 +1943,12 @@ export class GroupSyncSocket {
     this.onStatusChange?.('connecting');
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const wsUrl = `${protocol}//${window.location.host}/ws?groupId=${encodeURIComponent(this.groupId)}&userId=${encodeURIComponent(this.userId)}`;
+    // A guest's capability goes in Sec-WebSocket-Protocol, never the URL (proxies log URLs).
+    const capability = getCapability(this.groupId);
+    const protocols = capability ? [WS_PROTOCOL, `cap.${capability}`] : [WS_PROTOCOL];
 
     try {
-      const ws = new WebSocket(wsUrl);
+      const ws = new WebSocket(wsUrl, protocols);
       this.ws = ws;
 
       ws.addEventListener('open', () => {
@@ -1958,11 +1967,14 @@ export class GroupSyncSocket {
         }
       });
 
-      ws.addEventListener('close', () => {
+      ws.addEventListener('close', (event) => {
         this.ws = null;
         if (!this.closed) {
           this.onStatusChange?.('offline');
-          this.scheduleReconnect();
+          // Refused for sign-in or membership: retry slowly, since signing in or
+          // finishing the join can fix it, but never hammer the server.
+          const code = (event as { code?: number } | undefined)?.code;
+          this.scheduleReconnect(code === WS_CLOSE_UNAUTHORIZED ? UNAUTHORIZED_RETRY_MS : undefined);
         }
       });
 
@@ -1975,9 +1987,9 @@ export class GroupSyncSocket {
     }
   }
 
-  private scheduleReconnect(): void {
+  private scheduleReconnect(minDelayMs?: number): void {
     if (this.closed || this.reconnectTimer !== null) return;
-    const delayMs = Math.min(15000, 1000 * Math.pow(2, this.attempt));
+    const delayMs = Math.max(minDelayMs ?? 0, Math.min(15000, 1000 * Math.pow(2, this.attempt)));
     this.attempt += 1;
     this.reconnectTimer = window.setTimeout(() => {
       this.reconnectTimer = null;

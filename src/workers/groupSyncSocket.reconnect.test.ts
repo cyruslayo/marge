@@ -1,8 +1,14 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { GroupSyncSocket, type SocketStatus, type WsMessage } from './syncClient';
+import {
+  GroupSyncSocket,
+  storeCapability,
+  type SocketStatus,
+  WS_CLOSE_UNAUTHORIZED,
+  type WsMessage,
+} from './syncClient';
 
-type Listener = (event: { data?: string }) => void;
+type Listener = (event: { data?: string; code?: number }) => void;
 
 /**
  * Minimal stand-in for the browser WebSocket. It records every connection and
@@ -17,7 +23,10 @@ class FakeWebSocket {
   readonly sent: string[] = [];
   private readonly listeners = new Map<string, Listener[]>();
 
-  constructor(readonly url: string) {
+  constructor(
+    readonly url: string,
+    readonly protocols?: string[]
+  ) {
     FakeWebSocket.instances.push(this);
   }
 
@@ -31,10 +40,10 @@ class FakeWebSocket {
     this.sent.push(data);
   }
 
-  close(): void {
+  close(code?: number): void {
     if (this.readyState === 3) return;
     this.readyState = 3;
-    this.emit('close', {});
+    this.emit('close', { code });
   }
 
   open(): void {
@@ -46,7 +55,7 @@ class FakeWebSocket {
     this.emit('message', { data: JSON.stringify(payload) });
   }
 
-  emit(type: string, event: { data?: string }): void {
+  emit(type: string, event: { data?: string; code?: number }): void {
     for (const listener of this.listeners.get(type) ?? []) {
       listener(event);
     }
@@ -117,6 +126,30 @@ describe('GroupSyncSocket reconnect and backoff', () => {
     const second = FakeWebSocket.instances[1];
     second?.open();
     expect(statuses.at(-1)).toBe('connected');
+  });
+
+  it('offers the app subprotocol, and a guest capability without putting it in the URL', () => {
+    const plain = new GroupSyncSocket('g-plain', 'u1', () => undefined);
+    expect(FakeWebSocket.instances[0]?.protocols).toEqual(['marge.v1']);
+    plain.close();
+
+    storeCapability('g-guest', 'cap-token-123');
+    const guest = new GroupSyncSocket('g-guest', 'u1', () => undefined);
+    const ws = FakeWebSocket.instances[1];
+    expect(ws?.protocols).toEqual(['marge.v1', 'cap.cap-token-123']);
+    expect(ws?.url).not.toContain('cap-token-123');
+    guest.close();
+  });
+
+  it('waits a minute before retrying after the server refuses access', () => {
+    const socket = new GroupSyncSocket('g1', 'u1', () => undefined);
+    FakeWebSocket.instances[0]?.close(WS_CLOSE_UNAUTHORIZED);
+
+    vi.advanceTimersByTime(59_999);
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    vi.advanceTimersByTime(1);
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    socket.close();
   });
 
   it('doubles the delay when a reconnect attempt closes before opening', () => {
