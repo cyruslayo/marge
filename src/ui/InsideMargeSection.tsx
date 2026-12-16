@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ArrowRight, BookOpen } from 'lucide-react';
 import readerDesktopImg from '../assets/screens-v2/marge-reader-desktop.png';
 import readerMobileImg from '../assets/screens-v2/marge-reader-mobile.png';
@@ -128,6 +128,9 @@ const APP_SUBSECTIONS: readonly AppScreenSubsection[] = [
   },
 ] as const;
 
+/** How long each demo stays up before the explorer moves to the next feature. */
+const AUTO_ADVANCE_MS = 9000;
+
 export function InsideMargeSection({
   loadingSample,
   onOpenLibrary,
@@ -136,8 +139,45 @@ export function InsideMargeSection({
   const [activeId, setActiveId] = useState<string>(APP_SUBSECTIONS[0].id);
   const active = APP_SUBSECTIONS.find((sub) => sub.id === activeId) ?? APP_SUBSECTIONS[0];
 
+  // Auto-advance runs until the visitor picks a tab themselves; it also holds still while
+  // the pointer or focus is inside, while the section is off screen, and for reduced motion.
+  const [autoPlay, setAutoPlay] = useState(true);
+  const [engaged, setEngaged] = useState(false);
+  const [inView, setInView] = useState(false);
+  const [reducedMotion, setReducedMotion] = useState(false);
+  const sectionRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    const mql = globalThis.window?.matchMedia?.('(prefers-reduced-motion: reduce)');
+    if (!mql) return;
+    const onChange = () => setReducedMotion(mql.matches);
+    onChange();
+    mql.addEventListener?.('change', onChange);
+    return () => mql.removeEventListener?.('change', onChange);
+  }, []);
+
+  useEffect(() => {
+    const el = sectionRef.current;
+    if (!el || typeof IntersectionObserver !== 'function') return;
+    const observer = new IntersectionObserver(
+      (entries) => entries.forEach((entry) => setInView(entry.isIntersecting)),
+      { threshold: 0.35 }
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  const running = autoPlay && !reducedMotion;
+  const progressPaused = engaged || !inView;
+
+  const advance = () => {
+    const index = APP_SUBSECTIONS.findIndex((sub) => sub.id === activeId);
+    setActiveId(APP_SUBSECTIONS[(index + 1) % APP_SUBSECTIONS.length].id);
+  };
+
   return (
     <section
+      ref={sectionRef}
       id="inside-marge"
       aria-labelledby="inside-marge-heading"
       data-testid="inside-marge"
@@ -161,6 +201,10 @@ export function InsideMargeSection({
         <div
           role="tablist"
           aria-label="Marge features"
+          onMouseEnter={() => setEngaged(true)}
+          onMouseLeave={() => setEngaged(false)}
+          onFocus={() => setEngaged(true)}
+          onBlur={() => setEngaged(false)}
           className="-mx-4 mt-10 flex gap-2 overflow-x-auto px-4 pb-1 sm:mx-0 sm:flex-wrap sm:px-0 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
         >
           {APP_SUBSECTIONS.map((sub) => {
@@ -173,14 +217,30 @@ export function InsideMargeSection({
                 id={`tab-${sub.id}`}
                 aria-selected={selected}
                 aria-controls="inside-marge-panel"
-                onClick={() => setActiveId(sub.id)}
-                className={`min-h-[44px] shrink-0 rounded-full border px-4 py-2 text-sm font-medium whitespace-nowrap transition-colors duration-150 cursor-pointer ${
+                onClick={() => {
+                  setAutoPlay(false);
+                  setActiveId(sub.id);
+                }}
+                className={`relative min-h-[44px] shrink-0 overflow-hidden rounded-full border px-4 py-2 text-sm font-medium whitespace-nowrap transition-colors duration-150 cursor-pointer ${
                   selected
                     ? 'border-[#1C1917] bg-[#1C1917] text-[#FAF8F5]'
                     : 'border-[#D8CFC2] bg-[#FAF8F5] text-[#3B3530] hover:border-[#B45309]/50'
                 }`}
               >
                 {sub.label}
+                {selected && running && (
+                  <span
+                    key={sub.id}
+                    aria-hidden="true"
+                    data-testid="tab-progress"
+                    onAnimationEnd={advance}
+                    className="absolute inset-x-0 bottom-0 h-[3px] origin-left bg-[#D97706]"
+                    style={{
+                      animation: `marge-tab-progress ${AUTO_ADVANCE_MS}ms linear forwards`,
+                      animationPlayState: progressPaused ? 'paused' : 'running',
+                    }}
+                  />
+                )}
               </button>
             );
           })}
@@ -191,6 +251,8 @@ export function InsideMargeSection({
           role="tabpanel"
           aria-labelledby={`tab-${active.id}`}
           data-testid={`subsection-${active.id}`}
+          onMouseEnter={() => setEngaged(true)}
+          onMouseLeave={() => setEngaged(false)}
           className="mt-10 space-y-8"
         >
           <div className="grid grid-cols-1 gap-5 lg:grid-cols-12 lg:items-end lg:gap-10">

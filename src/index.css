@@ -819,3 +819,12 @@ ul.marge-list ul.marge-list {
   --hl-lavender: rgba(167, 139, 250, 0.34);
   --hl-lavender-rest: rgba(167, 139, 250, 0.19);
 }
+
+@keyframes marge-tab-progress {
+  from {
+    transform: scaleX(0);
+  }
+  to {
+    transform: scaleX(1);
+  }
+}
