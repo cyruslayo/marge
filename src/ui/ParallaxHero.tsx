@@ -230,8 +230,8 @@ export function ParallaxHero({
             <div ref={plane0TiltRef} className="marge-gpu-isolated">
               <ResponsiveAppScreen
                 testId="hero-responsive-screen"
-                desktopSrc="/previews/v2/marge-hero-desktop.gif"
-                mobileSrc="/previews/v2/marge-hero-mobile.gif"
+                desktopSrc="/previews/v2/marge-hero-desktop.mp4"
+                mobileSrc="/previews/v2/marge-hero-mobile.mp4"
                 desktopReducedSrc={heroDesktopImg}
                 mobileReducedSrc={heroMobileImg}
                 alt="Looping demo of Marge Reader: a friend's margin thread opens beside the page, the reader reacts, highlights a line, leaves a margin note, and opens a second friend's note"
