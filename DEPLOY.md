@@ -84,9 +84,11 @@ curl https://<your-domain>/api/health
 curl -I https://<your-domain>/            # served from the edge PoP
 ```
 
-To test the image locally without R2 credentials:
+To test the image locally without R2 credentials (the image ships your local
+`dist/`, so build first):
 
 ```sh
+npm run build
 docker build -t marge .
 docker run --rm -p 8787:8787 -e NODE_ENV=production -e SERVE_STATIC=1 marge
 ```
@@ -94,3 +96,66 @@ docker run --rm -p 8787:8787 -e NODE_ENV=production -e SERVE_STATIC=1 marge
 SQLite lives at `/data/marge.sqlite`. With all four `R2_*` variables set, the
 entrypoint restores the latest replica and runs the server under
 `litestream replicate` with 7-day retention.
+
+## Staging
+
+Staging is a separate Worker (`marge-staging`), container, Durable Object and R2
+bucket, defined under `env.staging` in `wrangler.jsonc`. It never reads or
+writes production data or production's Litestream backups.
+
+1. Create the bucket:
+
+   ```sh
+   npx wrangler r2 bucket create marge-blobs-staging
+   ```
+
+   Create an R2 API token scoped to `marge-blobs-staging` only.
+
+2. Set secrets for the staging environment. Secrets are per environment, so
+   every `secret put` needs `--env staging`:
+
+   ```sh
+   npx wrangler secret put R2_ENDPOINT --env staging
+   npx wrangler secret put R2_BUCKET --env staging            # marge-blobs-staging
+   npx wrangler secret put R2_ACCESS_KEY_ID --env staging
+   npx wrangler secret put R2_SECRET_ACCESS_KEY --env staging
+   npx wrangler secret put CORS_ORIGIN --env staging          # https://marge-staging.<account>.workers.dev
+   npx wrangler secret put PAYSTACK_SECRET_KEY --env staging  # sk_test_...
+   npx wrangler secret put VAPID_PUBLIC_KEY --env staging
+   npx wrangler secret put VAPID_PRIVATE_KEY --env staging
+   npx wrangler secret put VAPID_SUBJECT --env staging
+   # optional
+   npx wrangler secret put RESEND_API_KEY --env staging
+   npx wrangler secret put RESEND_FROM --env staging
+   npx wrangler secret put GOOGLE_CLIENT_ID --env staging
+   npx wrangler secret put PAYSTACK_BOOK_CLUB_PLAN_CODE --env staging
+   npx wrangler secret put PAYSTACK_BOOK_CLUB_YEARLY_PLAN_CODE --env staging
+   ```
+
+   **The four `R2_*` secrets are required.** Container disk is wiped whenever
+   the container sleeps (after 30 idle minutes) or restarts; Litestream on R2
+   is what brings the database back. Without them staging loses every account,
+   Circle and note on each restart.
+
+3. Put staging's browser build values in `.env.staging` (git-ignored), for
+   example `VITE_GOOGLE_CLIENT_ID=...`, and add the staging URL to the Google
+   OAuth client's authorized origins.
+
+4. Deploy:
+
+   ```sh
+   npm run deploy:staging   # vite build --mode staging && wrangler deploy --env staging
+   ```
+
+   Check `https://marge-staging.<account>.workers.dev/api/health`.
+
+**Sign-in without Resend.** If `RESEND_API_KEY` is not set, sign-in codes are
+not emailed; the server prints them to its log instead. Read them with
+`npx wrangler tail --env staging`. Never run production this way.
+
+**Paid tiers on staging.** Use Paystack test mode (`sk_test_...`) and Paystack's
+test cards. Point a test-mode webhook at
+`https://<staging-host>/api/paystack/webhook`.
+
+**Restore drill.** Run the `Restore drill` workflow once against the staging
+bucket before relying on backups.

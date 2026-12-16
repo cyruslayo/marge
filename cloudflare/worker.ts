@@ -14,6 +14,8 @@ export interface Env {
   NODE_ENV?: string;
   CORS_ORIGIN?: string;
   PAYSTACK_SECRET_KEY?: string;
+  PAYSTACK_BOOK_CLUB_PLAN_CODE?: string;
+  PAYSTACK_BOOK_CLUB_YEARLY_PLAN_CODE?: string;
   RESEND_API_KEY?: string;
   RESEND_FROM?: string;
   GOOGLE_CLIENT_ID?: string;
@@ -36,6 +38,9 @@ export function containerEnv(env: Env): Record<string, string> {
   const forwarded = [
     'CORS_ORIGIN',
     'PAYSTACK_SECRET_KEY',
+    // Without the plan codes, Book Club Pro checkouts are one-off charges, not subscriptions.
+    'PAYSTACK_BOOK_CLUB_PLAN_CODE',
+    'PAYSTACK_BOOK_CLUB_YEARLY_PLAN_CODE',
     'RESEND_API_KEY',
     'RESEND_FROM',
     'GOOGLE_CLIENT_ID',
