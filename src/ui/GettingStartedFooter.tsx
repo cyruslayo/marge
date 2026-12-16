@@ -7,27 +7,6 @@ interface GettingStartedFooterProps {
   onNavigateSection: (sectionId: string) => void;
 }
 
-const START_STEPS = [
-  {
-    number: '01.',
-    title: 'Drop an EPUB—or open Chapter I',
-    detail:
-      'Add any DRM-free EPUB from your device, or explore the built-in sample edition of The Glass Archipelago right away.',
-  },
-  {
-    number: '02.',
-    title: 'Share one private circle link',
-    detail:
-      'Friends bring their own copy and join without creating an account. Marge aligns notes across editions automatically.',
-  },
-  {
-    number: '03.',
-    title: 'Read at your own pace',
-    detail:
-      'Leave highlights, threads, and voice reactions tonight—knowing every future chapter stays hidden until you arrive.',
-  },
-] as const;
-
 export function GettingStartedFooter({
   loadingSample,
   onOpenLibrary,
@@ -37,49 +16,14 @@ export function GettingStartedFooter({
   return (
     <>
       <section
-        id="start"
-        aria-labelledby="start-heading"
-        className="border-b border-[#E5DFD5] bg-[#F5F1EB] py-20 sm:py-28 lg:py-32"
-      >
-        <div className="mx-auto max-w-[1200px] px-4 sm:px-6 lg:px-8">
-          <div className="max-w-2xl space-y-4">
-            <p className="text-xs font-medium tracking-wide text-[#6B645F]">How it starts</p>
-            <h2
-              id="start-heading"
-              className="marge-font-source-serif font-semibold tracking-tight text-[#1C1917] leading-[1.1]"
-              style={{
-                fontSize: 'clamp(1.95rem, 3.2vw, 2.85rem)',
-                textWrap: 'balance',
-              }}
-            >
-              Open a reading circle in under a minute.
-            </h2>
-          </div>
-
-          <div className="mt-12 grid grid-cols-1 gap-10 border-t border-[#DFD7CA] pt-10 md:grid-cols-3 md:gap-12">
-            {START_STEPS.map((step) => (
-              <div key={step.number} className="space-y-3">
-                <span className="marge-tabular text-xs font-medium text-[#B45309]">
-                  {step.number}
-                </span>
-                <h3 className="marge-font-source-serif text-xl font-semibold text-[#1C1917]">
-                  {step.title}
-                </h3>
-                <p className="text-sm leading-[1.68] text-[#5C554F]">{step.detail}</p>
-              </div>
-            ))}
-          </div>
-        </div>
-      </section>
-
-      <section
+        id="closing-cta"
         aria-labelledby="closing-cta-heading"
         className="bg-[#FAF8F5] py-24 sm:py-32"
       >
         <div className="mx-auto max-w-[820px] px-4 text-center sm:px-6">
           <p className="text-xs font-medium tracking-wide text-[#6B645F]">
-            No account <span aria-hidden="true">·</span> Works offline{' '}
-            <span aria-hidden="true">·</span> Open in seconds
+            No account <span aria-hidden="true">·</span> No download{' '}
+            <span aria-hidden="true">·</span> Works offline
           </p>
           <h2
             id="closing-cta-heading"
@@ -89,33 +33,29 @@ export function GettingStartedFooter({
               textWrap: 'balance',
             }}
           >
-            Read together without giving away a word.
+            Your next book club night starts with Chapter I.
           </h2>
           <p className="mx-auto mt-4 max-w-[44ch] text-base leading-relaxed text-[#5C554F]">
-            Bring any book from your shelf, or step straight into Chapter I of{' '}
-            <em className="marge-font-source-serif italic text-[#1C1917]">
-              The Glass Archipelago
-            </em>
-            .
+            Try the sample book in one tap, or bring your own and invite a friend.
           </p>
 
           <div className="mt-8 flex flex-wrap items-center justify-center gap-3.5">
             <button
               type="button"
-              onClick={onOpenLibrary}
-              className="inline-flex min-h-[44px] items-center gap-2 rounded-lg bg-[#1C1917] px-5 py-2.5 text-sm font-medium text-[#FAF8F5] transition-colors duration-150 hover:bg-[#332E2A] active:scale-[0.98] whitespace-nowrap shrink-0 cursor-pointer"
+              disabled={loadingSample}
+              onClick={onTrySampleBook}
+              className="inline-flex min-h-[48px] items-center gap-2 rounded-lg bg-[#1C1917] px-6 py-3 text-[15px] font-medium text-[#FAF8F5] transition-colors duration-150 hover:bg-[#332E2A] active:scale-[0.98] disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
             >
-              <span>Open Your Shelf</span>
-              <ArrowRight className="h-4 w-4" aria-hidden="true" />
+              <BookOpen className="h-4 w-4" aria-hidden="true" />
+              <span>{loadingSample ? 'Opening Chapter I...' : 'Read Chapter I free'}</span>
             </button>
             <button
               type="button"
-              disabled={loadingSample}
-              onClick={onTrySampleBook}
-              className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-[#D8CFC2] bg-[#FAF8F5] px-4 py-2.5 text-sm font-medium text-[#1C1917] transition-colors duration-150 hover:border-[#B45309]/50 hover:bg-[#F3EFEA] disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
+              onClick={onOpenLibrary}
+              className="inline-flex min-h-[48px] items-center gap-2 rounded-lg border border-[#D8CFC2] bg-[#FAF8F5] px-5 py-3 text-[15px] font-medium text-[#1C1917] transition-colors duration-150 hover:border-[#B45309]/50 hover:bg-[#F3EFEA] whitespace-nowrap shrink-0 cursor-pointer"
             >
-              <BookOpen className="h-4 w-4 text-[#B45309]" aria-hidden="true" />
-              <span>{loadingSample ? 'Opening...' : 'Try The Glass Archipelago'}</span>
+              <span>Start a reading circle</span>
+              <ArrowRight className="h-4 w-4" aria-hidden="true" />
             </button>
           </div>
         </div>
@@ -137,7 +77,7 @@ export function GettingStartedFooter({
               onClick={() => onNavigateSection('inside-marge')}
               className="transition-colors hover:text-[#1C1917] cursor-pointer"
             >
-              Inside Marge
+              Features
             </button>
             <button
               type="button"
@@ -148,17 +88,17 @@ export function GettingStartedFooter({
             </button>
             <button
               type="button"
-              onClick={() => onNavigateSection('voice-memos')}
+              onClick={() => onNavigateSection('faq')}
               className="transition-colors hover:text-[#1C1917] cursor-pointer"
             >
-              Voice Notes
+              FAQ
             </button>
             <button
               type="button"
               onClick={onOpenLibrary}
               className="font-medium text-[#1C1917] transition-colors hover:text-[#B45309] cursor-pointer"
             >
-              Open Library
+              Start a reading circle
             </button>
           </div>
         </div>

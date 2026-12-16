@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react';
 import { createAnimatable, createScope, onScroll, waapi, type AnimatableObject } from 'animejs';
-import { ArrowRight, BookOpen, ChevronDown, Shield } from 'lucide-react';
+import { ArrowRight, BookOpen, ChevronDown, Lock, Shield } from 'lucide-react';
 import heroDesktopImg from '../assets/screens-v2/marge-hero-desktop.png';
 import heroMobileImg from '../assets/screens-v2/marge-hero-mobile.png';
 import { computePointerTilt, SCROLL_SYNC_DAMP } from './landingParallax';
@@ -166,8 +166,7 @@ export function ParallaxHero({
       <div className="relative mx-auto max-w-[1200px] px-4 pt-10 pb-16 sm:px-6 sm:pt-14 sm:pb-20 lg:px-8 lg:pt-16 lg:pb-24">
         <div className="mx-auto max-w-[740px] text-center space-y-5">
           <p className="text-xs font-medium tracking-wide text-[#6B645F]">
-            Local-First EPUB Reader <span aria-hidden="true">·</span> Shared Margins{' '}
-            <span aria-hidden="true">·</span> Spoiler Shield
+            A book club app for friends who read at different speeds
           </p>
 
           <h1
@@ -177,32 +176,33 @@ export function ParallaxHero({
               textWrap: 'balance',
             }}
           >
-            Read the same book with friends—without a single spoiler.
+            Talk about the book while you’re still reading it.
           </h1>
 
           <p className="mx-auto max-w-[54ch] text-[15px] sm:text-[16px] leading-[1.65] text-[#4E4843]">
-            Marge keeps your EPUBs privately on your device while letting friends leave highlights,
-            margin threads, and voice reactions that stay hidden until you reach that page.
+            Friends leave highlights, notes, and voice reactions right in the margins. Marge only
+            shows you the ones you’ve already reached—so nothing gets spoiled, whatever page
+            you’re on.
           </p>
 
           <div className="flex flex-wrap items-center justify-center gap-3.5 pt-1">
             <button
               type="button"
-              onClick={onOpenLibrary}
-              className="inline-flex min-h-[44px] items-center gap-2 rounded-lg bg-[#1C1917] px-5 py-2.5 text-sm font-medium text-[#FAF8F5] transition-colors duration-150 hover:bg-[#332E2A] active:scale-[0.98] whitespace-nowrap shrink-0 cursor-pointer"
+              disabled={loadingSample}
+              onClick={onTrySampleBook}
+              className="inline-flex min-h-[48px] items-center gap-2 rounded-lg bg-[#1C1917] px-6 py-3 text-[15px] font-medium text-[#FAF8F5] shadow-[0_10px_24px_-14px_rgba(28,25,23,0.55)] transition-colors duration-150 hover:bg-[#332E2A] active:scale-[0.98] disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
             >
-              <span>{bookCount > 0 ? 'Open Your Library' : 'Open Your Shelf'}</span>
-              <ArrowRight className="h-4 w-4" aria-hidden="true" />
+              <BookOpen className="h-4 w-4" aria-hidden="true" />
+              <span>{loadingSample ? 'Opening Chapter I...' : 'Read Chapter I free'}</span>
             </button>
 
             <button
               type="button"
-              disabled={loadingSample}
-              onClick={onTrySampleBook}
-              className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-[#D8CFC2] bg-[#FAF8F5] px-4 py-2.5 text-sm font-medium text-[#1C1917] transition-colors duration-150 hover:border-[#B45309]/50 hover:bg-[#F3EFEA] disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
+              onClick={onOpenLibrary}
+              className="inline-flex min-h-[48px] items-center gap-2 rounded-lg border border-[#D8CFC2] bg-[#FAF8F5] px-5 py-3 text-[15px] font-medium text-[#1C1917] transition-colors duration-150 hover:border-[#B45309]/50 hover:bg-[#F3EFEA] whitespace-nowrap shrink-0 cursor-pointer"
             >
-              <BookOpen className="h-4 w-4 text-[#B45309]" aria-hidden="true" />
-              <span>{loadingSample ? 'Opening Chapter I...' : 'Try Chapter I Live'}</span>
+              <span>{bookCount > 0 ? 'Open your library' : 'Start a reading circle'}</span>
+              <ArrowRight className="h-4 w-4" aria-hidden="true" />
             </button>
           </div>
 
@@ -213,11 +213,11 @@ export function ParallaxHero({
           )}
 
           <p className="text-xs text-[#6B645F]">
-            Private on your device <span aria-hidden="true">·</span> Works offline{' '}
-            <span aria-hidden="true">·</span>{' '}
             {bookCount > 0
               ? `${bookCount} ${bookCount === 1 ? 'book' : 'books'} on your shelf`
-              : 'No account needed'}
+              : 'No account'}{' '}
+            <span aria-hidden="true">·</span> No download <span aria-hidden="true">·</span> Works
+            offline
           </p>
         </div>
 
@@ -269,6 +269,23 @@ export function ParallaxHero({
               </p>
             </aside>
           </div>
+
+          {/* Right-bottom locked card: shows the Spoiler Shield promise at a glance */}
+          <aside
+            aria-label="Sample locked note"
+            className="hidden lg:block absolute z-20 -right-4 bottom-16 w-[236px] rounded-xl border border-dashed border-[#D8CFC2] bg-[#FAF8F5]/95 p-4 shadow-[0_18px_36px_-22px_rgba(28,25,23,0.22)]"
+          >
+            <div className="flex items-center justify-between text-xs text-[#6B645F]">
+              <span className="font-medium text-[#1C1917]">Priya</span>
+              <span className="marge-tabular inline-flex items-center gap-1 text-[#6B645F]">
+                <Lock className="h-3 w-3" aria-hidden="true" />
+                Ch. 7
+              </span>
+            </div>
+            <p className="mt-2 text-[13px] leading-[1.55] text-[#6B645F]">
+              A note is waiting for you. It stays hidden until you reach chapter 7.
+            </p>
+          </aside>
         </div>
 
         <div className="mt-10 flex justify-center lg:mt-12">
@@ -277,7 +294,7 @@ export function ParallaxHero({
             onClick={onScrollToStory}
             className="inline-flex min-h-[40px] items-center gap-2 text-xs font-medium tracking-wide text-[#6B645F] transition-colors hover:text-[#1C1917] cursor-pointer"
           >
-            <span>Explore inside Marge</span>
+            <span>See how it works</span>
             <ChevronDown className="h-4 w-4" aria-hidden="true" />
           </button>
         </div>

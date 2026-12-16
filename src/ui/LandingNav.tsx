@@ -5,18 +5,25 @@ import { ANIME_PAPER_EASE, ANIME_PAPER_EXIT_EASE, ANIME_TIMING_MS } from './land
 import { useDeviceMotionProfile } from './useParallaxSection';
 
 interface LandingNavProps {
+  loadingSample: boolean;
   onOpenLibrary: () => void;
+  onTrySampleBook: () => void;
   onNavigateSection: (sectionId: string) => void;
 }
 
 const NAV_LINKS = [
-  { id: 'inside-marge', label: 'Inside Marge' },
+  { id: 'how', label: 'How it works' },
   { id: 'spoiler-shield', label: 'Spoiler Shield' },
-  { id: 'voice-memos', label: 'Voice Notes' },
-  { id: 'start', label: 'How It Starts' },
+  { id: 'inside-marge', label: 'Features' },
+  { id: 'faq', label: 'FAQ' },
 ] as const;
 
-export function LandingNav({ onOpenLibrary, onNavigateSection }: LandingNavProps) {
+export function LandingNav({
+  loadingSample,
+  onOpenLibrary,
+  onTrySampleBook,
+  onNavigateSection,
+}: LandingNavProps) {
   const [mobileOpen, setMobileOpen] = useState(false);
   const { reducedMotion } = useDeviceMotionProfile();
   const drawerRef = useRef<HTMLElement | null>(null);
@@ -101,9 +108,17 @@ export function LandingNav({ onOpenLibrary, onNavigateSection }: LandingNavProps
           <button
             type="button"
             onClick={onOpenLibrary}
-            className="min-h-[40px] rounded-lg bg-[#1C1917] px-4 py-2 text-sm font-medium text-[#FAF8F5] transition-colors duration-150 hover:bg-[#332E2A] active:scale-[0.98] whitespace-nowrap shrink-0 cursor-pointer"
+            className="hidden lg:inline-flex min-h-[40px] items-center rounded-lg px-3 py-2 text-sm font-medium text-[#6B645F] transition-colors duration-150 hover:text-[#1C1917] whitespace-nowrap shrink-0 cursor-pointer"
           >
-            Open Library
+            Open your shelf
+          </button>
+          <button
+            type="button"
+            disabled={loadingSample}
+            onClick={onTrySampleBook}
+            className="min-h-[40px] rounded-lg bg-[#1C1917] px-4 py-2 text-sm font-medium text-[#FAF8F5] transition-colors duration-150 hover:bg-[#332E2A] active:scale-[0.98] disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            {loadingSample ? 'Opening…' : 'Read Chapter I free'}
           </button>
           <button
             type="button"

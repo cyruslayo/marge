@@ -143,7 +143,7 @@ export function ResponsiveAppScreen({
             ref={videoRef}
             key={videoSrc}
             src={nearViewport ? videoSrc : undefined}
-            poster={nearViewport ? posterSrc : undefined}
+            poster={posterSrc}
             aria-label={alt}
             role="img"
             muted

@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { ArrowRight, BookOpen } from 'lucide-react';
 import readerDesktopImg from '../assets/screens-v2/marge-reader-desktop.png';
 import readerMobileImg from '../assets/screens-v2/marge-reader-mobile.png';
@@ -38,10 +39,10 @@ const APP_SUBSECTIONS: readonly AppScreenSubsection[] = [
   {
     id: 'screen-reader',
     index: '01.',
-    label: 'Reader & Shared Margins',
-    headline: 'Distraction-free pages with shared margins built right in.',
+    label: 'Reader',
+    headline: 'Pages without clutter, margins full of friends.',
     detail:
-      'Swipe across any sentence to highlight, leave a margin comment, or record a voice reaction. Chapters, Display settings, Spoiler Shield, and Chapter Pulse stay tucked quietly at the bottom until you tap.',
+      'Swipe across a sentence to highlight it, leave a margin note, or record a voice reaction. Everything else tucks away until you tap.',
     windowTitle: 'The Glass Archipelago · Chapter I · Shield On',
     desktopSrc: '/previews/v2/marge-reader-desktop.mp4',
     mobileSrc: '/previews/v2/marge-reader-mobile.mp4',
@@ -53,10 +54,10 @@ const APP_SUBSECTIONS: readonly AppScreenSubsection[] = [
   {
     id: 'screen-shelf',
     index: '02.',
-    label: 'Private Bookshelf',
-    headline: 'Your entire library stays privately on your device.',
+    label: 'Bookshelf',
+    headline: 'Your whole library, kept private.',
     detail:
-      'Drop any DRM-free EPUB into your shelf. Marge stores your books locally for offline reading, tracks progress automatically, and shows who is reading alongside you in each circle.',
+      'Drop in any DRM-free EPUB. Books are stored on your device for offline reading, progress is tracked for you, and each circle shows who is reading alongside you.',
     windowTitle: 'Marge · Local Bookshelf · Offline Ready',
     desktopSrc: '/previews/v2/marge-shelf-desktop.mp4',
     mobileSrc: '/previews/v2/marge-shelf-mobile.mp4',
@@ -68,10 +69,10 @@ const APP_SUBSECTIONS: readonly AppScreenSubsection[] = [
   {
     id: 'screen-circles',
     index: '03.',
-    label: 'Private Reading Circles',
+    label: 'Reading circles',
     headline: 'One invite link. Everyone brings their own copy.',
     detail:
-      'Create a BYO-EPUB Club or an Author Beta Circle in seconds. Only a cryptographic text fingerprint syncs to the relay—so margin notes align to the exact sentence across different editions.',
+      'Start a book club or a beta-reader circle in seconds. Only a private fingerprint of each sentence is shared—never the book—so notes land on the exact line in every edition.',
     windowTitle: 'Reading Circle & Share · BYO-EPUB',
     desktopSrc: '/previews/v2/marge-circles-desktop.mp4',
     mobileSrc: '/previews/v2/marge-circles-mobile.mp4',
@@ -83,10 +84,10 @@ const APP_SUBSECTIONS: readonly AppScreenSubsection[] = [
   {
     id: 'screen-notebook',
     index: '04.',
-    label: 'Keepsake Notebook',
-    headline: 'Every quote, reply, and voice memo kept in one archive.',
+    label: 'Notebook',
+    headline: 'Every quote, reply, and voice memo—saved.',
     detail:
-      'Search across every book, filter by friend or note type, keep ahead-of-page circle notes shielded until you catch up, jump back to any passage, or export your notebook to Markdown.',
+      'Search across every book, filter by friend or type, jump back to the passage, or export it all to Markdown. Notes from ahead of your page stay hidden.',
     windowTitle: 'All Notes · Spoiler-Shielded Archive',
     desktopSrc: '/previews/v2/marge-notebook-desktop.mp4',
     mobileSrc: '/previews/v2/marge-notebook-mobile.mp4',
@@ -98,10 +99,10 @@ const APP_SUBSECTIONS: readonly AppScreenSubsection[] = [
   {
     id: 'screen-discover',
     index: '05.',
-    label: 'Discover & Director’s Commentary',
-    headline: 'Join open book clubs or read along with author commentary.',
+    label: 'Discover',
+    headline: 'Find a club, or read along with the author.',
     detail:
-      'Browse open reading circles by interest, add a living commentary track to your copy, and step through notes right beside the chapter.',
+      'Browse open circles by interest, or add a commentary track to your copy and follow the notes beside each chapter.',
     windowTitle: 'Discover · Open Circles · Commentary Tracks',
     desktopSrc: '/previews/v2/marge-discover-desktop.mp4',
     mobileSrc: '/previews/v2/marge-discover-mobile.mp4',
@@ -113,10 +114,10 @@ const APP_SUBSECTIONS: readonly AppScreenSubsection[] = [
   {
     id: 'screen-live-stage',
     index: '06.',
-    label: 'Live Stage Read-Together',
-    headline: 'Host book club night right inside the chapter.',
+    label: 'Live night',
+    headline: 'Book club night, right inside the chapter.',
     detail:
-      'Start live voice with your circle, raise a hand to jump in, and sync everyone onto the exact same page together.',
+      'Start live voice with your circle, raise a hand to jump in, and sync everyone to the same page.',
     windowTitle: 'Chapter Lounge · Live Stage · Synced Page',
     desktopSrc: '/previews/v2/marge-live-stage-desktop.mp4',
     mobileSrc: '/previews/v2/marge-live-stage-mobile.mp4',
@@ -132,99 +133,113 @@ export function InsideMargeSection({
   onOpenLibrary,
   onTrySampleBook,
 }: InsideMargeSectionProps) {
+  const [activeId, setActiveId] = useState<string>(APP_SUBSECTIONS[0].id);
+  const active = APP_SUBSECTIONS.find((sub) => sub.id === activeId) ?? APP_SUBSECTIONS[0];
+
   return (
     <section
       id="inside-marge"
       aria-labelledby="inside-marge-heading"
       data-testid="inside-marge"
-      className="border-b border-[#E5DFD5] bg-[#F5F1EB] py-20 sm:py-28 lg:py-32"
+      className="scroll-mt-14 border-b border-[#E5DFD5] bg-[#F5F1EB] py-20 sm:py-24 lg:py-28"
     >
       <div className="mx-auto max-w-[1200px] px-4 sm:px-6 lg:px-8">
         <div className="max-w-2xl space-y-4">
-          <p className="text-xs font-medium tracking-wide text-[#6B645F]">Inside Marge</p>
+          <p className="text-xs font-medium tracking-wide text-[#6B645F]">Everything inside</p>
           <h2
             id="inside-marge-heading"
             className="marge-font-source-serif font-semibold tracking-tight text-[#1C1917] leading-[1.08]"
-            style={{
-              fontSize: 'clamp(2rem, 3.4vw, 3rem)',
-              textWrap: 'balance',
-            }}
+            style={{ fontSize: 'clamp(2rem, 3.4vw, 3rem)', textWrap: 'balance' }}
           >
-            Six quiet spaces built around the page itself.
+            Everything your book club needs, in one quiet place.
           </h2>
           <p className="max-w-[54ch] text-[15px] sm:text-base leading-[1.68] text-[#5C554F]">
-            From your offline bookshelf to live book-club night inside the chapter, every screen
-            adapts cleanly to desktop, tablet, and phone.
+            Pick a feature to watch it work. Every screen adapts to desktop, tablet, and phone.
           </p>
         </div>
 
-        <div className="mt-16 sm:mt-20 divide-y divide-[#DFD7CA]">
-          {APP_SUBSECTIONS.map((sub, idx) => (
-            <article
-              key={sub.id}
-              id={sub.id}
-              data-testid={`subsection-${sub.id}`}
-              className={`scroll-mt-20 space-y-10 sm:space-y-12 ${
-                idx === 0 ? 'pt-0 pb-20 sm:pb-28' : 'py-20 sm:py-28'
-              } ${idx === APP_SUBSECTIONS.length - 1 ? 'pb-0 sm:pb-0' : ''}`}
+        <div
+          role="tablist"
+          aria-label="Marge features"
+          className="-mx-4 mt-10 flex gap-2 overflow-x-auto px-4 pb-1 sm:mx-0 sm:flex-wrap sm:px-0 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        >
+          {APP_SUBSECTIONS.map((sub) => {
+            const selected = sub.id === active.id;
+            return (
+              <button
+                key={sub.id}
+                type="button"
+                role="tab"
+                id={`tab-${sub.id}`}
+                aria-selected={selected}
+                aria-controls="inside-marge-panel"
+                onClick={() => setActiveId(sub.id)}
+                className={`min-h-[44px] shrink-0 rounded-full border px-4 py-2 text-sm font-medium whitespace-nowrap transition-colors duration-150 cursor-pointer ${
+                  selected
+                    ? 'border-[#1C1917] bg-[#1C1917] text-[#FAF8F5]'
+                    : 'border-[#D8CFC2] bg-[#FAF8F5] text-[#3B3530] hover:border-[#B45309]/50'
+                }`}
+              >
+                {sub.label}
+              </button>
+            );
+          })}
+        </div>
+
+        <div
+          id="inside-marge-panel"
+          role="tabpanel"
+          aria-labelledby={`tab-${active.id}`}
+          data-testid={`subsection-${active.id}`}
+          className="mt-10 space-y-8"
+        >
+          <div className="grid grid-cols-1 gap-5 lg:grid-cols-12 lg:items-end lg:gap-10">
+            <h3
+              className="marge-font-source-serif font-semibold tracking-tight text-[#1C1917] leading-[1.12] lg:col-span-5"
+              style={{ fontSize: 'clamp(1.6rem, 2.5vw, 2.25rem)', textWrap: 'balance' }}
             >
-              <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 lg:items-end lg:gap-10">
-                <div className="lg:col-span-5 space-y-3">
-                  <p className="text-xs font-medium tracking-wide text-[#B45309]">
-                    <span className="marge-tabular mr-1.5">{sub.index}</span>
-                    {sub.label}
-                  </p>
-                  <h3
-                    className="marge-font-source-serif font-semibold tracking-tight text-[#1C1917] leading-[1.12]"
-                    style={{
-                      fontSize: 'clamp(1.6rem, 2.5vw, 2.25rem)',
-                      textWrap: 'balance',
-                    }}
-                  >
-                    {sub.headline}
-                  </h3>
-                </div>
+              {active.headline}
+            </h3>
+            <div className="flex flex-col gap-5 sm:flex-row sm:items-end sm:justify-between lg:col-span-7 lg:pl-6">
+              <p className="max-w-[52ch] text-[15px] leading-[1.68] text-[#5C554F]">
+                {active.detail}
+              </p>
+              {active.ctaKind === 'sample' ? (
+                <button
+                  type="button"
+                  disabled={loadingSample}
+                  onClick={onTrySampleBook}
+                  className="inline-flex min-h-[44px] items-center gap-1.5 text-sm font-medium text-[#1C1917] transition-colors hover:text-[#B45309] disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <BookOpen className="h-4 w-4 text-[#B45309]" aria-hidden="true" />
+                  <span>{loadingSample ? 'Opening...' : 'Try it in Chapter I'}</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={onOpenLibrary}
+                  className="inline-flex min-h-[44px] items-center gap-1.5 text-sm font-medium text-[#1C1917] transition-colors hover:text-[#B45309] whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <span>Open your shelf</span>
+                  <ArrowRight className="h-4 w-4" aria-hidden="true" />
+                </button>
+              )}
+            </div>
+          </div>
 
-                <div className="lg:col-span-7 flex flex-col gap-5 sm:flex-row sm:items-end sm:justify-between lg:pl-6">
-                  <p className="max-w-[52ch] text-[15px] leading-[1.68] text-[#5C554F]">
-                    {sub.detail}
-                  </p>
-                  {sub.ctaKind === 'sample' ? (
-                    <button
-                      type="button"
-                      disabled={loadingSample}
-                      onClick={onTrySampleBook}
-                      className="inline-flex min-h-[40px] items-center gap-1.5 text-sm font-medium text-[#1C1917] transition-colors hover:text-[#B45309] disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
-                    >
-                      <BookOpen className="h-4 w-4 text-[#B45309]" aria-hidden="true" />
-                      <span>{loadingSample ? 'Opening...' : 'Try Chapter I'}</span>
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={onOpenLibrary}
-                      className="inline-flex min-h-[40px] items-center gap-1.5 text-sm font-medium text-[#1C1917] transition-colors hover:text-[#B45309] whitespace-nowrap shrink-0 cursor-pointer"
-                    >
-                      <span>Open Shelf</span>
-                      <ArrowRight className="h-4 w-4" aria-hidden="true" />
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              <ResponsiveAppScreen
-                testId={`screen-${sub.id}`}
-                desktopSrc={sub.desktopSrc}
-                mobileSrc={sub.mobileSrc}
-                desktopReducedSrc={sub.desktopReducedSrc}
-                mobileReducedSrc={sub.mobileReducedSrc}
-                alt={sub.alt}
-                windowTitle={sub.windowTitle}
-                fallbackTitle={sub.label}
-                fallbackDetail={sub.detail}
-              />
-            </article>
-          ))}
+          <ResponsiveAppScreen
+            key={active.id}
+            testId={`screen-${active.id}`}
+            desktopSrc={active.desktopSrc}
+            mobileSrc={active.mobileSrc}
+            desktopReducedSrc={active.desktopReducedSrc}
+            mobileReducedSrc={active.mobileReducedSrc}
+            alt={active.alt}
+            windowTitle={active.windowTitle}
+            fallbackTitle={active.label}
+            fallbackDetail={active.detail}
+            priority
+          />
         </div>
       </div>
     </section>

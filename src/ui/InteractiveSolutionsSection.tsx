@@ -15,7 +15,7 @@ export function InteractiveSolutionsSection() {
     >
       <div className="mx-auto max-w-[1200px] px-4 sm:px-6 lg:px-8">
         <div className="max-w-2xl space-y-4">
-          <p className="text-xs font-medium tracking-wide text-[#6B645F]">How Marge solves it</p>
+          <p className="text-xs font-medium tracking-wide text-[#6B645F]">How the shield works</p>
           <h2
             id="solutions-heading"
             className="marge-font-source-serif font-semibold tracking-tight text-[#1C1917] leading-[1.1]"
@@ -24,7 +24,7 @@ export function InteractiveSolutionsSection() {
               textWrap: 'balance',
             }}
           >
-            See the three mechanics that keep every chapter spoiler-free.
+            Three ideas that keep every chapter spoiler-free.
           </h2>
         </div>
 
@@ -45,11 +45,11 @@ export function InteractiveSolutionsSection() {
               Read ahead or fall behind. Never ruin a twist.
             </h3>
             <p className="max-w-[44ch] text-[15px] leading-[1.68] text-[#5C554F]">
-              Marge compares every friend’s note against your current reading position. Anything
-              from a later chapter stays hidden until your eyes reach that page.
+              Every friend’s note is checked against where you are in the book. Anything from a later
+              chapter stays hidden until you reach that page.
             </p>
             <p className="pt-1 text-xs font-medium text-[#6B645F]">
-              Watch a friend’s notes unlock as you scroll down.
+              Watch a friend’s note unlock as the page turns.
             </p>
           </div>
 
@@ -69,7 +69,7 @@ export function InteractiveSolutionsSection() {
           </div>
         </div>
 
-        {/* 02. Voice Reactions — real screen capture */}
+        {/* 02. Voice reactions — real screen capture */}
         <div
           id="voice-memos"
           className="mt-20 grid grid-cols-1 gap-10 border-t border-[#E5DFD5] pt-14 lg:mt-28 lg:grid-cols-12 lg:items-center lg:gap-16 lg:pt-18 scroll-mt-20"
@@ -90,7 +90,7 @@ export function InteractiveSolutionsSection() {
           </div>
 
           <div className="order-1 lg:order-2 lg:col-span-5 space-y-5">
-            <p className="text-xs font-medium tracking-wide text-[#B45309]">02. Voice Reactions</p>
+            <p className="text-xs font-medium tracking-wide text-[#B45309]">02. Voice reactions</p>
             <h3
               className="marge-font-source-serif font-semibold tracking-tight text-[#1C1917] leading-[1.12]"
               style={{
@@ -101,22 +101,22 @@ export function InteractiveSolutionsSection() {
               Hear a friend’s actual gasp at the page turn.
             </h3>
             <p className="max-w-[44ch] text-[15px] leading-[1.68] text-[#5C554F]">
-              Some plot twists deserve more than a typed reply. Tap any highlighted passage to
-              record a short spoken reaction—cached locally on your device so it plays even offline.
+              Some twists deserve more than a typed reply. Tap any highlighted passage to record a
+              short spoken reaction. It’s saved on your device, so it plays even offline.
             </p>
             <p className="pt-1 text-xs font-medium text-[#6B645F]">
-              Record a reaction from any passage, then play it back from the margin.
+              Record from any passage, then play it back from the margin.
             </p>
           </div>
         </div>
 
-        {/* 03. Chapter Pulse — real screen capture */}
+        {/* 03. Chapter check-ins — real screen capture */}
         <div
           id="chapter-pulse"
           className="mt-20 grid grid-cols-1 gap-10 border-t border-[#E5DFD5] pt-14 lg:mt-28 lg:grid-cols-12 lg:items-center lg:gap-16 lg:pt-18 scroll-mt-20"
         >
           <div className="lg:col-span-5 space-y-5">
-            <p className="text-xs font-medium tracking-wide text-[#B45309]">03. Chapter Pulse</p>
+            <p className="text-xs font-medium tracking-wide text-[#B45309]">03. Chapter check-ins</p>
             <h3
               className="marge-font-source-serif font-semibold tracking-tight text-[#1C1917] leading-[1.12]"
               style={{
@@ -124,15 +124,15 @@ export function InteractiveSolutionsSection() {
                 textWrap: 'balance',
               }}
             >
-              Feel friends on the page, never ahead.
+              See who’s reading tonight, without seeing ahead.
             </h3>
             <p className="max-w-[44ch] text-[15px] leading-[1.68] text-[#5C554F]">
-              Quiet chapter markers show who’s reading along tonight while keeping every note past
-              your current chapter out of sight. Set the pace, vote on a chapter poll, and step into
-              the Lounge when you finish.
+              Quiet markers show who’s reading along while every note past your chapter stays out of
+              sight. Set a pace, vote in a chapter poll, and step into the chat lounge when you
+              finish.
             </p>
             <p className="pt-1 text-xs font-medium text-[#6B645F]">
-              See the poll, the reading pace, and the Chapter Lounge in action.
+              See the poll, the reading pace, and the lounge in action.
             </p>
           </div>
 
@@ -159,13 +159,13 @@ export function InteractiveSolutionsSection() {
         >
           <div className="grid grid-cols-1 gap-10 md:grid-cols-2 md:gap-12">
             <div className="space-y-4">
-              <p className="text-xs font-medium text-[#B45309]">04. Edition Matching</p>
+              <p className="text-xs font-medium text-[#B45309]">04. Any edition</p>
               <h3 className="marge-font-source-serif text-xl font-semibold text-[#1C1917]">
-                Different editions, exact same sentence.
+                Different editions, the exact same sentence.
               </h3>
               <p className="text-sm leading-[1.65] text-[#5C554F]">
-                Notes anchor to text fingerprints rather than brittle page numbers—so a UK
-                paperback and a US edition stay perfectly aligned.
+                Notes attach to the sentence itself, not a page number—so a UK paperback and a US
+                edition stay perfectly aligned.
               </p>
               <div className="grid grid-cols-2 gap-2.5 pt-2 text-xs">
                 <div className="rounded-lg border border-[#E5DFD5] bg-[#F5F1EB] p-3">
@@ -194,13 +194,13 @@ export function InteractiveSolutionsSection() {
             </div>
 
             <div className="space-y-4">
-              <p className="text-xs font-medium text-[#B45309]">05. Local-First Privacy</p>
+              <p className="text-xs font-medium text-[#B45309]">05. Private by design</p>
               <h3 className="marge-font-source-serif text-xl font-semibold text-[#1C1917]">
                 Your books stay on your device.
               </h3>
               <p className="text-sm leading-[1.65] text-[#5C554F]">
-                EPUB files are stored locally in your browser’s private storage. Read offline on
-                flights, and export your full notebook to Markdown anytime.
+                Your EPUBs are stored in your browser’s private storage. Read offline on flights, and
+                export your full notebook to Markdown anytime.
               </p>
               <div className="rounded-lg border border-[#E5DFD5] bg-[#F5F1EB] p-3.5 pt-3 text-xs space-y-2">
                 <div className="flex items-center justify-between text-[#1C1917]">

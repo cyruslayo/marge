@@ -1,10 +1,13 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { GettingStartedFooter } from './GettingStartedFooter';
 import { InsideMargeSection } from './InsideMargeSection';
 import { InteractiveSolutionsSection } from './InteractiveSolutionsSection';
+import { LandingFaq } from './LandingFaq';
 import { LandingNav } from './LandingNav';
+import { LandingStory } from './LandingStory';
 import { scrollBehavior } from './motion';
 import { ParallaxHero } from './ParallaxHero';
+import { StickyMobileCta } from './StickyMobileCta';
 
 interface LandingPageProps {
   bookCount: number;
@@ -19,6 +22,29 @@ export function LandingPage({
 }: LandingPageProps) {
   const [loadingSample, setLoadingSample] = useState(false);
   const [sampleError, setSampleError] = useState<string | null>(null);
+  const [heroVisible, setHeroVisible] = useState(true);
+  const [closingVisible, setClosingVisible] = useState(false);
+
+  // The sticky phone CTA shows only between the hero and the closing call to action.
+  useEffect(() => {
+    if (typeof IntersectionObserver !== 'function') return;
+    const watch = (id: string, set: (visible: boolean) => void) => {
+      const el = document.getElementById(id);
+      if (!el) return null;
+      const observer = new IntersectionObserver(
+        (entries) => entries.forEach((entry) => set(entry.isIntersecting)),
+        { threshold: 0.05 }
+      );
+      observer.observe(el);
+      return observer;
+    };
+    const heroObserver = watch('top', setHeroVisible);
+    const closingObserver = watch('closing-cta', setClosingVisible);
+    return () => {
+      heroObserver?.disconnect();
+      closingObserver?.disconnect();
+    };
+  }, []);
 
   const handleNavigateSection = useCallback((sectionId: string) => {
     const target = document.getElementById(sectionId);
@@ -44,7 +70,9 @@ export function LandingPage({
   return (
     <div className="marge-theme-paper marge-font-atkinson min-h-dvh bg-[#FAF8F5] text-[#1C1917]">
       <LandingNav
+        loadingSample={loadingSample}
         onOpenLibrary={onOpenLibrary}
+        onTrySampleBook={() => void handleTrySample()}
         onNavigateSection={handleNavigateSection}
       />
       <main>
@@ -54,14 +82,20 @@ export function LandingPage({
           sampleError={sampleError}
           onOpenLibrary={onOpenLibrary}
           onTrySampleBook={() => void handleTrySample()}
-          onScrollToStory={() => handleNavigateSection('inside-marge')}
+          onScrollToStory={() => handleNavigateSection('problem')}
         />
-        <InsideMargeSection
+        <LandingStory
           loadingSample={loadingSample}
           onOpenLibrary={onOpenLibrary}
           onTrySampleBook={() => void handleTrySample()}
         />
         <InteractiveSolutionsSection />
+        <InsideMargeSection
+          loadingSample={loadingSample}
+          onOpenLibrary={onOpenLibrary}
+          onTrySampleBook={() => void handleTrySample()}
+        />
+        <LandingFaq />
         <GettingStartedFooter
           loadingSample={loadingSample}
           onOpenLibrary={onOpenLibrary}
@@ -69,6 +103,11 @@ export function LandingPage({
           onNavigateSection={handleNavigateSection}
         />
       </main>
+      <StickyMobileCta
+        visible={!heroVisible && !closingVisible}
+        loadingSample={loadingSample}
+        onTrySampleBook={() => void handleTrySample()}
+      />
     </div>
   );
 }
