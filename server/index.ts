@@ -561,6 +561,8 @@ const STATIC_CONTENT_TYPES: Record<string, string> = {
   '.jpeg': 'image/jpeg',
   '.webp': 'image/webp',
   '.gif': 'image/gif',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
   '.ico': 'image/x-icon',
   '.woff': 'font/woff',
   '.woff2': 'font/woff2',
@@ -588,6 +590,29 @@ export function capabilityFromProtocols(header: string | string[] | undefined): 
     }
   }
   return null;
+}
+
+/**
+ * Parses a single `bytes=` range. Returns null when there is no usable range header
+ * (serve the whole file), or 'unsatisfiable' when it starts past the end.
+ */
+export function parseByteRange(
+  header: string | undefined,
+  size: number
+): { start: number; end: number } | 'unsatisfiable' | null {
+  if (!header) return null;
+  const match = /^bytes=(\d*)-(\d*)$/.exec(header.trim());
+  if (!match || (match[1] === '' && match[2] === '')) return null;
+  if (match[1] === '') {
+    const suffix = Number(match[2]);
+    if (suffix === 0) return 'unsatisfiable';
+    return { start: Math.max(0, size - suffix), end: size - 1 };
+  }
+  const start = Number(match[1]);
+  if (start >= size) return 'unsatisfiable';
+  const end = match[2] === '' ? size - 1 : Math.min(Number(match[2]), size - 1);
+  if (end < start) return null;
+  return { start, end };
 }
 
 function staticContentType(filePath: string): string {
@@ -5172,13 +5197,31 @@ export function createMargeServer(options: MargeServerOptions = {}) {
         const insideRoot = candidate === root || candidate.startsWith(`${root}${path.sep}`);
         if (insideRoot && existsSync(candidate) && statSync(candidate).isFile()) {
           const body = readFileSync(candidate);
-          res.writeHead(200, {
+          const headers: Record<string, string> = {
             'Content-Type': staticContentType(candidate),
-            'Content-Length': String(body.byteLength),
+            'Accept-Ranges': 'bytes',
             'Cache-Control': decodedPath.startsWith('/assets/')
               ? 'public, max-age=31536000, immutable'
               : 'public, max-age=300',
-          });
+          };
+          // Safari will not play <video> from a server that ignores byte ranges.
+          const range = parseByteRange(req.headers.range, body.byteLength);
+          if (range === 'unsatisfiable') {
+            res.writeHead(416, { ...headers, 'Content-Range': `bytes */${body.byteLength}` });
+            res.end();
+            return;
+          }
+          if (range) {
+            const chunk = body.subarray(range.start, range.end + 1);
+            res.writeHead(206, {
+              ...headers,
+              'Content-Range': `bytes ${range.start}-${range.end}/${body.byteLength}`,
+              'Content-Length': String(chunk.byteLength),
+            });
+            res.end(method === 'HEAD' ? undefined : chunk);
+            return;
+          }
+          res.writeHead(200, { ...headers, 'Content-Length': String(body.byteLength) });
           res.end(method === 'HEAD' ? undefined : body);
           return;
         }

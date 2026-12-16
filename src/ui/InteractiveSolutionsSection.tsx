@@ -56,8 +56,8 @@ export function InteractiveSolutionsSection() {
           <div className="lg:col-span-7">
             <ResponsiveAppScreen
               testId="spoiler-shield-demo"
-              desktopSrc="/previews/v2/marge-shield-desktop.gif"
-              mobileSrc="/previews/v2/marge-shield-mobile.gif"
+              desktopSrc="/previews/v2/marge-shield-desktop.mp4"
+              mobileSrc="/previews/v2/marge-shield-mobile.mp4"
               desktopReducedSrc={shieldDesktopImg}
               mobileReducedSrc={shieldMobileImg}
               alt="Looping demo of Marge Reader: a friend's margin note stays hidden until the page is turned, then unlocks on the next page"
@@ -77,8 +77,8 @@ export function InteractiveSolutionsSection() {
           <div className="order-2 lg:order-1 lg:col-span-7">
             <ResponsiveAppScreen
               testId="voice-reaction-demo"
-              desktopSrc="/previews/v2/marge-voice-desktop.gif"
-              mobileSrc="/previews/v2/marge-voice-mobile.gif"
+              desktopSrc="/previews/v2/marge-voice-desktop.mp4"
+              mobileSrc="/previews/v2/marge-voice-mobile.mp4"
               desktopReducedSrc={voiceDesktopImg}
               mobileReducedSrc={voiceMobileImg}
               alt="Looping demo of Marge Reader recording a short voice reaction, saving it into the margin, and playing it back"
@@ -139,8 +139,8 @@ export function InteractiveSolutionsSection() {
           <div className="lg:col-span-7">
             <ResponsiveAppScreen
               testId="chapter-pulse-demo"
-              desktopSrc="/previews/v2/marge-pulse-desktop.gif"
-              mobileSrc="/previews/v2/marge-pulse-mobile.gif"
+              desktopSrc="/previews/v2/marge-pulse-desktop.mp4"
+              mobileSrc="/previews/v2/marge-pulse-mobile.mp4"
               desktopReducedSrc={pulseDesktopImg}
               mobileReducedSrc={pulseMobileImg}
               alt="Looping demo of Marge Chapter Pulse: reading goal and pacing, a chapter poll, and the Chapter Lounge"
