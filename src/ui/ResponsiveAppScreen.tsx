@@ -1,5 +1,22 @@
-import { useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { BookOpen } from 'lucide-react';
+
+const DESKTOP_QUERY = '(min-width: 640px)';
+const REDUCED_MOTION_QUERY = '(prefers-reduced-motion: reduce)';
+
+function useMediaQuery(query: string): boolean {
+  const read = () => globalThis.window?.matchMedia?.(query).matches ?? false;
+  const [matches, setMatches] = useState(read);
+  useEffect(() => {
+    const mql = globalThis.window?.matchMedia?.(query);
+    if (!mql) return;
+    const onChange = () => setMatches(mql.matches);
+    onChange();
+    mql.addEventListener?.('change', onChange);
+    return () => mql.removeEventListener?.('change', onChange);
+  }, [query]);
+  return matches;
+}
 
 interface ResponsiveAppScreenProps {
   desktopSrc: string;
@@ -16,10 +33,13 @@ interface ResponsiveAppScreenProps {
 }
 
 /**
- * Displays genuine viewport-matched looping Marge demo GIFs:
+ * Displays genuine viewport-matched looping Marge demo videos (muted MP4 loops):
  * - Desktop & Tablet (>=640px): 1360×780 wide interactive demo loop
  * - Mobile (<640px): 390×760 portrait interactive demo loop
- * Falls back to static PNG captures when prefers-reduced-motion is enabled.
+ * Only the variant for the current viewport is downloaded, and only once the frame is
+ * near the viewport (unless `priority`). Playback pauses while it is off screen.
+ * Shows the static PNG capture as the poster, and in place of the video when
+ * prefers-reduced-motion is enabled.
  */
 export function ResponsiveAppScreen({
   desktopSrc,
@@ -35,6 +55,53 @@ export function ResponsiveAppScreen({
   testId,
 }: ResponsiveAppScreenProps) {
   const [failed, setFailed] = useState(false);
+  const isDesktop = useMediaQuery(DESKTOP_QUERY);
+  const reducedMotion = useMediaQuery(REDUCED_MOTION_QUERY);
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const [nearViewport, setNearViewport] = useState(priority);
+
+  const videoSrc = isDesktop ? desktopSrc : mobileSrc;
+  const posterSrc = isDesktop ? desktopReducedSrc : mobileReducedSrc;
+  const showStill = reducedMotion && Boolean(posterSrc);
+
+  // Load when the frame comes near the viewport; play only while it is on screen.
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video || showStill) return;
+    // React does not reflect `muted` as an attribute; iOS only autoplays muted video.
+    video.muted = true;
+    video.defaultMuted = true;
+    if (typeof IntersectionObserver !== 'function') {
+      setNearViewport(true);
+      return;
+    }
+    const loadObserver = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setNearViewport(true);
+          loadObserver.disconnect();
+        }
+      },
+      { rootMargin: '300px 0px' }
+    );
+    const playObserver = new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        if (entry.isIntersecting) {
+          void video.play().catch(() => {
+            // Autoplay can be refused (e.g. Low Power Mode); the poster stays visible.
+          });
+        } else {
+          video.pause();
+        }
+      }
+    });
+    loadObserver.observe(video);
+    playObserver.observe(video);
+    return () => {
+      loadObserver.disconnect();
+      playObserver.disconnect();
+    };
+  }, [showStill, videoSrc]);
 
   return (
     <div
@@ -61,33 +128,35 @@ export function ResponsiveAppScreen({
       </div>
 
       <div className="relative w-full aspect-[390/760] sm:aspect-[1360/780] bg-[#FAF8F5]">
-        {!failed ? (
-          <picture className="block h-full w-full">
-            {desktopReducedSrc && (
-              <source
-                media="(prefers-reduced-motion: reduce) and (min-width: 640px)"
-                srcSet={desktopReducedSrc}
-              />
-            )}
-            {mobileReducedSrc && (
-              <source
-                media="(prefers-reduced-motion: reduce)"
-                srcSet={mobileReducedSrc}
-              />
-            )}
-            <source media="(min-width: 640px)" srcSet={desktopSrc} />
-            <img
-              src={mobileSrc}
-              alt={alt}
-              loading={priority ? 'eager' : 'lazy'}
-              decoding="async"
-              fetchPriority={priority ? 'high' : 'auto'}
-              referrerPolicy="no-referrer"
-              onError={() => setFailed(true)}
-              className="h-full w-full object-contain bg-[#FAF8F5]"
-            />
-          </picture>
+        {failed ? null : showStill ? (
+          <img
+            src={posterSrc}
+            alt={alt}
+            loading={priority ? 'eager' : 'lazy'}
+            decoding="async"
+            fetchPriority={priority ? 'high' : 'auto'}
+            onError={() => setFailed(true)}
+            className="h-full w-full object-contain bg-[#FAF8F5]"
+          />
         ) : (
+          <video
+            ref={videoRef}
+            key={videoSrc}
+            src={nearViewport ? videoSrc : undefined}
+            poster={nearViewport ? posterSrc : undefined}
+            aria-label={alt}
+            role="img"
+            muted
+            loop
+            playsInline
+            autoPlay={nearViewport}
+            preload={priority ? 'auto' : 'none'}
+            disablePictureInPicture
+            onError={() => setFailed(true)}
+            className="h-full w-full object-contain bg-[#FAF8F5]"
+          />
+        )}
+        {failed && (
           <div className="flex h-full w-full flex-col items-center justify-center bg-[#F3EFEA] p-8 text-center">
             <BookOpen className="h-6 w-6 text-[#B45309]" aria-hidden="true" />
             <p className="marge-font-source-serif mt-3 text-xl font-semibold text-[#1C1917]">
