@@ -3,7 +3,6 @@ import { nextLocalHlcAbove, tickLocalHlc } from '../core/hlc';
 import { countWords, estimateReadingMinutes, toLocalDayKey } from '../core/readingStats';
 import {
   type Annotation,
-  type CanonicalBlock,
   type CanonicalDocument,
   CTS_SCHEMA_VERSION,
 } from '../core/types';
@@ -581,11 +580,17 @@ export function ReaderView({
     return best?.anchor.exact.trim() || null;
   }, [annotationsById, userId]);
 
+  // Count each block's words once per book; page turns then only add numbers.
+  const blockWordCounts = useMemo(
+    () => (doc ? doc.blocks.map((block) => countWords(block.text)) : []),
+    [doc]
+  );
+
   const bookReadingMinutes = useMemo(() => {
     if (!doc) return 0;
-    const words = doc.blocks.reduce((total, block) => total + countWords(block.text), 0);
+    const words = blockWordCounts.reduce((total, count) => total + count, 0);
     return estimateReadingMinutes(words);
-  }, [doc]);
+  }, [doc, blockWordCounts]);
 
   // Celebrate only the first finish in this session, and only for a book that was not
   // already finished when it opened.
@@ -628,17 +633,15 @@ export function ReaderView({
   // Reading-time estimates cover this point to the end of the chapter and of the book.
   const remainingWords = useMemo(() => {
     if (!doc) return { chapter: 0, book: 0 };
-    const wordsFromHere = (blocks: CanonicalBlock[]) =>
-      blocks.reduce(
-        (total, block) =>
-          block.block_index >= currentBlockIndex ? total + countWords(block.text) : total,
-        0
-      );
-    return {
-      chapter: wordsFromHere(doc.blocks.filter((b) => b.chapter_index === activeChapterIndex)),
-      book: wordsFromHere(doc.blocks),
-    };
-  }, [doc, activeChapterIndex, currentBlockIndex]);
+    let chapter = 0;
+    let book = 0;
+    doc.blocks.forEach((block, i) => {
+      if (block.block_index < currentBlockIndex) return;
+      book += blockWordCounts[i];
+      if (block.chapter_index === activeChapterIndex) chapter += blockWordCounts[i];
+    });
+    return { chapter, book };
+  }, [doc, blockWordCounts, activeChapterIndex, currentBlockIndex]);
 
   // Count time and progress toward the daily streak while the tab is visible, flushing
   // every 30 seconds and again when the book closes.
