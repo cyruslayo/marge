@@ -5,8 +5,10 @@ forwards `/api/*`, `/ws` and dynamic share links to a single Cloudflare Containe
 running Node 22 + SQLite. Litestream continuously replicates the SQLite WAL to R2
 and restores it on every cold start. No Fly.io, no VPS, no external database.
 
-**What you need:** a Cloudflare account with Containers enabled, Docker running
-locally, Node 22+, and this repo checked out.
+**What you need:** a Cloudflare account on the Workers Paid plan (Containers
+require it), Node 22+, and this repo checked out. Wrangler builds the container
+image with Docker, so either run Docker locally or use the GitHub Actions
+workflow in [Deploying without local Docker](#deploying-without-local-docker-github-actions).
 
 ## 1. Sign in and create the R2 bucket
 
@@ -32,20 +34,32 @@ and OpenAI key.
 
 ## 3. Set Worker secrets
 
-The Worker forwards these into the container. Set only the ones you use:
+The Worker forwards these into the container. Set only the ones you use, but
+**the four `R2_*` secrets, `CORS_ORIGIN`, and the Paystack secrets you rely on
+must be set before deploying**:
 
 ```sh
+# Required for persistence: Litestream restore + blob storage. Without these,
+# container disk is wiped on every sleep/restart and the database is lost.
+npx wrangler secret put R2_ENDPOINT
+npx wrangler secret put R2_BUCKET          # marge-blobs
+npx wrangler secret put R2_ACCESS_KEY_ID
+npx wrangler secret put R2_SECRET_ACCESS_KEY
+# Required in production: cookie-backed CORS allowlist (exact https origin).
+# Empty reflects any origin with credentials, which is for local dev only.
+npx wrangler secret put CORS_ORIGIN        # e.g. https://marge.app
+# Billing. Plan codes are required for Book Club Pro subscriptions to renew;
+# without them checkout is a one-off charge.
 npx wrangler secret put PAYSTACK_SECRET_KEY
+npx wrangler secret put PAYSTACK_BOOK_CLUB_PLAN_CODE
+npx wrangler secret put PAYSTACK_BOOK_CLUB_YEARLY_PLAN_CODE
+# Sign-in, email and push
 npx wrangler secret put RESEND_API_KEY
 npx wrangler secret put RESEND_FROM
 npx wrangler secret put GOOGLE_CLIENT_ID
 npx wrangler secret put VAPID_PUBLIC_KEY
 npx wrangler secret put VAPID_PRIVATE_KEY
 npx wrangler secret put VAPID_SUBJECT
-npx wrangler secret put R2_ENDPOINT
-npx wrangler secret put R2_BUCKET          # marge-blobs
-npx wrangler secret put R2_ACCESS_KEY_ID
-npx wrangler secret put R2_SECRET_ACCESS_KEY
 # optional
 npx wrangler secret put TURN_URLS
 npx wrangler secret put TURN_USERNAME
@@ -68,6 +82,8 @@ image from `./Dockerfile`, applies the Durable Object migration, and routes
 traffic. The first container provisioning can take a few minutes; `/api/health`
 returns `503` until SQLite is reachable, then
 `{ ok: true, db: "ok", active_ws_clients, uptime_s, version }`.
+
+No Docker on your machine? Use the [GitHub Actions workflow](#deploying-without-local-docker-github-actions) below.
 
 ## 5. Wire the domain and Paystack
 
@@ -96,6 +112,35 @@ docker run --rm -p 8787:8787 -e NODE_ENV=production -e SERVE_STATIC=1 marge
 SQLite lives at `/data/marge.sqlite`. With all four `R2_*` variables set, the
 entrypoint restores the latest replica and runs the server under
 `litestream replicate` with 7-day retention.
+
+## Deploying without local Docker (GitHub Actions)
+
+`.github/workflows/deploy.yml` builds and deploys from a GitHub-hosted
+`ubuntu-latest` runner, which already has Docker. Nothing is built or stored
+on your machine.
+
+1. Create a Cloudflare API token: Dashboard → My Profile → API Tokens →
+   Create Token → **Edit Cloudflare Workers** template, and add
+   **Account → Workers Containers: Edit** if it is not included. Copy the token.
+2. In the GitHub repo, go to Settings → Environments and create `staging` and
+   `production` (optionally add required reviewers to `production`).
+   For each environment add:
+   - secret `CLOUDFLARE_API_TOKEN`
+   - secret `CLOUDFLARE_ACCOUNT_ID`
+   - variable `VITE_GOOGLE_CLIENT_ID` (baked into that environment's build)
+3. Run it from Actions → **Deploy** → Run workflow and pick the environment,
+   or from the CLI:
+
+   ```sh
+   gh workflow run deploy.yml -f environment=staging
+   gh workflow run deploy.yml -f environment=production
+   ```
+
+The workflow runs `npm ci`, builds with `npm run build:staging` for staging or
+`npm run build` for production, then runs `wrangler deploy` (with
+`--env staging` for staging). Buckets (`wrangler r2 bucket create`) and Worker
+secrets (`wrangler secret put`) still need to be created once; those commands
+do not need Docker.
 
 ## Staging
 
@@ -138,13 +183,16 @@ writes production data or production's Litestream backups.
    Circle and note on each restart.
 
 3. Put staging's browser build values in `.env.staging` (git-ignored), for
-   example `VITE_GOOGLE_CLIENT_ID=...`, and add the staging URL to the Google
-   OAuth client's authorized origins.
+   example `VITE_GOOGLE_CLIENT_ID=...`, or set the `VITE_GOOGLE_CLIENT_ID`
+   GitHub environment variable if deploying through the workflow. Add the
+   staging URL to the Google OAuth client's authorized origins.
 
-4. Deploy:
+4. Deploy (choose one):
 
    ```sh
    npm run deploy:staging   # vite build --mode staging && wrangler deploy --env staging
+   # or, without local Docker:
+   gh workflow run deploy.yml -f environment=staging
    ```
 
    Check `https://marge-staging.<account>.workers.dev/api/health`.
