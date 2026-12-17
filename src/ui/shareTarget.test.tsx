@@ -3,6 +3,8 @@
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import type { StoredDocumentWithProgress } from '../workers/rpcTypes';
 import { LibraryShelf } from './LibraryShelf';
 
@@ -22,7 +24,16 @@ vi.mock('../workers/workerClient', () => ({
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const SHARED_URL = 'http://localhost:3000/__shared-file';
-const cacheStore = new Map<string, { headers: Headers; blob: () => Promise<Blob> }>();
+const SHARED_TEXT_URL = 'http://localhost:3000/__shared-text';
+const cacheStore = new Map<
+  string,
+  {
+    headers: Headers;
+    blob: () => Promise<Blob>;
+    text?: () => Promise<string>;
+    json?: () => Promise<unknown>;
+  }
+>();
 const cacheDeletes: string[] = [];
 
 let root: Root | null = null;
@@ -80,6 +91,13 @@ beforeEach(() => {
     upsertDocument: async () => ({ ok: true }),
     upsertDocumentMeta: async () => ({ ok: true }),
     indexDocumentBlocks: async () => ({ ok: true }),
+    listReadingRecords: async () => [],
+    listImportedHighlights: async () => [],
+    commitReadingImport: async (input: { source?: { kind?: string } | null }) => {
+      backend.calls.push('commit:' + (input.source?.kind ?? ''));
+      return { batch_id: 'batch-share', duplicate: false };
+    },
+    undoReadingImport: async () => ({ ok: true }),
   });
   Object.assign(backend.media, {
     readCanonicalDocument: async () => ({ blocks: [] }),
@@ -127,6 +145,91 @@ describe('share to marge', () => {
     expect(opened.map((doc) => doc.cts_hash)).toEqual(['shared-hash']);
     expect(cacheDeletes).toContain(SHARED_URL);
     expect(window.location.search).not.toContain('shared');
+  });
+
+  it('opens Capture for a text+URL share, clears the handoff, and saves it as a share capture', async () => {
+    window.history.replaceState(null, '', '/?shared=1');
+    cacheStore.set(SHARED_TEXT_URL, {
+      headers: new Headers({ 'Content-Type': 'application/json' }),
+      blob: async () => new Blob(['{}'], { type: 'application/json' }),
+      text: async () =>
+        JSON.stringify({
+          title: 'An Article',
+          text: 'words worth keeping',
+          url: 'https://example.com/article#section',
+        }),
+    });
+
+    await mount();
+    await flush();
+
+    const quote = document.querySelector<HTMLTextAreaElement>('#capture-quote');
+    expect(quote?.value).toContain('words worth keeping');
+    const note = document.querySelector<HTMLTextAreaElement>('#capture-note');
+    expect(note?.value).toContain('An Article');
+    expect(note?.value).toContain('https://example.com/article');
+    expect(note?.value).not.toContain('#section');
+    expect(cacheDeletes).toContain(SHARED_TEXT_URL);
+    expect(window.location.search).not.toContain('shared');
+    expect(backend.calls.some((c) => c.startsWith('ingest:'))).toBe(false);
+
+    const save = [...document.querySelectorAll('button')].find((b) =>
+      (b.textContent ?? '').includes('Save capture')
+    )!;
+    await act(async () => save.click());
+    await flush();
+    expect(backend.calls).toContain('commit:capture-share');
+    expect(document.body.textContent).toContain('Saved to Unsorted captures');
+  });
+
+  it('opens Capture for a URL-only share with the link as the note', async () => {
+    window.history.replaceState(null, '', '/?shared=1');
+    cacheStore.set(SHARED_TEXT_URL, {
+      headers: new Headers({ 'Content-Type': 'application/json' }),
+      blob: async () => new Blob(['{}'], { type: 'application/json' }),
+      text: async () =>
+        JSON.stringify({ title: 'Just a link', text: '', url: 'https://example.com/only' }),
+    });
+
+    await mount();
+    await flush();
+
+    expect(document.querySelector<HTMLTextAreaElement>('#capture-note')!.value).toContain(
+      'https://example.com/only'
+    );
+    const save = [...document.querySelectorAll('button')].find((b) =>
+      (b.textContent ?? '').includes('Save capture')
+    )!;
+    expect((save as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it('drops a corrupt text payload gracefully', async () => {
+    window.history.replaceState(null, '', '/?shared=1');
+    cacheStore.set(SHARED_TEXT_URL, {
+      headers: new Headers({ 'Content-Type': 'application/json' }),
+      blob: async () => new Blob(['nope'], { type: 'application/json' }),
+      text: async () => 'not-json{',
+    });
+
+    await mount();
+    await flush();
+
+    expect(document.querySelector('#capture-quote')).toBeNull();
+    expect(cacheDeletes).toContain(SHARED_TEXT_URL);
+    expect(backend.calls).toEqual([]);
+  });
+
+  it('declares text/title/url alongside files in the manifest share target', () => {
+    const manifest = JSON.parse(
+      readFileSync(join(process.cwd(), 'public/manifest.webmanifest'), 'utf8')
+    ) as {
+      share_target: { params: Record<string, unknown> };
+    };
+    expect(manifest.share_target.params.title).toBe('title');
+    expect(manifest.share_target.params.text).toBe('text');
+    expect(manifest.share_target.params.url).toBe('url');
+    const files = manifest.share_target.params.files as Array<{ accept: string[] }>;
+    expect(files[0].accept).toContain('.epub');
   });
 
   it('does nothing when the address has no shared marker', async () => {

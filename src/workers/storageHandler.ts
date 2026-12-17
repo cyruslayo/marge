@@ -12,6 +12,8 @@ import {
   buildChapterHotspotsSql,
   buildClearBookShelvesSql,
   buildClearDocumentTombstoneSql,
+  buildClearImportedHighlightMaterializationsSql,
+  buildClearReadingRecordLinkSql,
   buildCreatePassageLinkSql,
   buildCreateShelfSql,
   buildDeleteAnnotationSql,
@@ -104,10 +106,46 @@ import {
   type SqlBindValue,
 } from './storageSchema';
 
+import {
+  commitReadingImport,
+  deleteReadingRecord,
+  getImportBatch,
+  getImportedHighlight,
+  getReadingRecordByDocumentHash,
+  getStoredReadingRecord,
+  linkReadingRecordToDocument,
+  listImportBatches,
+  listImportedHighlights,
+  listImportSources,
+  listReadingRecords,
+  newHlc as newReadingImportHlc,
+  restoreReadingRecord,
+  undoReadingImport,
+  unlinkReadingRecordFromDocument,
+  upsertImportedHighlight,
+  upsertReadingRecord,
+  type ReadingImportDb,
+} from './readingImportStorage';
+
 const session = createStorageSession(sqlite3InitModule, {
   onFirstSavedOpen: (db) => purgeHiddenAnnotations(db, removeOpfsFile),
 });
 const ensureDb = () => session.database();
+
+/** Adapts the wasm Database to the reading-import engine's host interface. */
+function readingImportDb(db: Database): ReadingImportDb {
+  return {
+    query: (sql, params = []) => queryRows(db, sql, params),
+    run: (sql, params = []) => runStatement(db, sql, params),
+    transaction: <T>(fn: () => T): T => {
+      let result!: T;
+      db.transaction(() => {
+        result = fn();
+      });
+      return result;
+    },
+  };
+}
 
 function queryRows(
   db: Database,
@@ -335,6 +373,26 @@ export async function handleStorageRpc<M extends keyof StorageRpcMap>(
         out.audio_paths = queryRows(db, audioQ.sql, audioQ.params).map((row) =>
           String(row.audio_opfs_path)
         );
+        // Companion records/highlights survive the book: clear the link and
+        // the materialized-annotation references that pointed into it. The
+        // annotations themselves are erased by the purge statements below.
+        const linkedRecords = queryRows(
+          db,
+          'SELECT id FROM reading_records WHERE linked_doc_hash = ?',
+          [cts_hash]
+        );
+        const purgeNow = Date.now();
+        const purgeHlc = newReadingImportHlc(purgeNow);
+        for (const linked of linkedRecords) {
+          const clearMatQ = buildClearImportedHighlightMaterializationsSql(
+            String(linked.id),
+            purgeNow,
+            purgeHlc
+          );
+          runStatement(db, clearMatQ.sql, clearMatQ.params);
+        }
+        const clearLinkQ = buildClearReadingRecordLinkSql(cts_hash, purgeNow, purgeHlc);
+        runStatement(db, clearLinkQ.sql, clearLinkQ.params);
         for (const q of buildPurgeDocumentSqls(cts_hash)) runStatement(db, q.sql, q.params);
         const ftsQ = buildDeleteDocBlocksFtsSql(cts_hash);
         runStatement(db, ftsQ.sql, ftsQ.params);
@@ -838,6 +896,132 @@ export async function handleStorageRpc<M extends keyof StorageRpcMap>(
       return mapRowsToBookShelfMap(queryRows(db, SQL_LIST_BOOK_SHELVES)) as StorageRpcMap[M]['result'];
     }
 
+    case 'listReadingRecords': {
+      const db = await ensureDb();
+      return listReadingRecords(
+        readingImportDb(db),
+        params as StorageRpcMap['listReadingRecords']['params']
+      ) as StorageRpcMap[M]['result'];
+    }
+
+    case 'getReadingRecord': {
+      const db = await ensureDb();
+      return getStoredReadingRecord(
+        readingImportDb(db),
+        params as StorageRpcMap['getReadingRecord']['params']
+      ) as StorageRpcMap[M]['result'];
+    }
+
+    case 'upsertReadingRecord': {
+      const db = await ensureDb();
+      return upsertReadingRecord(
+        readingImportDb(db),
+        params as StorageRpcMap['upsertReadingRecord']['params']
+      ) as StorageRpcMap[M]['result'];
+    }
+
+    case 'deleteReadingRecord': {
+      const db = await ensureDb();
+      return deleteReadingRecord(
+        readingImportDb(db),
+        (params as StorageRpcMap['deleteReadingRecord']['params']).id
+      ) as StorageRpcMap[M]['result'];
+    }
+
+    case 'restoreReadingRecord': {
+      const db = await ensureDb();
+      return restoreReadingRecord(
+        readingImportDb(db),
+        (params as StorageRpcMap['restoreReadingRecord']['params']).id
+      ) as StorageRpcMap[M]['result'];
+    }
+
+    case 'getReadingRecordByDocumentHash': {
+      const db = await ensureDb();
+      return getReadingRecordByDocumentHash(
+        readingImportDb(db),
+        (params as StorageRpcMap['getReadingRecordByDocumentHash']['params']).linked_doc_hash
+      ) as StorageRpcMap[M]['result'];
+    }
+
+    case 'linkReadingRecordToDocument': {
+      const db = await ensureDb();
+      const input = params as StorageRpcMap['linkReadingRecordToDocument']['params'];
+      return linkReadingRecordToDocument(
+        readingImportDb(db),
+        input.record_id,
+        input.linked_doc_hash
+      ) as StorageRpcMap[M]['result'];
+    }
+
+    case 'unlinkReadingRecordFromDocument': {
+      const db = await ensureDb();
+      return unlinkReadingRecordFromDocument(
+        readingImportDb(db),
+        (params as StorageRpcMap['unlinkReadingRecordFromDocument']['params']).record_id
+      ) as StorageRpcMap[M]['result'];
+    }
+
+    case 'listImportedHighlights': {
+      const db = await ensureDb();
+      return listImportedHighlights(
+        readingImportDb(db),
+        (params as StorageRpcMap['listImportedHighlights']['params']).record_id
+      ) as StorageRpcMap[M]['result'];
+    }
+
+    case 'getImportedHighlight': {
+      const db = await ensureDb();
+      return getImportedHighlight(
+        readingImportDb(db),
+        (params as StorageRpcMap['getImportedHighlight']['params']).id
+      ) as StorageRpcMap[M]['result'];
+    }
+
+    case 'upsertImportedHighlight': {
+      const db = await ensureDb();
+      return upsertImportedHighlight(
+        readingImportDb(db),
+        params as StorageRpcMap['upsertImportedHighlight']['params']
+      ) as StorageRpcMap[M]['result'];
+    }
+
+    case 'listImportSources': {
+      const db = await ensureDb();
+      return listImportSources(readingImportDb(db)) as StorageRpcMap[M]['result'];
+    }
+
+    case 'listImportBatches': {
+      const db = await ensureDb();
+      return listImportBatches(
+        readingImportDb(db),
+        (params as StorageRpcMap['listImportBatches']['params']).source_id
+      ) as StorageRpcMap[M]['result'];
+    }
+
+    case 'getImportBatch': {
+      const db = await ensureDb();
+      return getImportBatch(
+        readingImportDb(db),
+        (params as StorageRpcMap['getImportBatch']['params']).id
+      ) as StorageRpcMap[M]['result'];
+    }
+
+    case 'commitReadingImport': {
+      const db = await ensureDb();
+      return commitReadingImport(
+        readingImportDb(db),
+        params as StorageRpcMap['commitReadingImport']['params']
+      ) as StorageRpcMap[M]['result'];
+    }
+
+    case 'undoReadingImport': {
+      const db = await ensureDb();
+      return undoReadingImport(
+        readingImportDb(db),
+        (params as StorageRpcMap['undoReadingImport']['params']).batch_id
+      ) as StorageRpcMap[M]['result'];
+    }
     default:
       throw new Error(`Unknown storage RPC method: ${String(method)}`);
   }

@@ -4,7 +4,12 @@ import { exportMargeArchive, importMargeArchive } from '../core/margeArchive';
 import { generateSigningKeyPair, signPayload } from '../core/signing';
 import { jaccardSimilarity } from '../core/textNormalize';
 import type { CanonicalDocument } from '../core/types';
-import type { StoredDocumentWithProgress, VisibleAnnotation } from '../workers/rpcTypes';
+import type {
+  StoredDocumentWithProgress,
+  StoredImportedHighlight,
+  StoredReadingRecord,
+  VisibleAnnotation,
+} from '../workers/rpcTypes';
 import {
   fetchGroupMembers,
   getOwnUserIds,
@@ -41,6 +46,14 @@ import { isOwnAnnotation, useAnnotationUndo } from './useAnnotationUndo';
 import { pullGroupAnnotations } from './useGroupSync';
 import { publishNoteToCircle, retractNoteFromCircle } from './noteSync';
 import { UndoToast } from './UndoToast';
+import { sourceKindOfRecord } from './CompanionBooks';
+import {
+  IMPORTED_SYNTHETIC_PREFIX,
+  importedHighlightToSyntheticAnnotation,
+  isImportedSyntheticId,
+  sourceBadgeForKind,
+  unrepresentedImportedHighlights,
+} from './readingImportFlow';
 
 interface NotebookProps {
   doc: StoredDocumentWithProgress;
@@ -76,6 +89,8 @@ export function Notebook({
   const [canon, setCanon] = useState<CanonicalDocument | null>(null);
   const [ready, setReady] = useState(false);
   const [notes, setNotes] = useState<VisibleAnnotation[]>([]);
+  const [importedHighlights, setImportedHighlights] = useState<StoredImportedHighlight[]>([]);
+  const [importedRecord, setImportedRecord] = useState<StoredReadingRecord | null>(null);
   const [hiddenCount, setHiddenCount] = useState(0);
   const [debrief, setDebrief] = useState(false);
   const [filters, setFilters] = useState<NoteFilterState>(DEFAULT_NOTE_FILTERS);
@@ -100,13 +115,47 @@ export function Notebook({
           viewer_ids: viewerIds,
         }),
       ]);
-      setNotes(rows);
+      // Imported highlights with no annotation on the page (quote-only,
+      // needs-review, note-only, bookmarks) still belong in this notebook.
+      // They join as read-only synthetic entries; materialized ones are
+      // already represented by their annotations above and never duplicate.
+      let imported: StoredImportedHighlight[] = [];
+      let record: StoredReadingRecord | null = null;
+      try {
+        if (
+          typeof storageClient.getReadingRecordByDocumentHash === 'function' &&
+          typeof storageClient.listImportedHighlights === 'function'
+        ) {
+          record = await storageClient.getReadingRecordByDocumentHash(doc.cts_hash);
+          if (record && typeof record.id === 'string') {
+            const rows2 = await storageClient.listImportedHighlights(record.id);
+            if (Array.isArray(rows2)) imported = rows2;
+          } else {
+            record = null;
+          }
+        }
+      } catch {
+        imported = [];
+        record = null;
+      }
+      const unrepresented = unrepresentedImportedHighlights(
+        imported,
+        new Set(rows.map((r) => r.id))
+      );
+      setImportedHighlights(unrepresented);
+      setImportedRecord(record);
+      setNotes([
+        ...rows,
+        ...unrepresented.map((h) =>
+          importedHighlightToSyntheticAnnotation(h, doc.cts_hash, userId)
+        ),
+      ]);
       setHiddenCount(hidden);
       setLoadError(null);
     } catch {
       setLoadError('Could not load notes.');
     }
-  }, [doc.cts_hash, viewerIds, debrief]);
+  }, [doc.cts_hash, viewerIds, debrief, userId]);
 
   // Pull the circle's notes first (when reachable), then read the local copy.
   useEffect(() => {
@@ -183,6 +232,17 @@ export function Notebook({
     () => filterNotes(notes, filters, { viewerIds, chapterOf }),
     [notes, filters, viewerIds, chapterOf]
   );
+  // Synthetic imported entries have no page anchor, so they must never be
+  // published or exported as margin annotations in a .marge archive.
+  const placedVisible = useMemo(
+    () => visible.filter((n) => !isImportedSyntheticId(n.id)),
+    [visible]
+  );
+  const importedBySyntheticId = useMemo(() => {
+    const map = new Map<string, StoredImportedHighlight>();
+    for (const h of importedHighlights) map.set(IMPORTED_SYNTHETIC_PREFIX + h.id, h);
+    return map;
+  }, [importedHighlights]);
   const groups = useMemo(
     () => groupByChapter(visible, chapterOf, chapterTitle),
     [visible, chapterOf, chapterTitle]
@@ -206,7 +266,10 @@ export function Notebook({
           type: note.type,
           color: note.highlight_color ?? null,
           quote: note.anchor.exact,
-          note: note.type === 'comment' ? (note.body_text ?? null) : null,
+          note:
+            note.type === 'comment' || note.type === 'highlight'
+              ? (note.body_text ?? null)
+              : null,
           transcript: note.type === 'voice' ? (note.transcript_text ?? null) : null,
           created_at: note.created_at,
         }))
@@ -273,7 +336,7 @@ export function Notebook({
   async function handlePublishTrack() {
     try {
       const audioBlobs: Record<string, Uint8Array> = {};
-      for (const note of visible) {
+      for (const note of placedVisible) {
         if (note.type === 'voice' && note.audio_opfs_path) {
           try {
             const { buffer } = await mediaClient.readAudioBlob(note.audio_opfs_path);
@@ -306,7 +369,7 @@ export function Notebook({
           signature = await signPayload(identity.private_jwk, {
             cts_hash: doc.cts_hash,
             edition_title: editionTitle,
-            count: visible.length,
+            count: placedVisible.length,
           });
         } catch {
           // Proceed unsigned
@@ -320,7 +383,7 @@ export function Notebook({
           author: doc.author ?? undefined,
           shingle_signature: doc.shingle_signature,
         },
-        annotations: visible,
+        annotations: placedVisible,
         audioBlobs,
         editionMeta: {
           creator_name: creatorName,
@@ -340,7 +403,7 @@ export function Notebook({
         edition_title: editionTitle,
         track_kind: 'commentary',
         blob_key: blobKey,
-        annotation_count: visible.length,
+        annotation_count: placedVisible.length,
       });
       setArchiveNotice(`Published “${editionTitle}” to Commentary Tracks.`);
     } catch (err) {
@@ -350,7 +413,7 @@ export function Notebook({
 
   async function handleExportMarge() {
     const audioBlobs: Record<string, Uint8Array> = {};
-    for (const note of visible) {
+    for (const note of placedVisible) {
       if (note.type === 'voice' && note.audio_opfs_path) {
         try {
           const { buffer } = await mediaClient.readAudioBlob(note.audio_opfs_path);
@@ -367,12 +430,12 @@ export function Notebook({
         author: doc.author ?? undefined,
         shingle_signature: doc.shingle_signature,
       },
-      annotations: visible,
+      annotations: placedVisible,
       audioBlobs,
     });
     const slug = doc.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'book';
     downloadBinaryFile(`${slug}.marge`, zipBytes, 'application/zip');
-    setArchiveNotice(`Exported ${visible.length} note(s) to ${slug}.marge`);
+    setArchiveNotice(`Exported ${placedVisible.length} note(s) to ${slug}.marge`);
   }
 
   async function handleImportMarge(file: File) {
@@ -642,17 +705,51 @@ export function Notebook({
             <h2 className="sticky top-0 z-10 bg-[#FAF8F4]/95 py-1 text-xs font-semibold uppercase tracking-wider text-stone-500">
               {group.title} ({group.notes.length})
             </h2>
-            {group.notes.map((note) => (
-              <NoteEntry
-                key={note.id}
-                note={note}
-                roster={roster}
-                now={Date.now()}
-                canDelete={isOwnAnnotation(note, userId, getOwnUserIds())}
-                onDelete={(n) => void remove([n])}
-                onOpen={() => onOpenInBook(note.local_block_index)}
-              />
-            ))}
+            {group.notes.map((note) => {
+              const imported = importedBySyntheticId.get(note.id);
+              const entry = (
+                <NoteEntry
+                  note={note}
+                  roster={roster}
+                  now={Date.now()}
+                  canDelete={!imported && isOwnAnnotation(note, userId, getOwnUserIds())}
+                  onDelete={(n) => void remove([n])}
+                  onOpen={imported ? undefined : () => onOpenInBook(note.local_block_index)}
+                />
+              );
+              if (!imported) return <div key={note.id}>{entry}</div>;
+              const statusLabel =
+                imported.kind === 'note'
+                  ? 'Imported note'
+                  : imported.alignment?.status === 'needs_review'
+                    ? 'Needs review'
+                    : imported.quote?.trim()
+                      ? 'Quote only'
+                      : 'Imported bookmark';
+              const sourceKind =
+                imported.import_source_id?.replace(/^import-source:/, '') ??
+                (importedRecord ? sourceKindOfRecord(importedRecord) : null);
+              const badge = sourceBadgeForKind(sourceKind);
+              const sourceLabel = sourceKind?.startsWith('capture-') ? badge : badge + ' import';
+              return (
+                <div key={note.id} className="space-y-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5 px-0.5">
+                    <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-900">
+                      {statusLabel}
+                    </span>
+                    <span className="rounded-full border border-stone-200 bg-stone-50 px-2 py-0.5 text-[11px] font-medium text-stone-700">
+                      {sourceLabel}
+                    </span>
+                    {imported.source_removed_at != null && (
+                      <span className="rounded-full bg-rose-50 px-2 py-0.5 text-[11px] font-semibold text-rose-800">
+                        Removed from source · kept here
+                      </span>
+                    )}
+                  </div>
+                  {entry}
+                </div>
+              );
+            })}
           </section>
         ))}
       </div>

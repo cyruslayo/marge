@@ -306,6 +306,320 @@ export interface ToggleBookmarkInput {
   snippet: string;
 }
 
+/**
+ * The personal (non-syncing) margin's group id, mirroring DEFAULT_GROUP_ID in
+ * ui/readerHelpers.ts. Duplicated here because workers must not import the UI.
+ * Imported-highlight materializations are ordinary annotations in this group,
+ * so the existing Notebook / All Notes queries see them and group sync never
+ * ships them.
+ */
+export const PERSONAL_GROUP_ID = 'local-circle';
+
+// --- Companion reading records & imports (schema v8) ---
+//
+// The storage worker is a dumb transactional store for this feature: the
+// UI/import service parses exports and runs alignment (src/core/readingImport)
+// and passes prepared plans in. No source secrets are ever stored here.
+
+export type ReadingRecordStatus =
+  | 'reading'
+  | 'finished'
+  | 'not_started'
+  | 'paused'
+  | 'abandoned'
+  | 'unknown';
+
+/** Source-side progress (e.g. Kindle location). NEVER the in-app reading position. */
+export interface SourceProgress {
+  /** 0..1 when the source supplied a fraction, as in ParsedBook.progress. */
+  progress?: number;
+  location?: string;
+  location_start?: number;
+  location_end?: number;
+  page?: string;
+  /** Source timestamp (ISO or raw source string), preserved verbatim. */
+  source_updated_at?: string;
+  [key: string]: unknown;
+}
+
+/**
+ * Patch semantics for the direct record/highlight upserts: a field left
+ * undefined keeps the stored value (or the default on insert); an explicit
+ * null clears a nullable field; any other value replaces it. Batch imports
+ * are stricter for existing records (see mergeReadingRecord in
+ * readingImportStorage.ts): reader fields survive, identifiers merge
+ * missing-key-only, and links can only be filled, never changed.
+ */
+export interface ReadingRecordInput {
+  id: string;
+  /** Required on insert; on update an empty/null title keeps the stored one. */
+  title?: string | null;
+  author?: string | null;
+  identifiers?: Record<string, string> | null;
+  linked_doc_hash?: string | null;
+  cover_asset_id?: string | null;
+  cover_style?: Record<string, unknown> | null;
+  status?: string | null;
+  source_progress?: SourceProgress | null;
+  import_source_id?: string | null;
+  created_at?: number;
+  updated_at?: number;
+  hlc?: string | null;
+}
+
+/** The reading_records columns, exactly as stored. */
+export interface ReadingRecordFields {
+  id: string;
+  title: string;
+  author: string | null;
+  identifiers: Record<string, string> | null;
+  linked_doc_hash: string | null;
+  cover_asset_id: string | null;
+  cover_style: Record<string, unknown> | null;
+  status: string;
+  source_progress: SourceProgress | null;
+  import_source_id: string | null;
+  created_at: number;
+  updated_at: number;
+  hlc: string | null;
+  deleted_at: number | null;
+}
+
+export interface StoredReadingRecord extends ReadingRecordFields {
+  highlight_count: number;
+  /** Highlights with at least one materialized annotation. */
+  placed_highlight_count: number;
+  linked_document_title: string | null;
+  /** False when the linked document is missing or tombstoned (soft-deleted). */
+  linked_document_available: boolean;
+}
+
+export interface ImportSourceInput {
+  id: string;
+  kind: string;
+  label?: string | null;
+  /** Non-secret opaque source metadata (no tokens/credentials). */
+  metadata?: Record<string, unknown> | null;
+  /** Non-secret import cursor (e.g. last export position), opaque to storage. */
+  cursor?: Record<string, unknown> | null;
+  created_at?: number;
+  updated_at?: number;
+  hlc?: string | null;
+}
+
+export interface StoredImportSource {
+  id: string;
+  kind: string;
+  label: string | null;
+  metadata: Record<string, unknown> | null;
+  cursor: Record<string, unknown> | null;
+  created_at: number;
+  updated_at: number;
+  hlc: string | null;
+}
+
+export type ImportedHighlightKind = 'highlight' | 'note' | 'bookmark';
+
+export type ImportedHighlightAlignmentStatus = 'placed' | 'needs_review' | 'quote_only';
+export type ImportedHighlightAlignmentMethod = 'exact' | 'fuzzy' | 'none';
+
+/** One placed segment; structurally the core alignment's AlignedSegment. */
+export interface ImportedHighlightAlignmentSegment {
+  block_index: number;
+  start_offset: number;
+  end_offset: number;
+  text?: string;
+  normalizedText?: string;
+  method: 'exact' | 'fuzzy';
+  confidence: number;
+  quote_start?: number;
+  quote_end?: number;
+}
+
+/** Alignment outcome as prepared by the UI/core layer; stored as JSON. */
+export interface ImportedHighlightAlignment {
+  status: ImportedHighlightAlignmentStatus;
+  method: ImportedHighlightAlignmentMethod;
+  confidence: number;
+  segments: ImportedHighlightAlignmentSegment[];
+  alternatives?: Array<{
+    segments: ImportedHighlightAlignmentSegment[];
+    method: 'exact' | 'fuzzy';
+    confidence: number;
+  }>;
+  reasons?: string[];
+  occurrenceCount?: number;
+}
+
+export interface ImportedHighlightInput {
+  id: string;
+  record_id: string;
+  import_source_id?: string | null;
+  /** Provenance override; commitReadingImport stamps its own batch id. */
+  batch_id?: string | null;
+  external_key?: string | null;
+  /** Required on insert; within a record this is the dedupe identity. */
+  dedupe_key?: string | null;
+  kind?: string | null;
+  quote?: string | null;
+  note?: string | null;
+  location?: string | null;
+  location_start?: number | null;
+  location_end?: number | null;
+  page?: string | null;
+  chapter?: string | null;
+  color?: string | null;
+  source_created_at?: string | null;
+  source_updated_at?: string | null;
+  provenance?: Record<string, unknown> | null;
+  alignment?: ImportedHighlightAlignment | null;
+  materialized_annotation_ids?: string[];
+  pinned_placement?: boolean;
+  user_edited_fields?: string[];
+  source_removed?: boolean;
+  created_at?: number;
+  updated_at?: number;
+  hlc?: string | null;
+}
+
+/** The imported_highlights columns, exactly as stored. */
+export interface StoredImportedHighlight {
+  id: string;
+  record_id: string;
+  import_source_id: string | null;
+  batch_id: string | null;
+  external_key: string | null;
+  dedupe_key: string;
+  kind: string;
+  quote: string | null;
+  note: string | null;
+  location: string | null;
+  location_start: number | null;
+  location_end: number | null;
+  page: string | null;
+  chapter: string | null;
+  color: string | null;
+  source_created_at: string | null;
+  source_updated_at: string | null;
+  provenance: Record<string, unknown> | null;
+  alignment: ImportedHighlightAlignment | null;
+  materialized_annotation_ids: string[];
+  pinned_placement: boolean;
+  user_edited_fields: string[];
+  source_removed_at: number | null;
+  created_at: number;
+  updated_at: number;
+  hlc: string | null;
+}
+
+export interface ImportBatchSummary {
+  reading_records_upserted?: number;
+  imported_highlights_upserted?: number;
+  annotations_materialized?: number;
+  highlights_placed?: number;
+  [key: string]: unknown;
+}
+
+export interface StoredImportBatch {
+  id: string;
+  source_id: string | null;
+  created_at: number;
+  undone_at: number | null;
+  summary: ImportBatchSummary | null;
+  /** True when an undo snapshot is stored (list calls omit the snapshot itself). */
+  has_undo_snapshot: boolean;
+  undo_snapshot: ReadingImportUndoSnapshot | null;
+}
+
+interface ReadingImportUndoEntry<T> {
+  id: string;
+  /** Full pre-batch row, or null when the batch created the row. */
+  before: T | null;
+  /** Version stamp (updated_at|hlc) of the row as the batch left it. */
+  after_stamp: string;
+}
+
+export interface ReadingImportUndoSnapshot {
+  version: 1;
+  batch_id: string;
+  import_source: (ReadingImportUndoEntry<StoredImportSource> & { id: string }) | null;
+  reading_records: Array<ReadingImportUndoEntry<ReadingRecordFields>>;
+  imported_highlights: Array<ReadingImportUndoEntry<StoredImportedHighlight>>;
+  /** Raw annotations/local_resolved_anchors rows, restored verbatim on undo. */
+  annotations: Array<{
+    id: string;
+    before: Record<string, unknown> | null;
+    before_anchor: Record<string, unknown> | null;
+    after_stamp: string;
+  }>;
+}
+
+/**
+ * One prepared, atomic import. The UI parses/aligns/merges beforehand; the
+ * worker only validates, snapshots before-images, and writes.
+ * annotation_projections are ordinary personal-group Annotation rows (with
+ * anchors) that materialize placed highlights; every projection must be
+ * referenced by a highlight's materialized_annotation_ids, and every such id
+ * must be a projection or an already-stored annotation. Imports never
+ * overwrite an existing annotation row or a pinned highlight's placement:
+ * existing rows are referenced as-is (first writer wins), and a projection
+ * aimed at a pinned highlight's incoming placement is rejected.
+ */
+export interface CommitReadingImportInput {
+  batch_id: string;
+  source?: ImportSourceInput | null;
+  summary?: ImportBatchSummary | null;
+  reading_records?: ReadingRecordInput[];
+  imported_highlights?: ImportedHighlightInput[];
+  annotation_projections?: SaveAnnotationInput[];
+  /** Clock injection for tests; normally omitted (worker wall clock). */
+  now?: number;
+}
+
+export interface ReadingImportCommitResult {
+  batch_id: string;
+  /** True when this batch id was already committed; nothing was re-applied. */
+  duplicate: boolean;
+  import_source_id: string | null;
+  reading_records_upserted: number;
+  imported_highlights_upserted: number;
+  annotations_materialized: number;
+  highlights_placed: number;
+}
+
+export type ReadingImportUndoConflictReason =
+  | 'modified_after_batch'
+  | 'deleted_after_batch'
+  | 'referenced_by_highlight'
+  | 'has_highlights_after_batch'
+  | 'referenced_after_batch'
+  | 'materialized_annotation_missing';
+
+export interface ReadingImportUndoConflict {
+  entity: 'reading_record' | 'imported_highlight' | 'annotation' | 'import_source';
+  id: string;
+  reason: ReadingImportUndoConflictReason;
+}
+
+export interface ReadingImportUndoResult {
+  batch_id: string;
+  /** True when the batch was already undone; the call changed nothing. */
+  already_undone: boolean;
+  conflicts: ReadingImportUndoConflict[];
+  restored_annotations: number;
+  restored_imported_highlights: number;
+  restored_reading_records: number;
+  restored_import_source: boolean;
+}
+
+export interface ListReadingRecordsInput {
+  include_deleted?: boolean;
+}
+
+export interface GetReadingRecordInput {
+  id: string;
+  include_deleted?: boolean;
+}
 export interface StorageRpcMap {
   init: {
     params: undefined;
@@ -577,7 +891,70 @@ export interface StorageRpcMap {
     params: undefined;
     result: Record<string, string[]>;
   };
-}
+  listReadingRecords: {
+    params: ListReadingRecordsInput;
+    result: StoredReadingRecord[];
+  };
+  getReadingRecord: {
+    params: GetReadingRecordInput;
+    result: StoredReadingRecord | null;
+  };
+  upsertReadingRecord: {
+    params: ReadingRecordInput;
+    result: StoredReadingRecord;
+  };
+  deleteReadingRecord: {
+    params: { id: string };
+    result: { ok: true; deleted: boolean };
+  };
+  restoreReadingRecord: {
+    params: { id: string };
+    result: StoredReadingRecord | null;
+  };
+  getReadingRecordByDocumentHash: {
+    params: { linked_doc_hash: string };
+    result: StoredReadingRecord | null;
+  };
+  linkReadingRecordToDocument: {
+    params: { record_id: string; linked_doc_hash: string };
+    result: StoredReadingRecord;
+  };
+  unlinkReadingRecordFromDocument: {
+    params: { record_id: string };
+    result: StoredReadingRecord;
+  };
+  listImportedHighlights: {
+    params: { record_id: string };
+    result: StoredImportedHighlight[];
+  };
+  getImportedHighlight: {
+    params: { id: string };
+    result: StoredImportedHighlight | null;
+  };
+  upsertImportedHighlight: {
+    params: ImportedHighlightInput;
+    result: StoredImportedHighlight;
+  };
+  listImportSources: {
+    params: undefined;
+    result: StoredImportSource[];
+  };
+  listImportBatches: {
+    params: { source_id?: string };
+    result: StoredImportBatch[];
+  };
+  getImportBatch: {
+    params: { id: string };
+    result: StoredImportBatch | null;
+  };
+  commitReadingImport: {
+    params: CommitReadingImportInput;
+    result: ReadingImportCommitResult;
+  };
+  undoReadingImport: {
+    params: { batch_id: string };
+    result: ReadingImportUndoResult;
+  };}
 
 export interface IngestEpubResult {
   cts_hash: string;

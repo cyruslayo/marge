@@ -1,6 +1,11 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { extractVaultFromUrl } from '../core/qrSvg';
-import type { StorageStatus, StoredDocumentWithProgress } from '../workers/rpcTypes';
+import { normalizeText } from '../core/textNormalize';
+import type {
+  StorageStatus,
+  StoredDocumentWithProgress,
+  StoredReadingRecord,
+} from '../workers/rpcTypes';
 import {
   getCachedMe,
   getClientUserId,
@@ -11,6 +16,7 @@ import {
   type MeResponse,
 } from '../workers/syncClient';
 import { onBookDeleted, storageClient } from '../workers/workerClient';
+import { linkRecordAndPlaceQuotes } from './CompanionBooks';
 import { LibraryShelf } from './LibraryShelf';
 import type { PendingJump } from './ReaderView';
 import { loadSampleBook } from './sampleBook';
@@ -86,6 +92,9 @@ export default function App() {
     'book_club_pro'
   );
   const [upgradeSponsorGroupId, setUpgradeSponsorGroupId] = useState<string | null>(null);
+  const [companionRecords, setCompanionRecords] = useState<StoredReadingRecord[]>([]);
+  const [companionRecordsLoaded, setCompanionRecordsLoaded] = useState(false);
+  const prevDocumentHashesRef = useRef<ReadonlySet<string> | null>(null);
 
   useEffect(() => {
     if (import.meta.env.MODE === 'test') return;
@@ -101,6 +110,73 @@ export default function App() {
       active = false;
     };
   }, []);
+
+  // Companion reading records, loaded once so a book ingested later can be
+  // matched to its imported highlights without a manual re-import.
+  useEffect(() => {
+    let active = true;
+    void (async () => {
+      try {
+        if (typeof storageClient.listReadingRecords === 'function') {
+          const rows = await storageClient.listReadingRecords({});
+          if (active) setCompanionRecords(Array.isArray(rows) ? rows : []);
+        }
+      } catch {
+        // Companion matching is best-effort; the shelf link picker still works.
+      } finally {
+        if (active) setCompanionRecordsLoaded(true);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // When a newly added book exactly matches one unlinked companion record
+  // (title, and author when both sides know it), link it and place its
+  // quotes right away. Runs in App so it also fires while the newly added
+  // book opens straight into the reader, where the shelf is unmounted.
+  useEffect(() => {
+    if (!companionRecordsLoaded) return;
+    const hashes = new Set(documents.map((d) => d.cts_hash));
+    const previous = prevDocumentHashesRef.current;
+    prevDocumentHashesRef.current = hashes;
+    if (!previous || storageMode !== 'opfs') return;
+    const added = documents.filter((d) => !previous.has(d.cts_hash));
+    if (added.length === 0) return;
+    let cancelled = false;
+    void (async () => {
+      for (const doc of added) {
+        const wantedTitle = normalizeText(doc.title);
+        const wantedAuthor = doc.author ? normalizeText(doc.author) : '';
+        const matches = companionRecords.filter((r) => {
+          if (r.linked_doc_hash) return false;
+          if (normalizeText(r.title) !== wantedTitle) return false;
+          if (wantedAuthor && r.author) return normalizeText(r.author) === wantedAuthor;
+          return true;
+        });
+        if (matches.length !== 1) continue;
+        const record = matches[0];
+        try {
+          await linkRecordAndPlaceQuotes({ record, doc, authorId: userId });
+          if (!cancelled) {
+            setCompanionRecords((rows) =>
+              rows.map((r) =>
+                r.id === record.id
+                  ? { ...r, linked_doc_hash: doc.cts_hash, linked_document_available: true }
+                  : r
+              )
+            );
+          }
+        } catch {
+          // Leave the companion for the link picker in its notebook.
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [documents, companionRecords, companionRecordsLoaded, storageMode, userId]);
 
   const openAccount = useCallback((reason?: string) => {
     setAuthReason(reason ?? null);

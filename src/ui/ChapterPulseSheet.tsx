@@ -55,6 +55,7 @@ import {
   reportFilename,
 } from './chapterPulse';
 import { ChapterLoungeSheet } from './ChapterLoungeSheet';
+import { CircleRhythmSheet } from './CircleRhythmSheet';
 import { BetaFormCard, isBetaFormDone } from './BetaFormCard';
 import { downloadMarkdown } from './downloadFile';
 import { isTelemetryConsented, setTelemetryConsent } from './useReadingTelemetry';
@@ -190,6 +191,7 @@ export function ChapterPulseSheet({
   const [migrationSummary, setMigrationSummary] = useState<RevisionMigrationSummary | null>(null);
   const [revisions, setRevisions] = useState<GroupRevision[]>([]);
   const [draft2Doc, setDraft2Doc] = useState<CanonicalDocument | null>(null);
+  const [rhythmOpen, setRhythmOpen] = useState(false);
   const draftInputRef = useRef<HTMLInputElement | null>(null);
 
   const docHash = doc?.cts_hash;
@@ -631,6 +633,10 @@ export function ChapterPulseSheet({
     }));
   }, [doc, chapterIndex]);
   const goalDueAt = dueAtFromDateInput(goalDue);
+  const rhythmReaderFraction = (() => {
+    const own = snapshots.find((s) => s.user_id === viewerUserId);
+    return own && Number.isFinite(own.percent) ? Math.min(1, Math.max(0, own.percent / 100)) : null;
+  })();
 
   function handleDownloadReport() {
     const report = buildPulseReport({
@@ -806,6 +812,7 @@ export function ChapterPulseSheet({
   );
 
   return (
+    <>
     <BottomSheet
       open={open}
       onClose={onClose}
@@ -999,6 +1006,30 @@ export function ChapterPulseSheet({
                       </button>
                     </form>
                   )}
+                </section>
+
+                <section className="space-y-2 rounded-2xl border p-3.5" style={CARD_STYLE} aria-label="Circle Rhythm">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3
+                      className="text-xs font-semibold uppercase tracking-wider"
+                      style={MUTED_STYLE}
+                    >
+                      Circle Rhythm
+                    </h3>
+                    <span className="text-[11px]" style={MUTED_STYLE}>
+                      Plan · Sessions · Calendar
+                    </span>
+                  </div>
+                  <p className="text-xs leading-relaxed" style={MUTED_STYLE}>
+                    Shared reading plan, live session times and a calendar feed for this Circle.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setRhythmOpen(true)}
+                    className="min-h-[44px] w-full rounded-xl bg-stone-900 px-3 text-xs font-semibold text-white active:scale-[0.98] cursor-pointer"
+                  >
+                    Open Circle Rhythm
+                  </button>
                 </section>
 
                 <section className="space-y-2 rounded-2xl border p-3.5" style={CARD_STYLE}>
@@ -1660,5 +1691,14 @@ export function ChapterPulseSheet({
         )}
       </div>
     </BottomSheet>
+    <CircleRhythmSheet
+      open={open && rhythmOpen}
+      onClose={() => setRhythmOpen(false)}
+      groupId={groupId}
+      isHost={isHost}
+      doc={doc}
+      readerFraction={rhythmReaderFraction}
+    />
+    </>
   );
 }

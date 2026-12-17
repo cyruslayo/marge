@@ -2,6 +2,8 @@ import { type CSSProperties, useCallback, useEffect, useMemo, useState } from 'r
 import type {
   NotebookAnnotation,
   StoredDocumentWithProgress,
+  StoredImportedHighlight,
+  StoredReadingRecord,
   VisibleAnnotation,
 } from '../workers/rpcTypes';
 import {
@@ -23,6 +25,13 @@ import {
   peopleIn,
 } from './notesModel';
 import { DEFAULT_GROUP_ID } from './readerHelpers';
+import { sourceKindOfRecord } from './CompanionBooks';
+import { normalizeSearch } from './libraryQuery';
+import {
+  mapImportColor,
+  sourceBadgeForKind,
+  unrepresentedImportedHighlights,
+} from './readingImportFlow';
 import { isOwnAnnotation, useAnnotationUndo } from './useAnnotationUndo';
 import { publishNoteToCircle, retractNoteFromCircle } from './noteSync';
 import { UndoToast } from './UndoToast';
@@ -47,6 +56,9 @@ export function AllNotes({ documents, userId, onBack, onOpenInBook }: AllNotesPr
   const viewerIds = useMemo(() => [userId, ...getOwnUserIds()], [userId]);
 
   const [notes, setNotes] = useState<NotebookAnnotation[]>([]);
+  const [importedNotes, setImportedNotes] = useState<
+    Array<{ record: StoredReadingRecord; highlight: StoredImportedHighlight }>
+  >([]);
   const [hiddenCount, setHiddenCount] = useState(0);
   const [debrief, setDebrief] = useState(false);
   const [ready, setReady] = useState(false);
@@ -70,6 +82,36 @@ export function AllNotes({ documents, userId, onBack, onOpenInBook }: AllNotesPr
       setNotes(rows);
       setHiddenCount(hiddenPerBook.reduce((sum, n) => sum + n, 0));
       setLoadError(null);
+      // Imported highlights (companion and linked books) with no
+      // materialized annotation are a read-only aggregation here. Placed
+      // ones already appear as annotations above and are never doubled.
+      const imported: Array<{ record: StoredReadingRecord; highlight: StoredImportedHighlight }> = [];
+      try {
+        if (
+          typeof storageClient.listReadingRecords === 'function' &&
+          typeof storageClient.listImportedHighlights === 'function'
+        ) {
+          const recordsResult = await storageClient.listReadingRecords({});
+          const records = Array.isArray(recordsResult) ? recordsResult : [];
+          const perRecord = await Promise.allSettled(
+            records.map((r) => storageClient.listImportedHighlights(r.id))
+          );
+          const represented = new Set(rows.map((r) => r.id));
+          records.forEach((record, i) => {
+            const outcome = perRecord[i];
+            if (outcome.status === 'fulfilled') {
+              for (const highlight of unrepresentedImportedHighlights(outcome.value, represented)) {
+                if (highlight.quote?.trim() || highlight.note?.trim()) {
+                  imported.push({ record, highlight });
+                }
+              }
+            }
+          });
+        }
+      } catch {
+        // Imported notes are best-effort here; the main notes still show.
+      }
+      setImportedNotes(imported);
     } catch {
       setLoadError('Could not load notes.');
     } finally {
@@ -107,6 +149,26 @@ export function AllNotes({ documents, userId, onBack, onOpenInBook }: AllNotesPr
   });
 
   const visible = useMemo(() => filterNotes(notes, filters, { viewerIds }), [notes, filters, viewerIds]);
+  // Imported entries follow the same filters as annotations: they are the
+  // reader's own imports, unanchored, so a specific person never matches.
+  const filteredImportedNotes = useMemo(() => {
+    const tokens = normalizeSearch(filters.query).split(' ').filter(Boolean);
+    return importedNotes.filter(({ record, highlight }) => {
+      if (filters.book !== 'all' && record.linked_doc_hash !== filters.book) return false;
+      if (filters.type === 'voice') return false;
+      if (filters.type === 'comments' && highlight.kind !== 'note') return false;
+      if (filters.type === 'highlights' && highlight.kind === 'note') return false;
+      if (filters.person !== 'everyone' && filters.person !== 'me') return false;
+      if (filters.color !== 'all' && mapImportColor(highlight.color) !== filters.color) return false;
+      if (tokens.length > 0) {
+        const haystack = normalizeSearch(
+          record.title + " " + (highlight.quote ?? '') + " " + (highlight.note ?? '')
+        );
+        if (!tokens.every((t) => haystack.includes(t))) return false;
+      }
+      return true;
+    });
+  }, [importedNotes, filters]);
   const groups = useMemo(() => groupByBook(visible), [visible]);
   const people = useMemo(() => peopleIn(notes, viewerIds, roster), [notes, viewerIds, roster]);
   const bookChoices = useMemo(() => {
@@ -195,7 +257,7 @@ export function AllNotes({ documents, userId, onBack, onOpenInBook }: AllNotesPr
           </button>
         </div>
 
-        {ready && notes.length === 0 && (
+        {ready && notes.length === 0 && importedNotes.length === 0 && (
           <div className="rounded-2xl border border-dashed border-stone-300 p-6 text-center text-sm text-stone-600">
             No notes yet. Highlights, notes and voice memos you make in any book appear here.
           </div>
@@ -235,6 +297,75 @@ export function AllNotes({ documents, userId, onBack, onOpenInBook }: AllNotesPr
             ))}
           </section>
         ))}
+
+        {filteredImportedNotes.length > 0 && (
+          <section aria-label="Imported notes" className="space-y-3">
+            <div className="space-y-0.5">
+              <h2 className="sticky top-0 z-10 bg-[#FAF8F4]/95 py-1 text-xs font-semibold uppercase tracking-wider text-stone-500">
+                Imported notes ({filteredImportedNotes.length})
+              </h2>
+              <p className="text-xs text-stone-500">
+                Highlights and notes brought in from Kindle or Readwise, and captures you spoke,
+                typed, or shared into Marge, that are not placed on a page yet — including books
+                already in Marge. Placed highlights appear in their book above.
+              </p>
+            </div>
+            {filteredImportedNotes.map(({ record, highlight }) => (
+              <article
+                key={highlight.id}
+                aria-label={"Imported note from " + record.title}
+                className="space-y-2 rounded-2xl border border-stone-200 bg-white p-4 shadow-xs"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="min-w-0 truncate text-sm font-semibold text-stone-900">
+                    {record.title}
+                  </span>
+                  <span className="shrink-0 rounded-full border border-stone-200 bg-stone-50 px-2.5 py-0.5 text-[11px] font-medium text-stone-700">
+                    {sourceBadgeForKind(
+                      highlight.import_source_id?.replace(/^import-source:/, '') ??
+                        sourceKindOfRecord(record)
+                    )}
+                  </span>
+                </div>
+                {record.author && <p className="text-xs text-stone-500">{record.author}</p>}
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-900">
+                    {highlight.kind === 'note'
+                      ? 'Imported note'
+                      : highlight.alignment?.status === 'needs_review'
+                        ? 'Needs review'
+                        : highlight.quote?.trim()
+                          ? 'Quote only'
+                          : 'Imported bookmark'}
+                  </span>
+                  {record.linked_doc_hash && (
+                    <span className="rounded-full border border-stone-200 bg-stone-50 px-2 py-0.5 text-[11px] font-medium text-stone-700">
+                      Linked to{' '}
+                      {record.linked_document_title ??
+                        documents.find((d) => d.cts_hash === record.linked_doc_hash)?.title ??
+                        'Marge book'}
+                    </span>
+                  )}
+                </div>
+                {highlight.quote?.trim() && (
+                  <p className="border-l-2 border-stone-200 pl-2.5 text-xs italic text-stone-500 select-text">
+                    &ldquo;{highlight.quote}&rdquo;
+                  </p>
+                )}
+                {highlight.note?.trim() && (
+                  <p className="whitespace-pre-wrap text-sm leading-relaxed text-stone-900 select-text">
+                    {highlight.note}
+                  </p>
+                )}
+                {highlight.source_removed_at != null && (
+                  <span className="inline-flex rounded-full bg-rose-50 px-2 py-0.5 text-[11px] font-semibold text-rose-800">
+                    Removed from source · kept here
+                  </span>
+                )}
+              </article>
+            ))}
+          </section>
+        )}
       </div>
 
       <UndoToast toast={toast} raised={false} onUndo={() => void undo()} onDismiss={dismiss} />

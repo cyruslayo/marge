@@ -5,6 +5,7 @@ import type {
   StorageMode,
   StorageReason,
   StoredDocumentWithProgress,
+  StoredReadingRecord,
 } from '../workers/rpcTypes';
 import {
   clearSavedGroupForDoc,
@@ -24,6 +25,15 @@ import { BookCover } from './BookCover';
 import { BookListRow } from './BookListRow';
 import { BookMenu } from './BookMenu';
 import { BottomSheet } from './BottomSheet';
+import {
+  CompanionBookCard,
+  CompanionNotebookSheet,
+  filterCompanionRecords,
+  visibleCompanionRecords,
+} from './CompanionBooks';
+import { ImportReadingSheet } from './ImportReadingSheet';
+import { CaptureSheet } from './CaptureSheet';
+import { tryCreateInboxItem } from '../core/capture';
 import { ProfileEditor } from './ProfileEditor';
 import { removeBlockedUser, useBlockedUsers } from './SafetyActions';
 import {
@@ -75,6 +85,12 @@ const BookMetaSheet = lazy(() =>
 );
 const BookShelfPicker = lazy(() =>
   import('./BookShelfPicker').then((m) => ({ default: m.BookShelfPicker }))
+);
+const RecallSearchSheet = lazy(() =>
+  import('./RecallSearchSheet').then((m) => ({ default: m.RecallSearchSheet }))
+);
+const FromYourMarginsSheet = lazy(() =>
+  import('./FromYourMarginsSheet').then((m) => ({ default: m.FromYourMarginsSheet }))
 );
 import { useBookDelete, useFinishPendingBookDeletions } from './useBookDelete';
 import { useMetaBackfill } from './useMetaBackfill';
@@ -162,6 +178,12 @@ export function LibraryShelf({
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [unreadNotifications, setUnreadNotifications] = useState(0);
   const [ftsSearchOpen, setFtsSearchOpen] = useState(false);
+  const [recallOpen, setRecallOpen] = useState(false);
+  const [marginsOpen, setMarginsOpen] = useState(false);
+  const recallViewerIds = useMemo(
+    () => [getClientUserId(), ...getOwnUserIds()],
+    []
+  );
   const [vaultOpen, setVaultOpen] = useState(false);
   const [editionsOpen, setEditionsOpen] = useState(false);
   // A bookmarked commentary track opens Discover straight on the Tracks tab.
@@ -188,6 +210,15 @@ export function LibraryShelf({
   const [shelfError, setShelfError] = useState<string | null>(null);
   const [shelfPickerDoc, setShelfPickerDoc] = useState<StoredDocumentWithProgress | null>(null);
   const [metaDoc, setMetaDoc] = useState<StoredDocumentWithProgress | null>(null);
+  const [readingRecords, setReadingRecords] = useState<StoredReadingRecord[]>([]);
+  const [readingImportOpen, setReadingImportOpen] = useState(false);
+  const [captureOpen, setCaptureOpen] = useState(false);
+  const [sharedCapture, setSharedCapture] = useState<{
+    quote: string;
+    url: string | null;
+    title: string | null;
+  } | null>(null);
+  const [companionRecord, setCompanionRecord] = useState<StoredReadingRecord | null>(null);
   const circles = useLibraryCircles(documents);
   // Visible note totals per book, for the chips. Offline or failing storage shows none.
   const [noteCounts, setNoteCounts] = useState<Record<string, number>>({});
@@ -218,6 +249,22 @@ export function LibraryShelf({
   useEffect(() => {
     void loadShelves();
   }, [loadShelves, documents.length]);
+
+  const loadReadingRecords = useCallback(async (): Promise<StoredReadingRecord[]> => {
+    if (typeof storageClient.listReadingRecords !== 'function') return [];
+    try {
+      const rows = await storageClient.listReadingRecords({});
+      const list = Array.isArray(rows) ? rows : [];
+      setReadingRecords(list);
+      return list;
+    } catch {
+      return [];
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadReadingRecords();
+  }, [loadReadingRecords, documents.length, storageMode]);
 
   // A shelf deleted in another tab should not leave the shelf view empty.
   useEffect(() => {
@@ -359,6 +406,18 @@ export function LibraryShelf({
   const visible = useMemo(
     () => queryLibrary(shelfDocs, { search, sort, filter }, queryCtx),
     [shelfDocs, search, sort, filter, queryCtx, circleKey]
+  );
+
+  // Companion records (imported books with no available Marge document) ride
+  // alongside the shelf docs without duplicating a linked book's card.
+  const companionRecords = useMemo(
+    () => visibleCompanionRecords(readingRecords, documents),
+    [readingRecords, documents]
+  );
+  const visibleCompanions = useMemo(
+    () =>
+      filterCompanionRecords(companionRecords, { search, filter, sort, activeShelf }),
+    [companionRecords, search, filter, sort, activeShelf]
   );
 
   // Chip counts follow the search, but not the active filter.
@@ -675,8 +734,9 @@ export function LibraryShelf({
     }
   }
 
-  // "Share to Marge": the service worker parks the shared file in its own cache and
-  // sends the browser back to /?shared=1. Open that file once storage is ready.
+  // "Share to Marge": the service worker parks the shared file (or text/link)
+  // in its own cache and sends the browser back to /?shared=1. Pick it up
+  // once storage is ready — files open as books, text/link opens Capture.
   useEffect(() => {
     if (sharedBootHandled.current || typeof window === 'undefined') return;
     const params = new URLSearchParams(window.location.search);
@@ -704,11 +764,52 @@ export function LibraryShelf({
     }
 
     const sharedUrl = new URL('/__shared-file', window.location.origin).href;
+    const sharedTextUrl = new URL('/__shared-text', window.location.origin).href;
     void (async () => {
       try {
         const cache = await caches.open('marge-share-v1');
-        const cached = await cache.match(sharedUrl);
+        const cached = await cache.match(sharedUrl).catch(() => undefined);
+        const textCached = await cache.match(sharedTextUrl).catch(() => undefined);
         clearShareParam();
+        if (!cached && !textCached) return;
+
+        // A text/URL share (no file) opens the capture sheet prefilled.
+        // Corrupt or invalid payloads are dropped gracefully.
+        if (textCached && !cached) {
+          await cache.delete(sharedTextUrl).catch(() => false);
+          let payload: { title?: unknown; text?: unknown; url?: unknown } | null = null;
+          try {
+            const raw =
+              typeof textCached.text === 'function'
+                ? await textCached.text()
+                : typeof textCached.json === 'function'
+                  ? JSON.stringify(await textCached.json())
+                  : '';
+            payload = JSON.parse(raw) as { title?: unknown; text?: unknown; url?: unknown };
+          } catch {
+            return;
+          }
+          const itemResult = tryCreateInboxItem({
+            text: typeof payload?.text === 'string' ? payload.text : '',
+            url: typeof payload?.url === 'string' ? payload.url : null,
+            title: typeof payload?.title === 'string' ? payload.title : null,
+            receivedAt: Date.now(),
+          });
+          if (!itemResult.ok) return;
+          setSharedCapture({
+            quote: itemResult.item.text,
+            url: itemResult.item.url,
+            title: itemResult.item.title,
+          });
+          setCaptureOpen(true);
+          return;
+        }
+
+        // File shares keep their existing behaviour and take precedence
+        // when a share somehow carries both.
+        if (textCached) {
+          await cache.delete(sharedTextUrl).catch(() => false);
+        }
         if (!cached) return;
 
         const blob = await cached.blob();
@@ -919,6 +1020,17 @@ export function LibraryShelf({
             )}
             <button
               type="button"
+              disabled={!canImport}
+              onClick={() => {
+                setSharedCapture(null);
+                setCaptureOpen(true);
+              }}
+              className="flex min-h-[36px] items-center rounded-xl px-3 text-xs font-medium text-amber-900 hover:bg-amber-100/70 disabled:opacity-50 cursor-pointer"
+            >
+              Capture
+            </button>
+            <button
+              type="button"
               onClick={() => setDiscoverOpen(true)}
               className="flex min-h-[36px] items-center rounded-xl px-3 text-xs font-medium text-stone-700 hover:bg-stone-100 cursor-pointer"
             >
@@ -934,6 +1046,60 @@ export function LibraryShelf({
               </button>
             )}
           </nav>
+        )}
+
+        {!loading && (
+          <section
+            aria-label="Import reading history"
+            className="flex flex-col gap-3 rounded-2xl border border-stone-200 bg-white/85 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between"
+          >
+            <div className="min-w-0">
+              <p className="text-sm font-medium text-stone-800">Already read on Kindle?</p>
+              <p className="mt-0.5 text-xs leading-relaxed text-stone-600">
+                Bring your Kindle or Readwise highlights and notes into Marge. Files are parsed on
+                this device — nothing is uploaded.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={!canImport}
+              onClick={() => setReadingImportOpen(true)}
+              className="min-h-[40px] shrink-0 rounded-xl border border-stone-300 bg-white px-4 text-sm font-medium text-stone-800 transition-transform duration-100 ease-out hover:bg-stone-50 active:scale-[0.97] disabled:opacity-50 cursor-pointer"
+            >
+              Import reading history
+            </button>
+          </section>
+        )}
+
+        {!loading && (
+          <section
+            aria-label="Recall and resurface"
+            className="flex flex-col gap-3 rounded-2xl border border-stone-200 bg-white/85 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between"
+          >
+            <div className="min-w-0">
+              <p className="text-sm font-medium text-stone-800">Search your reading</p>
+              <p className="mt-0.5 text-xs leading-relaxed text-stone-600">
+                Find any highlight, note, quote or capture — searching happens on this device.
+                Revisit a saved passage whenever you like with From your margins.
+              </p>
+            </div>
+            <div className="flex shrink-0 flex-wrap gap-1.5">
+              <button
+                type="button"
+                onClick={() => setRecallOpen(true)}
+                className="min-h-[40px] rounded-xl bg-stone-900 px-4 text-sm font-medium text-white transition-transform duration-100 ease-out hover:bg-stone-800 active:scale-[0.97] cursor-pointer"
+              >
+                Recall search
+              </button>
+              <button
+                type="button"
+                onClick={() => setMarginsOpen(true)}
+                className="min-h-[40px] rounded-xl border border-stone-300 bg-white px-4 text-sm font-medium text-stone-800 transition-transform duration-100 ease-out hover:bg-stone-50 active:scale-[0.97] cursor-pointer"
+              >
+                From your margins
+              </button>
+            </div>
+          </section>
         )}
 
         {!loading && readingStats && shelfDocs.length > 0 && (
@@ -1158,7 +1324,7 @@ export function LibraryShelf({
           <p className="py-12 text-center text-sm text-stone-500">
             Opening your local library...
           </p>
-        ) : documents.length === 0 ? (
+        ) : documents.length === 0 && visibleCompanions.length === 0 ? (
           <section className="rounded-3xl border border-stone-200 bg-white p-6 shadow-xs sm:p-8">
             <p className="text-[11px] font-semibold uppercase tracking-[0.18em] text-amber-800">
               Reading Circles, on the page
@@ -1193,6 +1359,25 @@ export function LibraryShelf({
               >
                 Import Book
               </button>
+              <button
+                type="button"
+                disabled={importDisabled}
+                onClick={() => setReadingImportOpen(true)}
+                className="min-h-[44px] rounded-xl border border-stone-300 bg-white px-5 text-sm font-medium text-stone-800 transition-transform duration-100 ease-out hover:bg-amber-50 active:scale-[0.97] disabled:opacity-50 cursor-pointer"
+              >
+                Import reading history
+              </button>
+              <button
+                type="button"
+                disabled={!canImport}
+                onClick={() => {
+                  setSharedCapture(null);
+                  setCaptureOpen(true);
+                }}
+                className="min-h-[44px] rounded-xl border border-amber-300 bg-amber-50 px-5 text-sm font-medium text-amber-900 transition-transform duration-100 ease-out hover:bg-amber-100 active:scale-[0.97] disabled:opacity-50 cursor-pointer"
+              >
+                Capture a quote
+              </button>
             </div>
             <div className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs font-medium">
               <button
@@ -1213,7 +1398,7 @@ export function LibraryShelf({
               )}
             </div>
           </section>
-        ) : shelfDocs.length === 0 ? (
+        ) : shelfDocs.length === 0 && visibleCompanions.length === 0 ? (
           <section className="rounded-2xl border border-stone-200 bg-white p-6 text-center space-y-3">
             <h2 className="marge-serif text-xl font-semibold text-stone-900">
               No books on this shelf
@@ -1316,7 +1501,7 @@ export function LibraryShelf({
                 </h2>
               )}
 
-              {listDocs.length === 0 && !showHero ? (
+              {documents.length > 0 && listDocs.length === 0 && !showHero ? (
                 <div className="rounded-2xl border border-stone-200 bg-white p-6 text-center space-y-3">
                   <p className="text-sm text-stone-700">
                     {search.trim() ? (
@@ -1379,6 +1564,38 @@ export function LibraryShelf({
               )}
             </section>
           </>
+        )}
+
+        {visibleCompanions.length > 0 && (
+          <section aria-label="Companion books" className="space-y-2.5">
+            <div className="space-y-0.5">
+              <h2 className="text-xs font-semibold uppercase tracking-wider text-stone-500">
+                Imported companions ({visibleCompanions.length})
+              </h2>
+              <p className="text-xs text-stone-500">
+                Highlights brought in without an EPUB in Marge yet — open one to read its notebook
+                or link the book.
+              </p>
+            </div>
+            {view === 'list' ? (
+              <div className="space-y-2.5">
+                {visibleCompanions.map((record) => (
+                  <CompanionBookCard
+                    key={record.id}
+                    record={record}
+                    view="list"
+                    onOpen={setCompanionRecord}
+                  />
+                ))}
+              </div>
+            ) : (
+              <div className="grid gap-3 sm:grid-cols-2">
+                {visibleCompanions.map((record) => (
+                  <CompanionBookCard key={record.id} record={record} onOpen={setCompanionRecord} />
+                ))}
+              </div>
+            )}
+          </section>
         )}
       </main>
 
@@ -1697,6 +1914,74 @@ export function LibraryShelf({
         </Suspense>
       )}
 
+      {recallOpen && (
+        <Suspense fallback={null}>
+          <RecallSearchSheet
+            open
+            onClose={() => setRecallOpen(false)}
+            documents={documents}
+            userId={readerId}
+            viewerIds={recallViewerIds}
+            onOpenItem={(entry) => {
+              const loc = entry.locator;
+              if (loc.docHash) {
+                const target = documents.find((d) => d.cts_hash === loc.docHash);
+                if (target) {
+                  if (loc.blockIndex !== undefined && loc.blockIndex >= 0 && onOpenBookAtBlock) {
+                    onOpenBookAtBlock(target, loc.blockIndex);
+                  } else {
+                    onOpenBook(target);
+                  }
+                  return;
+                }
+              }
+              if (loc.recordId) {
+                const record = readingRecords.find((r) => r.id === loc.recordId);
+                if (record) {
+                  setCompanionRecord(record);
+                  return;
+                }
+              }
+              onOpenNotes?.(null);
+            }}
+          />
+        </Suspense>
+      )}
+
+      {marginsOpen && (
+        <Suspense fallback={null}>
+          <FromYourMarginsSheet
+            open
+            onClose={() => setMarginsOpen(false)}
+            documents={documents}
+            userId={readerId}
+            viewerIds={recallViewerIds}
+            onOpenItem={(entry) => {
+              const loc = entry.locator;
+              if (loc.docHash) {
+                const target = documents.find((d) => d.cts_hash === loc.docHash);
+                if (target) {
+                  if (loc.blockIndex !== undefined && loc.blockIndex >= 0 && onOpenBookAtBlock) {
+                    onOpenBookAtBlock(target, loc.blockIndex);
+                  } else {
+                    onOpenBook(target);
+                  }
+                  return;
+                }
+              }
+              if (loc.recordId) {
+                const record = readingRecords.find((r) => r.id === loc.recordId);
+                if (record) {
+                  setCompanionRecord(record);
+                  return;
+                }
+              }
+              onOpenNotes?.(null);
+            }}
+          />
+        </Suspense>
+      )}
+
       {vaultOpen && (
         <Suspense fallback={null}>
           <VaultSyncSheet
@@ -1881,6 +2166,58 @@ export function LibraryShelf({
           </div>
         </div>
       </BottomSheet>
+
+      {captureOpen && (
+        <CaptureSheet
+          open
+          onClose={() => {
+            setCaptureOpen(false);
+            setSharedCapture(null);
+          }}
+          documents={documents}
+          records={readingRecords}
+          initialMode={sharedCapture ? 'share' : undefined}
+          initialQuote={sharedCapture?.quote}
+          sourceUrl={sharedCapture?.url ?? null}
+          sourceTitle={sharedCapture?.title ?? null}
+          onSaved={async () => {
+            await loadReadingRecords();
+          }}
+        />
+      )}
+
+      {readingImportOpen && (
+        <ImportReadingSheet
+          open
+          onClose={() => setReadingImportOpen(false)}
+          documents={documents}
+          onImported={async () => {
+            await loadReadingRecords();
+            await onDocumentsChanged();
+          }}
+        />
+      )}
+
+      {companionRecord && (
+        <CompanionNotebookSheet
+          open
+          record={companionRecord}
+          records={readingRecords}
+          documents={documents}
+          onClose={() => setCompanionRecord(null)}
+          onLinked={() => {
+            void (async () => {
+              const rows = await loadReadingRecords();
+              const updated = rows.find((r) => r.id === companionRecord.id);
+              if (updated) setCompanionRecord(updated);
+            })();
+          }}
+          onAddEpub={() => {
+            setCompanionRecord(null);
+            openPicker();
+          }}
+        />
+      )}
     </div>
   );
 }
