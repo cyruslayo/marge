@@ -799,6 +799,10 @@ export function useGroupSync({
             onStageControlRef.current?.(msg.userId, control);
           }
         } else if (msg.type === 'ERROR') {
+          if (msg.code === 'AUTH_REQUIRED' || msg.code === 'NOT_A_MEMBER') {
+            // The socket backs off on its own; the HTTP pull's 401 drives the sign-in prompt.
+            return;
+          }
           if (msg.code === 'CIRCLE_ARCHIVED' || msg.code === 'BANNED_FROM_CIRCLE') {
             if (docRef.current) clearSavedGroupForDoc(docRef.current.cts_hash);
             onMemberRemovedRef.current?.(groupId);

@@ -574,6 +574,24 @@ const STATIC_CONTENT_TYPES: Record<string, string> = {
   '.epub': 'application/epub+zip',
 };
 
+export const WS_PROTOCOL = 'marge.v1';
+const WS_CAPABILITY_PREFIX = 'cap.';
+/** Close code for a socket refused for missing sign-in or membership. */
+export const WS_CLOSE_UNAUTHORIZED = 4401;
+
+/** Reads a guest capability offered as a `cap.<token>` WebSocket subprotocol. */
+export function capabilityFromProtocols(header: string | string[] | undefined): string | null {
+  const raw = Array.isArray(header) ? header.join(',') : header;
+  if (!raw) return null;
+  for (const part of raw.split(',')) {
+    const value = part.trim();
+    if (value.startsWith(WS_CAPABILITY_PREFIX) && value.length > WS_CAPABILITY_PREFIX.length) {
+      return value.slice(WS_CAPABILITY_PREFIX.length);
+    }
+  }
+  return null;
+}
+
 /**
  * Parses a single `bytes=` range. Returns null when there is no usable range header
  * (serve the whole file), or 'unsatisfiable' when it starts past the end.
@@ -5219,7 +5237,13 @@ export function createMargeServer(options: MargeServerOptions = {}) {
     }
   });
 
-  const wss = new WebSocketServer({ noServer: true });
+  const wss = new WebSocketServer({
+    noServer: true,
+    // Browsers cannot set headers on a WebSocket, so a guest's capability token
+    // rides in Sec-WebSocket-Protocol (`cap.<token>`) instead of the URL, which
+    // proxies log. The server always answers with the plain `marge.v1` protocol.
+    handleProtocols: (protocols) => (protocols.has(WS_PROTOCOL) ? WS_PROTOCOL : false),
+  });
 
   // Mobile carriers often place readers behind CGNATs that drop idle TCP flows
   // without a FIN. A protocol-level ping every 25s keeps the session (and the
@@ -5248,6 +5272,14 @@ export function createMargeServer(options: MargeServerOptions = {}) {
     wsHeartbeatTimer.unref?.();
   }
 
+  /** One explanatory frame, then close with 4401 so clients back off instead of hammering. */
+  function rejectSocket(ws: WebSocket, groupId: string, code: 'AUTH_REQUIRED' | 'NOT_A_MEMBER'): void {
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'ERROR', code, groupId, payload: {}, timestamp: Date.now() }));
+    }
+    ws.close(WS_CLOSE_UNAUTHORIZED, code === 'AUTH_REQUIRED' ? 'sign in required' : 'not a member');
+  }
+
   server.on('upgrade', (req, socket, head) => {
     const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
     if (url.pathname !== '/ws') {
@@ -5259,6 +5291,34 @@ export function createMargeServer(options: MargeServerOptions = {}) {
     // A signed-in session always wins over the client-supplied query param, so a
     // reader cannot claim to be the Circle host by editing the WebSocket URL.
     const sessionUser = userFromRequest(req);
+
+    if (requireAuth) {
+      // Production: the socket's identity comes only from a session or this Circle's
+      // guest capability, and only members (or the host) may join the room. Without
+      // this a stranger who knew a Circle id could take a seat, read live notes and
+      // speak as any user id.
+      const capabilityToken = capabilityFromProtocols(req.headers['sec-websocket-protocol']);
+      const actorId =
+        sessionUser?.id ??
+        (capabilityToken ? repo.verifyCapability(groupId, capabilityToken) : null);
+      const group = repo.getGroup(groupId);
+      // Archived and banned keep their own explanatory frames in the connection handler.
+      const passThrough =
+        group != null &&
+        actorId != null &&
+        (group.archived_at != null || repo.isBannedFromGroup(groupId, actorId));
+      if (!passThrough && (!group || !isMemberActor(group, actorId))) {
+        wss.handleUpgrade(req, socket, head, (ws) => {
+          rejectSocket(ws, groupId, actorId ? 'NOT_A_MEMBER' : 'AUTH_REQUIRED');
+        });
+        return;
+      }
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        wss.emit('connection', ws, req, groupId, actorId as string, Boolean(sessionUser));
+      });
+      return;
+    }
+
     const userId = sessionUser?.id ?? url.searchParams.get('userId') ?? 'anonymous';
     const isAuthenticated = Boolean(sessionUser);
 
@@ -5332,7 +5392,9 @@ export function createMargeServer(options: MargeServerOptions = {}) {
         const entitlements = repo.resolveGroupEntitlements(groupId);
         const members = repo.listMembers(groupId);
         const alreadyMember = members.some((m) => m.user_id === userId);
-        if (!entitlements || alreadyMember || members.length < entitlements.maxMembers) {
+        // In production a seat is only taken through PUT /members/me (invite token,
+        // caps, beta gates). The socket just refreshes an existing member's last-seen.
+        if (requireAuth ? alreadyMember : !entitlements || alreadyMember || members.length < entitlements.maxMembers) {
           repo.upsertMember(groupId, userId);
         }
       }

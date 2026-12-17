@@ -1,18 +1,14 @@
 # Marge production image — Node 22 + SQLite (node:sqlite) + Litestream.
 # Built by `npx wrangler deploy` for Cloudflare Containers (linux/amd64).
-
-# ---------- build ----------
-FROM node:22-slim AS builder
-WORKDIR /app
-
-COPY package.json package-lock.json ./
-RUN npm ci
-
-COPY . .
-RUN npm run build
+#
+# dist/ is NOT rebuilt here: the image copies the exact build that Wrangler also
+# uploads to the edge. A second build inside Docker cannot see .env, so a value
+# like VITE_GOOGLE_CLIENT_ID changes the asset hashes and the container's
+# index.html (served for ?join= / ?edition= share links) would point at scripts
+# the edge does not have. Run `npm run build` (or a deploy script) first.
 
 # ---------- runtime ----------
-FROM node:22-slim AS runner
+FROM node:22-slim
 WORKDIR /app
 
 ENV NODE_ENV=production \
@@ -32,9 +28,9 @@ RUN apt-get update \
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
 
-COPY --from=builder /app/dist ./dist
-COPY --from=builder /app/server ./server
-COPY --from=builder /app/src/core ./src/core
+COPY dist ./dist
+COPY server ./server
+COPY src/core ./src/core
 COPY litestream.yml ./litestream.yml
 COPY scripts/docker-entrypoint.sh ./scripts/docker-entrypoint.sh
 

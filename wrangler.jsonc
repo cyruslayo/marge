@@ -43,5 +43,46 @@
       "binding": "MARGE_BLOBS",
       "bucket_name": "marge-blobs"
     }
-  ]
+  ],
+
+  // Staging: `npm run deploy:staging`. A separate Worker, container, Durable
+  // Object and R2 bucket, so staging never touches production data or its
+  // Litestream backups. Bindings, containers and migrations are not inherited by
+  // Wrangler environments, so they are repeated here. Secrets are per
+  // environment too: `npx wrangler secret put KEY --env staging`, with
+  // R2_BUCKET=marge-blobs-staging. Served at marge-staging.<account>.workers.dev
+  // until a custom domain is attached.
+  "env": {
+    "staging": {
+      "name": "marge-staging",
+      "workers_dev": true,
+      "containers": [
+        {
+          "class_name": "MargeContainer",
+          "image": "./Dockerfile",
+          "max_instances": 1
+        }
+      ],
+      "durable_objects": {
+        "bindings": [
+          {
+            "name": "MARGE_CONTAINER",
+            "class_name": "MargeContainer"
+          }
+        ]
+      },
+      "migrations": [
+        {
+          "tag": "v1",
+          "new_sqlite_classes": ["MargeContainer"]
+        }
+      ],
+      "r2_buckets": [
+        {
+          "binding": "MARGE_BLOBS",
+          "bucket_name": "marge-blobs-staging"
+        }
+      ]
+    }
+  }
 }

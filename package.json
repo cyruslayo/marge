@@ -9,6 +9,8 @@
     "build": "tsc --noEmit && vite build",
     "start": "SERVE_STATIC=1 tsx server/index.ts",
     "deploy": "npm run build && npx wrangler deploy",
+    "build:staging": "tsc --noEmit && vite build --mode staging",
+    "deploy:staging": "npm run build:staging && npx wrangler deploy --env staging",
     "typecheck:cloudflare": "tsc -p cloudflare/tsconfig.json --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
