@@ -66,10 +66,76 @@ function pad2(n: number): string {
   return String(n).padStart(2, '0');
 }
 
-/** Combines native date + time inputs (reader-local) into a UTC epoch ms. */
-export function localDateTimeToEpoch(dateValue: string, timeValue: string): number | null {
+function normalizeLocalSeconds(value: number | undefined): number {
+  if (value === undefined || !Number.isFinite(value)) return 0;
+  return Math.min(59, Math.max(0, Math.trunc(value)));
+}
+
+interface LocalDateTimeOptions {
+  /** Hidden seconds preserved from an edited session (default 0). */
+  seconds?: number;
+  /** Timezone offset of the original session, used to pick the same DST fold. */
+  preferOffsetMinutes?: number;
+}
+
+/**
+ * Combines native date + time inputs (reader-local) into a UTC epoch ms.
+ * For repeated wall times (DST fall-back), `preferOffsetMinutes` picks the
+ * matching occurrence; otherwise the earlier occurrence wins.
+ */
+export function localDateTimeToEpoch(
+  dateValue: string,
+  timeValue: string,
+  options?: LocalDateTimeOptions
+): number | null {
   if (!dateValue || !timeValue) return null;
-  const ms = new Date(dateValue + 'T' + timeValue + ':00').getTime();
+  const seconds = normalizeLocalSeconds(options?.seconds);
+  const dateParts = dateValue.split('-').map(Number);
+  const timeParts = timeValue.split(':').map(Number);
+  if (
+    dateParts.length === 3 &&
+    timeParts.length >= 2 &&
+    [...dateParts, ...timeParts.slice(0, 2)].every(Number.isFinite)
+  ) {
+    const [y, mo, d] = dateParts;
+    const [h, mi] = timeParts;
+    const naiveUtc = Date.UTC(y, mo - 1, d, h, mi, seconds);
+    if (Number.isFinite(naiveUtc)) {
+      const probes = [naiveUtc, naiveUtc - 86_400_000, naiveUtc + 86_400_000];
+      const offsets = new Set(probes.map((ms) => new Date(ms).getTimezoneOffset()));
+      const candidates: number[] = [];
+      for (const offset of offsets) {
+        const epoch = naiveUtc + offset * 60_000;
+        const local = new Date(epoch);
+        if (
+          local.getFullYear() === y &&
+          local.getMonth() === mo - 1 &&
+          local.getDate() === d &&
+          local.getHours() === h &&
+          local.getMinutes() === mi &&
+          local.getSeconds() === seconds &&
+          !candidates.includes(epoch)
+        ) {
+          candidates.push(epoch);
+        }
+      }
+      if (candidates.length > 0) {
+        candidates.sort((a, b) => a - b);
+        if (options?.preferOffsetMinutes !== undefined) {
+          const preferred = candidates.find(
+            (epoch) => new Date(epoch).getTimezoneOffset() === options.preferOffsetMinutes
+          );
+          if (preferred !== undefined) return preferred;
+        }
+        return candidates[0];
+      }
+      // Nonexistent wall time (spring-forward gap): keep the runtime's
+      // normal forward shift rather than rejecting the form.
+      const fallback = new Date(y, mo - 1, d, h, mi, seconds).getTime();
+      return Number.isFinite(fallback) ? fallback : null;
+    }
+  }
+  const ms = new Date(dateValue + 'T' + timeValue + ':' + pad2(seconds)).getTime();
   return Number.isFinite(ms) ? ms : null;
 }
 
@@ -118,6 +184,7 @@ export function formatCivilDateDisplay(value: string): string {
     month: 'short',
     day: 'numeric',
     year: 'numeric',
+    timeZone: 'UTC',
   }).format(new Date(Date.UTC(y, m - 1, d)));
 }
 
@@ -204,6 +271,10 @@ export interface SessionFormValues {
   durationMinutes: string;
   scopeLabel: string;
   scopeFraction: string;
+  /** Hidden seconds carried while editing so the minute input does not drop them. */
+  seconds?: number;
+  /** Original session instant when editing; reused when date/time inputs are unchanged. */
+  originalStartsAt?: number | null;
 }
 
 /** Validates the session form exactly as the server will (title/duration/scope bounds). */
@@ -212,7 +283,23 @@ export function validateSessionForm(values: SessionFormValues): { errors: string
   const title = values.title.trim();
   if (!title) errors.push('Title is needed.');
   else if (title.length > 120) errors.push('Title must be 120 characters or fewer.');
-  const startsAt = localDateTimeToEpoch(values.date, values.time);
+  const originalStartsAt =
+    typeof values.originalStartsAt === 'number' && Number.isFinite(values.originalStartsAt)
+      ? values.originalStartsAt
+      : null;
+  let startsAt: number | null;
+  if (originalStartsAt !== null) {
+    const originalLocal = epochToLocalDateTimeInput(originalStartsAt);
+    startsAt =
+      values.date === originalLocal.date && values.time === originalLocal.time
+        ? originalStartsAt
+        : localDateTimeToEpoch(values.date, values.time, {
+            seconds: values.seconds,
+            preferOffsetMinutes: new Date(originalStartsAt).getTimezoneOffset(),
+          });
+  } else {
+    startsAt = localDateTimeToEpoch(values.date, values.time, { seconds: values.seconds });
+  }
   if (startsAt === null) errors.push('Choose a date and time.');
   const duration = Number(values.durationMinutes);
   if (!Number.isInteger(duration) || duration < 1 || duration > 1440) {
@@ -299,6 +386,8 @@ export function CircleRhythmSheet({
   const [sessionScopeLabel, setSessionScopeLabel] = useState('');
   const [sessionScopeFraction, setSessionScopeFraction] = useState('');
   const [sessionFormErrors, setSessionFormErrors] = useState<string[]>([]);
+  const [sessionSeconds, setSessionSeconds] = useState(0);
+  const [sessionOriginalStartsAt, setSessionOriginalStartsAt] = useState<number | null>(null);
   const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
   const [sessionSaving, setSessionSaving] = useState(false);
   const [cancelTargetId, setCancelTargetId] = useState<string | null>(null);
@@ -448,6 +537,8 @@ export function CircleRhythmSheet({
     setSessionScopeLabel('');
     setSessionScopeFraction('');
     setSessionFormErrors([]);
+    setSessionSeconds(0);
+    setSessionOriginalStartsAt(null);
     setEditingSessionId(null);
   }
 
@@ -457,6 +548,8 @@ export function CircleRhythmSheet({
     setSessionTitle(session.title);
     setSessionDate(local.date);
     setSessionTime(local.time);
+    setSessionSeconds(new Date(session.starts_at).getSeconds());
+    setSessionOriginalStartsAt(session.starts_at);
     setSessionDuration(String(session.duration_minutes));
     setSessionScopeLabel(session.scope_label ?? '');
     setSessionScopeFraction(session.spoiler_scope_fraction !== null ? String(session.spoiler_scope_fraction) : '');
@@ -475,6 +568,8 @@ export function CircleRhythmSheet({
       durationMinutes: sessionDuration,
       scopeLabel: sessionScopeLabel,
       scopeFraction: sessionScopeFraction,
+      seconds: sessionSeconds,
+      originalStartsAt: sessionOriginalStartsAt,
     });
     if (!input) {
       setSessionFormErrors(errors);

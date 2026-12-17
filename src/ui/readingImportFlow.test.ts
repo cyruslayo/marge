@@ -648,3 +648,416 @@ describe('unrepresented imported highlights + synthetic notebook entries', () =>
     expect(quoteSynthetic.anchor.exact).toBe('Unplaced quote');
   });
 });
+
+describe('linked record canonical document safety (HIGH #4)', () => {
+  it('refuses to downgrade an already-linked record when its canonical document is unavailable', () => {
+    const existing = storedRecord({
+      id: 'record-linked',
+      linked_doc_hash: 'doc-dune',
+      linked_document_available: true,
+    });
+    expect(() =>
+      prepare({
+        parsed: parsedImport([duneBook()]),
+        choices: new Map([[0, { kind: 'document', docHash: 'doc-dune' }]]),
+        docs: [],
+        existingRecords: [existing],
+      })
+    ).toThrow(/Canonical document doc-dune.*linked reading record record-linked.*unavailable.*downgrade/i);
+  });
+
+  it('also refuses an explicit companion choice that would downgrade an existing linked record', () => {
+    const existing = storedRecord({
+      id: 'record-linked',
+      linked_doc_hash: 'doc-dune',
+      linked_document_available: true,
+    });
+    expect(() =>
+      prepare({
+        parsed: parsedImport([duneBook()]),
+        choices: new Map([[0, { kind: 'companion' }]]),
+        docs: [],
+        existingRecords: [existing],
+      })
+    ).toThrow(/unavailable.*downgrade/i);
+  });
+});
+
+describe('unavailable linked document companion re-import (deleted document)', () => {
+  it('preserves placed highlights and keeps the linked hash when the linked document was deleted', () => {
+    const first = prepare({
+      parsed: parsedImport([duneBook()]),
+      choices: new Map([[0, { kind: 'document', docHash: 'doc-dune' }]]),
+      docs: [DUNE_DOC],
+      batchId: 'batch-linked-first',
+    });
+    const recordId = first.input.reading_records?.[0].id as string;
+    const storedHighlights = (first.input.imported_highlights ?? []).map(storedFromInput);
+    expect(storedHighlights.length).toBeGreaterThan(0);
+    expect(storedHighlights.every((h) => h.alignment?.status === 'placed')).toBe(true);
+
+    const existing = storedRecord({
+      id: recordId,
+      linked_doc_hash: 'doc-dune',
+      linked_document_available: false,
+    });
+    const book = duneBook({
+      highlights: [
+        ...duneBook().highlights,
+        {
+          kind: 'highlight',
+          quote: 'A newly imported passage that was never placed',
+          note: 'new note',
+          color: 'blue',
+          location: 'Location 120',
+          locationStart: 120,
+          locationEnd: 121,
+          createdAt: '2024-03-05T09:00:00.000Z',
+        },
+      ],
+    });
+
+    const { input, summary } = prepare({
+      parsed: parsedImport([book]),
+      choices: new Map([[0, { kind: 'companion' }]]),
+      docs: [],
+      existingRecords: [existing],
+      existingHighlights: new Map([[recordId, storedHighlights]]),
+      batchId: 'batch-unavailable-reimport',
+    });
+
+    expect(input.reading_records).toHaveLength(1);
+    expect(input.reading_records?.[0].id).toBe(recordId);
+    expect(input.reading_records?.[0].linked_doc_hash).toBe('doc-dune');
+    expect(input.annotation_projections).toHaveLength(0);
+    expect(summary.annotationsMaterialized).toBe(0);
+
+    for (const stored of storedHighlights) {
+      const preserved = (input.imported_highlights ?? []).find((h) => h.id === stored.id);
+      expect(preserved).toBeTruthy();
+      expect(preserved?.alignment).toEqual(stored.alignment);
+      expect(preserved?.materialized_annotation_ids).toEqual(
+        stored.materialized_annotation_ids
+      );
+      expect(preserved?.materialized_annotation_ids?.length).toBeGreaterThan(0);
+    }
+
+    const fresh = (input.imported_highlights ?? []).find((h) =>
+      h.quote?.includes('newly imported passage')
+    );
+    expect(fresh?.alignment?.status).toBe('quote_only');
+    expect(fresh?.alignment?.reasons).toContain('document_unavailable');
+    expect(fresh?.materialized_annotation_ids).toEqual([]);
+
+    expect(summary.highlightsPlaced).toBe(storedHighlights.length);
+    expect(summary.highlightsQuoteOnly).toBe(1);
+    expect(input.summary?.highlights_placed).toBe(storedHighlights.length);
+    expect(input.summary?.highlights_quote_only).toBe(1);
+  });
+
+  it('keeps an existing quote-only highlight quote-only on unavailable re-import', () => {
+    const first = prepare({
+      parsed: parsedImport([duneBook()]),
+      choices: new Map([[0, { kind: 'companion' }]]),
+      batchId: 'batch-companion-first',
+    });
+    const recordId = first.input.reading_records?.[0].id as string;
+    const storedHighlights = (first.input.imported_highlights ?? []).map(storedFromInput);
+    expect(storedHighlights.every((h) => h.alignment?.status === 'quote_only')).toBe(true);
+
+    const existing = storedRecord({
+      id: recordId,
+      linked_doc_hash: 'doc-dune',
+      linked_document_available: false,
+    });
+    const { input, summary } = prepare({
+      parsed: parsedImport([duneBook()]),
+      choices: new Map([[0, { kind: 'companion' }]]),
+      docs: [],
+      existingRecords: [existing],
+      existingHighlights: new Map([[recordId, storedHighlights]]),
+      batchId: 'batch-unavailable-quote-only',
+    });
+
+    expect(input.annotation_projections).toHaveLength(0);
+    for (const stored of storedHighlights) {
+      const preserved = (input.imported_highlights ?? []).find((h) => h.id === stored.id);
+      expect(preserved?.alignment?.status).toBe('quote_only');
+      expect(preserved?.alignment).toEqual(stored.alignment);
+      expect(preserved?.materialized_annotation_ids).toEqual([]);
+    }
+    expect(summary.highlightsPlaced).toBe(0);
+    expect(summary.highlightsQuoteOnly).toBe(storedHighlights.length);
+    expect(input.summary?.highlights_placed).toBe(0);
+  });
+
+  it('updates the source note on a preserved placed highlight while keeping its placement', () => {
+    const placedBook = duneBook({
+      highlights: [
+        {
+          kind: 'highlight',
+          quote: 'I must not fear. Fear is the mind-killer.',
+          note: 'original note',
+          color: 'yellow',
+          location: 'Location 88-90',
+          locationStart: 88,
+          locationEnd: 90,
+          chapter: 'Chapter One',
+          createdAt: '2024-03-04T09:00:00.000Z',
+          externalKey: 'hl-fear-1',
+        },
+      ],
+    });
+    const first = prepare({
+      parsed: parsedImport([placedBook]),
+      choices: new Map([[0, { kind: 'document', docHash: 'doc-dune' }]]),
+      docs: [DUNE_DOC],
+      batchId: 'batch-placed-first',
+    });
+    const recordId = first.input.reading_records?.[0].id as string;
+    const storedHighlights = (first.input.imported_highlights ?? []).map(storedFromInput);
+    const stored = storedHighlights[0];
+    expect(stored.alignment?.status).toBe('placed');
+    expect(stored.materialized_annotation_ids.length).toBeGreaterThan(0);
+
+    const existing = storedRecord({
+      id: recordId,
+      linked_doc_hash: 'doc-dune',
+      linked_document_available: false,
+    });
+    const updatedBook = duneBook({
+      highlights: [
+        {
+          ...placedBook.highlights[0],
+          note: 'updated source note',
+          color: 'blue',
+        },
+      ],
+    });
+    const { input, summary } = prepare({
+      parsed: parsedImport([updatedBook]),
+      choices: new Map([[0, { kind: 'companion' }]]),
+      docs: [],
+      existingRecords: [existing],
+      existingHighlights: new Map([[recordId, storedHighlights]]),
+      batchId: 'batch-unavailable-note-update',
+    });
+
+    expect(input.annotation_projections).toHaveLength(0);
+    const preserved = (input.imported_highlights ?? []).find((h) => h.id === stored.id);
+    expect(preserved).toBeTruthy();
+    expect(preserved?.note).toBe('updated source note');
+    expect(preserved?.color).toBe('blue');
+    expect(preserved?.alignment).toEqual(stored.alignment);
+    expect(preserved?.alignment?.status).toBe('placed');
+    expect(preserved?.materialized_annotation_ids).toEqual(
+      stored.materialized_annotation_ids
+    );
+    expect(summary.highlightsPlaced).toBe(1);
+    expect(summary.highlightsQuoteOnly).toBe(0);
+    expect(input.summary?.highlights_placed).toBe(1);
+  });
+
+  it('does not throw when no stored highlights are supplied for an unavailable linked record', () => {
+    const existing = storedRecord({
+      id: 'record-linked',
+      linked_doc_hash: 'doc-dune',
+      linked_document_available: false,
+    });
+    const { input, summary } = prepare({
+      parsed: parsedImport([duneBook()]),
+      choices: new Map([[0, { kind: 'companion' }]]),
+      docs: [],
+      existingRecords: [existing],
+    });
+
+    expect(input.reading_records?.[0].linked_doc_hash).toBe('doc-dune');
+    expect(input.annotation_projections).toHaveLength(0);
+    for (const h of input.imported_highlights ?? []) {
+      expect(h.alignment?.status).toBe('quote_only');
+      expect(h.alignment?.reasons).toContain('document_unavailable');
+      expect(h.materialized_annotation_ids).toEqual([]);
+    }
+    expect(summary.highlightsPlaced).toBe(0);
+    expect(summary.highlightsQuoteOnly).toBe(2);
+  });
+});
+
+describe('record-namespaced deterministic highlight ids (MEDIUM #6)', () => {
+  const sharedHighlight = {
+    kind: 'highlight' as const,
+    quote: 'I must not fear. Fear is the mind-killer.',
+    location: 'Location 10',
+    locationStart: 10,
+    locationEnd: 10,
+    color: 'yellow',
+    createdAt: '2024-03-04T09:00:00.000Z',
+  };
+  const bookA: ParsedBook = {
+    title: 'Dune',
+    author: 'Frank Herbert',
+    highlights: [{ ...sharedHighlight }],
+  };
+  const bookB: ParsedBook = {
+    title: 'Dune Messiah',
+    author: 'Frank Herbert',
+    highlights: [{ ...sharedHighlight }],
+  };
+  const docA = canonDoc('doc-a', 'Dune', 'Frank Herbert', [
+    'I must not fear. Fear is the mind-killer.',
+  ]);
+  const docB = canonDoc('doc-b', 'Dune Messiah', 'Frank Herbert', [
+    'I must not fear. Fear is the mind-killer.',
+  ]);
+
+  it('gives identical quotes in two books distinct ids and annotation projections in one batch, and is idempotent on re-import', () => {
+    const first = prepare({
+      parsed: parsedImport([bookA, bookB]),
+      choices: new Map<number, BookChoiceState>([
+        [0, { kind: 'document', docHash: 'doc-a' }],
+        [1, { kind: 'document', docHash: 'doc-b' }],
+      ]),
+      docs: [docA, docB],
+      batchId: 'batch-two-books',
+    });
+    expect(first.input.imported_highlights).toHaveLength(2);
+    const [hlA, hlB] = first.input.imported_highlights ?? [];
+    expect(hlA.record_id).not.toBe(hlB.record_id);
+    expect(hlA.id).not.toBe(hlB.id);
+    expect(hlA.id).toContain(hlA.record_id);
+    expect(hlB.id).toContain(hlB.record_id);
+    expect(hlA.dedupe_key).toBe(hlB.dedupe_key);
+    expect(first.input.annotation_projections).toHaveLength(2);
+    const [annA, annB] = first.input.annotation_projections ?? [];
+    expect(annA.id).not.toBe(annB.id);
+    expect(annA.id).toBe('imported:' + hlA.id + ':0');
+    expect(annB.id).toBe('imported:' + hlB.id + ':0');
+
+    const existingRecords = (first.input.reading_records ?? []).map((r) =>
+      storedRecord({
+        id: r.id,
+        title: r.title ?? '',
+        author: r.author ?? null,
+        linked_doc_hash: r.linked_doc_hash ?? null,
+        linked_document_available: true,
+      })
+    );
+    const existingHighlights = new Map(
+      existingRecords.map((r) => [
+        r.id,
+        (first.input.imported_highlights ?? [])
+          .filter((h) => h.record_id === r.id)
+          .map(storedFromInput),
+      ])
+    );
+    const second = prepare({
+      parsed: parsedImport([bookA, bookB]),
+      choices: new Map<number, BookChoiceState>([
+        [0, { kind: 'document', docHash: 'doc-a' }],
+        [1, { kind: 'document', docHash: 'doc-b' }],
+      ]),
+      docs: [docA, docB],
+      existingRecords,
+      existingHighlights,
+      batchId: 'batch-two-books-again',
+    });
+    expect(second.input.imported_highlights?.map((h) => h.id)).toEqual(
+      first.input.imported_highlights?.map((h) => h.id)
+    );
+    expect(second.input.annotation_projections?.map((p) => p.id)).toEqual(
+      first.input.annotation_projections?.map((p) => p.id)
+    );
+  });
+
+  it('keeps identical quotes across books in separate batches distinct while re-importing each idempotently', () => {
+    const firstA = prepare({
+      parsed: parsedImport([bookA]),
+      choices: new Map([[0, { kind: 'companion' }]]),
+      batchId: 'batch-a1',
+    });
+    const recA = firstA.input.reading_records?.[0];
+    const recordA = storedRecord({
+      id: recA?.id as string,
+      title: recA?.title ?? 'Dune',
+      author: recA?.author ?? null,
+    });
+    const highlightsA = (firstA.input.imported_highlights ?? []).map(storedFromInput);
+
+    const firstB = prepare({
+      parsed: parsedImport([bookB]),
+      choices: new Map([[0, { kind: 'companion' }]]),
+      existingRecords: [recordA],
+      existingHighlights: new Map([[recordA.id, highlightsA]]),
+      batchId: 'batch-b1',
+    });
+    const hlA = firstA.input.imported_highlights?.[0];
+    const hlB = firstB.input.imported_highlights?.[0];
+    expect(hlA?.id).toBeTruthy();
+    expect(hlB?.id).toBeTruthy();
+    expect(hlA?.id).not.toBe(hlB?.id);
+    expect(hlA?.record_id).not.toBe(hlB?.record_id);
+    expect(hlA?.dedupe_key).toBe(hlB?.dedupe_key);
+
+    const recB = firstB.input.reading_records?.[0];
+    const recordB = storedRecord({
+      id: recB?.id as string,
+      title: recB?.title ?? 'Dune Messiah',
+      author: recB?.author ?? null,
+    });
+    const secondB = prepare({
+      parsed: parsedImport([bookB]),
+      choices: new Map([[0, { kind: 'companion' }]]),
+      existingRecords: [recordA, recordB],
+      existingHighlights: new Map([
+        [recordA.id, highlightsA],
+        [recordB.id, (firstB.input.imported_highlights ?? []).map(storedFromInput)],
+      ]),
+      batchId: 'batch-b2',
+    });
+    expect(secondB.input.imported_highlights?.[0].id).toBe(hlB?.id);
+  });
+});
+
+describe('cross-source re-import handling (LOW)', () => {
+  it('does not duplicate a passage already imported from another source', () => {
+    const kindleParsed: ParsedImport = {
+      ...parsedImport([duneBook()]),
+      sourceKind: 'kindle-clippings',
+      capabilities: ADAPTER_CAPABILITIES['kindle-clippings'],
+    };
+    const first = prepare({
+      parsed: kindleParsed,
+      choices: new Map([[0, { kind: 'document', docHash: 'doc-dune' }]]),
+      docs: [DUNE_DOC],
+      batchId: 'batch-kindle',
+    });
+    expect(first.input.imported_highlights).toHaveLength(2);
+    expect(first.input.annotation_projections).toHaveLength(2);
+    const rec = first.input.reading_records?.[0];
+    const record = storedRecord({
+      id: rec?.id as string,
+      title: rec?.title ?? 'Dune',
+      author: rec?.author ?? null,
+      linked_doc_hash: 'doc-dune',
+      linked_document_available: true,
+    });
+    const highlights = new Map([
+      [record.id, (first.input.imported_highlights ?? []).map(storedFromInput)],
+    ]);
+
+    const second = prepare({
+      parsed: parsedImport([duneBook()]), // Readwise CSV, same book/passages
+      choices: new Map([[0, { kind: 'document', docHash: 'doc-dune' }]]),
+      docs: [DUNE_DOC],
+      existingRecords: [record],
+      existingHighlights: highlights,
+      batchId: 'batch-readwise',
+    });
+    expect(second.input.imported_highlights).toHaveLength(0);
+    expect(second.input.annotation_projections).toHaveLength(0);
+    expect(second.summary.importedHighlights).toBe(0);
+    expect(second.summary.crossSourceDuplicatesProposed).toBe(2);
+    expect(second.input.reading_records?.[0].id).toBe(record.id);
+    expect(second.input.summary?.cross_source_duplicates_proposed).toBe(2);
+  });
+});

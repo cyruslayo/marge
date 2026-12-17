@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { StoredDocumentWithProgress } from '../workers/rpcTypes';
+import { MAX_INBOX_TEXT_CHARS } from '../core/capture';
 import { LibraryShelf } from './LibraryShelf';
 
 const backend = vi.hoisted(() => ({
@@ -201,6 +202,76 @@ describe('share to marge', () => {
       (b.textContent ?? '').includes('Save capture')
     )!;
     expect((save as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it('keeps an oversized text share parked and surfaces the validation error', async () => {
+    window.history.replaceState(null, '', '/?shared=1');
+    cacheStore.set(SHARED_TEXT_URL, {
+      headers: new Headers({ 'Content-Type': 'application/json' }),
+      blob: async () => new Blob(['{}'], { type: 'application/json' }),
+      text: async () =>
+        JSON.stringify({
+          title: 'Huge Share',
+          text: 'x'.repeat(MAX_INBOX_TEXT_CHARS + 1),
+          url: '',
+        }),
+    });
+
+    await mount();
+    await flush();
+
+    expect(document.querySelector('#capture-quote')).toBeNull();
+    expect(cacheDeletes).not.toContain(SHARED_TEXT_URL);
+    expect(cacheStore.has(SHARED_TEXT_URL)).toBe(true);
+    expect(document.body.textContent).toContain(
+      `Text exceeds ${MAX_INBOX_TEXT_CHARS} characters`
+    );
+    expect(backend.calls).toEqual([]);
+  });
+
+  it('keeps an invalid-URL text share parked and reports the error', async () => {
+    window.history.replaceState(null, '', '/?shared=1');
+    cacheStore.set(SHARED_TEXT_URL, {
+      headers: new Headers({ 'Content-Type': 'application/json' }),
+      blob: async () => new Blob(['{}'], { type: 'application/json' }),
+      text: async () =>
+        JSON.stringify({ title: 'Bad link', text: '', url: 'javascript:alert(1)' }),
+    });
+
+    await mount();
+    await flush();
+
+    expect(document.querySelector('#capture-quote')).toBeNull();
+    expect(cacheDeletes).not.toContain(SHARED_TEXT_URL);
+    expect(cacheStore.has(SHARED_TEXT_URL)).toBe(true);
+    expect(document.body.textContent).toContain('Unsupported URL scheme');
+    expect(backend.calls).toEqual([]);
+  });
+
+  it('opens a parked file and clears a stale text slot when both exist', async () => {
+    window.history.replaceState(null, '', '/?shared=1');
+    cacheStore.set(SHARED_TEXT_URL, {
+      headers: new Headers({ 'Content-Type': 'application/json' }),
+      blob: async () => new Blob(['{}'], { type: 'application/json' }),
+      text: async () =>
+        JSON.stringify({ title: 'Stale text', text: 'old words', url: '' }),
+    });
+    cacheStore.set(SHARED_URL, {
+      headers: new Headers({
+        'Content-Type': 'application/epub+zip',
+        'X-Shared-Filename': encodeURIComponent('Shared Book.epub'),
+      }),
+      blob: async () => new Blob([new Uint8Array([1, 2, 3, 4, 5])], { type: 'application/epub+zip' }),
+    });
+
+    await mount();
+    await flush();
+
+    expect(backend.calls).toContain('ingest:Shared Book.epub:5');
+    expect(opened.map((doc) => doc.cts_hash)).toEqual(['shared-hash']);
+    expect(document.querySelector('#capture-quote')).toBeNull();
+    expect(cacheDeletes).toContain(SHARED_TEXT_URL);
+    expect(cacheDeletes).toContain(SHARED_URL);
   });
 
   it('drops a corrupt text payload gracefully', async () => {

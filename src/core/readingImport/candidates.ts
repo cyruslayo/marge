@@ -198,6 +198,12 @@ export function rankBookCandidates(
     if (sample.length > 0) {
       reasons.push(quoteHitCount > 0 ? `quote_hits_${quoteHitCount}_of_${sample.length}` : 'no_quote_evidence');
     }
+    const hasAuthorMatch = bothAuthors && authorScore >= 0.85;
+    const completeQuoteEvidence = sample.length > 0 && quoteScore === 1;
+    // A republished/translated edition can carry a completely different
+    // title while matching the author exactly and every sampled quote.
+    // That combination is edition-defining evidence even without a hash.
+    const retitledEditionMatch = hasAuthorMatch && completeQuoteEvidence;
 
     // Weighted combination over available components.
     const components: Array<{ weight: number; value: number }> = [
@@ -218,7 +224,11 @@ export function rankBookCandidates(
       confidence = Math.min(confidence, 0.49);
     }
     if (titleScore < 0.5 && !identifierMatch) {
-      confidence = Math.min(confidence, 0.49);
+      if (retitledEditionMatch) {
+        confidence = Math.max(confidence, 0.85);
+      } else {
+        confidence = Math.min(confidence, 0.49);
+      }
     }
     if (sample.length > 0 && quoteHitCount === 0 && !identifierMatch && titleScore < 0.9) {
       confidence = Math.min(confidence, 0.6);
@@ -229,7 +239,6 @@ export function rankBookCandidates(
     // confidence. A second independent evidence type — a near-exact
     // author match, an identifier match, or at least one quote hit —
     // is required for the high tier.
-    const hasAuthorMatch = bothAuthors && authorScore >= 0.85;
     const hasSecondEvidence = hasAuthorMatch || identifierMatch || quoteHitCount > 0;
     if (!hasSecondEvidence) {
       confidence = Math.min(confidence, 0.6);

@@ -256,9 +256,19 @@ function eventLines(event: CalendarEvent): string[] {
   ];
   if (event.time.kind === 'all-day') {
     const start = dateToIcsDate(event.time.date);
-    // DTEND is exclusive: the day after the all-day date.
+    // DTEND is exclusive: the day after the all-day date. At the final
+    // representable civil date (9999-12-31) the next day needs a 5-digit year
+    // that RFC 5545 DATE cannot encode; omit DTEND instead of throwing so a
+    // single max-date milestone never turns the whole feed into a 500. Per
+    // RFC 5545, a DATE DTSTART without DTEND is a one-day event.
     lines.push(`DTSTART;VALUE=DATE:${start}`);
-    lines.push(`DTEND;VALUE=DATE:${dateToIcsDate(addDaysCivil(event.time.date, 1))}`);
+    let end: string | null = null;
+    try {
+      end = dateToIcsDate(addDaysCivil(event.time.date, 1));
+    } catch {
+      end = null;
+    }
+    if (end !== null) lines.push(`DTEND;VALUE=DATE:${end}`);
   } else {
     lines.push(`DTSTART:${formatIcsUtc(event.time.startUtcMs)}`);
     lines.push(`DTEND:${formatIcsUtc(event.time.endUtcMs)}`);

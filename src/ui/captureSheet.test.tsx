@@ -317,6 +317,139 @@ describe('CaptureSheet typed flow', () => {
     expect(document.body.textContent).toContain('Saved to Unsorted captures');
   });
 
+  it('reuses the same batch id on retry after an ambiguous save failure, so undo removes it', async () => {
+    let attempts = 0;
+    const landedBatches = new Set<string>();
+    backend.storage.commitReadingImport = async (input: CommitReadingImportInput) => {
+      attempts++;
+      backend.commits.push(input);
+      if (attempts === 1) {
+        // First commit landed server-side, but its response was lost.
+        landedBatches.add(input.batch_id);
+        throw new Error('network response lost');
+      }
+      return { batch_id: input.batch_id, duplicate: landedBatches.has(input.batch_id) };
+    };
+    await mount();
+    await setTextarea('capture-quote', QUOTE);
+    await click(buttonWith('Save capture'));
+    expect(attempts).toBe(1);
+    expect(document.body.textContent).toContain('Your draft is kept');
+    expect(backend.commits).toHaveLength(1);
+    expect(window.localStorage.getItem('marge:capture-draft:current')).toBeTruthy();
+
+    await click(buttonWith('Save capture'));
+    expect(attempts).toBe(2);
+    expect(backend.commits).toHaveLength(2);
+    expect(backend.commits[1].batch_id).toBe(backend.commits[0].batch_id);
+    expect(document.body.textContent).toContain('Saved to Unsorted captures');
+    expect(window.localStorage.getItem('marge:capture-draft:current')).toBeNull();
+
+    await click(buttonWith('Undo save'));
+    expect(backend.undos).toEqual([backend.commits[0].batch_id]);
+    expect(document.body.textContent).toContain('Undone');
+  });
+
+  it('reuses the same batch id when retrying after the draft was restored', async () => {
+    backend.storage.commitReadingImport = async (input: CommitReadingImportInput) => {
+      backend.commits.push(input);
+      throw new Error('offline');
+    };
+    await mount();
+    await setTextarea('capture-quote', QUOTE);
+    await click(buttonWith('Save capture'));
+    expect(backend.commits).toHaveLength(1);
+    backend.storage.commitReadingImport = async (input: CommitReadingImportInput) => {
+      backend.commits.push(input);
+      return { batch_id: input.batch_id, duplicate: false };
+    };
+
+    const firstRoot = root!;
+    await act(async () => firstRoot.unmount());
+    root = null;
+    host?.remove();
+    await mount();
+    expect(document.querySelector<HTMLTextAreaElement>('#capture-quote')!.value).toBe(QUOTE);
+    await click(buttonWith('Save capture'));
+    expect(backend.commits).toHaveLength(2);
+    expect(backend.commits[1].batch_id).toBe(backend.commits[0].batch_id);
+  });
+
+  it('does not clear the draft or close while a save is in flight, and keeps it on failure', async () => {
+    let rejectCommit: (err: Error) => void = () => undefined;
+    backend.storage.commitReadingImport = (input: CommitReadingImportInput) => {
+      backend.commits.push(input);
+      return new Promise((_resolve, reject) => {
+        rejectCommit = reject;
+      });
+    };
+    await mount();
+    await setTextarea('capture-quote', QUOTE);
+    await act(async () => {
+      (buttonWith('Save capture') as HTMLElement).click();
+    });
+    await flush(10);
+
+    const discard = buttonWith('Discard draft') as HTMLButtonElement;
+    expect(discard).toBeTruthy();
+    expect(discard.disabled).toBe(true);
+    await act(async () => {
+      discard.click();
+    });
+    await flush(5);
+    expect(closed).toBe(0);
+    expect(window.localStorage.getItem('marge:capture-draft:current')).toBeTruthy();
+
+    await act(async () => {
+      rejectCommit(new Error('network down'));
+    });
+    await flush();
+    expect(closed).toBe(0);
+    expect(document.body.textContent).toContain('Your draft is kept');
+    expect(window.localStorage.getItem('marge:capture-draft:current')).toBeTruthy();
+    expect(document.querySelector<HTMLTextAreaElement>('#capture-quote')!.value).toBe(QUOTE);
+
+    const discardAfter = buttonWith('Discard draft') as HTMLButtonElement;
+    expect(discardAfter.disabled).toBe(false);
+    await click(discardAfter);
+    expect(closed).toBe(1);
+    expect(window.localStorage.getItem('marge:capture-draft:current')).toBeNull();
+  });
+
+  it('keeps the persisted draft while saving and clears it once the commit succeeds', async () => {
+    let resolveCommit: (v: unknown) => void = () => undefined;
+    backend.storage.commitReadingImport = (input: CommitReadingImportInput) => {
+      backend.commits.push(input);
+      return new Promise((resolve) => {
+        resolveCommit = resolve;
+      });
+    };
+    await mount();
+    await setTextarea('capture-quote', QUOTE);
+    await act(async () => {
+      (buttonWith('Save capture') as HTMLElement).click();
+    });
+    await flush(10);
+    expect(window.localStorage.getItem('marge:capture-draft:current')).toBeTruthy();
+
+    const discard = buttonWith('Discard draft') as HTMLButtonElement;
+    expect(discard.disabled).toBe(true);
+    await act(async () => {
+      discard.click();
+    });
+    await flush(5);
+    expect(closed).toBe(0);
+    expect(window.localStorage.getItem('marge:capture-draft:current')).toBeTruthy();
+
+    await act(async () => {
+      resolveCommit({ batch_id: backend.commits[0].batch_id, duplicate: false });
+    });
+    await flush();
+    expect(document.body.textContent).toContain('Saved to Unsorted captures');
+    expect(window.localStorage.getItem('marge:capture-draft:current')).toBeNull();
+    expect(closed).toBe(0);
+  });
+
   it('persists a typed draft across remount and clears it on discard', async () => {
     await mount();
     await setTextarea('capture-quote', 'a line worth keeping');
@@ -392,6 +525,40 @@ describe('CaptureSheet voice flow', () => {
     expect(document.querySelector<HTMLTextAreaElement>('#capture-quote')!.value).toBe(QUOTE);
     expect(document.querySelector<HTMLTextAreaElement>('#capture-note')!.value).toBe('keep this note');
   });
+
+  it('does not overwrite typed recovery text when retrying transcription', async () => {
+    stubVoice();
+    let localCalls = 0;
+    backend.localImpl = async () => {
+      localCalls++;
+      if (localCalls === 1) throw new Error('whisper unavailable');
+      return QUOTE;
+    };
+    backend.serverImpl = async () => {
+      throw new Error('offline');
+    };
+    await mount({ initialMode: 'voice' });
+    await click(buttonWith('Record a quote'));
+    await click(buttonWith('Stop recording'));
+    expect(document.body.textContent).toContain('Retry transcription');
+
+    await setTextarea('capture-quote', 'typed recovery quote');
+    await click(buttonWith('Retry transcription'));
+    expect(localCalls).toBe(2);
+    expect(document.querySelector<HTMLTextAreaElement>('#capture-quote')!.value).toBe(
+      'typed recovery quote'
+    );
+  });
+
+  it('keeps typed text when recording again over a draft', async () => {
+    stubVoice();
+    backend.localImpl = async () => QUOTE;
+    await mount({ initialMode: 'voice' });
+    await setTextarea('capture-quote', 'my own words');
+    await click(buttonWith('Record again'));
+    await click(buttonWith('Stop recording'));
+    expect(document.querySelector<HTMLTextAreaElement>('#capture-quote')!.value).toBe('my own words');
+  });
 });
 
 describe('CaptureSheet matching + unsorted', () => {
@@ -411,6 +578,57 @@ describe('CaptureSheet matching + unsorted', () => {
     )!;
     await click(duneRow);
     expect(document.querySelector<HTMLSelectElement>('#capture-target')!.value).toBe('reading:dune');
+  });
+
+  it('ignores a stale match result after the quote changes and keeps a newer search active', async () => {
+    const gates: Array<() => void> = [];
+    let loaderCalls = 0;
+    await mount({
+      documents: [DUNE_DOC],
+      records: [DUNE_RECORD],
+      loadCanonicalDoc: async () => {
+        loaderCalls++;
+        const call = loaderCalls;
+        await new Promise<void>((resolve) => {
+          gates[call] = resolve;
+        });
+        return DUNE_CANON;
+      },
+    });
+    await setTextarea('capture-quote', 'Chapter One begins here in the desert.');
+    await act(async () => {
+      (buttonWith('Find in my books') as HTMLElement).click();
+    });
+    await flush(5);
+    expect(document.body.textContent).toContain('Searching your books…');
+    expect(gates[1]).toBeTruthy();
+
+    // Editing the quote invalidates the in-flight search.
+    await setTextarea('capture-quote', QUOTE);
+    expect(document.body.textContent).not.toContain('Searching your books…');
+
+    // Start a new search for the edited quote, then let the stale one finish.
+    await act(async () => {
+      (buttonWith('Find in my books') as HTMLElement).click();
+    });
+    await flush(5);
+    expect(gates[2]).toBeTruthy();
+    expect(document.body.textContent).toContain('Searching your books…');
+
+    await act(async () => {
+      gates[1]();
+    });
+    await flush();
+    expect(document.body.textContent).not.toContain('Found in this book');
+    expect(document.body.textContent).not.toContain('Save to this book');
+    expect(document.body.textContent).toContain('Searching your books…');
+
+    await act(async () => {
+      gates[2]();
+    });
+    await flush();
+    expect(document.body.textContent).toContain('Found in this book');
+    expect(document.body.textContent).not.toContain('Searching your books…');
   });
 
   it('saves a share capture with source metadata, no fetching', async () => {

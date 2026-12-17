@@ -662,6 +662,108 @@ function levenshteinSimilarity(a: string, b: string): number {
   return 1 - prev[b.length] / maxLen;
 }
 
+function buildBigramCounts(text: string): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (let i = 0; i < text.length - 1; i++) {
+    const bg = text.slice(i, i + 2);
+    counts.set(bg, (counts.get(bg) ?? 0) + 1);
+  }
+  return counts;
+}
+
+function bigramDiceWithCounts(a: string, aCounts: Map<string, number>, b: string): number {
+  if (a.length === 0 && b.length === 0) return 1;
+  if (a.length < 2 || b.length < 2) return a === b ? 1 : 0;
+  let intersection = 0;
+  const seen = new Map<string, number>();
+  for (let i = 0; i < b.length - 1; i++) {
+    const bg = b.slice(i, i + 2);
+    const available = aCounts.get(bg) ?? 0;
+    if (available <= 0) continue;
+    const used = seen.get(bg) ?? 0;
+    if (used < available) {
+      intersection++;
+      seen.set(bg, used + 1);
+    }
+  }
+  return (2 * intersection) / (a.length - 1 + b.length - 1);
+}
+
+/**
+ * Myers' bit-vector edit-distance algorithm generalized to arbitrary
+ * pattern lengths using 32-bit words. A single distance over a
+ * paragraph-length quote is O(pattern * text / 32) word operations,
+ * far cheaper than the O(pattern * text) DP matrix; the per-pattern
+ * character bitmasks are built once and reused for every candidate
+ * slice. Returns the Levenshtein distance between the pattern and text.
+ */
+function createBitParallelEditDistance(pattern: string): (text: string) => number {
+  const m = pattern.length;
+  const words = Math.max(1, Math.ceil(m / 32));
+  const peq = new Map<number, Uint32Array>();
+  for (let i = 0; i < m; i++) {
+    const code = pattern.charCodeAt(i);
+    let bits = peq.get(code);
+    if (!bits) {
+      bits = new Uint32Array(words);
+      peq.set(code, bits);
+    }
+    bits[i >>> 5] |= 1 << (i & 31);
+  }
+  const zero = new Uint32Array(words);
+  const Pv = new Uint32Array(words);
+  const Mv = new Uint32Array(words);
+  const Xv = new Uint32Array(words);
+  const Ph = new Uint32Array(words);
+  const Mh = new Uint32Array(words);
+  const last = words - 1;
+  const topBit = 1 << ((m - 1) & 31);
+  return (text: string): number => {
+    if (m === 0) return text.length;
+    Pv.fill(0xffffffff);
+    Mv.fill(0);
+    let score = m;
+    for (let j = 0; j < text.length; j++) {
+      const Eq = peq.get(text.charCodeAt(j)) ?? zero;
+      let carry = 0;
+      for (let w = 0; w < words; w++) {
+        const eq = Eq[w];
+        const pv = Pv[w];
+        const mv = Mv[w];
+        const xv = (eq | mv) >>> 0;
+        Xv[w] = xv;
+        const sum = ((eq & pv) >>> 0) + pv + carry;
+        carry = sum >= 0x100000000 ? 1 : 0;
+        const sum32 = sum >>> 0;
+        const xh = ((sum32 ^ pv) | eq) >>> 0;
+        Ph[w] = (mv | ~(xh | pv)) >>> 0;
+        Mh[w] = (pv & xh) >>> 0;
+      }
+      if (Ph[last] & topBit) score++;
+      if (Mh[last] & topBit) score--;
+      let phCarry = 1;
+      let mhCarry = 0;
+      for (let w = 0; w < words; w++) {
+        const phw = Ph[w];
+        const mhw = Mh[w];
+        const nextPh = phw >>> 31;
+        const nextMh = mhw >>> 31;
+        Ph[w] = ((phw << 1) | phCarry) >>> 0;
+        Mh[w] = ((mhw << 1) | mhCarry) >>> 0;
+        phCarry = nextPh;
+        mhCarry = nextMh;
+      }
+      for (let w = 0; w < words; w++) {
+        const ph = Ph[w];
+        const xv = Xv[w];
+        Pv[w] = (Mh[w] | ~(xv | ph)) >>> 0;
+        Mv[w] = (ph & xv) >>> 0;
+      }
+    }
+    return score;
+  };
+}
+
 function contextScore(
   joined: string,
   start: number,
@@ -704,6 +806,57 @@ interface ExactOccurrence {
   firstBlock: BlockInfo | undefined;
 }
 
+type OrdinalCheck =
+  | { kind: 'none' }
+  | { kind: 'valid'; index: number }
+  | { kind: 'out_of_range'; reason: string };
+
+/**
+ * Validate an explicit context ordinal (0-based occurrenceIndex takes
+ * precedence over 1-based ordinal). Used even when there is a single
+ * exact occurrence, so an out-of-range ordinal is reported instead of
+ * being ignored by the unique-match shortcut.
+ */
+function checkExplicitOrdinal(context: AlignContext | undefined, count: number): OrdinalCheck {
+  if (!context) return { kind: 'none' };
+  if (typeof context.occurrenceIndex === 'number' && Number.isInteger(context.occurrenceIndex)) {
+    if (context.occurrenceIndex >= 0 && context.occurrenceIndex < count) {
+      return { kind: 'valid', index: context.occurrenceIndex };
+    }
+    return { kind: 'out_of_range', reason: 'exact_occurrence_index_out_of_range' };
+  }
+  if (typeof context.ordinal === 'number' && Number.isInteger(context.ordinal)) {
+    const idx = context.ordinal - 1;
+    if (idx >= 0 && idx < count) return { kind: 'valid', index: idx };
+    return { kind: 'out_of_range', reason: 'exact_ordinal_out_of_range' };
+  }
+  return { kind: 'none' };
+}
+
+function findExactOccurrences(
+  prepared: PreparedDocumentContext,
+  normQuote: string
+): ExactOccurrence[] {
+  if (!normQuote) return [];
+  const { joined, joinedBlocks, barriers } = prepared;
+  const starts = findOccurrences(joined, normQuote).filter(
+    (s) => !crossesBarrier(s, s + normQuote.length, barriers)
+  );
+  return starts
+    .map((start) => ({
+      start,
+      end: start + normQuote.length,
+      firstBlock: firstBlockForRange(joinedBlocks, start),
+    }))
+    .filter((occ) => {
+      const segs = segmentsForRange(joinedBlocks, occ.start, occ.end, 'exact', 1);
+      return (
+        segs.length > 0 &&
+        segs.every((seg) => normalizeText(seg.text) === seg.normalizedText)
+      );
+    });
+}
+
 /** Return the index of the uniquely identified occurrence, or -1. */
 function disambiguateExact(
   occurrences: ExactOccurrence[],
@@ -719,18 +872,11 @@ function disambiguateExact(
     return occ.firstBlock;
   };
 
-  // 1. Explicit occurrence ordinal / index.
-  if (typeof context.occurrenceIndex === 'number' && Number.isInteger(context.occurrenceIndex)) {
-    const idx = context.occurrenceIndex;
-    if (idx >= 0 && idx < occurrences.length) {
-      return { index: idx, reason: 'exact_disambiguated_by_ordinal', confidence: 0.85 };
-    }
-  }
-  if (typeof context.ordinal === 'number' && Number.isInteger(context.ordinal)) {
-    const idx = context.ordinal - 1;
-    if (idx >= 0 && idx < occurrences.length) {
-      return { index: idx, reason: 'exact_disambiguated_by_ordinal', confidence: 0.85 };
-    }
+  // 1. Explicit occurrence ordinal / index. Out-of-range ordinals are
+  //    handled earlier (before the unique-match shortcut as well).
+  const ordinalCheck = checkExplicitOrdinal(context, occurrences.length);
+  if (ordinalCheck.kind === 'valid') {
+    return { index: ordinalCheck.index, reason: 'exact_disambiguated_by_ordinal', confidence: 0.85 };
   }
 
   // 2. Chapter (title or index).
@@ -841,6 +987,131 @@ const FUZZY_PLACE_MARGIN = 0.07;
 const FUZZY_REVIEW_THRESHOLD = 0.75;
 const MAX_ALTERNATIVES = 20;
 
+// Long-quote fuzzy refinement is anchor-based rather than an exhaustive
+// scan of every start in a +/-step window. Without this, a paragraph-
+// length quote evaluates thousands of full Levenshtein matrices (O(L^3)
+// work for one quote). Sampled exact n-gram anchors vote for alignment
+// starts; only a bounded set of starts around the strongest vote
+// clusters is scored, using the bit-parallel edit distance above.
+const LONG_FUZZY_MIN_LENGTH = 200;
+const LONG_FUZZY_ANCHOR_GRAM = 6;
+const LONG_FUZZY_MAX_ANCHORS = 64;
+const LONG_FUZZY_MAX_ANCHOR_OCCURRENCES = 64;
+const LONG_FUZZY_MAX_CLUSTERS = 12;
+const LONG_FUZZY_CLUSTER_RADIUS = 6;
+const LONG_FUZZY_MAX_STARTS = 192;
+const LONG_FUZZY_FULL_DELTA_STARTS = 16;
+const LONG_FUZZY_FALLBACK_STARTS = 16;
+
+interface CoarseCandidate {
+  pos: number;
+  dice: number;
+}
+
+/**
+ * Pick a bounded set of candidate alignment start offsets for a long
+ * quote. Existing coarse positions define the fine-search windows; each
+ * sampled quote n-gram is located inside those windows and votes for
+ * the implied start offset. The highest-support clusters are expanded
+ * by a small radius to absorb cumulative single-word length deltas.
+ * Falls back to a tiny grid around the best coarse positions when no
+ * usable anchors exist, so unrelated long quotes still return quickly.
+ */
+function longFuzzyCandidateStarts(
+  joined: string,
+  normQuote: string,
+  coarse: CoarseCandidate[],
+  step: number
+): number[] {
+  const L = normQuote.length;
+  const maxStart = Math.min(
+    joined.length - 1,
+    Math.max(0, joined.length - Math.max(1, L - 2))
+  );
+  const windows: Array<[number, number]> = [];
+  for (const cand of coarse.slice(0, 12)) {
+    const lo = Math.max(0, cand.pos - step);
+    const hi = Math.min(maxStart, cand.pos + step);
+    if (hi >= lo) windows.push([lo, hi]);
+  }
+  windows.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const merged: Array<[number, number]> = [];
+  for (const w of windows) {
+    const last = merged[merged.length - 1];
+    if (last && w[0] <= last[1] + 1) last[1] = Math.max(last[1], w[1]);
+    else merged.push([w[0], w[1]]);
+  }
+
+  const k = Math.min(LONG_FUZZY_ANCHOR_GRAM, L);
+  const span = L - k;
+  const anchorCount = Math.min(LONG_FUZZY_MAX_ANCHORS, span + 1);
+  const votes = new Map<number, number>();
+  if (merged.length > 0 && span >= 0) {
+    for (let a = 0; a < anchorCount; a++) {
+      const pos = anchorCount === 1 ? 0 : Math.floor((a * span) / (anchorCount - 1));
+      const gram = normQuote.slice(pos, pos + k);
+      if (gram.length !== k) continue;
+      const occurrences: number[] = [];
+      let tooMany = false;
+      for (const [lo, hi] of merged) {
+        const from = lo + pos;
+        const to = Math.min(joined.length - k, hi + pos);
+        if (to < from) continue;
+        let idx = joined.indexOf(gram, from);
+        while (idx !== -1 && idx <= to) {
+          occurrences.push(idx - pos);
+          if (occurrences.length > LONG_FUZZY_MAX_ANCHOR_OCCURRENCES) {
+            tooMany = true;
+            break;
+          }
+          idx = joined.indexOf(gram, idx + 1);
+        }
+        if (tooMany) break;
+      }
+      if (tooMany) continue;
+      for (const start of occurrences) {
+        if (start < 0 || start > maxStart) continue;
+        votes.set(start, (votes.get(start) ?? 0) + 1);
+      }
+    }
+  }
+
+  const selected = new Set<number>();
+  const ranked = [...votes.entries()].sort((a, b) => b[1] - a[1] || a[0] - b[0]);
+  if (ranked.length > 0 && maxStart >= 0) {
+    const topVotes = ranked[0][1];
+    const minVotes = topVotes >= 4 ? Math.max(2, Math.floor(topVotes * 0.1)) : topVotes;
+    const maxClusters = topVotes >= 4 ? LONG_FUZZY_MAX_CLUSTERS : 3;
+    let clusters = 0;
+    for (const [start, voteCount] of ranked) {
+      if (voteCount < minVotes || clusters >= maxClusters) break;
+      clusters++;
+      for (let d = -LONG_FUZZY_CLUSTER_RADIUS; d <= LONG_FUZZY_CLUSTER_RADIUS; d++) {
+        const s = start + d;
+        if (s >= 0 && s <= maxStart) selected.add(s);
+        if (selected.size >= LONG_FUZZY_MAX_STARTS) break;
+      }
+      if (selected.size >= LONG_FUZZY_MAX_STARTS) break;
+    }
+  }
+
+  if (selected.size === 0) {
+    const halfStep = Math.max(1, Math.floor(step / 2));
+    const fallback: number[] = [];
+    for (const cand of coarse.slice(0, 6)) {
+      for (const offset of [0, -halfStep, halfStep]) {
+        const s = Math.max(0, Math.min(maxStart, cand.pos + offset));
+        if (!fallback.includes(s)) fallback.push(s);
+        if (fallback.length >= LONG_FUZZY_FALLBACK_STARTS) break;
+      }
+      if (fallback.length >= LONG_FUZZY_FALLBACK_STARTS) break;
+    }
+    if (fallback.length === 0 && maxStart >= 0) fallback.push(0);
+    return fallback.sort((a, b) => a - b);
+  }
+  return [...selected].sort((a, b) => a - b);
+}
+
 /**
  * Align one quote to a document (or to a prepared context from
  * {@link prepareDocumentForAlignment}). See module doc for the
@@ -884,28 +1155,29 @@ export function alignQuoteToDocument(
   // Occurrences crossing a continuity barrier, or whose raw segments do
   // not verify under whole-string normalization (e.g. a match boundary
   // inside an expanded/composed cluster), are not exact occurrences.
-  const starts = findOccurrences(joined, normQuote).filter(
-    (s) => !crossesBarrier(s, s + normQuote.length, barriers)
-  );
-  const occurrences: ExactOccurrence[] = starts
-    .map((start) => ({
-      start,
-      end: start + normQuote.length,
-      firstBlock: firstBlockForRange(joinedBlocks, start),
-    }))
-    .filter((occ) => {
-      const segs = segmentsForRange(joinedBlocks, occ.start, occ.end, 'exact', 1);
-      return (
-        segs.length > 0 &&
-        segs.every((seg) => normalizeText(seg.text) === seg.normalizedText)
-      );
-    });
+  const occurrences = findExactOccurrences(prepared, normQuote);
   if (occurrences.length > 0) {
     const toAlternative = (occ: ExactOccurrence, confidence: number): AlignmentAlternative => ({
       segments: segmentsForRange(joinedBlocks, occ.start, occ.end, 'exact', confidence),
       method: 'exact',
       confidence,
     });
+
+    // An explicit ordinal that does not exist in the document is a
+    // conflict, not a hint to fall through to other heuristics — even
+    // when there is only a single exact occurrence.
+    const ordinalCheck = checkExplicitOrdinal(context, occurrences.length);
+    if (ordinalCheck.kind === 'out_of_range') {
+      return {
+        status: 'needs_review',
+        method: 'exact',
+        confidence: Math.min(0.5, 1 / occurrences.length),
+        segments: [],
+        alternatives: occurrences.slice(0, MAX_ALTERNATIVES).map((o) => toAlternative(o, 1)),
+        reasons: [ordinalCheck.reason],
+        occurrenceCount: occurrences.length,
+      };
+    }
 
     if (occurrences.length === 1) {
       const occ = occurrences[0];
@@ -965,20 +1237,19 @@ export function alignQuoteToDocument(
   }
 
   const step = Math.max(1, Math.floor(L / 6));
-  interface Coarse {
-    pos: number;
-    dice: number;
-  }
-  const coarse: Coarse[] = [];
+  const quoteBigramCounts = buildBigramCounts(normQuote);
+  const diceWithQuote = (slice: string): number =>
+    bigramDiceWithCounts(normQuote, quoteBigramCounts, slice);
+  const coarse: CoarseCandidate[] = [];
   const maxStart = Math.max(0, joined.length - Math.max(1, L - 1));
   for (let pos = 0; pos <= maxStart; pos += step) {
     const slice = joined.slice(pos, pos + L);
-    const dice = bigramDice(normQuote, slice);
+    const dice = diceWithQuote(slice);
     if (dice >= 0.45) coarse.push({ pos, dice });
   }
   if (joined.length >= L) {
     const tail = joined.length - L;
-    const dice = bigramDice(normQuote, joined.slice(tail, tail + L));
+    const dice = diceWithQuote(joined.slice(tail, tail + L));
     if (dice >= 0.45 && !coarse.some((c) => c.pos === tail)) coarse.push({ pos: tail, dice });
   }
   if (coarse.length === 0 && joined.length < L + 4) {
@@ -986,32 +1257,60 @@ export function alignQuoteToDocument(
   }
   coarse.sort((a, b) => b.dice - a.dice || a.pos - b.pos);
 
+  const isLongFuzzy = L >= LONG_FUZZY_MIN_LENGTH;
+  const longDistance = isLongFuzzy ? createBitParallelEditDistance(normQuote) : null;
+
   interface Candidate {
     start: number;
     end: number;
     score: number;
   }
   const bestByRange = new Map<string, Candidate>();
-  const consider = (start: number, end: number): void => {
-    if (crossesBarrier(start, end, barriers)) return;
+  const consider = (start: number, end: number): number => {
+    if (end <= start || start < 0 || end > joined.length) return -1;
+    if (crossesBarrier(start, end, barriers)) return -1;
     const slice = joined.slice(start, end);
-    if (slice.length === 0) return;
-    if (bigramDice(normQuote, slice) < 0.45 && slice.length >= 8) return;
-    const score = levenshteinSimilarity(normQuote, slice);
-    if (score < 0.55) return;
+    if (slice.length === 0) return -1;
+    if (!isLongFuzzy && diceWithQuote(slice) < 0.45 && slice.length >= 8) return -1;
+    const score =
+      longDistance !== null
+        ? 1 - longDistance(slice) / Math.max(L, slice.length)
+        : levenshteinSimilarity(normQuote, slice);
+    if (score < 0.55) return -1;
     const key = `${start}:${end}`;
     const prev = bestByRange.get(key);
     if (!prev || score > prev.score) bestByRange.set(key, { start, end, score });
+    return score;
   };
 
-  for (const cand of coarse.slice(0, 12)) {
-    const fineMin = Math.max(0, cand.pos - step);
-    const fineMax = Math.min(joined.length - 1, cand.pos + step);
-    for (let start = fineMin; start <= fineMax; start++) {
-      for (const delta of [-2, -1, 0, 1, 2]) {
+  if (isLongFuzzy) {
+    // Bounded anchor-driven refinement for paragraph-length quotes: score
+    // the best delta-0 slice for each vote-cluster seed, then evaluate the
+    // other length deltas only around the strongest starts.
+    const candidateStarts = longFuzzyCandidateStarts(joined, normQuote, coarse, step);
+    const firstPass = candidateStarts
+      .map((start) => {
+        const end = Math.min(joined.length, start + Math.max(1, L));
+        return { start, end, score: consider(start, end) };
+      })
+      .sort((a, b) => b.score - a.score || a.start - b.start);
+    for (const { start } of firstPass.slice(0, LONG_FUZZY_FULL_DELTA_STARTS)) {
+      for (const delta of [-2, -1, 1, 2]) {
         const end = Math.min(joined.length, start + Math.max(1, L + delta));
         if (end <= start) continue;
         consider(start, end);
+      }
+    }
+  } else {
+    for (const cand of coarse.slice(0, 12)) {
+      const fineMin = Math.max(0, cand.pos - step);
+      const fineMax = Math.min(joined.length - 1, cand.pos + step);
+      for (let start = fineMin; start <= fineMax; start++) {
+        for (const delta of [-2, -1, 0, 1, 2]) {
+          const end = Math.min(joined.length, start + Math.max(1, L + delta));
+          if (end <= start) continue;
+          consider(start, end);
+        }
       }
     }
   }
@@ -1086,13 +1385,21 @@ export function alignQuoteToDocument(
  * Ordinal derived solely from numeric source locations: the 1-based
  * rank of this highlight's `locationStart` among same-quote highlights
  * in the book. Defined only when every same-quote highlight has a
- * finite numeric locationStart and those starts are distinct.
+ * finite numeric locationStart and those starts are distinct, AND the
+ * source highlights can be tied to document occurrences — i.e. the
+ * number of same-quote highlights equals the document's exact occurrence
+ * count. Ranking highlights 1 and 3 out of three source occurrences as
+ * ordinals 1 and 2 would otherwise misplace the third occurrence at
+ * document occurrence 2.
  * Raw export order and any pre-existing `highlight.ordinal` are
  * deliberately ignored here, because neither reliably reflects
  * document order; callers who know better can supply an explicit
  * ordinal via `contextFor`.
  */
-function locationDerivedOrdinals(book: ParsedBook): Map<number, number> {
+function locationDerivedOrdinals(
+  book: ParsedBook,
+  occurrenceCountFor?: (normalizedQuote: string) => number
+): Map<number, number> {
   const groups = new Map<string, Array<{ index: number; start?: number }>>();
   book.highlights.forEach((h, index) => {
     if (!h.quote) return;
@@ -1104,11 +1411,12 @@ function locationDerivedOrdinals(book: ParsedBook): Map<number, number> {
     else groups.set(key, [entry]);
   });
   const result = new Map<number, number>();
-  for (const group of groups.values()) {
+  for (const [key, group] of groups) {
     if (group.length <= 1) continue;
     if (!group.every((e) => typeof e.start === 'number' && Number.isFinite(e.start))) continue;
     const starts = group.map((e) => e.start as number);
     if (new Set(starts).size !== group.length) continue;
+    if (occurrenceCountFor && occurrenceCountFor(key) !== group.length) continue;
     const ranked = [...group].sort((a, b) => (a.start as number) - (b.start as number));
     ranked.forEach((e, rank) => result.set(e.index, rank + 1));
   }
@@ -1130,7 +1438,23 @@ export function alignBookHighlights(
   options?: AlignBookOptions
 ): BookAlignmentResult {
   const prepared = resolvePrepared(doc, options?.prepared);
-  const ordinals = locationDerivedOrdinals(parsedBook);
+  const groupSizes = new Map<string, number>();
+  for (const h of parsedBook.highlights) {
+    if (!h.quote) continue;
+    const key = normalizeText(h.quote);
+    if (!key) continue;
+    groupSizes.set(key, (groupSizes.get(key) ?? 0) + 1);
+  }
+  const occurrenceCountCache = new Map<string, number>();
+  const exactOccurrenceCountFor = (key: string): number => {
+    let count = occurrenceCountCache.get(key);
+    if (count === undefined) {
+      count = findExactOccurrences(prepared, key).length;
+      occurrenceCountCache.set(key, count);
+    }
+    return count;
+  };
+  const ordinals = locationDerivedOrdinals(parsedBook, exactOccurrenceCountFor);
   const entries: AlignedHighlightEntry[] = parsedBook.highlights.map((highlight, index) => {
     const fromHighlight: AlignContext = {};
     if (highlight.chapter) fromHighlight.chapter = highlight.chapter;
@@ -1140,7 +1464,7 @@ export function alignBookHighlights(
     const ord = ordinals.get(index);
     if (ord !== undefined) fromHighlight.ordinal = ord;
     const context = options?.contextFor?.(highlight, index) ?? fromHighlight;
-    const alignment = highlight.quote
+    let alignment: QuoteAlignment = highlight.quote
       ? alignQuoteToDocument(highlight.quote, prepared, context)
       : {
           status: 'quote_only' as const,
@@ -1151,6 +1475,34 @@ export function alignBookHighlights(
           reasons: ['empty_quote'],
           occurrenceCount: 0,
         };
+    const quoteKey = highlight.quote ? normalizeText(highlight.quote) : '';
+    const groupSize = quoteKey ? groupSizes.get(quoteKey) ?? 1 : 1;
+    // Several source highlights share this quote, but the local document
+    // contains only one exact occurrence: without an explicit ordinal we
+    // cannot tell which source highlight maps here (and the unique-match
+    // shortcut would otherwise place all of them at confidence 1).
+    if (
+      quoteKey &&
+      groupSize > 1 &&
+      alignment.status === 'placed' &&
+      alignment.method === 'exact' &&
+      typeof context.ordinal !== 'number' &&
+      typeof context.occurrenceIndex !== 'number' &&
+      exactOccurrenceCountFor(quoteKey) === 1
+    ) {
+      alignment = {
+        status: 'needs_review',
+        method: 'exact',
+        confidence: Math.min(0.5, 1 / groupSize),
+        segments: [],
+        alternatives:
+          alignment.segments.length > 0
+            ? [{ segments: alignment.segments, method: 'exact', confidence: alignment.confidence }]
+            : alignment.alternatives,
+        reasons: ['exact_ambiguous'],
+        occurrenceCount: alignment.occurrenceCount,
+      };
+    }
     return { index, highlight, alignment };
   });
 

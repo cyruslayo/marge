@@ -17,6 +17,16 @@ async function handleShareTarget(request) {
   try {
     const formData = await request.formData();
     const cache = await caches.open(SHARE_CACHE);
+    const fileUrl = new URL(SHARED_FILE_PATH, self.location.origin).href;
+    const textUrl = new URL(SHARED_TEXT_PATH, self.location.origin).href;
+    const clearSlot = async (url) => {
+      if (typeof cache.delete !== 'function') return;
+      try {
+        await cache.delete(url);
+      } catch {
+        // Best-effort: the new share still writes its own slot below.
+      }
+    };
     const textPart = (name) => {
       const value = formData.get(name);
       return typeof value === 'string' ? value : '';
@@ -24,28 +34,25 @@ async function handleShareTarget(request) {
     const title = textPart('title');
     const text = textPart('text');
     const url = textPart('url');
-    let parkedText = false;
+    const file = formData.get('file');
+    if (file instanceof File) {
+      // Last write wins: clear any unconsumed text share so this file opens.
+      await clearSlot(textUrl);
+      const headers = new Headers();
+      headers.set('Content-Type', file.type || 'application/octet-stream');
+      headers.set('X-Shared-Filename', encodeURIComponent(file.name));
+      await cache.put(new Request(fileUrl), new Response(file, { headers }));
+      return Response.redirect(new URL('/?shared=1', self.location.origin).href, 303);
+    }
     if (title.trim() || text.trim() || url.trim()) {
+      // Last write wins: clear any unconsumed file share so this text opens.
+      await clearSlot(fileUrl);
       await cache.put(
-        new Request(new URL(SHARED_TEXT_PATH, self.location.origin).href),
+        new Request(textUrl),
         new Response(JSON.stringify({ title, text, url }), {
           headers: { 'Content-Type': 'application/json' },
         })
       );
-      parkedText = true;
-    }
-    const file = formData.get('file');
-    if (file instanceof File) {
-      const headers = new Headers();
-      headers.set('Content-Type', file.type || 'application/octet-stream');
-      headers.set('X-Shared-Filename', encodeURIComponent(file.name));
-      await cache.put(
-        new Request(new URL(SHARED_FILE_PATH, self.location.origin).href),
-        new Response(file, { headers })
-      );
-      return Response.redirect(new URL('/?shared=1', self.location.origin).href, 303);
-    }
-    if (parkedText) {
       return Response.redirect(new URL('/?shared=1', self.location.origin).href, 303);
     }
   } catch {

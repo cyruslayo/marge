@@ -1151,6 +1151,14 @@ CREATE TABLE IF NOT EXISTS group_reading_plans (
   version INTEGER NOT NULL DEFAULT 1
 );
 
+-- Circle Rhythm: durable monotonic plan version per Circle. Kept when the
+-- active plan is deleted so recreating it never reuses a lower version and
+-- calendar clients never see milestone SEQUENCE go backwards.
+CREATE TABLE IF NOT EXISTS group_reading_plan_versions (
+  group_id TEXT PRIMARY KEY,
+  last_version INTEGER NOT NULL DEFAULT 0
+);
+
 -- Circle Rhythm: host-scheduled timed live sessions. sequence is the ICS
 -- SEQUENCE (increments on edit/cancel); cancelled sessions are kept so the
 -- feed can publish STATUS:CANCELLED under the stable UID.
@@ -1693,6 +1701,24 @@ export function createServerRepository(
     db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;');
   }
   db.exec(SERVER_SCHEMA_SQL);
+
+  // Backfill monotonic plan versions for databases created before the version
+  // ledger existed (and keep the max when it already has an entry).
+  const existingPlanVersions = db
+    .prepare('SELECT group_id, version FROM group_reading_plans')
+    .all() as Array<{ group_id: unknown; version: unknown }>;
+  if (existingPlanVersions.length > 0) {
+    const stmtSeedPlanVersion = db.prepare(`
+      INSERT INTO group_reading_plan_versions (group_id, last_version)
+      VALUES (?, ?)
+      ON CONFLICT(group_id) DO UPDATE SET
+        last_version = MAX(group_reading_plan_versions.last_version, excluded.last_version)
+    `);
+    for (const row of existingPlanVersions) {
+      const version = Number(row.version);
+      stmtSeedPlanVersion.run(String(row.group_id), Number.isFinite(version) ? Math.max(0, Math.trunc(version)) : 0);
+    }
+  }
 
   const groupCols = db.prepare('PRAGMA table_info(groups)').all() as Array<{ name: string }>;
   if (!groupCols.some((c) => c.name === 'host_public_jwk')) {
@@ -3345,13 +3371,31 @@ export function createServerRepository(
       const planJson = JSON.stringify(plan);
       db.exec('BEGIN IMMEDIATE');
       try {
+        const active = db
+          .prepare('SELECT version FROM group_reading_plans WHERE group_id = ?')
+          .get(groupId) as { version?: unknown } | undefined;
+        const ledger = db
+          .prepare('SELECT last_version FROM group_reading_plan_versions WHERE group_id = ?')
+          .get(groupId) as { last_version?: unknown } | undefined;
+        const activeVersion = Number(active?.version ?? 0);
+        const lastVersion = Number(ledger?.last_version ?? 0);
+        const previous = Math.max(
+          Number.isFinite(activeVersion) ? activeVersion : 0,
+          Number.isFinite(lastVersion) ? lastVersion : 0
+        );
+        const version = previous + 1;
         db.prepare(
           'INSERT INTO group_reading_plans (group_id, plan_json, updated_by, updated_at, version) ' +
-            'VALUES (?, ?, ?, ?, 1) ' +
+            'VALUES (?, ?, ?, ?, ?) ' +
             'ON CONFLICT(group_id) DO UPDATE SET ' +
             'plan_json = excluded.plan_json, updated_by = excluded.updated_by, ' +
-            'updated_at = excluded.updated_at, version = group_reading_plans.version + 1'
-        ).run(groupId, planJson, updatedBy, now);
+            'updated_at = excluded.updated_at, version = excluded.version'
+        ).run(groupId, planJson, updatedBy, now, version);
+        db.prepare(
+          'INSERT INTO group_reading_plan_versions (group_id, last_version) VALUES (?, ?) ' +
+            'ON CONFLICT(group_id) DO UPDATE SET ' +
+            'last_version = MAX(group_reading_plan_versions.last_version, excluded.last_version)'
+        ).run(groupId, version);
         db.exec('COMMIT');
       } catch (err) {
         db.exec('ROLLBACK');

@@ -35,7 +35,6 @@ import { mediaClient, storageClient } from '../workers/workerClient';
 import { transcribeWithLocalWhisper } from '../workers/whisperClient';
 import { BottomSheet } from './BottomSheet';
 import { useVoiceRecorder } from './useVoiceRecorder';
-import { newImportBatchId } from './readingImportFlow';
 import {
   UNSORTED_RECORD_ID,
   UNSORTED_RECORD_TITLE,
@@ -46,6 +45,7 @@ import {
   isUnsortedRecord,
   syntheticRecordForDocument,
   prepareCaptureCommit,
+  captureImportBatchId,
   type CaptureCandidate,
   type CaptureUiMode,
 } from './captureFlow';
@@ -199,6 +199,7 @@ export function CaptureSheet({
   const [audioMime, setAudioMime] = useState('audio/webm');
   const audioRef = useRef<ArrayBuffer | null>(null);
   const [matching, setMatching] = useState(false);
+  const matchRequestTokenRef = useRef(0);
   const [candidates, setCandidates] = useState<CaptureCandidate[] | null>(null);
   const [matchChecked, setMatchChecked] = useState(false);
   const [matchError, setMatchError] = useState<string | null>(null);
@@ -426,7 +427,9 @@ export function CaptureSheet({
       transcriptionAttempts: attempts,
       error: null,
       failureStage: null,
-      userEditedQuote: false,
+      // Keep next.userEditedQuote: the flag is monotonic for the life of a
+      // draft, so retrying/re-recording never lets a transcript overwrite
+      // text the reader typed (while a fresh draft still fills normally).
     };
     draftRef.current = manual;
     setDraft(manual);
@@ -499,6 +502,10 @@ export function CaptureSheet({
 
   // ---- Editing ---------------------------------------------------------
   const handleQuoteChange = (text: string) => {
+    // Invalidate any in-flight match for the old quote right away; its
+    // late result must not populate candidates for the edited text.
+    matchRequestTokenRef.current += 1;
+    setMatching(false);
     setCandidates(null);
     setMatchChecked(false);
     setMatchError(null);
@@ -526,6 +533,8 @@ export function CaptureSheet({
       setMatchError('Add a quote before searching your books.');
       return;
     }
+    const requestToken = matchRequestTokenRef.current + 1;
+    matchRequestTokenRef.current = requestToken;
     setMatchError(null);
     setMatching(true);
     // A failed save/match can be left behind; get back to an editable
@@ -550,6 +559,9 @@ export function CaptureSheet({
         documents,
         loadCanonicalDoc: loader,
       });
+      if (matchRequestTokenRef.current !== requestToken || draftRef.current.quoteText !== quote) {
+        return;
+      }
       setCandidates(found);
       setMatchChecked(true);
       dispatch({
@@ -558,11 +570,18 @@ export function CaptureSheet({
         requestId,
       });
     } catch {
+      if (matchRequestTokenRef.current !== requestToken || draftRef.current.quoteText !== quote) {
+        return;
+      }
       dispatch({ type: 'match_failed', message: 'Matching did not finish. Your quote is unchanged — try again.', requestId });
       setMatchError('Matching did not finish. Your quote is unchanged — try again.');
       setMatchChecked(true);
     } finally {
-      setMatching(false);
+      // Only the current request may clear the spinner; a stale completion
+      // must not clear matching for a newer request.
+      if (matchRequestTokenRef.current === requestToken) {
+        setMatching(false);
+      }
     }
   }, [dispatch, documents, loader, records]);
 
@@ -642,7 +661,9 @@ export function CaptureSheet({
         existingHighlights = undefined;
       }
 
-      const batchId = newImportBatchId();
+      // Stable per captureId so retries after an ambiguous failure commit
+      // under the same batch id and Undo targets the batch that landed.
+      const batchId = captureImportBatchId(working.captureId);
       const prepared = prepareCaptureCommit({
         capture: {
           captureId: working.captureId,
@@ -714,8 +735,12 @@ export function CaptureSheet({
   }, [onSaved, savedInfo, undoing, undone]);
 
   const handleDiscard = useCallback(() => {
-    dispatch({ type: 'discard' });
-    clearPersistedDraft(draftRef.current.captureId);
+    // The reducer ignores discard while a save is in flight; never clear
+    // the persisted draft or close over an in-flight commit.
+    if (savingRef.current || draftRef.current.status === 'saving') return;
+    const next = dispatch({ type: 'discard' });
+    if (next.status !== 'discarded') return;
+    clearPersistedDraft(next.captureId);
     onClose();
   }, [dispatch, onClose]);
 
@@ -1068,8 +1093,9 @@ export function CaptureSheet({
             {hasText && (
               <button
                 type="button"
+                disabled={saving || draft.status === 'saving'}
                 onClick={handleDiscard}
-                className="min-h-[36px] w-full rounded-xl text-sm text-stone-500 hover:bg-stone-100 cursor-pointer"
+                className="min-h-[36px] w-full rounded-xl text-sm text-stone-500 hover:bg-stone-100 disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
               >
                 Discard draft
               </button>

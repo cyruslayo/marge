@@ -483,6 +483,112 @@ describe('readwiseClient: refresh cursor/commit contract', () => {
     expect(total).toBe(3);
   });
 
+  it('incremental cursor uses server updated_at, not a fast local clock', async () => {
+    const rec = recordingFetch(async (endpoint, page) => pagedHandler(endpoint, page));
+    const fastNow = Date.parse('2024-03-20T00:10:00.000Z');
+    const client = createReadwiseClient({
+      token: TOKEN,
+      fetchImpl: rec.fetchImpl,
+      pageLimit: 2,
+      now: () => fastNow,
+    });
+    const input: ReadwiseCursorState = {
+      updatedAfter: '2024-01-01T00:00:00.000Z',
+      lastFullSyncAt: 111,
+      version: 1,
+    };
+    const result = await client.refresh({ cursor: input });
+    // Latest observed updated_at is 2024-03-15, behind the local clock.
+    expect(result.nextCursor).toEqual({
+      updatedAfter: '2024-03-15T00:00:00.000Z',
+      lastFullSyncAt: 111,
+      version: 1,
+    });
+    expect(Date.parse(result.nextCursor.updatedAfter ?? '')).toBeLessThan(fastNow);
+    expect(result.proposedNextCursor).toEqual(result.nextCursor);
+  });
+
+  it('empty incremental refresh keeps the input watermark unchanged', async () => {
+    const rec = recordingFetch(async (endpoint) =>
+      fakeResponse(200, pageBody(endpoint, [], null, 0), {
+        Date: 'Wed, 20 Mar 2024 00:05:00 GMT',
+      })
+    );
+    const client = createReadwiseClient({
+      token: TOKEN,
+      fetchImpl: rec.fetchImpl,
+      pageLimit: 2,
+      now: () => Date.parse('2024-03-20T00:10:00.000Z'),
+    });
+    const input: ReadwiseCursorState = {
+      updatedAfter: '2024-03-01T12:34:56.000Z',
+      lastFullSyncAt: 42,
+      version: 1,
+    };
+    const result = await client.refresh({ cursor: input });
+    expect(result.nextCursor).toEqual(input);
+    expect(result.parsed.books).toHaveLength(0);
+    for (const call of rec.calls) {
+      expect(new URL(call.url).searchParams.get('updated_after')).toBe(input.updatedAfter);
+    }
+
+    // With no prior watermark, an empty incremental refresh leaves it unset
+    // instead of inventing one from the local clock or fetch time.
+    const fresh = await client.refresh({ cursor: null });
+    expect(fresh.nextCursor.updatedAfter).toBeUndefined();
+    expect(fresh.nextCursor).toEqual({ version: 1 });
+  });
+
+  it('full refresh prefers observed updated_at, then server Date header, never the local clock', async () => {
+    // Observed item timestamp wins over both the server Date header and clock.
+    const observedFetch = recordingFetch(async (endpoint, page) => {
+      const res = await pagedHandler(endpoint, page);
+      res.headers = headerMap({ Date: 'Wed, 20 Mar 2024 00:05:00 GMT' });
+      return res;
+    });
+    const observedClient = createReadwiseClient({
+      token: TOKEN,
+      fetchImpl: observedFetch.fetchImpl,
+      pageLimit: 2,
+      now: () => Date.parse('2024-03-20T00:10:00.000Z'),
+    });
+    const observed = await observedClient.refresh({ full: true });
+    expect(observed.nextCursor.updatedAfter).toBe('2024-03-15T00:00:00.000Z');
+    expect(observed.nextCursor.lastFullSyncAt).toBe(Date.parse('2024-03-20T00:10:00.000Z'));
+
+    // No items: fall back to the server's HTTP Date header, not local clock.
+    const emptyWithDate = recordingFetch(async (endpoint) =>
+      fakeResponse(200, pageBody(endpoint, [], null, 0), {
+        Date: 'Wed, 20 Mar 2024 00:05:00 GMT',
+      })
+    );
+    const dateClient = createReadwiseClient({
+      token: TOKEN,
+      fetchImpl: emptyWithDate.fetchImpl,
+      now: () => Date.parse('2024-03-20T00:10:00.000Z'),
+    });
+    const fromDate = await dateClient.refresh({
+      full: true,
+      cursor: { updatedAfter: '2024-01-01T00:00:00.000Z', version: 1 },
+    });
+    expect(fromDate.nextCursor.updatedAfter).toBe('2024-03-20T00:05:00.000Z');
+    expect(fromDate.nextCursor.lastFullSyncAt).toBe(Date.parse('2024-03-20T00:10:00.000Z'));
+
+    // No items and no server Date header: leave the watermark unset rather
+    // than advancing to the local clock.
+    const emptyNoDate = recordingFetch(async (endpoint) =>
+      fakeResponse(200, pageBody(endpoint, [], null, 0))
+    );
+    const noDateClient = createReadwiseClient({
+      token: TOKEN,
+      fetchImpl: emptyNoDate.fetchImpl,
+      now: () => Date.parse('2024-03-20T00:10:00.000Z'),
+    });
+    const noDate = await noDateClient.refresh({ full: true });
+    expect(noDate.nextCursor.updatedAfter).toBeUndefined();
+    expect(noDate.nextCursor.lastFullSyncAt).toBe(Date.parse('2024-03-20T00:10:00.000Z'));
+  });
+
   it('dedupes overlapping pages by external key', async () => {
     const rec = recordingFetch(async (endpoint, page) => {
       if (endpoint === 'highlights') {

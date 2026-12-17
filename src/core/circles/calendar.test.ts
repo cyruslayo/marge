@@ -51,6 +51,18 @@ describe('buildIcsCalendar examples', () => {
     expect(ics.replaceAll('\r\n', '')).not.toContain('\r');
   });
 
+  it('renders a max-date 9999-12-31 all-day deadline without overflowing exclusive DTEND', () => {
+    const ics = buildIcsCalendar(
+      [milestoneToCalendarEvent({ label: 'Last representable day', dueDate: '9999-12-31' }, { uid: 'max@test' })],
+      { nowUtcMs: NOW },
+    );
+    expect(ics).toContain('DTSTART;VALUE=DATE:99991231');
+    expect(ics).not.toContain('DTEND;VALUE=DATE:10000');
+    const parsed = parseIcsCalendar(ics);
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0].time).toEqual({ kind: 'all-day', date: '9999-12-31' });
+  });
+
   it('builds timed live sessions in UTC and round-trips them', () => {
     const start = Date.UTC(2026, 2, 8, 15, 0, 0);
     const end = Date.UTC(2026, 2, 8, 16, 0, 0);

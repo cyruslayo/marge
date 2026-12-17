@@ -397,7 +397,7 @@ export function buildCircleCalendarFeed(input: {
     for (const raw of input.plan.milestones as unknown[]) {
       if (!isRecord(raw)) continue;
       const label = typeof raw.label === 'string' ? raw.label : '';
-      const dueDate = typeof raw.dueDate === 'string' ? raw.dueDate : null;
+      const dueDate = raw.dueDate === undefined || raw.dueDate === null ? null : canonicalCivilDate(raw.dueDate);
       if (!label.trim() || !dueDate) continue;
       const milestoneId = typeof raw.id === 'string' && raw.id.trim() ? raw.id : label;
       const fraction = raw.targetFraction;

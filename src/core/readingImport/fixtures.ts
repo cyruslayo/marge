@@ -72,3 +72,11 @@ second line of note",88-90,Chapter One,blue,highlight,2024-03-04T09:00:00.000Z
 export const READWISE_CSV_SNAKE = `highlight_id,book_title,author,highlight_text,note_text,location,chapter_title,colour,created_at,highlight_type
 201,Piranesi,Susanna Clarke,The Beauty of the House is immeasurable,,10-12,Chapter 1,rose,highlight,2024-05-01T08:00:00.000Z
 `;
+
+export const READWISE_CSV_STANDARD = `Highlight ID,Book ID,Book Title,Author,Highlight,Note,Location,Chapter,Color,Highlighted at,Last synced at,Amazon Book ID
+301,4001,The Waves,Virginia Woolf,"I am made and remade continually.",,Location 12-14,Chapter 1,yellow,2024-01-02T10:11:12.000Z,2024-01-03T09:00:00.000Z,B000FC0SIM
+`;
+
+export const READWISE_CSV_NO_UPDATED_AT = `Highlight ID,Book ID,Book Title,Author,Highlight,Location,Amazon Book ID
+302,4001,The Waves,Virginia Woolf,"I am made and remade continually.",Location 12-14,B000FC0SIM
+`;

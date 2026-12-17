@@ -34,6 +34,7 @@ import {
 import { ImportReadingSheet } from './ImportReadingSheet';
 import { CaptureSheet } from './CaptureSheet';
 import { tryCreateInboxItem } from '../core/capture';
+import { isUnsortedRecord, isUnsortedRecordId } from './captureFlow';
 import { ProfileEditor } from './ProfileEditor';
 import { removeBlockedUser, useBlockedUsers } from './SafetyActions';
 import {
@@ -420,6 +421,20 @@ export function LibraryShelf({
     [companionRecords, search, filter, sort, activeShelf]
   );
 
+  // Unsorted captures belong in All Notes, never as a linkable companion
+  // notebook. Guard every path that opens a companion record.
+  const openCompanionRecord = useCallback(
+    (record: StoredReadingRecord) => {
+      if (isUnsortedRecord(record)) {
+        setCompanionRecord(null);
+        onOpenNotes?.(null);
+        return;
+      }
+      setCompanionRecord(record);
+    },
+    [onOpenNotes]
+  );
+
   // Chip counts follow the search, but not the active filter.
   const counts = useMemo(() => {
     const searched = shelfDocs.filter((doc) => matchDoc(doc, search));
@@ -774,9 +789,10 @@ export function LibraryShelf({
         if (!cached && !textCached) return;
 
         // A text/URL share (no file) opens the capture sheet prefilled.
-        // Corrupt or invalid payloads are dropped gracefully.
+        // Validate the parked payload before consuming the slot: invalid or
+        // oversized shares stay parked and surface an error instead of being
+        // silently dropped. Only an unreadable payload is discarded.
         if (textCached && !cached) {
-          await cache.delete(sharedTextUrl).catch(() => false);
           let payload: { title?: unknown; text?: unknown; url?: unknown } | null = null;
           try {
             const raw =
@@ -785,17 +801,27 @@ export function LibraryShelf({
                 : typeof textCached.json === 'function'
                   ? JSON.stringify(await textCached.json())
                   : '';
-            payload = JSON.parse(raw) as { title?: unknown; text?: unknown; url?: unknown };
+            const parsed = JSON.parse(raw) as unknown;
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+              throw new Error('Shared text payload is not an object');
+            }
+            payload = parsed as { title?: unknown; text?: unknown; url?: unknown };
           } catch {
+            await cache.delete(sharedTextUrl).catch(() => false);
+            setError('Could not read the shared text. Try sharing it again.');
             return;
           }
           const itemResult = tryCreateInboxItem({
-            text: typeof payload?.text === 'string' ? payload.text : '',
-            url: typeof payload?.url === 'string' ? payload.url : null,
-            title: typeof payload?.title === 'string' ? payload.title : null,
+            text: typeof payload.text === 'string' ? payload.text : '',
+            url: typeof payload.url === 'string' ? payload.url : null,
+            title: typeof payload.title === 'string' ? payload.title : null,
             receivedAt: Date.now(),
           });
-          if (!itemResult.ok) return;
+          if (!itemResult.ok) {
+            setError(`Could not use the shared text: ${itemResult.error.message}.`);
+            return;
+          }
+          await cache.delete(sharedTextUrl).catch(() => false);
           setSharedCapture({
             quote: itemResult.item.text,
             url: itemResult.item.url,
@@ -1584,14 +1610,14 @@ export function LibraryShelf({
                     key={record.id}
                     record={record}
                     view="list"
-                    onOpen={setCompanionRecord}
+                    onOpen={openCompanionRecord}
                   />
                 ))}
               </div>
             ) : (
               <div className="grid gap-3 sm:grid-cols-2">
                 {visibleCompanions.map((record) => (
-                  <CompanionBookCard key={record.id} record={record} onOpen={setCompanionRecord} />
+                  <CompanionBookCard key={record.id} record={record} onOpen={openCompanionRecord} />
                 ))}
               </div>
             )}
@@ -1935,10 +1961,10 @@ export function LibraryShelf({
                   return;
                 }
               }
-              if (loc.recordId) {
+              if (loc.recordId && !isUnsortedRecordId(loc.recordId)) {
                 const record = readingRecords.find((r) => r.id === loc.recordId);
-                if (record) {
-                  setCompanionRecord(record);
+                if (record && !isUnsortedRecord(record)) {
+                  openCompanionRecord(record);
                   return;
                 }
               }
@@ -1969,10 +1995,10 @@ export function LibraryShelf({
                   return;
                 }
               }
-              if (loc.recordId) {
+              if (loc.recordId && !isUnsortedRecordId(loc.recordId)) {
                 const record = readingRecords.find((r) => r.id === loc.recordId);
-                if (record) {
-                  setCompanionRecord(record);
+                if (record && !isUnsortedRecord(record)) {
+                  openCompanionRecord(record);
                   return;
                 }
               }
@@ -2209,7 +2235,7 @@ export function LibraryShelf({
             void (async () => {
               const rows = await loadReadingRecords();
               const updated = rows.find((r) => r.id === companionRecord.id);
-              if (updated) setCompanionRecord(updated);
+              if (updated && !isUnsortedRecord(updated)) setCompanionRecord(updated);
             })();
           }}
           onAddEpub={() => {

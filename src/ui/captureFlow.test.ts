@@ -10,6 +10,7 @@ import { PERSONAL_GROUP_ID, type StoredDocumentWithProgress, type StoredImported
 import {
   UNSORTED_RECORD_ID,
   alignCaptureCandidates,
+  captureImportBatchId,
   captureMatchFromCandidates,
   findCaptureCandidates,
   documentCaptureRecordId,
@@ -166,6 +167,18 @@ describe('prepareCaptureCommit', () => {
     expect(second.materializedAnnotationIds).toEqual(first.materializedAnnotationIds);
     expect(second.input.imported_highlights![0].id).toBe(first.input.imported_highlights![0].id);
     expect(second.input.batch_id).toBe('batch-b');
+  });
+
+  it('derives a stable batch id from the captureId for retries', () => {
+    const batchId = captureImportBatchId('cap-1');
+    expect(batchId).toBe(captureImportBatchId(' cap-1 '));
+    expect(batchId).not.toBe(captureImportBatchId('cap-2'));
+    const first = prepare({ batchId });
+    const retry = prepare({ batchId: captureImportBatchId('cap-1') });
+    expect(first.input.batch_id).toBe(batchId);
+    expect(retry.input.batch_id).toBe(batchId);
+    expect(retry.highlightId).toBe(first.highlightId);
+    expect(() => captureImportBatchId('  ')).toThrow();
   });
 
   it('refuses to move a capture already saved to a different record', () => {

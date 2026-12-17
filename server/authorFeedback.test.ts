@@ -13,6 +13,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { generateSigningKeyPair, signPayload } from '../src/core/signing';
 import { createMargeServer } from './index';
 
 function sha256Hex(value: string): string {
@@ -94,7 +95,7 @@ describe('Author Feedback Loop server API', () => {
     capabilityToken: string;
   }
 
-  function makeGroup(): Fixture {
+  function makeGroup(overrides: { host_public_jwk?: string } = {}): Fixture {
     groupSeq += 1;
     const n = groupSeq;
     const groupId = 'af-group-' + n;
@@ -109,6 +110,7 @@ describe('Author Feedback Loop server API', () => {
       host_user_id: host.id,
       author_epub_key: 'af-key-' + n + '-1',
       plan_tier: 'author_pass',
+      ...(overrides.host_public_jwk ? { host_public_jwk: overrides.host_public_jwk } : {}),
     });
     repo.upsertMember(groupId, host.id, { display_name: 'Host' });
     repo.upsertMember(groupId, member.id, { display_name: 'Member' });
@@ -161,13 +163,14 @@ describe('Author Feedback Loop server API', () => {
     fx: Fixture,
     actor: Actor,
     pathname: string,
-    init: { method?: string; body?: unknown } = {}
+    init: { method?: string; body?: unknown; headers?: Record<string, string> } = {}
   ): Promise<Response> {
     return fetch(baseUrl + pathname, {
       method: init.method ?? 'GET',
       headers: {
         ...(init.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
         ...headersFor(fx, actor),
+        ...(init.headers ?? {}),
       },
       body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
     });
@@ -236,6 +239,112 @@ describe('Author Feedback Loop server API', () => {
     expect(foreignRevision.status).toBe(400);
   });
 
+  it('resolves revision hash, numeric id and revision_number aliases to one canonical id', async () => {
+    const fx = makeGroup();
+    const revisions = repo.listRevisions(fx.groupId);
+    const rev2Row = revisions.find((r) => String(r.id) === fx.rev2)!;
+    expect(rev2Row).toBeDefined();
+
+    // Current group.cts_hash (== rev2 cts_hash) must resolve to numeric rev2.
+    const byCurrentHash = await createPrompt(fx, {
+      revision_id: fx.hash2,
+      anchor: anchorFor(0, BLOCK0_REV2, 'quick brown fox'),
+    });
+    expect(byCurrentHash.status).toBe(201);
+    expect(byCurrentHash.body.revision_id).toBe(fx.rev2);
+
+    const byNumeric = await createPrompt(fx, {
+      revision_id: fx.rev2,
+      anchor: anchorFor(1, BLOCK0_REV2, 'lazy dog'),
+    });
+    expect(byNumeric.status).toBe(201);
+    expect(byNumeric.body.revision_id).toBe(fx.rev2);
+
+    const byRevisionNumber = await createPrompt(fx, {
+      revision_id: String(rev2Row.revision_number),
+      anchor: anchorFor(2, BLOCK0_REV2, 'river bank'),
+    });
+    expect(byRevisionNumber.status).toBe(201);
+    expect(byRevisionNumber.body.revision_id).toBe(fx.rev2);
+
+    // Older revision hash also canonicalizes to its row's numeric id.
+    const oldByHash = await createPrompt(fx, {
+      revision_id: fx.hash1,
+      anchor: anchorFor(0, BLOCK0_REV1, 'quick brown fox'),
+    });
+    expect(oldByHash.status).toBe(201);
+    expect(oldByHash.body.revision_id).toBe(fx.rev1);
+
+    const rev2Ids = [byCurrentHash.body.id, byNumeric.body.id, byRevisionNumber.body.id];
+    for (const alias of [fx.rev2, fx.hash2, String(rev2Row.revision_number)]) {
+      const list = await call(
+        fx,
+        'host',
+        '/api/groups/' + fx.groupId + '/passage-prompts?revision_id=' + encodeURIComponent(alias)
+      );
+      expect(list.status, alias).toBe(200);
+      const ids = ((await list.json()) as any).prompts.map((p: any) => p.id);
+      for (const id of rev2Ids) expect(ids, alias).toContain(id);
+      expect(ids).not.toContain(oldByHash.body.id);
+    }
+    for (const alias of [fx.rev1, fx.hash1]) {
+      const list = await call(
+        fx,
+        'host',
+        '/api/groups/' + fx.groupId + '/passage-prompts?revision_id=' + encodeURIComponent(alias)
+      );
+      expect(list.status, alias).toBe(200);
+      const ids = ((await list.json()) as any).prompts.map((p: any) => p.id);
+      expect(ids).toEqual([oldByHash.body.id]);
+    }
+
+    // Digest created via current hash form stores canonical rev2 + rev1 prev,
+    // and assembles prompts stored under either numeric or hash-created forms.
+    const digestRes = await call(fx, 'host', '/api/groups/' + fx.groupId + '/digests', {
+      method: 'POST',
+      body: {
+        id: 'af-alias-digest-' + fx.groupId,
+        revision_id: fx.hash2,
+        previous_revision_id: fx.hash1,
+        old_text: 'the cat sat',
+        new_text: 'the dog sat quickly',
+      },
+    });
+    expect(digestRes.status).toBe(201);
+    const digest = (await digestRes.json()) as any;
+    expect(digest.revision_id).toBe(fx.rev2);
+    expect(digest.previous_revision_id).toBe(fx.rev1);
+    const citations = [
+      ...digest.sections.what_changed,
+      ...digest.sections.what_we_heard,
+      ...digest.sections.still_open,
+    ].map((i: any) => i.citation.kind + ':' + i.citation.id);
+    for (const id of rev2Ids) expect(citations).toContain('prompt_result:' + id);
+    expect(citations).not.toContain('prompt_result:' + oldByHash.body.id);
+
+    // Omitted previous_revision_id still derives rev1 from hash-addressed rev2,
+    // and digest filters work through both numeric and hash aliases.
+    const digest2Res = await call(fx, 'host', '/api/groups/' + fx.groupId + '/digests', {
+      method: 'POST',
+      body: { id: 'af-alias-digest-2-' + fx.groupId, revision_id: fx.rev2 },
+    });
+    expect(digest2Res.status).toBe(201);
+    const digest2 = (await digest2Res.json()) as any;
+    expect(digest2.revision_id).toBe(fx.rev2);
+    expect(digest2.previous_revision_id).toBe(fx.rev1);
+
+    for (const alias of [fx.rev2, fx.hash2]) {
+      const list = await call(
+        fx,
+        'host',
+        '/api/groups/' + fx.groupId + '/digests?revision_id=' + encodeURIComponent(alias)
+      );
+      expect(list.status, alias).toBe(200);
+      const ids = ((await list.json()) as any).digests.map((d: any) => d.id);
+      expect(ids, alias).toEqual(expect.arrayContaining([digest.id, digest2.id]));
+    }
+  });
+
   it('gates prompt creation/edit/close to the host', async () => {
     const fx = makeGroup();
     const { body } = await createPrompt(fx);
@@ -273,6 +382,69 @@ describe('Author Feedback Loop server API', () => {
     expect((await hostPatch.json()).status).toBe('closed');
   });
 
+  it('routes prompt deletion through host signature + Author Pass gates and cascades responses/feedback', async () => {
+    const identity = await generateSigningKeyPair();
+    const fx = makeGroup({ host_public_jwk: JSON.stringify(identity.publicJwk) });
+    const promptBody = {
+      revision_id: fx.rev1,
+      anchor: anchorFor(0, BLOCK0_REV1, 'quick brown fox'),
+      question: 'Signed delete?',
+      response_type: 'text',
+    };
+    const createRes = await call(fx, 'host', '/api/groups/' + fx.groupId + '/passage-prompts', {
+      method: 'POST',
+      body: promptBody,
+      headers: { 'x-marge-sig': await signPayload(identity.privateJwk, promptBody) },
+    });
+    expect(createRes.status).toBe(201);
+    const prompt = (await createRes.json()) as any;
+
+    const putRes = await call(
+      fx,
+      'member',
+      '/api/groups/' + fx.groupId + '/passage-prompts/' + prompt.id + '/responses/me',
+      { method: 'PUT', body: { value: { kind: 'text', text: 'Keep me safe' } } }
+    );
+    expect(putRes.status).toBe(201);
+    expect(repo.listPromptResponses(fx.groupId, prompt.id)).toHaveLength(1);
+    expect(repo.listFeedbackStatus(fx.groupId).filter((f) => f.prompt_id === prompt.id)).toHaveLength(1);
+
+    const promptPath = '/api/groups/' + fx.groupId + '/passage-prompts/' + prompt.id;
+    const missingSig = await call(fx, 'host', promptPath, { method: 'DELETE' });
+    expect(missingSig.status).toBe(401);
+    const badSig = await call(fx, 'host', promptPath, {
+      method: 'DELETE',
+      headers: { 'x-marge-sig': 'invalid-sig' },
+    });
+    expect(badSig.status).toBe(403);
+    // Failed gates leave the prompt and its cascade intact.
+    expect(repo.getPassagePrompt(fx.groupId, prompt.id)).not.toBeNull();
+
+    // Empty DELETE body canonicalizes to {} for signature verification.
+    const validSig = await signPayload(identity.privateJwk, {});
+    const deleted = await call(fx, 'host', promptPath, {
+      method: 'DELETE',
+      headers: { 'x-marge-sig': validSig },
+    });
+    expect(deleted.status).toBe(200);
+    expect(repo.getPassagePrompt(fx.groupId, prompt.id)).toBeNull();
+    expect(repo.listPromptResponses(fx.groupId, prompt.id)).toHaveLength(0);
+    expect(repo.listFeedbackStatus(fx.groupId).filter((f) => f.prompt_id === prompt.id)).toHaveLength(0);
+  });
+
+  it('denies prompt deletion when the Author Pass has expired', async () => {
+    const fx = makeGroup();
+    const { body: prompt } = await createPrompt(fx);
+    repo.updateGroupPlan(fx.groupId, 'author_pass', null, Date.now() - 1000);
+    const promptPath = '/api/groups/' + fx.groupId + '/passage-prompts/' + prompt.id;
+    const denied = await call(fx, 'host', promptPath, { method: 'DELETE' });
+    expect(denied.status).toBe(403);
+    expect(((await denied.json()) as any).code).toBe('UPGRADE_REQUIRED');
+    expect(repo.getPassagePrompt(fx.groupId, prompt.id)).not.toBeNull();
+    const stillReadable = await call(fx, 'host', promptPath);
+    expect(stillReadable.status).toBe(200);
+  });
+
   it('lists prompts per caller: unlocked members only, hosts see all', async () => {
     const fx = makeGroup();
     const { body } = await createPrompt(fx, {
@@ -302,6 +474,89 @@ describe('Author Feedback Loop server API', () => {
 
     const hostList = await call(fx, 'host', '/api/groups/' + fx.groupId + '/passage-prompts');
     expect((await hostList.json()).prompts.map((p: any) => p.id)).toContain(body.id);
+  });
+
+  it('unlocks prompts edition-independently: matching hash uses blocks, cross-hash requires progress_pct', async () => {
+    const fx = makeGroup();
+    // Prompt on rev2 (hash2) block 1. Member's stored progress is from hash1
+    // with a block index well ahead (4 > 1) but no whole-book percentage.
+    const { body: prompt } = await createPrompt(fx, {
+      revision_id: fx.rev2,
+      anchor: anchorFor(1, BLOCK0_REV2, 'lazy dog'),
+    });
+    const singlePath = '/api/groups/' + fx.groupId + '/passage-prompts/' + prompt.id;
+    const memberList = await call(fx, 'member', '/api/groups/' + fx.groupId + '/passage-prompts');
+    expect((await memberList.json()).prompts.map((p: any) => p.id)).not.toContain(prompt.id);
+    const lockedSingle = await call(fx, 'member', singlePath);
+    expect(lockedSingle.status).toBe(403);
+    expect(((await lockedSingle.json()) as any).code).toBe('SPOILER_LOCKED');
+    const lockedPut = await call(
+      fx,
+      'member',
+      singlePath + '/responses/me',
+      { method: 'PUT', body: { value: { kind: 'text', text: 'too early' } } }
+    );
+    expect(lockedPut.status).toBe(403);
+    expect(((await lockedPut.json()) as any).code).toBe('SPOILER_LOCKED');
+
+    // Percentage below the prompt block's cumulative share (block 1 of 3
+    // equal-word blocks ends at 66.7%) stays locked.
+    repo.upsertProgress(fx.groupId, member.id, 4, 5, 40, null, fx.hash1);
+    const stillLocked = await call(fx, 'member', singlePath);
+    expect(stillLocked.status).toBe(403);
+
+    // Percentage past the anchored block unlocks even though cts_hash differs.
+    repo.upsertProgress(fx.groupId, member.id, 4, 5, 80, null, fx.hash1);
+    const unlockedList = await call(fx, 'member', '/api/groups/' + fx.groupId + '/passage-prompts');
+    expect(((await unlockedList.json()) as any).prompts.map((p: any) => p.id)).toContain(prompt.id);
+    const unlockedSingle = await call(fx, 'member', singlePath);
+    expect(unlockedSingle.status).toBe(200);
+    const unlockedPut = await call(
+      fx,
+      'member',
+      singlePath + '/responses/me',
+      { method: 'PUT', body: { value: { kind: 'text', text: 'now unlocked' } } }
+    );
+    expect(unlockedPut.status).toBe(201);
+
+    // Matching cts_hash still compares blocks even when progress_pct is null.
+    const { body: matching } = await createPrompt(fx, {
+      revision_id: fx.rev1,
+      anchor: anchorFor(1, BLOCK1_REV1, 'warning bell'),
+    });
+    const peerSingle = await call(
+      fx,
+      'peer',
+      '/api/groups/' + fx.groupId + '/passage-prompts/' + matching.id
+    );
+    expect(peerSingle.status).toBe(200);
+
+    // A revision with no stored block map fails closed on the percentage path.
+    const unmappedRevision = repo.createRevision({
+      group_id: fx.groupId,
+      cts_hash: fx.hash2 + '-unmapped',
+      shingle_signature: [999],
+      author_epub_key: 'af-key-' + fx.groupId + '-3',
+    });
+    const unmappedPrompt = repo.createPassagePrompt({
+      id: 'af-unmapped-prompt-' + fx.groupId,
+      group_id: fx.groupId,
+      revision_id: String(unmappedRevision.id),
+      block_index: 0,
+      start_offset: 0,
+      end_offset: 5,
+      exact: 'hello',
+      question: 'Unmapped?',
+      response_type: 'text',
+      created_by: host.id,
+    });
+    const unmappedSingle = await call(
+      fx,
+      'member',
+      '/api/groups/' + fx.groupId + '/passage-prompts/' + unmappedPrompt.id
+    );
+    expect(unmappedSingle.status).toBe(403);
+    expect(((await unmappedSingle.json()) as any).code).toBe('SPOILER_LOCKED');
   });
 
   it('records private responses: self upsert, spoof-proof, peer/aggregate denied', async () => {
@@ -595,6 +850,9 @@ describe('Author Feedback Loop server API', () => {
   });
 
   async function setupDigestScene(fx: Fixture) {
+    // Member progress is edition-independent (whole-book percentage) so the
+    // rev2 prompt (different cts_hash from the fixture's hash1) still unlocks.
+    repo.upsertProgress(fx.groupId, member.id, 4, 5, 100, null, fx.hash1);
     repo.upsertAnnotation(fx.groupId, fx.hash1, member.id, 'af-ann-1', {
       id: 'af-ann-1',
       doc_hash: fx.hash1,

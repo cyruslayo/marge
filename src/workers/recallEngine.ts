@@ -52,6 +52,10 @@ import { normalizeText } from '../core/textNormalize';
 
 export const DEFAULT_RECALL_EMBEDDING_MODEL_ID = 'Xenova/all-MiniLM-L6-v2';
 export const DEFAULT_RECALL_INDEX_BATCH_SIZE = 32;
+/** Maximum texts per embed request (matches the embedding worker's limit). */
+export const MAX_RECALL_EMBED_BATCH_SIZE = 512;
+/** Maximum characters per embedded text (matches the embedding worker's limit). */
+export const MAX_RECALL_EMBED_TEXT_CHARS = 100_000;
 
 export type RecallEmbeddingDevice = 'wasm' | 'webgpu' | 'auto';
 
@@ -280,6 +284,13 @@ export function recallItemEmbedText(item: RecallItem): string {
   return parts.join('\n\n');
 }
 
+/** Clamp embed text to the worker's per-text character limit. */
+export function truncateRecallEmbedText(text: string): string {
+  return text.length > MAX_RECALL_EMBED_TEXT_CHARS
+    ? text.slice(0, MAX_RECALL_EMBED_TEXT_CHARS)
+    : text;
+}
+
 function isSearchable(item: RecallItem): boolean {
   return item.text.trim() !== '' || (item.note?.trim() ?? '') !== '';
 }
@@ -366,7 +377,7 @@ function sanitizeBatchSize(value: number | undefined): number {
   if (value === undefined || !Number.isFinite(value) || value < 1) {
     return DEFAULT_RECALL_INDEX_BATCH_SIZE;
   }
-  return Math.floor(value);
+  return Math.min(MAX_RECALL_EMBED_BATCH_SIZE, Math.floor(value));
 }
 
 function resolveNow(depsNow: RecallEngineDeps['now'], override?: number): number | undefined {
@@ -473,7 +484,7 @@ export async function buildRecallIndex(
         }
         // Dimension-incoherent reused vector: fall through and re-embed.
       }
-      toEmbed.push({ item, embedText: recallItemEmbedText(item) });
+      toEmbed.push({ item, embedText: truncateRecallEmbedText(recallItemEmbedText(item)) });
     }
 
     const uniqueTexts: string[] = [];
@@ -723,7 +734,7 @@ export async function searchRecall(
 
     let raw: readonly (readonly number[])[];
     try {
-      raw = await callEmbedder(options.embedder, [options.query], {
+      raw = await callEmbedder(options.embedder, [truncateRecallEmbedText(options.query)], {
         modelId,
         ...(options.device !== undefined ? { device: options.device } : {}),
         ...(options.signal !== undefined ? { signal: options.signal } : {}),

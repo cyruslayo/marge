@@ -107,6 +107,22 @@ export function dedupeKey(sourceKind: SourceKind, h: ParsedHighlight): string {
   return `${sourceKind}:fp:${highlightFingerprint(h)}`;
 }
 
+/**
+ * Deterministic id for one imported highlight, namespaced by its reading
+ * record so identical passages (same quote, note and location) highlighted
+ * in two different books never share an id. The dedupe key remains scoped
+ * to the record by storage's (record_id, dedupe_key) uniqueness, so
+ * re-imports within one book still match while two books can both store
+ * the same passage.
+ */
+export function importedHighlightId(
+  recordId: string,
+  sourceKind: SourceKind,
+  h: ParsedHighlight
+): string {
+  return `imported:${recordId}:${sourceKind}:${dedupeKey(sourceKind, h)}`;
+}
+
 const KNOWN_COLORS = new Set([
   'yellow',
   'blue',

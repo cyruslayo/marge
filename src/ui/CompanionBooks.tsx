@@ -240,6 +240,8 @@ interface CompanionBookCardProps {
 }
 
 export function CompanionBookCard({ record, onOpen, view = 'grid' }: CompanionBookCardProps) {
+  // Unsorted captures are not companion books; they live in All Notes.
+  if (isUnsortedRecord(record)) return null;
   if (view === 'list') {
     return (
       <div className="flex items-center gap-3 rounded-2xl border border-stone-200 bg-white p-3 shadow-xs transition-all duration-100 ease-out hover:border-stone-300 hover:shadow-md">
@@ -377,14 +379,22 @@ export function CompanionNotebookSheet({
 
   const groups = groupImportedHighlights(highlights);
   const noteCount = highlights.filter((h) => h.note?.trim()).length;
-  const linkableDocs = documents.filter(
-    (d) => !records.some((r) => r.id !== record.id && r.linked_doc_hash === d.cts_hash)
-  );
-  const needsLink = !record.linked_doc_hash || !record.linked_document_available;
+  const unsorted = isUnsortedRecord(record);
+  const linkableDocs = unsorted
+    ? []
+    : documents.filter(
+        (d) => !records.some((r) => r.id !== record.id && r.linked_doc_hash === d.cts_hash)
+      );
+  const needsLink = !unsorted && (!record.linked_doc_hash || !record.linked_document_available);
   const progressLabel = formatSourceProgressLabel(record.source_progress);
   const kind = sourceKindOfRecord(record);
 
   async function handleLink(docHash: string, title: string) {
+    if (isUnsortedRecord(record)) {
+      setLinkBusyHash(null);
+      setLinkError('Unsorted captures cannot be linked to a book.');
+      return;
+    }
     if (linkBusyHash) return;
     const docMeta = documents.find((d) => d.cts_hash === docHash);
     setLinkBusyHash(docHash);
@@ -659,6 +669,9 @@ export async function linkRecordAndPlaceQuotes(args: {
   onLinkedStep?: () => void;
 }): Promise<LinkAndPlaceResult> {
   const { record, doc, authorId, onLinkedStep } = args;
+  if (isUnsortedRecord(record)) {
+    throw new Error('Unsorted captures cannot be linked to a book.');
+  }
   if (typeof storageClient.linkReadingRecordToDocument !== 'function') {
     throw new Error('Linking is unavailable right now.');
   }

@@ -25,6 +25,7 @@ import {
   collapseSameSourceDuplicates,
   dedupeKey,
   highlightFingerprint,
+  importedHighlightId,
   mergeImportedHighlights,
   parseImportFile,
   textFingerprint,
@@ -79,6 +80,12 @@ export interface ImportPreparationSummary {
   highlightsPlaced: number;
   highlightsNeedsReview: number;
   highlightsQuoteOnly: number;
+  /**
+   * Incoming highlights withheld because the reading record already owns
+   * the same passage from another source (reported by the merge layer as
+   * cross-source duplicate proposals instead of creating duplicates).
+   */
+  crossSourceDuplicatesProposed: number;
 }
 
 export interface PrepareReadingImportOptions {
@@ -651,23 +658,50 @@ function quoteOnlyAlignment(reason: string): ImportedHighlightAlignment {
   };
 }
 
+function cloneStoredAlignment(
+  alignment: ImportedHighlightAlignment
+): ImportedHighlightAlignment {
+  return {
+    ...alignment,
+    segments: alignment.segments.map((s) => ({ ...s })),
+    ...(alignment.alternatives
+      ? {
+          alternatives: alignment.alternatives.map((alt) => ({
+            ...alt,
+            segments: alt.segments.map((s) => ({ ...s })),
+          })),
+        }
+      : {}),
+    ...(alignment.reasons ? { reasons: [...alignment.reasons] } : {}),
+  };
+}
+
 function findMergedRecord(
   records: readonly LocalHighlightRecord[],
   incoming: ParsedHighlight,
-  sourceKind: SourceKind
+  sourceKind: SourceKind,
+  recordId: string,
+  existingIds: ReadonlySet<string>
 ): LocalHighlightRecord | null {
-  const deterministicId = "imported:" + sourceKind + ":" + dedupeKey(sourceKind, incoming);
-  const byId = records.find((r) => r.id === deterministicId);
+  // Only match records that already existed before this prepare: merge's
+  // newly added records carry their own legacy deterministic id, and a
+  // fresh highlight must get the record-namespaced id instead.
+  const existing = records.filter((r) => existingIds.has(r.id));
+  if (existing.length === 0) return null;
+  const key = dedupeKey(sourceKind, incoming);
+  const namespacedId = importedHighlightId(recordId, sourceKind, incoming);
+  const legacyId = "imported:" + sourceKind + ":" + key;
+  const byId = existing.find((r) => r.id === namespacedId || r.id === legacyId);
   if (byId) return byId;
   const fingerprint = highlightFingerprint(incoming);
-  const sameSource = records.filter((r) => r.sourceKind === sourceKind);
+  const sameSource = existing.filter((r) => r.sourceKind === sourceKind);
   const byFingerprint = (pool: readonly LocalHighlightRecord[]) =>
     pool.find(
       (r) =>
         (incoming.externalKey && r.externalKey === incoming.externalKey) ||
         highlightFingerprint(r) === fingerprint
     );
-  return byFingerprint(sameSource) ?? byFingerprint(records) ?? null;
+  return byFingerprint(sameSource) ?? byFingerprint(existing) ?? null;
 }
 
 function getChoice(
@@ -715,6 +749,7 @@ export function prepareReadingImport(
     highlightsPlaced: 0,
     highlightsNeedsReview: 0,
     highlightsQuoteOnly: 0,
+    crossSourceDuplicatesProposed: 0,
   };
 
   parsed.books.forEach((book, bookIndex) => {
@@ -736,6 +771,33 @@ export function prepareReadingImport(
     const linkedDocHash: string | null =
       chosenDocHash ?? existingRecord?.linked_doc_hash ?? null;
     const canonicalDoc = linkedDocHash ? canonicalDocsByHash.get(linkedDocHash) : undefined;
+    // The linked document was deleted/tombstoned (storage says it is
+    // unavailable) and no canonical copy was loaded: a companion re-import
+    // is legitimate. Existing highlights keep their stored placements
+    // below, new ones become quote-only, and no projections are emitted.
+    const linkedDocumentUnavailable = Boolean(
+      existingRecord &&
+        existingRecord.linked_doc_hash &&
+        existingRecord.linked_document_available === false &&
+        linkedDocHash === existingRecord.linked_doc_hash &&
+        !canonicalDoc
+    );
+    // A transient canonical-document read failure must never rewrite an
+    // already-linked record's placements as document_unavailable/quote-only:
+    // that would orphan its existing annotations and duplicate its notes.
+    // Fail loudly so the UI preserves all existing state. Only the
+    // confirmed-unavailable case above is exempt.
+    if (
+      existingRecord &&
+      existingRecord.linked_doc_hash &&
+      linkedDocHash &&
+      !canonicalDoc &&
+      !linkedDocumentUnavailable
+    ) {
+      throw new Error(
+        `Canonical document ${linkedDocHash} for linked reading record ${existingRecord.id} is unavailable; refusing to downgrade existing highlights to quote-only.`
+      );
+    }
 
     const identifiers: Record<string, string> = {
       ...(existingRecord?.identifiers ?? {}),
@@ -782,14 +844,23 @@ export function prepareReadingImport(
     };
     readingRecords.push(recordInput);
 
-    const existingLocal = (existingHighlightsByRecordId?.get(recordId) ?? []).map((stored) =>
+    const existingStoredHighlights = existingHighlightsByRecordId?.get(recordId) ?? [];
+    const existingStoredById = new Map(
+      existingStoredHighlights.map((stored) => [stored.id, stored])
+    );
+    const existingLocal = existingStoredHighlights.map((stored) =>
       storedHighlightToLocal(stored, sourceKind)
     );
     const merged = mergeImportedHighlights(existingLocal, book.highlights, {
       sourceKind,
       completeSnapshot: false,
-      onCrossSourceDuplicate: 'add',
+      // Cross-source matches are proposed (and withheld) instead of added:
+      // re-importing the same passage from Kindle then Readwise must not
+      // duplicate the highlight or its placed annotation.
+      onCrossSourceDuplicate: 'propose',
     });
+    const proposedKeys = new Set(merged.proposedCrossSourceDuplicates.map((p) => p.incomingKey));
+    const existingLocalIds = new Set(existingLocal.map((r) => r.id));
     const survivors = collapseSameSourceDuplicates(book.highlights, sourceKind).survivors;
 
     const alignmentByDedupe = new Map<string, QuoteAlignment>();
@@ -800,14 +871,39 @@ export function prepareReadingImport(
     }
 
     for (const incoming of survivors) {
-      const mergedRecord = findMergedRecord(merged.records, incoming, sourceKind);
+      if (proposedKeys.has(dedupeKey(sourceKind, incoming))) {
+        // The record already owns this passage from another source; keep the
+        // existing highlight/annotation and report the proposal instead of
+        // creating a duplicate.
+        summary.crossSourceDuplicatesProposed++;
+        continue;
+      }
+      const mergedRecord = findMergedRecord(
+        merged.records,
+        incoming,
+        sourceKind,
+        recordId,
+        existingLocalIds
+      );
       const highlightId =
-        mergedRecord?.id ?? "imported:" + sourceKind + ":" + dedupeKey(sourceKind, incoming);
+        mergedRecord?.id ?? importedHighlightId(recordId, sourceKind, incoming);
       const effectiveQuote = mergedRecord?.quote ?? incoming.quote;
       const effectiveNote = mergedRecord?.note ?? incoming.note;
 
+      // Deleted/unavailable linked document: an existing highlight keeps
+      // its stored alignment and materialized annotation ids (source
+      // fields above still update via the merge), instead of being
+      // downgraded to quote-only. No stored highlight (absent/empty
+      // caller map included) means nothing safe to preserve, so the
+      // highlight falls through to quote-only below without throwing.
+      const existingStoredHighlight = linkedDocumentUnavailable
+        ? existingStoredById.get(mergedRecord?.id ?? highlightId)
+        : undefined;
+
       let alignment: ImportedHighlightAlignment;
-      if (!linkedDocHash) {
+      if (existingStoredHighlight?.alignment) {
+        alignment = cloneStoredAlignment(existingStoredHighlight.alignment);
+      } else if (!linkedDocHash) {
         alignment = quoteOnlyAlignment('no_linked_document');
       } else if (!canonicalDoc) {
         alignment = quoteOnlyAlignment('document_unavailable');
@@ -827,7 +923,9 @@ export function prepareReadingImport(
         );
       }
 
-      const materializedIds: string[] = [];
+      const materializedIds: string[] = existingStoredHighlight
+        ? [...existingStoredHighlight.materialized_annotation_ids]
+        : [];
       if (
         alignment.status === 'placed' &&
         linkedDocHash &&
@@ -947,8 +1045,10 @@ export function prepareReadingImport(
       source_kind: sourceKind,
       books_imported: summary.booksImported,
       books_skipped: summary.booksSkipped,
+      highlights_placed: summary.highlightsPlaced,
       highlights_needs_review: summary.highlightsNeedsReview,
       highlights_quote_only: summary.highlightsQuoteOnly,
+      cross_source_duplicates_proposed: summary.crossSourceDuplicatesProposed,
     },
     reading_records: readingRecords,
     imported_highlights: importedHighlights,

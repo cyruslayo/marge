@@ -476,10 +476,12 @@ const CSV_ALIASES: Record<string, CsvField> = {
   timestamp: 'createdAt',
   created: 'createdAt',
   highlightdate: 'createdAt',
+  highlightedat: 'createdAt',
   datecreated: 'createdAt',
   datetime: 'createdAt',
   time: 'createdAt',
   updatedat: 'updatedAt',
+  lastsyncedat: 'updatedAt',
   modifiedat: 'updatedAt',
   lastmodified: 'updatedAt',
   modified: 'updatedAt',
@@ -488,6 +490,7 @@ const CSV_ALIASES: Record<string, CsvField> = {
   isbn13: 'isbn',
   isbn10: 'isbn',
   asin: 'asin',
+  amazonbookid: 'asin',
   amazonasin: 'asin',
   kindleasin: 'asin',
   progress: 'progress',
@@ -647,11 +650,28 @@ function descendantsOf(el: Element): Element[] {
   return collectElements(el.children);
 }
 
+function isAddedOnMetadata(rest: string): boolean {
+  const datePart = rest.split('|')[0].trim();
+  if (!datePart) return false;
+  const parsed = parseImportedDate(datePart);
+  return Boolean(parsed && /^\d{4}-\d{2}-\d{2}T/.test(parsed));
+}
+
 function isMetaLikeText(text: string): boolean {
   const t = text.trim();
   if (!t) return true;
   if (/^-?\s*Your\s+(Highlight|Note|Bookmark)\b/i.test(t)) return true;
-  if (/^(Location|Page|Added on|Chapter)\b/i.test(t) && t.length <= 160) return true;
+  if (t.length <= 200) {
+    // Require genuine metadata shapes rather than just a leading word:
+    // real highlights can start with "Page after page...", "Chapter and
+    // verse...", or "Location is...", and must not be discarded.
+    if (/^Location\s+\d[\d,]*(?:\s*[-–—]\s*\d[\d,]*)?(?:\s*\|.*)?$/i.test(t)) return true;
+    if (/^Page\s+\d[\d,]*(?:\s*[-–—]\s*\d[\d,]*)?(?:\s*\|.*)?$/i.test(t)) return true;
+    if (/^Chapter\s+\d+(?:\s*[:.\-–—|].*)?$/i.test(t)) return true;
+    if (/^Added\s+on\s+/i.test(t) && isAddedOnMetadata(t.replace(/^Added\s+on\s+/i, ''))) {
+      return true;
+    }
+  }
   if (/^(Highlight|Note|Bookmark)(\s*[-:|].*)?$/i.test(t) && t.length <= 80) return true;
   return false;
 }

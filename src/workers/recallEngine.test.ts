@@ -32,10 +32,13 @@ import {
   desiredRecallItems,
   filterResurfaceEligibleItems,
   isResurfaceItemEligible,
+  MAX_RECALL_EMBED_BATCH_SIZE,
+  MAX_RECALL_EMBED_TEXT_CHARS,
   recallItemEmbedText,
   recallItemsFromAnnotations,
   searchRecall,
   selectResurfaceForSlot,
+  truncateRecallEmbedText,
   vectorsFromRecallIndex,
   RecallEngineError,
   type RecallEmbedder,
@@ -441,6 +444,101 @@ describe('buildRecallIndex (engine)', () => {
     expect([...reversed.embeddedTexts].sort()).toEqual([...byOne.embeddedTexts].sort());
     expect(byOne.callCount).toBe(4);
     expect(reversed.callCount).toBe(1);
+  });
+
+  it('truncates oversized text and notes to the worker limit and dedupes by truncated text', async () => {
+    const prefix = 'x'.repeat(MAX_RECALL_EMBED_TEXT_CHARS);
+    const longNote = 'n'.repeat(MAX_RECALL_EMBED_TEXT_CHARS + 25);
+    const items = [
+      makeItem('long-a', prefix + ' tail A', { note: 'note after the limit' }),
+      makeItem('long-b', prefix + ' tail B'),
+      makeItem('long-note', 'lead', { note: longNote }),
+      makeItem('short', 'short text'),
+    ];
+    const received: string[] = [];
+    const strictEmbedder: RecallEmbedder = {
+      embedTexts: async (texts) => {
+        if (texts.length > MAX_RECALL_EMBED_BATCH_SIZE) throw new Error('batch too large');
+        for (const text of texts) {
+          if (text.length > MAX_RECALL_EMBED_TEXT_CHARS) throw new Error('text too long');
+        }
+        received.push(...texts);
+        return texts.map((text) => defaultVector(text));
+      },
+    };
+    const result = await buildRecallIndex({
+      items,
+      previousIndex: null,
+      modelId: MODEL,
+      embedder: strictEmbedder,
+    });
+    expect(result.ok).toBe(true);
+    if (!result.ok) throw new Error('expected success');
+    const expectedNoteText = truncateRecallEmbedText(recallItemEmbedText(items[2]));
+    expect(expectedNoteText).toHaveLength(MAX_RECALL_EMBED_TEXT_CHARS);
+    expect(received).toHaveLength(3);
+    expect(received.every((text) => text.length <= MAX_RECALL_EMBED_TEXT_CHARS)).toBe(true);
+    expect(received).toContain(prefix);
+    expect(received).toContain(expectedNoteText);
+    expect(received).toContain('short text');
+    expect(result.embeddedTextCount).toBe(3);
+    expect(result.embeddedItemCount).toBe(4);
+    expect(Object.keys(result.index.entries).sort()).toEqual([
+      'long-a',
+      'long-b',
+      'long-note',
+      'short',
+    ]);
+    // Deduped long items share the vector from the truncated text.
+    expect(result.index.entries['long-a'].vector?.values).toEqual(
+      result.index.entries['long-b'].vector?.values,
+    );
+    expect(result.health.status).toBe('healthy');
+  });
+
+  it('clamps batch size to the worker limit before calling the embedder', async () => {
+    const count = MAX_RECALL_EMBED_BATCH_SIZE + 8;
+    const items = Array.from({ length: count }, (_, i) =>
+      makeItem('item-' + i, 'unique text ' + i),
+    );
+    const batchSizes: number[] = [];
+    const strictEmbedder: RecallEmbedder = {
+      embedTexts: async (texts) => {
+        if (texts.length > MAX_RECALL_EMBED_BATCH_SIZE) throw new Error('batch too large');
+        for (const text of texts) {
+          if (text.length > MAX_RECALL_EMBED_TEXT_CHARS) throw new Error('text too long');
+        }
+        batchSizes.push(texts.length);
+        return texts.map((text) => defaultVector(text));
+      },
+    };
+    const progress: Array<{ totalTexts?: number; batchCount?: number; batchIndex?: number }> = [];
+    const result = await buildRecallIndex({
+      items,
+      previousIndex: null,
+      modelId: MODEL,
+      embedder: strictEmbedder,
+      batchSize: 10_000,
+      onProgress: (event) => {
+        if (event.phase === 'embedding' && event.batchIndex !== undefined) {
+          progress.push({
+            totalTexts: event.totalTexts,
+            batchCount: event.batchCount,
+            batchIndex: event.batchIndex,
+          });
+        }
+      },
+    });
+    expect(result.ok).toBe(true);
+    if (!result.ok) throw new Error('expected success');
+    expect(batchSizes).toEqual([MAX_RECALL_EMBED_BATCH_SIZE, 8]);
+    expect(batchSizes.every((size) => size <= MAX_RECALL_EMBED_BATCH_SIZE)).toBe(true);
+    expect(result.embeddedTextCount).toBe(count);
+    expect(result.embeddedItemCount).toBe(count);
+    expect(Object.keys(result.index.entries)).toHaveLength(count);
+    expect(progress.map((event) => event.batchIndex)).toEqual([0, 1]);
+    expect(progress.every((event) => event.totalTexts === count)).toBe(true);
+    expect(progress.every((event) => event.batchCount === 2)).toBe(true);
   });
 
   it('reports progress phases without letting a throwing listener break the build', async () => {

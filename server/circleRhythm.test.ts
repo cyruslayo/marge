@@ -309,6 +309,78 @@ describe('Circle Rhythm (reading plans, sessions, calendar feeds)', () => {
     expect(((await get.json()) as Record<string, any>).plan).toBeNull();
   });
 
+  it('keeps plan version and milestone SEQUENCE monotonic across delete and recreate', async () => {
+    const fx = makeGroup();
+    const first = await putPlanAsHost(fx, makePlan('2026-01-26'));
+    expect(first.status).toBe(200);
+    expect(((await first.json()) as Record<string, any>).version).toBe(1);
+    const second = await putPlanAsHost(fx, makePlan('2026-02-02'));
+    expect(second.status).toBe(200);
+    expect(((await second.json()) as Record<string, any>).version).toBe(2);
+
+    const { body } = await createTokenAs(fx, 'member');
+    const milestoneUid = 'plan-' + fx.groupId + '-milestone-1@marge.circles';
+    const beforeFeed = await fetch(baseUrl + body.feed_path);
+    expect(beforeFeed.status).toBe(200);
+    const beforeEvent = parseIcsCalendar(await beforeFeed.text()).find((e) => e.uid === milestoneUid);
+    expect(beforeEvent?.sequence).toBe(2);
+
+    const deleted = await call(fx, 'host', '/api/groups/' + fx.groupId + '/reading-plan', {
+      method: 'DELETE',
+    });
+    expect(deleted.status).toBe(200);
+
+    const recreatedRes = await putPlanAsHost(fx, makePlan('2026-02-09'));
+    expect(recreatedRes.status).toBe(200);
+    const recreated = (await recreatedRes.json()) as Record<string, any>;
+    expect(recreated.version).toBe(3);
+    expect(recreated.version).toBeGreaterThan(2);
+
+    const afterFeed = await fetch(baseUrl + body.feed_path);
+    expect(afterFeed.status).toBe(200);
+    const afterEvent = parseIcsCalendar(await afterFeed.text()).find((e) => e.uid === milestoneUid);
+    expect(afterEvent?.uid).toBe(beforeEvent?.uid);
+    expect(afterEvent?.sequence).toBe(3);
+    expect(afterEvent!.sequence).toBeGreaterThan(beforeEvent!.sequence);
+  });
+
+  it('serves a feed for a max-date (9999-12-31) milestone without overflowing DTEND', async () => {
+    const fx = makeGroup();
+    const maxDatePlan: ReadingPlan = {
+      startDate: '9999-12-30',
+      targetDate: '9999-12-31',
+      units: [{ id: 'unit-1', title: 'Chapter 1', weight: 1 }],
+      totalWeight: 1,
+      allowedWeekdays: [0, 1, 2, 3, 4, 5, 6],
+      blackoutDates: [],
+      milestones: [
+        {
+          id: 'milestone-1',
+          label: 'Far future',
+          targetFraction: 1,
+          dueDate: '9999-12-31',
+          unitIndex: 0,
+          unitTitle: 'Chapter 1',
+        },
+      ],
+    };
+    const saved = await putPlanAsHost(fx, maxDatePlan);
+    expect(saved.status).toBe(200);
+    expect(((await saved.json()) as Record<string, any>).plan.milestones[0].dueDate).toBe('9999-12-31');
+
+    const { body } = await createTokenAs(fx, 'member');
+    const feed = await fetch(baseUrl + body.feed_path);
+    expect(feed.status).toBe(200);
+    const text = await feed.text();
+    expect(text).toContain('DTSTART;VALUE=DATE:99991231');
+    expect(text).not.toContain('DURATION');
+    expect(text).not.toContain('10000');
+    const events = parseIcsCalendar(text);
+    expect(events).toHaveLength(1);
+    expect(events[0].time).toEqual({ kind: 'all-day', date: '9999-12-31' });
+    expect(events[0].uid).toBe('plan-' + fx.groupId + '-milestone-1@marge.circles');
+  });
+
   it('rejects oversize plan bodies with 413', async () => {
     const fx = makeGroup();
     const huge = makePlan('2026-01-26');

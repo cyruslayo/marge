@@ -174,6 +174,17 @@ async function flush() {
   }
 }
 
+async function withTimeZone<T>(tz: string, fn: () => T | Promise<T>): Promise<T> {
+  const previous = process.env.TZ;
+  process.env.TZ = tz;
+  try {
+    return await fn();
+  } finally {
+    if (previous === undefined) delete process.env.TZ;
+    else process.env.TZ = previous;
+  }
+}
+
 async function renderSheet(props: Partial<Parameters<typeof CircleRhythmSheet>[0]> & { client: CircleRhythmClient }) {
   await act(async () => {
     root.render(
@@ -297,6 +308,88 @@ describe('Circle Rhythm pure helpers', () => {
     }).format(new Date(ms));
     expect(formatSessionDateTime(ms)).toBe(expected);
     expect(formatCivilDateDisplay('2026-01-05')).toContain('2026');
+  });
+
+  it('formats civil dates in UTC even west of UTC', async () => {
+    await withTimeZone('America/New_York', () => {
+      // Ensure the runtime honored the timezone change so this catches a
+      // missing timeZone: 'UTC' option rather than silently passing in UTC.
+      expect(new Date(Date.UTC(2026, 0, 5, 12)).getTimezoneOffset()).toBe(300);
+      const expectedUtc = new Intl.DateTimeFormat(undefined, {
+        weekday: 'short',
+        month: 'short',
+        day: 'numeric',
+        year: 'numeric',
+        timeZone: 'UTC',
+      }).format(new Date(Date.UTC(2026, 0, 5)));
+      expect(formatCivilDateDisplay('2026-01-05')).toBe(expectedUtc);
+      expect(formatCivilDateDisplay('2026-01-05')).not.toContain('Jan 4');
+    });
+  });
+
+  it('preserves seconds and the repeated DST-hour fold when validating edits', async () => {
+    await withTimeZone('America/New_York', () => {
+      expect(new Date(Date.UTC(2026, 10, 1, 12)).getTimezoneOffset()).toBe(300);
+      // 01:30 on fall-back day happens twice: 05:30Z (EDT) and 06:30Z (EST).
+      expect(localDateTimeToEpoch('2026-11-01', '01:30')).toBe(
+        Date.UTC(2026, 10, 1, 5, 30, 0)
+      );
+      const secondOccurrence = Date.UTC(2026, 10, 1, 6, 30, 45);
+      const unchanged = validateSessionForm({
+        title: 'Fall back salon',
+        date: '2026-11-01',
+        time: '01:30',
+        durationMinutes: '60',
+        scopeLabel: '',
+        scopeFraction: '',
+        seconds: 45,
+        originalStartsAt: secondOccurrence,
+      });
+      expect(unchanged.errors).toEqual([]);
+      expect(unchanged.input?.starts_at).toBe(secondOccurrence);
+
+      // Changing the wall time within the repeated hour keeps the original
+      // occurrence (EST, UTC-5) and preserves hidden seconds.
+      const movedWithinFold = validateSessionForm({
+        title: 'Fall back salon',
+        date: '2026-11-01',
+        time: '01:45',
+        durationMinutes: '60',
+        scopeLabel: '',
+        scopeFraction: '',
+        seconds: 45,
+        originalStartsAt: secondOccurrence,
+      });
+      expect(movedWithinFold.input?.starts_at).toBe(Date.UTC(2026, 10, 1, 6, 45, 45));
+
+      // Changing to a different date/time validates and constructs the new instant.
+      const rescheduled = validateSessionForm({
+        title: 'Fall back salon',
+        date: '2026-11-02',
+        time: '18:00',
+        durationMinutes: '60',
+        scopeLabel: '',
+        scopeFraction: '',
+        seconds: 45,
+        originalStartsAt: secondOccurrence,
+      });
+      expect(rescheduled.errors).toEqual([]);
+      expect(rescheduled.input?.starts_at).toBe(Date.UTC(2026, 10, 2, 23, 0, 45));
+
+      // Clearing the time still fails validation even while editing.
+      const cleared = validateSessionForm({
+        title: 'Fall back salon',
+        date: '2026-11-01',
+        time: '',
+        durationMinutes: '60',
+        scopeLabel: '',
+        scopeFraction: '',
+        seconds: 45,
+        originalStartsAt: secondOccurrence,
+      });
+      expect(cleared.input).toBeUndefined();
+      expect(cleared.errors.join(' ')).toContain('Choose a date and time.');
+    });
   });
 });
 
@@ -443,6 +536,45 @@ describe('Circle Rhythm sessions', () => {
     expect(buttonByTextOptional('Cancel session')).toBeUndefined();
     expect(buttonByTextOptional('Edit')).toBeUndefined();
     expect(container.textContent).toContain('Cancelled');
+  });
+
+  it('editing a session in the repeated DST hour keeps its exact epoch and seconds', async () => {
+    await withTimeZone('America/New_York', async () => {
+      expect(new Date(Date.UTC(2026, 10, 1, 12)).getTimezoneOffset()).toBe(300);
+      // Second 01:30 occurrence on 2026-11-01 (EST, UTC-5), with seconds.
+      const originalStartsAt = Date.UTC(2026, 10, 1, 6, 30, 45);
+      const session = makeSession({
+        title: 'Fall back salon',
+        starts_at: originalStartsAt,
+        duration_minutes: 60,
+      });
+      const { client } = makeFakeClient({ sessions: [session] });
+      await renderSheet({ client, isHost: true });
+      await click(buttonByText('Sessions'));
+      await click(buttonByText('Edit'));
+      expect(inputById('rhythm-session-date').value).toBe('2026-11-01');
+      expect(inputById('rhythm-session-time').value).toBe('01:30');
+
+      await setInputValue(inputById('rhythm-session-title'), 'Renamed fallback salon');
+      await click(buttonByText('Save session changes'));
+      expect(client.patchSession).toHaveBeenCalledTimes(1);
+      const patch = (client.patchSession as ReturnType<typeof vi.fn>).mock.calls[0][2] as Partial<SessionInput>;
+      expect(patch.title).toBe('Renamed fallback salon');
+      expect(patch.starts_at).toBe(originalStartsAt);
+    });
+  });
+
+  it('editing a session with non-zero seconds preserves them when only the title changes', async () => {
+    const originalStartsAt = Date.UTC(2027, 0, 10, 18, 0, 45);
+    const session = makeSession({ title: 'Seconds salon', starts_at: originalStartsAt });
+    const { client } = makeFakeClient({ sessions: [session] });
+    await renderSheet({ client, isHost: true });
+    await click(buttonByText('Sessions'));
+    await click(buttonByText('Edit'));
+    await setInputValue(inputById('rhythm-session-title'), 'Renamed seconds salon');
+    await click(buttonByText('Save session changes'));
+    const patch = (client.patchSession as ReturnType<typeof vi.fn>).mock.calls[0][2] as Partial<SessionInput>;
+    expect(patch.starts_at).toBe(originalStartsAt);
   });
 });
 

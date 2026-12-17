@@ -26,7 +26,9 @@ import {
   KINDLE_HTML_CONTAINER,
   KINDLE_HTML_HEADINGS,
   READWISE_CSV_BOM,
+  READWISE_CSV_NO_UPDATED_AT,
   READWISE_CSV_SNAKE,
+  READWISE_CSV_STANDARD,
 } from './fixtures';
 
 // ---------------------------------------------------------------------------
@@ -1669,5 +1671,311 @@ describe('readingImport adversarial fixes', () => {
     expect(ranked.scores.titleScore).toBeLessThan(0.5);
     expect(ranked.confidence).toBeGreaterThanOrEqual(0.8);
     expect(ranked.tier).toBe('high');
+  });
+});
+
+describe('readingImport PR #3 review regressions', () => {
+  const longParagraph = [
+    'At dawn the fishing boats slipped past the breakwater while gulls wheeled above the cold grey water.',
+    'Marta counted the nets beside the stone harbour wall, humming a tune her grandmother taught her.',
+    'Later the market square filled with crates of apples, salted fish, and bundles of wild thyme.',
+    'Children chased a red kite down the lane until it caught the wind and climbed above the rooftops.',
+    'The baker wiped flour from his brow and handed her a warm loaf wrapped in brown paper.',
+    'By noon the tide had turned, leaving shiny pools among the rocks where small crabs scuttled.',
+    'An old sailor told stories of distant islands while rain tapped softly against the tavern windows.',
+    'When evening came, lanterns glowed along the promenade and music drifted from the open doors.',
+    'She wrote a letter to her brother describing the quiet harbour and the kindness of its people.',
+    'The moon rose behind the lighthouse, silvering the waves that rolled toward the sleeping shore.',
+    'Before bed she listened to the wind in the chimney and thought about the voyage ahead.',
+    'Tomorrow the ship would carry her across the sea toward a city she had only seen in dreams.',
+    'Even the stray cat on the quay seemed to pause and watch the horizon with a patient gaze.',
+  ].join(' ');
+
+  it('aligns a ~1,250-char fuzzy quote with one-word difference quickly and accurately', () => {
+    const docParagraph = longParagraph;
+    const quote = longParagraph.replace('harbour', 'harbor');
+    expect(quote.length).toBeGreaterThan(1100);
+    const doc = makeDoc({
+      title: 'The Harbour Chronicle',
+      texts: ['A short opening paragraph before the passage.', docParagraph, 'A closing paragraph after the passage.'],
+    });
+    const started = Date.now();
+    const alignment = alignQuoteToDocument(quote, doc);
+    const elapsed = Date.now() - started;
+    expect(alignment.status).toBe('placed');
+    expect(alignment.method).toBe('fuzzy');
+    expect(alignment.confidence).toBeGreaterThanOrEqual(0.85);
+    expect(alignment.segments).toHaveLength(1);
+    expect(alignment.segments[0].block_index).toBe(1);
+    expect(alignment.segments.map((s) => s.normalizedText).join(' ')).toBe(normalizeText(docParagraph));
+    expect(elapsed).toBeLessThan(3000);
+  });
+
+  it('long fuzzy quotes stay fast across the five-quote candidate sample', () => {
+    const doc = makeDoc({
+      title: 'The Harbour Chronicle',
+      texts: [longParagraph],
+    });
+    const quote = longParagraph.replace('grey', 'gray');
+    const book: ParsedBook = {
+      title: 'The Harbour Chronicle',
+      highlights: Array.from({ length: 5 }, () => ({ kind: 'highlight' as const, quote })),
+    };
+    const started = Date.now();
+    const ranked = rankBookCandidates(book, [doc]);
+    const elapsed = Date.now() - started;
+    expect(ranked[0].scores.quoteScore).toBe(1);
+    expect(ranked[0].tier).toBe('high');
+    expect(elapsed).toBeLessThan(4000);
+  });
+
+  it('does not auto-place source highlights 1 and 3 of a quote that occurs three times in the document', () => {
+    const repeated = 'The door opened slowly.';
+    const doc = makeDoc({
+      texts: [
+        repeated,
+        'Something entirely different happened here.',
+        repeated,
+        'Another distinct paragraph follows here.',
+        repeated,
+      ],
+    });
+    const book: ParsedBook = {
+      title: 'Repeated Book',
+      highlights: [
+        { kind: 'highlight', quote: repeated, locationStart: 100 },
+        { kind: 'highlight', quote: repeated, locationStart: 900 },
+      ],
+    };
+    const result = alignBookHighlights(book, doc);
+    expect(result.placed).toBe(0);
+    expect(result.needsReview).toBe(2);
+    for (const entry of result.entries) {
+      expect(entry.alignment.status).toBe('needs_review');
+      expect(entry.alignment.segments).toEqual([]);
+      expect(entry.alignment.occurrenceCount).toBe(3);
+      expect(entry.alignment.alternatives).toHaveLength(3);
+    }
+  });
+
+  it('does not place duplicate source highlights at confidence 1 when the document has only one occurrence', () => {
+    const repeated = 'The door opened slowly.';
+    const doc = makeDoc({
+      texts: ['A quiet beginning before the passage.', repeated, 'A different ending after it.'],
+    });
+    const book: ParsedBook = {
+      title: 'Repeated Book',
+      highlights: [
+        { kind: 'highlight', quote: repeated, locationStart: 100 },
+        { kind: 'highlight', quote: repeated, locationStart: 200 },
+      ],
+    };
+    const result = alignBookHighlights(book, doc);
+    expect(result.placed).toBe(0);
+    expect(result.needsReview).toBe(2);
+    for (const entry of result.entries) {
+      expect(entry.alignment.status).toBe('needs_review');
+      expect(entry.alignment.segments).toEqual([]);
+      expect(entry.alignment.occurrenceCount).toBe(1);
+      expect(entry.alignment.confidence).toBeLessThan(1);
+      expect(entry.alignment.alternatives).toHaveLength(1);
+    }
+    // Direct unique alignment without source-duplicate ambiguity is still exact.
+    const unique = alignQuoteToDocument(repeated, doc);
+    expect(unique.status).toBe('placed');
+    expect(unique.confidence).toBe(1);
+  });
+
+  it('marks explicit out-of-range ordinals as needs_review, including for a unique occurrence', () => {
+    const repeated = 'The door opened slowly.';
+    const twoOccurrences = makeDoc({ texts: [repeated, 'Something different happened here.', repeated] });
+    const oneOccurrence = makeDoc({ texts: ['Before text.', repeated, 'After text.'] });
+
+    const badOrdinal = alignQuoteToDocument(repeated, twoOccurrences, { ordinal: 5 });
+    expect(badOrdinal.status).toBe('needs_review');
+    expect(badOrdinal.method).toBe('exact');
+    expect(badOrdinal.segments).toEqual([]);
+    expect(badOrdinal.occurrenceCount).toBe(2);
+    expect(badOrdinal.reasons).toContain('exact_ordinal_out_of_range');
+
+    const badIndex = alignQuoteToDocument(repeated, twoOccurrences, { occurrenceIndex: -1 });
+    expect(badIndex.status).toBe('needs_review');
+    expect(badIndex.segments).toEqual([]);
+
+    const uniqueBadOrdinal = alignQuoteToDocument(repeated, oneOccurrence, { ordinal: 2 });
+    expect(uniqueBadOrdinal.status).toBe('needs_review');
+    expect(uniqueBadOrdinal.segments).toEqual([]);
+    expect(uniqueBadOrdinal.occurrenceCount).toBe(1);
+
+    const uniqueBadIndex = alignQuoteToDocument(repeated, oneOccurrence, { occurrenceIndex: 1 });
+    expect(uniqueBadIndex.status).toBe('needs_review');
+    expect(uniqueBadIndex.segments).toEqual([]);
+
+    const uniqueGoodOrdinal = alignQuoteToDocument(repeated, oneOccurrence, { ordinal: 1 });
+    expect(uniqueGoodOrdinal.status).toBe('placed');
+    expect(uniqueGoodOrdinal.confidence).toBe(1);
+
+    const book: ParsedBook = {
+      title: 'Repeated Book',
+      highlights: [
+        { kind: 'highlight', quote: repeated },
+        { kind: 'highlight', quote: repeated },
+      ],
+    };
+    const explicit = alignBookHighlights(book, twoOccurrences, {
+      contextFor: (_h, index) => ({ ordinal: index === 0 ? 1 : 3 }),
+    });
+    expect(explicit.entries[0].alignment.status).toBe('placed');
+    expect(explicit.entries[1].alignment.status).toBe('needs_review');
+    expect(explicit.entries[1].alignment.segments).toEqual([]);
+  });
+
+  it('reads standard Readwise CSV highlight/sync timestamps and Amazon Book ID aliases', () => {
+    const imp = parseReadwiseCsv(READWISE_CSV_STANDARD);
+    expect(imp.books).toHaveLength(1);
+    const book = imp.books[0];
+    expect(book.title).toBe('The Waves');
+    expect(book.author).toBe('Virginia Woolf');
+    expect(book.sourceKey).toBe('4001');
+    expect(book.identifiers).toMatchObject({ bookId: '4001', asin: 'B000FC0SIM' });
+    expect(book.highlights[0]).toMatchObject({
+      kind: 'highlight',
+      quote: 'I am made and remade continually.',
+      externalKey: '301',
+      createdAt: '2024-01-02T10:11:12.000Z',
+      updatedAt: '2024-01-03T09:00:00.000Z',
+      locationStart: 12,
+      locationEnd: 14,
+      chapter: 'Chapter 1',
+      color: 'yellow',
+    });
+    expectValidImport(imp);
+
+    const noUpdated = parseReadwiseCsv(READWISE_CSV_NO_UPDATED_AT);
+    expect(noUpdated.books[0].identifiers).toMatchObject({ bookId: '4001', asin: 'B000FC0SIM' });
+    expect(noUpdated.books[0].highlights[0].createdAt).toBeUndefined();
+    expect(noUpdated.books[0].highlights[0].updatedAt).toBeUndefined();
+    expectValidImport(noUpdated);
+  });
+
+  it('keeps real highlights starting with Page/Chapter/Location in container, heading, and bare HTML paths', () => {
+    const validQuotes = [
+      'Page after page, she returned to the lake.',
+      'Chapter and verse, she knew them all by heart.',
+      'Location is everything, the agent said.',
+      'Page 12 was torn from the journal.',
+      'Chapter 3 was her favorite.',
+    ];
+    const containerHtml = `<html><body><h1>Quote Book</h1>${validQuotes
+      .map(
+        (q, i) =>
+          `<div class="note"><div class="noteHeading">Your Highlight on Location ${10 + i}-11 | Added on Monday, March 4, 2024 9:00:00 AM</div><p>${escapeHtmlText(q)}</p></div>`
+      )
+      .join('')}</body></html>`;
+    const containerImp = parseKindleNotebookHtml(containerHtml);
+    expect(containerImp.books[0].highlights.map((h) => h.quote)).toEqual(validQuotes);
+
+    const headingHtml = `<html><body><h1>Quote Book</h1>${validQuotes
+      .map(
+        (q, i) =>
+          `<div>Your Highlight on Location ${20 + i}-21 | Added on Monday, March 4, 2024 9:00:00 AM</div><p>${escapeHtmlText(q)}</p>`
+      )
+      .join('')}</body></html>`;
+    const headingImp = parseKindleNotebookHtml(headingHtml);
+    expect(headingImp.books[0].highlights.map((h) => h.quote)).toEqual(validQuotes);
+
+    const bareHtml = `<html><body><h1>Quote Book</h1><h2>Chapter One</h2>${validQuotes
+      .map((q) => `<p>${escapeHtmlText(q)}</p>`)
+      .join('')}</body></html>`;
+    const bareImp = parseKindleNotebookHtml(bareHtml);
+    expect(bareImp.books[0].highlights.map((h) => h.quote)).toEqual(validQuotes);
+  });
+
+  it('still treats genuine Kindle metadata lines as metadata, not quotes', () => {
+    const bareHtml = `<html><body><h1>Metadata Book</h1>
+<p>Location 12-14</p>
+<p>Page 12</p>
+<p>Added on Tuesday, January 2, 2024 10:11:12 AM</p>
+<p>Chapter 3</p>
+<p>A genuine sentence that should survive as the only quote.</p>
+</body></html>`;
+    const imp = parseKindleNotebookHtml(bareHtml);
+    expect(imp.books[0].highlights.map((h) => h.quote)).toEqual([
+      'A genuine sentence that should survive as the only quote.',
+    ]);
+    // Existing fixture metadata is still parsed as entry metadata.
+    const fixture = parseKindleNotebookHtml(KINDLE_HTML_CONTAINER);
+    expect(fixture.books[0].highlights[0]).toMatchObject({
+      kind: 'highlight',
+      quote: 'It is the journey that matters, not the arrival.',
+      locationStart: 140,
+      locationEnd: 143,
+      page: '12',
+    });
+  });
+
+  it('allows a retitled edition with matching author and complete quote evidence to reach high confidence', () => {
+    const texts = [
+      'The harbour lights remained lit through the long winter of that year.',
+      'A second paragraph follows here with distinctive wording and images.',
+    ];
+    const doc = makeDoc({
+      title: 'Salt and Ember',
+      author: 'Ada Lovelace',
+      texts,
+      hash: 'retitled-hash',
+    });
+    const book: ParsedBook = {
+      title: 'The Glass Observatory',
+      author: 'Ada Lovelace',
+      highlights: texts.map((quote) => ({ kind: 'highlight' as const, quote })),
+    };
+    const ranked = rankBookCandidates(book, [doc])[0];
+    expect(ranked.scores.titleScore).toBeLessThan(0.5);
+    expect(ranked.scores.authorScore).toBeGreaterThanOrEqual(0.85);
+    expect(ranked.scores.quoteScore).toBe(1);
+    expect(ranked.confidence).toBeGreaterThanOrEqual(0.8);
+    expect(ranked.tier).toBe('high');
+
+    // Partial quote evidence with the same retitled edition stays capped.
+    const halfBook: ParsedBook = {
+      title: 'The Glass Observatory',
+      author: 'Ada Lovelace',
+      highlights: [
+        { kind: 'highlight', quote: texts[0] },
+        { kind: 'highlight', quote: 'This third quote is absent from every local document entirely.' },
+      ],
+    };
+    const half = rankBookCandidates(
+      halfBook,
+      [makeDoc({ title: 'Salt and Ember', author: 'Ada Lovelace', texts, hash: 'two-hash' })]
+    )[0];
+    expect(half.scores.titleScore).toBeLessThan(0.5);
+    expect(half.scores.quoteScore).toBe(0.5);
+    expect(half.confidence).toBeLessThan(0.5);
+    expect(half.tier).not.toBe('high');
+
+    const wrongAuthor = rankBookCandidates(
+      {
+        title: 'The Glass Observatory',
+        author: 'Grace Hopper',
+        highlights: texts.map((quote) => ({ kind: 'highlight' as const, quote })),
+      },
+      [doc]
+    )[0];
+    expect(wrongAuthor.authorMismatch).toBe(true);
+    expect(wrongAuthor.confidence).toBeLessThan(0.8);
+    expect(wrongAuthor.tier).not.toBe('high');
+
+    const noAuthor = rankBookCandidates(
+      {
+        title: 'The Glass Observatory',
+        highlights: texts.map((quote) => ({ kind: 'highlight' as const, quote })),
+      },
+      [makeDoc({ title: 'Salt and Ember', texts, hash: 'no-author-hash' })]
+    )[0];
+    expect(noAuthor.scores.titleScore).toBeLessThan(0.5);
+    expect(noAuthor.confidence).toBeLessThan(0.5);
+    expect(noAuthor.tier).not.toBe('high');
   });
 });

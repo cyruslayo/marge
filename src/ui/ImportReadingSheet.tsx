@@ -48,6 +48,7 @@ import {
   parseReadingImportFile,
   prepareReadingImport,
   rehomeUntitledReadwisePlaceholders,
+  resolveExistingRecordForBook,
   sourceLabelForKind,
   summarizeParsedBook,
   summarizeParsedImport,
@@ -153,6 +154,12 @@ function isReadwiseAuthFailure(err: unknown): boolean {
   );
 }
 
+function canonicalLoadFailureMessage(err: unknown): string {
+  const raw = err instanceof Error ? err.message : '';
+  const trimmed = raw.trim();
+  return trimmed === '' ? 'The book file could not be read.' : trimmed;
+}
+
 function tierLabel(tier: BookCandidate['tier']): string {
   switch (tier) {
     case 'high':
@@ -175,6 +182,11 @@ export function ImportReadingSheet({ open, onClose, documents, onImported }: Imp
   const [choices, setChoices] = useState<Map<number, BookChoiceState>>(new Map());
   const [candidatesByBook, setCandidatesByBook] = useState<Map<number, BookCandidate[]>>(new Map());
   const [canonByHash, setCanonByHash] = useState<Map<string, CanonicalDocument>>(new Map());
+  // Failed canonical-document reads, keyed by cts_hash. A failed read is
+  // never treated as a missing document: existing placements must not be
+  // silently downgraded to quote-only copies.
+  const [canonFailuresByHash, setCanonFailuresByHash] = useState<Map<string, string>>(new Map());
+  const [retryingCanon, setRetryingCanon] = useState(false);
   const [existingRecords, setExistingRecords] = useState<StoredReadingRecord[]>([]);
   const [existingHighlights, setExistingHighlights] = useState<
     Map<string, StoredImportedHighlight[]>
@@ -224,6 +236,8 @@ export function ImportReadingSheet({ open, onClose, documents, onImported }: Imp
     setChoices(new Map());
     setCandidatesByBook(new Map());
     setCanonByHash(new Map());
+    setCanonFailuresByHash(new Map());
+    setRetryingCanon(false);
     setParseError(null);
     setCommitError(null);
     setResult(null);
@@ -300,16 +314,24 @@ export function ImportReadingSheet({ open, onClose, documents, onImported }: Imp
     setBatchId(newImportBatchId());
     setStage('review');
     setLoadingShelf(true);
+    setCanonByHash(new Map());
+    setCanonFailuresByHash(new Map());
     try {
       const settled = await Promise.allSettled(
         documents.map((d) => mediaClient.readCanonicalDocument(d.opfs_cts_path))
       );
       const canon = new Map<string, CanonicalDocument>();
+      const failures = new Map<string, string>();
       documents.forEach((d, i) => {
         const outcome = settled[i];
-        if (outcome.status === 'fulfilled') canon.set(d.cts_hash, outcome.value);
+        if (outcome.status === 'fulfilled') {
+          canon.set(d.cts_hash, outcome.value);
+        } else {
+          failures.set(d.cts_hash, canonicalLoadFailureMessage(outcome.reason));
+        }
       });
       setCanonByHash(canon);
+      setCanonFailuresByHash(failures);
       const canonList = [...canon.values()];
 
       const nextCandidates = new Map<number, BookCandidate[]>();
@@ -317,17 +339,67 @@ export function ImportReadingSheet({ open, onClose, documents, onImported }: Imp
       nextParsed.books.forEach((book, index) => {
         const candidates = rankBookCandidates(book, canonList);
         nextCandidates.set(index, candidates);
-        nextChoices.set(
-          index,
-          options?.undecidedIndexes?.has(index)
-            ? null
-            : initialChoiceForBook({ book, candidates, existingRecords: loaded.records })
-        );
+        let choice: BookChoiceState = options?.undecidedIndexes?.has(index)
+          ? null
+          : initialChoiceForBook({ book, candidates, existingRecords: loaded.records });
+        // Never fall back to companion when the existing record is linked
+        // to a document whose canonical read just failed: that would let a
+        // commit rewrite every placed highlight as document_unavailable /
+        // quote-only while leaving the old annotations orphaned.
+        if (choice?.kind !== 'document') {
+          const existing = resolveExistingRecordForBook({
+            book,
+            existingRecords: loaded.records,
+          });
+          const linkedHash = existing?.linked_doc_hash ?? null;
+          if (linkedHash && failures.has(linkedHash)) {
+            choice = { kind: 'document', docHash: linkedHash };
+          }
+        }
+        nextChoices.set(index, choice);
       });
       setCandidatesByBook(nextCandidates);
       setChoices(nextChoices);
     } finally {
       setLoadingShelf(false);
+    }
+  }
+
+  /** Retry canonical-document reads that failed, then refresh candidates. */
+  async function retryCanonicalLoads() {
+    if (retryingCanon) return;
+    const failedHashes = new Set(canonFailuresByHash.keys());
+    if (failedHashes.size === 0) return;
+    setRetryingCanon(true);
+    setCommitError(null);
+    try {
+      const targets = documents.filter((d) => failedHashes.has(d.cts_hash));
+      const settled = await Promise.allSettled(
+        targets.map((d) => mediaClient.readCanonicalDocument(d.opfs_cts_path))
+      );
+      const nextCanon = new Map(canonByHash);
+      const nextFailures = new Map(canonFailuresByHash);
+      targets.forEach((d, i) => {
+        const outcome = settled[i];
+        if (outcome.status === 'fulfilled') {
+          nextCanon.set(d.cts_hash, outcome.value);
+          nextFailures.delete(d.cts_hash);
+        } else {
+          nextFailures.set(d.cts_hash, canonicalLoadFailureMessage(outcome.reason));
+        }
+      });
+      setCanonByHash(nextCanon);
+      setCanonFailuresByHash(nextFailures);
+      if (parsed) {
+        const canonList = [...nextCanon.values()];
+        const nextCandidates = new Map<number, BookCandidate[]>();
+        parsed.books.forEach((book, index) => {
+          nextCandidates.set(index, rankBookCandidates(book, canonList));
+        });
+        setCandidatesByBook(nextCandidates);
+      }
+    } finally {
+      setRetryingCanon(false);
     }
   }
 
@@ -521,10 +593,43 @@ export function ImportReadingSheet({ open, onClose, documents, onImported }: Imp
     parsed.books.every((_, i) => choices.get(i) != null);
   const anyBookImported =
     parsed !== null && parsed.books.some((_, i) => choices.get(i)?.kind !== 'skip');
-  const canCommit = everyBookDecided && anyBookImported && !loadingShelf && !committing && !parsing;
+  // Any non-skipped book that would commit against a linked document whose
+  // canonical read failed is blocked: committing would rewrite existing
+  // placed highlights as quote-only and orphan their old annotations.
+  const failedCanonicalReadsBlockCommit =
+    parsed !== null &&
+    parsed.books.some((book, index) => {
+      const choice = choices.get(index) ?? null;
+      if (!choice || choice.kind === 'skip') return false;
+      const chosenDocHash = choice.kind === 'document' ? choice.docHash : null;
+      const existing = resolveExistingRecordForBook({
+        book,
+        existingRecords,
+        linkedDocHash: chosenDocHash,
+      });
+      const linkedHash = chosenDocHash ?? existing?.linked_doc_hash ?? null;
+      return Boolean(
+        linkedHash && canonFailuresByHash.has(linkedHash) && !canonByHash.has(linkedHash)
+      );
+    });
+  const canCommit =
+    everyBookDecided &&
+    anyBookImported &&
+    !failedCanonicalReadsBlockCommit &&
+    !loadingShelf &&
+    !committing &&
+    !parsing &&
+    !retryingCanon;
 
   async function handleCommit() {
-    if (!canCommit || !parsed) return;
+    if (!parsed) return;
+    if (failedCanonicalReadsBlockCommit) {
+      setCommitError(
+        "Couldn't open a linked book's file. Retry loading it before importing so existing highlights stay in place."
+      );
+      return;
+    }
+    if (!canCommit) return;
     setCommitting(true);
     setCommitError(null);
     try {
@@ -618,6 +723,14 @@ export function ImportReadingSheet({ open, onClose, documents, onImported }: Imp
           .filter((_, i) => choices.get(i)?.kind === 'skip')
           .map((b) => b.title)
       : [];
+  const failedCanonicalDocuments = documents
+    .filter((d) => canonFailuresByHash.has(d.cts_hash) && !canonByHash.has(d.cts_hash))
+    .map((d) => ({
+      hash: d.cts_hash,
+      title: d.title || d.cts_hash,
+      message: canonFailuresByHash.get(d.cts_hash) ?? '',
+    }));
+  const canonicalFailureDetails = [...new Set(canonFailuresByHash.values())].filter(Boolean);
 
   return (
     <BottomSheet
@@ -890,10 +1003,72 @@ export function ImportReadingSheet({ open, onClose, documents, onImported }: Imp
             )}
           </div>
 
+          {failedCanonicalDocuments.length > 0 && (
+            <div
+              role="alert"
+              className="space-y-2 rounded-xl bg-rose-50 px-3 py-2.5 text-sm text-rose-800"
+            >
+              <p className="font-medium">
+                Couldn't open{' '}
+                {failedCanonicalDocuments.map((d) => '“' + d.title + '”').join(', ')} to check
+                quotes and place highlights.
+              </p>
+              <p className="text-xs leading-relaxed">
+                Importing is blocked for any book linked to{' '}
+                {failedCanonicalDocuments.length === 1 ? 'this document' : 'these documents'} so
+                existing highlights aren't downgraded to quote-only copies. Retry loading to
+                continue.
+              </p>
+              {canonicalFailureDetails.length > 0 && (
+                <p className="text-[11px] leading-relaxed text-rose-700">
+                  Details: {canonicalFailureDetails.join('; ')}
+                </p>
+              )}
+              <button
+                type="button"
+                disabled={retryingCanon}
+                onClick={() => void retryCanonicalLoads()}
+                className="min-h-[44px] rounded-xl border border-rose-300 bg-white px-4 text-sm font-medium text-rose-900 transition-transform duration-100 ease-out hover:bg-rose-50 active:scale-[0.97] disabled:opacity-50 cursor-pointer"
+              >
+                {retryingCanon ? 'Retrying…' : 'Retry loading'}
+              </button>
+            </div>
+          )}
+
           {parsed.books.map((book, index) => {
             const counts = summarizeParsedBook(book);
             const candidates = candidatesByBook.get(index) ?? [];
             const choice = choices.get(index) ?? null;
+            const documentLoadFailed = (docHash: string) =>
+              canonFailuresByHash.has(docHash) && !canonByHash.has(docHash);
+            // Preserve and display a chosen document even when the failed
+            // canonical read meant it never made it into the ranked
+            // candidates list (e.g. an existing linked record on re-import).
+            let displayCandidates: BookCandidate[] = candidates;
+            if (
+              choice?.kind === 'document' &&
+              documentLoadFailed(choice.docHash) &&
+              !candidates.some((c) => c.docHash === choice.docHash)
+            ) {
+              const doc = documents.find((d) => d.cts_hash === choice.docHash);
+              const linked = existingRecords.find((r) => r.linked_doc_hash === choice.docHash);
+              displayCandidates = [
+                ...candidates,
+                {
+                  docHash: choice.docHash,
+                  title: doc?.title || linked?.title || choice.docHash,
+                  author: (doc?.author ?? linked?.author ?? undefined) || undefined,
+                  confidence: 0,
+                  tier: 'low',
+                  reasons: ['document_load_failed'],
+                  scores: { titleScore: 0, authorScore: 0, identifierScore: 0, quoteScore: 0 },
+                  quoteHitCount: 0,
+                  quoteSampleCount: 0,
+                  identifierMatch: false,
+                  authorMismatch: false,
+                },
+              ];
+            }
             const progressLabel = formatSourceProgressLabel(
               typeof book.progress === 'number' ? { progress: book.progress } : null
             );
@@ -917,8 +1092,9 @@ export function ImportReadingSheet({ open, onClose, documents, onImported }: Imp
             } else {
               const canon = canonByHash.get(choice.docHash);
               if (!canon) {
-                preview =
-                  "Couldn't open that book to check quotes — highlights will be kept as quote-only.";
+                preview = documentLoadFailed(choice.docHash)
+                  ? "Couldn't open this book's file — retry loading before importing. Nothing will be saved as quote-only."
+                  : "Couldn't open that book to check quotes — highlights will be kept as quote-only.";
               } else {
                 const alignment = alignBookHighlights(book, canon);
                 preview =
@@ -973,8 +1149,9 @@ export function ImportReadingSheet({ open, onClose, documents, onImported }: Imp
 
                 <div className="space-y-1.5" role="radiogroup" aria-label={"Where " + book.title + " belongs"}>
                   {!loadingShelf &&
-                    candidates.map((candidate) => {
+                    displayCandidates.map((candidate) => {
                       const alreadyLinked = linkedRecordFor(candidate.docHash);
+                      const candidateLoadFailed = documentLoadFailed(candidate.docHash);
                       const checked = choice?.kind === 'document' && choice.docHash === candidate.docHash;
                       return (
                         <label
@@ -982,8 +1159,12 @@ export function ImportReadingSheet({ open, onClose, documents, onImported }: Imp
                           className={
                             "flex min-h-[44px] cursor-pointer items-start gap-3 rounded-xl border p-3 transition-colors " +
                             (checked
-                              ? 'border-amber-700 bg-amber-50/70'
-                              : 'border-stone-200 hover:border-stone-300')
+                              ? candidateLoadFailed
+                                ? 'border-rose-400 bg-rose-50/70'
+                                : 'border-amber-700 bg-amber-50/70'
+                              : candidateLoadFailed
+                                ? 'border-rose-300'
+                                : 'border-stone-200 hover:border-stone-300')
                           }
                         >
                           <input
@@ -999,11 +1180,18 @@ export function ImportReadingSheet({ open, onClose, documents, onImported }: Imp
                               {candidate.title}
                               {candidate.author ? " · " + candidate.author : ''}
                             </span>
-                            <span className="block text-xs text-stone-600">
-                              {tierLabel(candidate.tier)} · {candidate.quoteHitCount} of{' '}
-                              {candidate.quoteSampleCount} quotes verified ·{' '}
-                              {Math.round(candidate.confidence * 100)}% match
-                            </span>
+                            {candidateLoadFailed ? (
+                              <span className="block text-xs font-medium text-rose-800">
+                                Document couldn't be opened — retry loading before importing so
+                                existing placements stay on the page.
+                              </span>
+                            ) : (
+                              <span className="block text-xs text-stone-600">
+                                {tierLabel(candidate.tier)} · {candidate.quoteHitCount} of{' '}
+                                {candidate.quoteSampleCount} quotes verified ·{' '}
+                                {Math.round(candidate.confidence * 100)}% match
+                              </span>
+                            )}
                             {alreadyLinked && (
                               <span className="block text-[11px] font-medium text-amber-900">
                                 Already linked in Marge — importing reuses that book.
@@ -1093,6 +1281,7 @@ export function ImportReadingSheet({ open, onClose, documents, onImported }: Imp
                 setStage('source');
                 setParsed(null);
                 setCommitError(null);
+                setCanonFailuresByHash(new Map());
                 setPendingReadwise(null);
                 setRehomedPlaceholderByIndex(new Map());
                 setUnmatchedUntitledIndexes(new Set());

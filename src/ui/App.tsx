@@ -1,6 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { extractVaultFromUrl } from '../core/qrSvg';
 import { normalizeText } from '../core/textNormalize';
+import { isUnsortedRecord } from './captureFlow';
 import type {
   StorageStatus,
   StoredDocumentWithProgress,
@@ -58,6 +59,106 @@ function shouldStartOnLanding(): boolean {
 
 /** The notebook on screen: one book (by hash) or every book. */
 type NotesView = { kind: 'book'; ctsHash: string } | { kind: 'all' };
+
+/**
+ * Pick the single unlinked companion whose title AND known author both
+ * match a new document. Title-only matches are never enough: both sides
+ * must have a non-empty author that normalizes equal. Already-linked
+ * records (any non-null linked_doc_hash) are never candidates.
+ */
+export function findAutoLinkCompanion(
+  records: readonly StoredReadingRecord[],
+  doc: StoredDocumentWithProgress
+): StoredReadingRecord | null {
+  const wantedTitle = normalizeText(typeof doc.title === 'string' ? doc.title : '');
+  const docAuthor = typeof doc.author === 'string' ? doc.author.trim() : '';
+  if (!wantedTitle || !docAuthor) return null;
+  const wantedAuthor = normalizeText(docAuthor);
+  const matches = records.filter((record) => {
+    if (isUnsortedRecord(record)) return false;
+    if (record.linked_doc_hash != null) return false;
+    const title = typeof record.title === 'string' ? record.title : '';
+    if (normalizeText(title) !== wantedTitle) return false;
+    const recordAuthor = typeof record.author === 'string' ? record.author.trim() : '';
+    if (!recordAuthor) return false;
+    return normalizeText(recordAuthor) === wantedAuthor;
+  });
+  return matches.length === 1 ? matches[0] : null;
+}
+
+export interface AutoLinkCompanionOptions {
+  doc: StoredDocumentWithProgress;
+  authorId: string;
+  /** Fresh storage read; defaults to storageClient.listReadingRecords. */
+  listRecords?: () => Promise<unknown>;
+  /** Link and place quotes; defaults to linkRecordAndPlaceQuotes. */
+  linkRecord?: (args: {
+    record: StoredReadingRecord;
+    doc: StoredDocumentWithProgress;
+    authorId: string;
+  }) => Promise<unknown>;
+  /** Checked before linking so cancelled effects never write. */
+  isCancelled?: () => boolean;
+}
+
+export interface AutoLinkCompanionOutcome {
+  linked: boolean;
+  recordId: string | null;
+  /** Fresh records from storage (with the linked record updated), or null. */
+  records: StoredReadingRecord[] | null;
+  reason: 'storage_unavailable' | 'cancelled' | 'no_unique_match' | 'link_failed' | null;
+}
+
+/**
+ * Re-read reading records from storage immediately before deciding, so a
+ * companion linked manually on the shelf (or by an earlier run) can never
+ * be silently re-pointed at a newly added book. Best-effort: unavailable
+ * storage or ambiguous matches skip linking and leave the records fresh
+ * for the caller's local state.
+ */
+export async function autoLinkCompanionForDocument(
+  options: AutoLinkCompanionOptions
+): Promise<AutoLinkCompanionOutcome> {
+  const { doc, authorId, isCancelled } = options;
+  const listRecords =
+    options.listRecords ??
+    (() => {
+      if (typeof storageClient.listReadingRecords !== 'function') {
+        return Promise.reject(new Error('Reading records are unavailable.'));
+      }
+      return storageClient.listReadingRecords({});
+    });
+  let rows: unknown;
+  try {
+    rows = await listRecords();
+  } catch {
+    return { linked: false, recordId: null, records: null, reason: 'storage_unavailable' };
+  }
+  if (!Array.isArray(rows)) {
+    return { linked: false, recordId: null, records: null, reason: 'storage_unavailable' };
+  }
+  const freshRecords = rows as StoredReadingRecord[];
+  if (isCancelled?.()) {
+    return { linked: false, recordId: null, records: freshRecords, reason: 'cancelled' };
+  }
+  const record = findAutoLinkCompanion(freshRecords, doc);
+  if (!record) {
+    return { linked: false, recordId: null, records: freshRecords, reason: 'no_unique_match' };
+  }
+  const linkRecord = options.linkRecord ?? linkRecordAndPlaceQuotes;
+  try {
+    await linkRecord({ record, doc, authorId });
+  } catch {
+    return { linked: false, recordId: null, records: freshRecords, reason: 'link_failed' };
+  }
+  const recordId = record.id;
+  const records = freshRecords.map((r) =>
+    r.id === recordId
+      ? { ...r, linked_doc_hash: doc.cts_hash, linked_document_available: true }
+      : r
+  );
+  return { linked: true, recordId, records, reason: null };
+}
 
 export default function App() {
   const [userId] = useState(() => getClientUserId());
@@ -133,9 +234,11 @@ export default function App() {
   }, []);
 
   // When a newly added book exactly matches one unlinked companion record
-  // (title, and author when both sides know it), link it and place its
-  // quotes right away. Runs in App so it also fires while the newly added
-  // book opens straight into the reader, where the shelf is unmounted.
+  // (title AND known author), link it and place its quotes right away.
+  // Runs in App so it also fires while the newly added book opens straight
+  // into the reader, where the shelf is unmounted. Reads records fresh from
+  // storage before linking so a stale mount-time snapshot cannot re-point a
+  // companion that was already linked manually.
   useEffect(() => {
     if (!companionRecordsLoaded) return;
     const hashes = new Set(documents.map((d) => d.cts_hash));
@@ -146,31 +249,19 @@ export default function App() {
     if (added.length === 0) return;
     let cancelled = false;
     void (async () => {
+      let latestRecords: StoredReadingRecord[] | null = null;
       for (const doc of added) {
-        const wantedTitle = normalizeText(doc.title);
-        const wantedAuthor = doc.author ? normalizeText(doc.author) : '';
-        const matches = companionRecords.filter((r) => {
-          if (r.linked_doc_hash) return false;
-          if (normalizeText(r.title) !== wantedTitle) return false;
-          if (wantedAuthor && r.author) return normalizeText(r.author) === wantedAuthor;
-          return true;
+        if (cancelled) break;
+        const outcome = await autoLinkCompanionForDocument({
+          doc,
+          authorId: userId,
+          isCancelled: () => cancelled,
         });
-        if (matches.length !== 1) continue;
-        const record = matches[0];
-        try {
-          await linkRecordAndPlaceQuotes({ record, doc, authorId: userId });
-          if (!cancelled) {
-            setCompanionRecords((rows) =>
-              rows.map((r) =>
-                r.id === record.id
-                  ? { ...r, linked_doc_hash: doc.cts_hash, linked_document_available: true }
-                  : r
-              )
-            );
-          }
-        } catch {
-          // Leave the companion for the link picker in its notebook.
-        }
+        if (outcome.records) latestRecords = outcome.records;
+        if (cancelled) break;
+      }
+      if (!cancelled && latestRecords) {
+        setCompanionRecords(latestRecords);
       }
     })();
     return () => {

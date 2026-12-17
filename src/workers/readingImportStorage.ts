@@ -53,6 +53,7 @@ import {
   type CommitReadingImportInput,
   type GetReadingRecordInput,
   type ImportSourceInput,
+  type ImportedHighlightAlignment,
   type ImportedHighlightInput,
   type ListReadingRecordsInput,
   type ReadingImportCommitResult,
@@ -182,6 +183,15 @@ function findHighlightByDedupe(
 
 function getAnnotationRaw(db: ReadingImportDb, id: string): Record<string, unknown> | null {
   return queryOne(db, 'SELECT * FROM annotations WHERE id = ?', [id]);
+}
+
+/** True when the reader deleted this annotation (tombstone survives purge). */
+function isAnnotationTombstoned(db: ReadingImportDb, annotationId: string): boolean {
+  return (
+    queryOne(db, 'SELECT 1 AS present FROM deleted_annotations WHERE annotation_id = ?', [
+      annotationId,
+    ]) != null
+  );
 }
 
 function getAnchorRaw(db: ReadingImportDb, id: string): Record<string, unknown> | null {
@@ -377,6 +387,18 @@ const HIGHLIGHT_TEXT_FIELDS = [
   'provenance',
 ] as const;
 
+/** Downgrade a placement whose materialized annotation was deleted by the reader. */
+function deletedAnnotationQuoteOnlyAlignment(): ImportedHighlightAlignment {
+  return {
+    status: 'quote_only',
+    method: 'none',
+    confidence: 0,
+    segments: [],
+    reasons: ['materialized_annotation_deleted'],
+    occurrenceCount: 0,
+  };
+}
+
 function validateAlignment(input: ImportedHighlightInput): void {
   const alignment = input.alignment;
   if (alignment == null) return;
@@ -504,6 +526,11 @@ function checkMaterializedLinks(
         `Annotation projection ${annotationId} is for document ${projectionDoc}, not the linked document ${record.linked_doc_hash} of record ${record.id}.`
       );
     }
+    if (isAnnotationTombstoned(db, annotationId)) {
+      throw new Error(
+        `Materialized annotation ${annotationId} for imported highlight ${highlight.id} was deleted by the reader and cannot be re-linked.`
+      );
+    }
     const raw = getAnnotationRaw(db, annotationId);
     if (!raw) {
       if (projectionDoc === undefined) {
@@ -543,6 +570,57 @@ function applyAnnotationProjection(db: ReadingImportDb, input: SaveAnnotationInp
   const anchorQ = buildUpsertResolvedAnchorSql(forced);
   runQ(db, anchorQ.sql, anchorQ.params);
   syncNoteFts(db, forced);
+}
+
+/** Rebuild notes_fts for an existing annotation row after its body changes. */
+function resyncNoteFtsForExistingRow(
+  db: ReadingImportDb,
+  annotationId: string,
+  bodyText: string | null,
+  transcriptText: string | null,
+  fallbackDocHash: string
+): void {
+  const delQ = buildDeleteNoteFtsSql(annotationId);
+  runQ(db, delQ.sql, delQ.params);
+  const combined = [bodyText, transcriptText]
+    .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+    .join('\n');
+  if (!combined) return;
+  const anchor = getAnchorRaw(db, annotationId);
+  const localHash =
+    anchor && anchor.local_doc_hash != null ? String(anchor.local_doc_hash) : fallbackDocHash;
+  const insQ = buildInsertNoteFtsSql(annotationId, localHash, combined);
+  runQ(db, insQ.sql, insQ.params);
+}
+
+/**
+ * Propagate a source-updated note onto an untouched auto-generated
+ * annotation. Only body_text/updated_at/hlc change (reactions, audio,
+ * transcript etc. stay), and notes_fts is rebuilt.
+ */
+function updateAnnotationBodyFromSource(
+  db: ReadingImportDb,
+  annotationId: string,
+  rawRow: Record<string, unknown>,
+  nextBody: string | null,
+  now: number
+): void {
+  const hlc = newHlc(now);
+  runQ(db, 'UPDATE annotations SET body_text = ?, updated_at = ?, hlc = ? WHERE id = ?', [
+    nextBody,
+    now,
+    hlc,
+    annotationId,
+  ]);
+  const transcript =
+    rawRow.transcript_text == null ? null : String(rawRow.transcript_text);
+  resyncNoteFtsForExistingRow(
+    db,
+    annotationId,
+    nextBody,
+    transcript,
+    String(rawRow.doc_hash ?? '')
+  );
 }
 
 const ANNOTATION_COLUMNS = [
@@ -810,6 +888,20 @@ export function commitReadingImport(
         now,
         { mode: 'import', batchId, fallbackSourceId: sourceId }
       );
+      // Defense in depth: a transient canonical-document read failure can
+      // arrive here as a document_unavailable quote-only rewrite. Existing
+      // placements must never be orphaned; reject the batch atomically.
+      if (
+        existing &&
+        existing.materialized_annotation_ids.length > 0 &&
+        highlightIn.alignment != null &&
+        highlightIn.alignment.status !== 'placed' &&
+        (highlightIn.alignment.reasons ?? []).includes('document_unavailable')
+      ) {
+        throw new Error(
+          `Refusing to downgrade imported highlight ${resolvedId} to quote-only (document_unavailable); its existing materialized annotations would be orphaned.`
+        );
+      }
       if (merged.dedupe_key !== existing?.dedupe_key) {
         const other = findHighlightByDedupe(db, merged.record_id, merged.dedupe_key);
         if (other && other.id !== resolvedId) {
@@ -841,12 +933,67 @@ export function commitReadingImport(
       }
     }
 
+    // Reader deletions are tombstoned and survive purge. Respect them:
+    // never re-insert a hidden projection row and never leave a highlight
+    // claiming a tombstoned annotation as its placement.
+    const tombstonedProjectionIds = new Set<string>();
+    for (const projection of projectionsIn) {
+      if (isAnnotationTombstoned(db, projection.id)) {
+        tombstonedProjectionIds.add(projection.id);
+      }
+    }
+    for (const plan of plans) {
+      const materialized = plan.merged.materialized_annotation_ids;
+      if (materialized.length === 0) continue;
+      const kept = materialized.filter((annId) => !isAnnotationTombstoned(db, annId));
+      if (kept.length === materialized.length) continue;
+      plan.merged.materialized_annotation_ids = kept;
+      if (kept.length === 0 && plan.merged.alignment?.status === 'placed') {
+        plan.merged.alignment = deletedAnnotationQuoteOnlyAlignment();
+      }
+    }
+
+    // Propagate source note edits onto untouched auto-generated annotations.
+    // A note is untouched when its body still equals the note the previous
+    // import projected for the highlight's first segment; any differing body
+    // is treated as a genuine reader edit and preserved.
+    const projectionById = new Map(projectionsIn.map((p) => [p.id, p]));
+    for (const plan of plans) {
+      if (!plan.existing || plan.existing.materialized_annotation_ids.length === 0) continue;
+      if ((plan.existing.note ?? null) === (plan.merged.note ?? null)) continue;
+      const firstAnnotationId = plan.existing.materialized_annotation_ids[0];
+      if (!firstAnnotationId) continue;
+      if (!plan.merged.materialized_annotation_ids.includes(firstAnnotationId)) continue;
+      if (isAnnotationTombstoned(db, firstAnnotationId)) continue;
+      const raw = getAnnotationRaw(db, firstAnnotationId);
+      if (!raw) continue;
+      const previousBody =
+        plan.existing.note && plan.existing.note.trim() ? plan.existing.note : null;
+      const currentBody = raw.body_text == null ? null : String(raw.body_text);
+      if (currentBody !== previousBody) continue;
+      const projection = projectionById.get(firstAnnotationId);
+      const sourceBody =
+        plan.merged.note && plan.merged.note.trim() ? plan.merged.note : null;
+      const nextBody = projection
+        ? projection.body_text !== undefined
+          ? projection.body_text
+          : sourceBody
+        : sourceBody;
+      if (nextBody === currentBody) continue;
+      snapshots.touchAnnotation(db, firstAnnotationId);
+      updateAnnotationBodyFromSource(db, firstAnnotationId, raw, nextBody, now);
+      const updatedRaw = getAnnotationRaw(db, firstAnnotationId);
+      const entry = snapshots.annotations.get(firstAnnotationId);
+      if (entry && updatedRaw) entry.after_stamp = stampOfAnnotationRow(updatedRaw);
+    }
+
     // Insert only missing projections. An existing annotation row (reader-
-    // edited, pinned, or from an earlier import) is left byte-for-byte
-    // untouched and simply referenced by the highlight; it is not part of
-    // this batch's undo snapshot because the batch did not change it.
+    // edited, pinned, or from an earlier import) is never overwritten here;
+    // untouched note-only updates were applied above. Tombstoned projections
+    // are skipped so a deleted annotation is never resurrected hidden.
     let annotationsInserted = 0;
     for (const projection of projectionsIn) {
+      if (tombstonedProjectionIds.has(projection.id)) continue;
       if (getAnnotationRaw(db, projection.id)) continue;
       snapshots.touchAnnotation(db, projection.id);
       applyAnnotationProjection(db, projection);
@@ -866,6 +1013,7 @@ export function commitReadingImport(
     }
     const referenced = new Set(touchedHighlights.flatMap((h) => h.materialized_annotation_ids));
     for (const projection of projectionsIn) {
+      if (tombstonedProjectionIds.has(projection.id)) continue;
       if (!referenced.has(projection.id)) {
         throw new Error(
           `Annotation projection ${projection.id} is not referenced by any imported highlight in batch ${batchId}.`
@@ -876,12 +1024,20 @@ export function commitReadingImport(
     const highlightsPlaced = touchedHighlights.filter(
       (h) => h.alignment?.status === 'placed'
     ).length;
+    const highlightsNeedsReview = touchedHighlights.filter(
+      (h) => h.alignment?.status === 'needs_review'
+    ).length;
+    const highlightsQuoteOnly = touchedHighlights.filter(
+      (h) => h.alignment?.status === 'quote_only'
+    ).length;
     const summary = {
       ...(input.summary ?? {}),
       reading_records_upserted: recordsIn.length,
       imported_highlights_upserted: touchedHighlights.length,
       annotations_materialized: annotationsInserted,
       highlights_placed: highlightsPlaced,
+      highlights_needs_review: highlightsNeedsReview,
+      highlights_quote_only: highlightsQuoteOnly,
     };
     const insertQ = buildInsertImportBatchSql({
       id: batchId,
@@ -1001,6 +1157,9 @@ export function undoReadingImport(
     for (const entry of snapshot.imported_highlights) {
       if (highlightDisposition.get(entry.id) !== 'restore' || !entry.before) continue;
       const missing = entry.before.materialized_annotation_ids.filter((annId) => {
+        // A tombstoned annotation is hidden from every reader query even if
+        // its row still exists; never restore a highlight claiming one.
+        if (isAnnotationTombstoned(db, annId)) return true;
         const annEntry = annSnapshotById.get(annId);
         if (!annEntry) return !getAnnotationRaw(db, annId);
         const aDisp = annDisposition.get(annId);
@@ -1268,6 +1427,11 @@ export function linkReadingRecordToDocument(
   const now = finiteOrNow(nowArg, Date.now());
   const recordId = requireId(recordIdInput, 'linkReadingRecordToDocument');
   const linkedDocHash = requireId(linkedDocHashInput, 'linkReadingRecordToDocument');
+  if (recordId === 'reading:unsorted') {
+    throw new Error(
+      'Reading record reading:unsorted is the built-in unsorted bucket and cannot be linked to a document.'
+    );
+  }
   return db.transaction(() => {
     const row = getRecordRow(db, recordId);
     if (!row || row.deleted_at != null) {

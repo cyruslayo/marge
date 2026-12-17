@@ -1682,10 +1682,46 @@ export function createMargeServer(options: MargeServerOptions = {}) {
     return { userId: actor.userId, role: actor.role };
   }
 
-  function afIsUnlocked(groupId: string, userId: string, blockIndex: number): boolean {
-    const row = repo.listProgress(groupId).find((p) => p.user_id === userId);
+  /**
+   * Spoiler unlock for an anchored prompt. Block indices are edition-relative,
+   * so the stored high-water block is only compared when the reader's progress
+   * row is for the same revision (matching cts_hash). Across editions or draft
+   * revisions, unlock uses edition-independent whole-book progress against the
+   * prompt block's share of the prompt revision's stored block map (cumulative
+   * words through that block); missing progress_pct or block map fails closed.
+   */
+  function afIsUnlocked(
+    group: GroupRecord,
+    userId: string,
+    prompt: Pick<PassagePromptRecord, 'block_index' | 'revision_id'>
+  ): boolean {
+    const row = repo.listProgress(group.id).find((p) => p.user_id === userId);
     if (!row) return false;
-    return isBlockUnlockedForReader(blockIndex, { furthestBlockIndex: row.high_water_block });
+    const revisionRef = typeof prompt.revision_id === 'string' ? prompt.revision_id.trim() : '';
+    if (!revisionRef) return false;
+    const revision = afResolveRevision(group, revisionRef);
+    if (!revision || !revision.ctsHash) return false;
+    if (row.cts_hash && row.cts_hash === revision.ctsHash) {
+      return isBlockUnlockedForReader(prompt.block_index, {
+        furthestBlockIndex: row.high_water_block,
+      });
+    }
+    const pct = row.progress_pct;
+    if (typeof pct !== 'number' || !Number.isFinite(pct)) return false;
+    const blocks = repo.listRevisionBlocks(group.id, revision.ctsHash);
+    if (blocks.length === 0) return false;
+    const promptPos = blocks.findIndex((b) => b.block_index === prompt.block_index);
+    if (promptPos < 0) return false;
+    const blockWords = (b: { word_count: number }): number =>
+      Number.isFinite(b.word_count) && b.word_count > 0 ? b.word_count : 0;
+    const totalWords = blocks.reduce((sum, b) => sum + blockWords(b), 0);
+    const promptFraction =
+      totalWords > 0
+        ? blocks.slice(0, promptPos + 1).reduce((sum, b) => sum + blockWords(b), 0) / totalWords
+        : (promptPos + 1) / blocks.length;
+    if (!Number.isFinite(promptFraction) || promptFraction <= 0) return false;
+    const readerFraction = Math.min(1, Math.max(0, pct / 100));
+    return readerFraction >= promptFraction;
   }
 
   /** Canonical revision resolution: numeric revision id, revision_number, or the legacy group cts_hash. */
@@ -1696,12 +1732,20 @@ export function createMargeServer(options: MargeServerOptions = {}) {
     const revisions = repo.listRevisions(group.id);
     if (raw != null && String(raw).trim().length > 0) {
       const value = String(raw).trim();
+      // Always prefer a real revision row so hash and numeric aliases resolve
+      // to the same canonical numeric revisionId (including the current
+      // revision, whose hash mirrors groups.cts_hash).
+      const byCts = revisions.find((r) => r.cts_hash === value);
+      if (byCts) {
+        return { revisionId: String(byCts.id), ctsHash: byCts.cts_hash, revisionNumber: byCts.revision_number };
+      }
       if (/^\d+$/.test(value)) {
-        const byId = revisions.find((r) => r.id === Number(value));
+        const numeric = Number(value);
+        const byId = revisions.find((r) => r.id === numeric);
         if (byId) {
           return { revisionId: String(byId.id), ctsHash: byId.cts_hash, revisionNumber: byId.revision_number };
         }
-        const byNumber = revisions.find((r) => r.revision_number === Number(value));
+        const byNumber = revisions.find((r) => r.revision_number === numeric);
         if (byNumber) {
           return {
             revisionId: String(byNumber.id),
@@ -1709,14 +1753,11 @@ export function createMargeServer(options: MargeServerOptions = {}) {
             revisionNumber: byNumber.revision_number,
           };
         }
-        return null;
       }
+      // Legacy Circles with no revision rows still address their document by
+      // the denormalised group cts_hash.
       if (value === group.cts_hash) {
         return { revisionId: value, ctsHash: value, revisionNumber: null };
-      }
-      const byCts = revisions.find((r) => r.cts_hash === value);
-      if (byCts) {
-        return { revisionId: String(byCts.id), ctsHash: byCts.cts_hash, revisionNumber: byCts.revision_number };
       }
       return null;
     }
@@ -5238,7 +5279,7 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           groupId: group.id,
           membershipStatus: actor.membershipStatus,
           circleArchived: group.archived_at != null,
-          isBlockUnlocked: actor.isEditor ? undefined : afIsUnlocked(group.id, actor.userId, prompt.block_index),
+          isBlockUnlocked: actor.isEditor ? undefined : afIsUnlocked(group, actor.userId, prompt),
           prompt: passagePromptToCore(prompt),
         });
         if (decision.allowed) return true;
@@ -5413,7 +5454,7 @@ export function createMargeServer(options: MargeServerOptions = {}) {
                 circleArchived: group.archived_at != null,
                 isBlockUnlocked: actor.isEditor
                   ? undefined
-                  : afIsUnlocked(groupId, actor.userId, prompt.block_index),
+                  : afIsUnlocked(group, actor.userId, prompt),
                 prompt: passagePromptToCore(prompt),
               }).allowed
             );
@@ -5466,7 +5507,7 @@ export function createMargeServer(options: MargeServerOptions = {}) {
             actor: afCoreActor(effectiveActor),
             groupId,
             membershipStatus: effectiveActor.membershipStatus,
-            isBlockUnlocked: afIsUnlocked(groupId, readerId, prompt.block_index),
+            isBlockUnlocked: afIsUnlocked(group, readerId, prompt),
             prompt: passagePromptToCore(prompt),
             response: { readerId },
           });
@@ -5762,18 +5803,20 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           return;
         }
         if (method === 'DELETE') {
-          const sessionUser = userFromRequest(req);
-          if (requireAuth && !sessionUser) {
-            sendJson(res, 401, { error: 'Sign in to delete this prompt', code: 'AUTH_REQUIRED' });
+          // Optional JSON body; an empty DELETE canonicalizes to {} so a
+          // host signature over {} verifies consistently with other routes.
+          let body: Record<string, any>;
+          try {
+            body = await afJsonBody(req);
+          } catch {
+            sendJson(res, 400, { error: 'Invalid JSON body' });
             return;
           }
-          if (sessionUser && sessionUser.id !== group.host_user_id) {
-            sendJson(res, 403, { error: 'Only the Circle host can delete prompts', code: 'HOST_ONLY' });
-            return;
-          }
+          const editorId = await afRequireEditor(req, res, group, body);
+          if (!editorId) return;
+          if (afArchivedWrite(res, group)) return;
           const prompt = afPromptOr404(res, group, promptId);
           if (!prompt) return;
-          if (afArchivedWrite(res, group)) return;
           repo.deletePassagePrompt(groupId, prompt.id);
           sendJson(res, 200, { ok: true });
           return;

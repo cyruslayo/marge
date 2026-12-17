@@ -20,9 +20,12 @@
  * Cursor/commit contract (the important part):
  * `refresh()` fetches every page of books and then highlights, maps them
  * to a `ParsedImport`, and only then proposes a `nextCursor`. The
- * proposed cursor is the latest of the fetch-start time, the newest
- * `updated_at` observed, and (incrementally) the input cursor, so it
- * never regresses; overlapping items are deduped by the mapper.
+ * watermark advances only from server-observed item timestamps, never the
+ * local clock: incremental refreshes use the newest `updated_at` observed
+ * (keeping the input `updatedAfter` unchanged when nothing was observed,
+ * and never regressing), while full refreshes prefer observed timestamps
+ * and fall back to the server's HTTP Date header when available. Overlapping
+ * items are deduped by the mapper.
  *
  * - If the caller passes `commit(cursor)`, it is awaited exactly once,
  *   after all pages succeed; the result then has `committed: true`. If
@@ -39,9 +42,9 @@
  *
  * Incremental refreshes send the input `updatedAfter` as `updated_after`
  * to both endpoints. `full: true` ignores it, fetches everything, and
- * stamps `lastFullSyncAt`. Retry/replay is safe: the mapper dedupes by
- * Readwise id, so overlapping pages or a repeated refresh converge to
- * the same `ParsedImport`.
+ * stamps `lastFullSyncAt` (local epoch-ms, for display/diagnostics only).
+ * Retry/replay is safe: the mapper dedupes by Readwise id, so overlapping
+ * pages or a repeated refresh converge to the same `ParsedImport`.
  */
 
 import {
@@ -315,6 +318,18 @@ export function createReadwiseClient(options: ReadwiseClientOptions): ReadwiseCl
   );
   const now = options.now ?? ((): number => Date.now());
   const sleep = options.sleep ?? defaultSleep;
+  /** Latest parseable HTTP Date header seen from the server (not local clock). */
+  let latestServerDateMs: number | undefined;
+  const captureServerDate = (response: ReadwiseResponseLike): void => {
+    try {
+      const raw = response.headers.get('Date');
+      if (typeof raw !== 'string' || raw.trim() === '') return;
+      const ms = Date.parse(raw.trim());
+      if (Number.isFinite(ms)) latestServerDateMs = ms;
+    } catch {
+      // Ignore missing/malformed headers; callers fall back safely.
+    }
+  };
 
   const nowMs = (): number => {
     try {
@@ -458,6 +473,7 @@ export function createReadwiseClient(options: ReadwiseClientOptions): ReadwiseCl
           },
           signal,
         });
+        captureServerDate(response);
       } catch (error) {
         if (signal?.aborted || isAbortError(error)) {
           throw new ReadwiseClientError('Readwise request aborted', 'aborted');
@@ -680,6 +696,7 @@ export function createReadwiseClient(options: ReadwiseClientOptions): ReadwiseCl
   const refresh = async (refreshOptions: ReadwiseRefreshOptions = {}): Promise<ReadwiseRefreshResult> => {
     requireToken();
     throwIfAborted(refreshOptions.signal);
+    latestServerDateMs = undefined;
     const inputCursor = normalizeReadwiseCursor(refreshOptions.cursor ?? null);
     const full = refreshOptions.full === true;
     const syncStartMs = nowMs();
@@ -720,18 +737,23 @@ export function createReadwiseClient(options: ReadwiseClientOptions): ReadwiseCl
     const inputMs = inputCursor.updatedAfter
       ? Date.parse(inputCursor.updatedAfter)
       : Number.NEGATIVE_INFINITY;
-    let proposedMs: number;
+    let proposedUpdatedAfter: string | undefined;
     if (full) {
-      proposedMs = Number.isFinite(observedMs) ? observedMs : syncStartMs;
-    } else {
-      proposedMs = syncStartMs;
-      if (Number.isFinite(observedMs)) proposedMs = Math.max(proposedMs, observedMs);
-      if (Number.isFinite(inputMs)) proposedMs = Math.max(proposedMs, inputMs);
+      if (Number.isFinite(observedMs)) {
+        proposedUpdatedAfter = new Date(observedMs).toISOString();
+      } else if (latestServerDateMs !== undefined && Number.isFinite(latestServerDateMs)) {
+        proposedUpdatedAfter = new Date(latestServerDateMs).toISOString();
+      }
+    } else if (Number.isFinite(observedMs)) {
+      const base = Number.isFinite(inputMs) ? Math.max(inputMs, observedMs) : observedMs;
+      proposedUpdatedAfter = new Date(base).toISOString();
+    } else if (inputCursor.updatedAfter !== undefined) {
+      // Empty incremental refresh: keep the existing watermark verbatim.
+      proposedUpdatedAfter = inputCursor.updatedAfter;
     }
-    if (!Number.isFinite(proposedMs)) proposedMs = syncStartMs;
 
     const proposedNextCursor: ReadwiseCursorState = {
-      updatedAfter: new Date(proposedMs).toISOString(),
+      ...(proposedUpdatedAfter !== undefined ? { updatedAfter: proposedUpdatedAfter } : {}),
       version: 1,
     };
     if (full) proposedNextCursor.lastFullSyncAt = syncStartMs;

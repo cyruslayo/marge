@@ -10,9 +10,11 @@ import {
 import {
   buildClearImportedHighlightMaterializationsSql,
   buildClearReadingRecordLinkSql,
+  buildDeleteAnnotationSql,
   buildDeleteDocumentSql,
   buildGetPositionSql,
   buildListReadingRecordsSql,
+  buildPurgeAnnotationSql,
   buildPurgeDocumentSqls,
   buildSaveAnnotationSql,
   buildSavePositionSql,
@@ -1180,5 +1182,367 @@ describe('workerClient wiring', () => {
     // Keep the builder import referenced by the purge test above honest.
     void mapRowToImportedHighlight;
     void mapRowToStoredReadingRecord;
+  });
+});
+
+describe('review fixes (flow/storage hardening)', () => {
+  it('rejects linking the built-in reading:unsorted record to a document (HIGH #1)', () => {
+    const { db, engine } = setup();
+    seedDocument(db, 'doc-1', 'Doc 1');
+    upsertReadingRecord(engine, { id: 'reading:unsorted', title: 'Unsorted' }, 1000);
+    expect(() =>
+      linkReadingRecordToDocument(engine, 'reading:unsorted', 'doc-1', 2000)
+    ).toThrow(/reading:unsorted.*cannot be linked|unsorted bucket/i);
+    expect(getStoredReadingRecord(engine, { id: 'reading:unsorted' })?.linked_doc_hash).toBeNull();
+    expect(getReadingRecordByDocumentHash(engine, 'doc-1')).toBeNull();
+  });
+
+  it('rejects a document_unavailable downgrade of an existing placed highlight (HIGH #4)', () => {
+    const { db, engine } = setup();
+    seedDocument(db, 'doc-1', 'Linked Title');
+    commitReadingImport(engine, fullBatch(), 1000);
+    expect(() =>
+      commitReadingImport(
+        engine,
+        {
+          batch_id: 'batch-downgrade',
+          imported_highlights: [
+            {
+              id: 'hl-1',
+              record_id: 'rec-1',
+              dedupe_key: 'kindle-clippings:fp:aaa',
+              quote: 'hello',
+              note: 'margin note',
+              alignment: {
+                status: 'quote_only',
+                method: 'none',
+                confidence: 0,
+                segments: [],
+                reasons: ['document_unavailable'],
+                occurrenceCount: 0,
+              },
+              materialized_annotation_ids: [],
+            },
+          ],
+          annotation_projections: [],
+        },
+        2000
+      )
+    ).toThrow(/downgrade.*document_unavailable|orphaned/i);
+
+    const hl = listImportedHighlights(engine, 'rec-1').find((h) => h.id === 'hl-1')!;
+    expect(hl.alignment?.status).toBe('placed');
+    expect(hl.materialized_annotation_ids).toEqual(['ann-1']);
+    expect(countRows(db, 'annotations')).toBe(1);
+    expect(countRows(db, 'import_batches')).toBe(1);
+  });
+
+  it('allows identical quotes/dedupe keys on two records in one batch, and across batches (MEDIUM #6)', () => {
+    const { db, engine } = setup();
+    const quoteOnly = {
+      status: 'quote_only' as const,
+      method: 'none' as const,
+      confidence: 0,
+      segments: [],
+    };
+    const mkHighlight = (id: string, recordId: string) => ({
+      id,
+      record_id: recordId,
+      dedupe_key: 'kindle-clippings:fp:shared',
+      kind: 'highlight',
+      quote: 'Same epigraph',
+      location: 'Location 10',
+      alignment: quoteOnly,
+      materialized_annotation_ids: [],
+    });
+
+    const first = commitReadingImport(
+      engine,
+      {
+        batch_id: 'batch-two-records',
+        reading_records: [
+          { id: 'rec-a', title: 'Book A' },
+          { id: 'rec-b', title: 'Book B' },
+        ],
+        imported_highlights: [
+          mkHighlight('hl-a', 'rec-a'),
+          mkHighlight('hl-b', 'rec-b'),
+        ],
+        annotation_projections: [],
+      },
+      1000
+    );
+    expect(first.imported_highlights_upserted).toBe(2);
+    expect(countRows(db, 'imported_highlights')).toBe(2);
+    expect(listImportedHighlights(engine, 'rec-a').map((h) => h.id)).toEqual(['hl-a']);
+    expect(listImportedHighlights(engine, 'rec-b').map((h) => h.id)).toEqual(['hl-b']);
+
+    // Re-importing either record under a new batch stays idempotent.
+    const again = commitReadingImport(
+      engine,
+      {
+        batch_id: 'batch-two-records-again',
+        imported_highlights: [
+          mkHighlight('hl-a', 'rec-a'),
+          mkHighlight('hl-b', 'rec-b'),
+        ],
+        annotation_projections: [],
+      },
+      2000
+    );
+    expect(again.imported_highlights_upserted).toBe(2);
+    expect(countRows(db, 'imported_highlights')).toBe(2);
+    expect(listImportedHighlights(engine, 'rec-a')).toHaveLength(1);
+    expect(listImportedHighlights(engine, 'rec-b')).toHaveLength(1);
+  });
+
+  it('updates an untouched materialized annotation when the source note changes, updates FTS, and undo restores it (MEDIUM #7)', () => {
+    const { db, engine } = setup();
+    seedDocument(db, 'doc-1', 'Linked Title');
+    commitReadingImport(engine, fullBatch(), 1000);
+    const before = db
+      .prepare('SELECT body_text, updated_at, hlc FROM annotations WHERE id = ?')
+      .get('ann-1') as { body_text: string | null; updated_at: number | null; hlc: string | null };
+    expect(before.body_text).toBe('margin note');
+    const ftsText = () =>
+      (
+        db.prepare('SELECT text FROM notes_fts WHERE annotation_id = ?').get('ann-1') as
+          | { text: string }
+          | undefined
+      )?.text ?? '';
+    expect(ftsText()).toContain('margin note');
+
+    const result = commitReadingImport(
+      engine,
+      {
+        batch_id: 'batch-note-update',
+        imported_highlights: [
+          {
+            id: 'hl-1',
+            record_id: 'rec-1',
+            dedupe_key: 'kindle-clippings:fp:aaa',
+            quote: 'hello',
+            note: 'updated source note',
+            color: 'yellow',
+            alignment: placedAlignment(),
+            materialized_annotation_ids: ['ann-1'],
+          },
+        ],
+        annotation_projections: [
+          makeProjection('ann-1', 'doc-1', { body_text: 'updated source note' }),
+        ],
+      },
+      2000
+    );
+    expect(result.annotations_materialized).toBe(0);
+    const mid = db
+      .prepare('SELECT body_text, updated_at, hlc FROM annotations WHERE id = ?')
+      .get('ann-1') as { body_text: string | null; updated_at: number | null; hlc: string | null };
+    expect(mid.body_text).toBe('updated source note');
+    expect(mid.updated_at).toBe(2000);
+    expect(mid.hlc).not.toBe(before.hlc);
+    expect(ftsText()).toContain('updated source note');
+    expect(ftsText()).not.toContain('margin note');
+
+    // Undo restores the exact pre-batch annotation row and FTS text.
+    const undone = undoReadingImport(engine, 'batch-note-update', 3000);
+    expect(undone.conflicts).toEqual([]);
+    expect(undone.restored_annotations).toBe(1);
+    const after = db
+      .prepare('SELECT body_text, updated_at, hlc FROM annotations WHERE id = ?')
+      .get('ann-1') as { body_text: string | null; updated_at: number | null; hlc: string | null };
+    expect(after).toEqual(before);
+    expect(ftsText()).toContain('margin note');
+    expect(listImportedHighlights(engine, 'rec-1').find((h) => h.id === 'hl-1')?.note).toBe(
+      'margin note'
+    );
+  });
+
+  it('propagates a source note change even when the re-import omits projections (MEDIUM #7)', () => {
+    const { db, engine } = setup();
+    seedDocument(db, 'doc-1', 'Linked Title');
+    commitReadingImport(engine, fullBatch(), 1000);
+    commitReadingImport(
+      engine,
+      {
+        batch_id: 'batch-note-no-proj',
+        imported_highlights: [
+          {
+            id: 'hl-1',
+            record_id: 'rec-1',
+            dedupe_key: 'kindle-clippings:fp:aaa',
+            quote: 'hello',
+            note: 'new from source',
+          },
+        ],
+        annotation_projections: [],
+      },
+      2000
+    );
+    const row = db.prepare('SELECT body_text FROM annotations WHERE id = ?').get('ann-1') as {
+      body_text: string;
+    };
+    expect(row.body_text).toBe('new from source');
+  });
+
+  it('never overwrites a reader-edited materialized annotation when the source note changes (MEDIUM #7)', () => {
+    const { db, engine } = setup();
+    seedDocument(db, 'doc-1', 'Linked Title');
+    commitReadingImport(engine, fullBatch(), 1000);
+    db.prepare('UPDATE annotations SET body_text = ?, updated_at = ?, hlc = ? WHERE id = ?').run(
+      'reader margin edit',
+      1500,
+      'reader-edit-hlc',
+      'ann-1'
+    );
+    const edited = db
+      .prepare('SELECT body_text, updated_at, hlc FROM annotations WHERE id = ?')
+      .get('ann-1') as { body_text: string | null; updated_at: number | null; hlc: string | null };
+
+    commitReadingImport(
+      engine,
+      {
+        batch_id: 'batch-note-update-reader-edited',
+        imported_highlights: [
+          {
+            id: 'hl-1',
+            record_id: 'rec-1',
+            dedupe_key: 'kindle-clippings:fp:aaa',
+            quote: 'hello',
+            note: 'source update',
+            alignment: placedAlignment(),
+            materialized_annotation_ids: ['ann-1'],
+          },
+        ],
+        annotation_projections: [
+          makeProjection('ann-1', 'doc-1', { body_text: 'source update' }),
+        ],
+      },
+      2000
+    );
+    const after = db
+      .prepare('SELECT body_text, updated_at, hlc FROM annotations WHERE id = ?')
+      .get('ann-1') as { body_text: string | null; updated_at: number | null; hlc: string | null };
+    expect(after).toEqual(edited);
+    expect(after.body_text).toBe('reader margin edit');
+    const hl = listImportedHighlights(engine, 'rec-1').find((h) => h.id === 'hl-1')!;
+    expect(hl.note).toBe('source update');
+    expect(hl.materialized_annotation_ids).toEqual(['ann-1']);
+  });
+
+  it('respects a tombstoned annotation on delete-then-reimport: clears placement without reinserting hidden rows (MEDIUM #8)', () => {
+    const { db, engine } = setup();
+    seedDocument(db, 'doc-1', 'Linked Title');
+    commitReadingImport(engine, fullBatch(), 1000);
+    const delQ = buildDeleteAnnotationSql('ann-1', 1500);
+    db.prepare(delQ.sql).run(...delQ.params);
+    expect(countRows(db, 'deleted_annotations')).toBe(1);
+
+    const result = commitReadingImport(
+      engine,
+      {
+        batch_id: 'batch-after-delete',
+        imported_highlights: [
+          {
+            id: 'hl-1',
+            record_id: 'rec-1',
+            dedupe_key: 'kindle-clippings:fp:aaa',
+            quote: 'hello',
+            note: 'margin note',
+            alignment: placedAlignment(),
+            materialized_annotation_ids: ['ann-1'],
+          },
+        ],
+        annotation_projections: [makeProjection('ann-1', 'doc-1')],
+      },
+      2000
+    );
+    expect(result.annotations_materialized).toBe(0);
+    expect(result.highlights_placed).toBe(0);
+    const hl = listImportedHighlights(engine, 'rec-1').find((h) => h.id === 'hl-1')!;
+    expect(hl.alignment?.status).toBe('quote_only');
+    expect(hl.materialized_annotation_ids).toEqual([]);
+    expect(getStoredReadingRecord(engine, { id: 'rec-1' })?.placed_highlight_count).toBe(0);
+    const batchSummary = getImportBatch(engine, 'batch-after-delete')?.summary;
+    expect(batchSummary?.highlights_placed).toBe(0);
+    expect(batchSummary?.highlights_quote_only).toBe(1);
+    expect(batchSummary?.highlights_needs_review).toBe(0);
+    // The hidden row is left hidden (not reinserted, not duplicated).
+    expect(countRows(db, 'annotations')).toBe(1);
+    expect(countRows(db, 'deleted_annotations')).toBe(1);
+    const visibleQ = buildVisibleAnnotationsSql({
+      local_doc_hash: 'doc-1',
+      group_id: PERSONAL_GROUP_ID,
+      current_user_id: 'reader-1',
+      start_block: 0,
+      end_block: 99,
+    });
+    expect(db.prepare(visibleQ.sql).all(...visibleQ.params)).toEqual([]);
+
+    // Undo cannot restore the placed before-image while the annotation is
+    // tombstoned; the highlight stays safely downgraded instead of dangling.
+    const undone = undoReadingImport(engine, 'batch-after-delete', 3000);
+    expect(undone.conflicts).toContainEqual({
+      entity: 'imported_highlight',
+      id: 'hl-1',
+      reason: 'materialized_annotation_missing',
+    });
+    const afterUndo = listImportedHighlights(engine, 'rec-1').find((h) => h.id === 'hl-1')!;
+    expect(afterUndo.alignment?.status).toBe('quote_only');
+    expect(afterUndo.materialized_annotation_ids).toEqual([]);
+  });
+
+  it('respects a purged tombstoned annotation on purge-then-reimport and keeps undo coherent (MEDIUM #8)', () => {
+    const { db, engine } = setup();
+    seedDocument(db, 'doc-1', 'Linked Title');
+    commitReadingImport(engine, fullBatch(), 1000);
+    const delQ = buildDeleteAnnotationSql('ann-1', 1500);
+    db.prepare(delQ.sql).run(...delQ.params);
+    for (const q of buildPurgeAnnotationSql('ann-1')) {
+      db.prepare(q.sql).run(...q.params);
+    }
+    expect(countRows(db, 'annotations')).toBe(0);
+    expect(countRows(db, 'deleted_annotations')).toBe(1);
+
+    const result = commitReadingImport(
+      engine,
+      {
+        batch_id: 'batch-after-purge',
+        imported_highlights: [
+          {
+            id: 'hl-1',
+            record_id: 'rec-1',
+            dedupe_key: 'kindle-clippings:fp:aaa',
+            quote: 'hello',
+            note: 'margin note',
+            alignment: placedAlignment(),
+            materialized_annotation_ids: ['ann-1'],
+          },
+        ],
+        annotation_projections: [makeProjection('ann-1', 'doc-1')],
+      },
+      2000
+    );
+    expect(result.annotations_materialized).toBe(0);
+    expect(result.highlights_placed).toBe(0);
+    const hl = listImportedHighlights(engine, 'rec-1').find((h) => h.id === 'hl-1')!;
+    expect(hl.alignment?.status).toBe('quote_only');
+    expect(hl.materialized_annotation_ids).toEqual([]);
+    expect(getStoredReadingRecord(engine, { id: 'rec-1' })?.placed_highlight_count).toBe(0);
+    expect(countRows(db, 'annotations')).toBe(0);
+    expect(countRows(db, 'deleted_annotations')).toBe(1);
+
+    // Undo cannot restore the pre-batch placed state because the annotation
+    // is genuinely gone; the highlight stays safely downgraded with no dangle.
+    const undone = undoReadingImport(engine, 'batch-after-purge', 3000);
+    expect(undone.conflicts).toContainEqual({
+      entity: 'imported_highlight',
+      id: 'hl-1',
+      reason: 'materialized_annotation_missing',
+    });
+    const afterUndo = listImportedHighlights(engine, 'rec-1').find((h) => h.id === 'hl-1')!;
+    expect(afterUndo.alignment?.status).toBe('quote_only');
+    expect(afterUndo.materialized_annotation_ids).toEqual([]);
+    expect(countRows(db, 'annotations')).toBe(0);
   });
 });

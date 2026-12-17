@@ -136,6 +136,20 @@ export function captureProjectionId(captureId: string, segmentIndex: number): st
   return `capture:${captureId.trim()}:${segmentIndex}`;
 }
 
+/**
+ * Deterministic import batch id for a capture. Since it derives from the
+ * stable captureId, every save attempt for the same capture — including
+ * an ambiguous-failure retry or a retry after restoring the persisted
+ * draft — commits under the same batch id. A duplicate acknowledgement
+ * stays idempotent and Undo reverts the rows from the attempt that
+ * actually landed.
+ */
+export function captureImportBatchId(captureId: string): string {
+  const id = typeof captureId === 'string' ? captureId.trim() : '';
+  if (!id) throw new TypeError('captureId must be a non-empty string');
+  return `capture-batch:${id}`;
+}
+
 export interface FinalizedCapture {
   captureId: string;
   mode: CaptureUiMode;
@@ -163,7 +177,10 @@ export interface PrepareCaptureOptions {
   /** Existing highlights for the target record, for early dedupe checks. */
   existingHighlights?: readonly StoredImportedHighlight[];
   authorId: string;
-  /** One batch id per save attempt; highlight identity stays stable across retries. */
+  /**
+   * Batch id for this commit; use captureImportBatchId(captureId) so
+   * retries of the same capture reuse one batch id (undo stays valid).
+   */
   batchId: string;
   now?: number;
   tickHlc?: (nowMs: number) => string;

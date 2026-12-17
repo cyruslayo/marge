@@ -11,7 +11,7 @@ import type {
   VisibleAnnotation,
 } from '../workers/rpcTypes';
 import { AllNotes } from './AllNotes';
-import { CompanionBookCard, CompanionNotebookSheet } from './CompanionBooks';
+import { CompanionBookCard, CompanionNotebookSheet, linkRecordAndPlaceQuotes } from './CompanionBooks';
 import { ImportReadingSheet } from './ImportReadingSheet';
 import { LibraryShelf } from './LibraryShelf';
 import { Notebook } from './Notebook';
@@ -456,6 +456,78 @@ describe('Companion shelf + notebook', () => {
     expect(document.body.textContent).toContain('Linked to Dune — 2 highlights placed on the page.');
     expect(document.body.textContent).not.toContain('Re-import the same file');
     expect(document.body.textContent).toContain('Placed in Marge');
+  });
+
+  it('hides link and add-EPUB controls for an unsorted capture and never links it', async () => {
+    const unsorted = () =>
+      companionRecord({
+        id: 'reading:unsorted',
+        title: 'Unsorted captures',
+        author: null,
+        import_source_id: 'import-source:capture-text',
+        linked_doc_hash: null,
+        linked_document_available: false,
+        highlight_count: 1,
+      });
+    backend.storage.listImportedHighlights = vi.fn(async () => [
+      importedHighlight({
+        id: 'cap-1',
+        record_id: 'reading:unsorted',
+        quote: 'A captured quote',
+        note: 'A captured note',
+      }),
+    ]);
+    const onAddEpub = vi.fn();
+    await act(async () => {
+      root.render(
+        <CompanionNotebookSheet
+          open
+          record={unsorted()}
+          records={[unsorted()]}
+          documents={[DOC]}
+          onClose={() => undefined}
+          onAddEpub={onAddEpub}
+        />
+      );
+    });
+    await flush();
+    expect(document.body.textContent).toContain('A captured quote');
+    expect(document.body.textContent).not.toContain('Bring this book into Marge');
+    expect(document.querySelector('[aria-label="Link this book in Marge"]')).toBeNull();
+    expect(
+      [...document.querySelectorAll('button')].some((b) => b.textContent?.trim() === 'Link')
+    ).toBe(false);
+    expect(
+      [...document.querySelectorAll('button')].some((b) => b.textContent?.trim() === 'Add an EPUB')
+    ).toBe(false);
+    expect(backend.storage.linkReadingRecordToDocument).not.toHaveBeenCalled();
+  });
+
+  it('refuses to link an unsorted capture even programmatically', async () => {
+    const unsorted = companionRecord({
+      id: 'reading:unsorted',
+      title: 'Unsorted captures',
+      author: null,
+    });
+    await expect(
+      linkRecordAndPlaceQuotes({ record: unsorted, doc: DOC, authorId: 'reader-me' })
+    ).rejects.toThrow(/Unsorted/i);
+    expect(backend.storage.linkReadingRecordToDocument).not.toHaveBeenCalled();
+  });
+
+  it('does not render an unsorted capture as a companion card', async () => {
+    const onOpen = vi.fn();
+    await act(async () => {
+      root.render(
+        <CompanionBookCard
+          record={companionRecord({ id: 'reading:unsorted', title: 'Unsorted captures' })}
+          onOpen={onOpen}
+        />
+      );
+    });
+    await flush();
+    expect(container.textContent).toBe('');
+    expect(document.body.textContent).not.toContain('Unsorted captures');
   });
 
   it('keeps the link and offers a retry when placing quotes fails', async () => {
