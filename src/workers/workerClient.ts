@@ -273,7 +273,39 @@ export function createStorageClient(
     setBookShelves: (input: StorageRpcMap['setBookShelves']['params']) =>
       storageRpc.call('setBookShelves', input),
     listBookShelfMap: () => storageRpc.call('listBookShelfMap', undefined),
-  };
+    listReadingRecords: (input: StorageRpcMap['listReadingRecords']['params'] = {}) =>
+      storageRpc.call('listReadingRecords', input),
+    getReadingRecord: (input: StorageRpcMap['getReadingRecord']['params']) =>
+      storageRpc.call('getReadingRecord', input),
+    upsertReadingRecord: (input: StorageRpcMap['upsertReadingRecord']['params']) =>
+      storageRpc.call('upsertReadingRecord', input),
+    deleteReadingRecord: (id: string) =>
+      storageRpc.call('deleteReadingRecord', { id }),
+    restoreReadingRecord: (id: string) =>
+      storageRpc.call('restoreReadingRecord', { id }),
+    getReadingRecordByDocumentHash: (linkedDocHash: string) =>
+      storageRpc.call('getReadingRecordByDocumentHash', { linked_doc_hash: linkedDocHash }),
+    linkReadingRecordToDocument: (recordId: string, linkedDocHash: string) =>
+      storageRpc.call('linkReadingRecordToDocument', {
+        record_id: recordId,
+        linked_doc_hash: linkedDocHash,
+      }),
+    unlinkReadingRecordFromDocument: (recordId: string) =>
+      storageRpc.call('unlinkReadingRecordFromDocument', { record_id: recordId }),
+    listImportedHighlights: (recordId: string) =>
+      storageRpc.call('listImportedHighlights', { record_id: recordId }),
+    getImportedHighlight: (id: string) =>
+      storageRpc.call('getImportedHighlight', { id }),
+    upsertImportedHighlight: (input: StorageRpcMap['upsertImportedHighlight']['params']) =>
+      storageRpc.call('upsertImportedHighlight', input),
+    listImportSources: () => storageRpc.call('listImportSources', undefined),
+    listImportBatches: (sourceId?: string) =>
+      storageRpc.call('listImportBatches', { source_id: sourceId }),
+    getImportBatch: (id: string) => storageRpc.call('getImportBatch', { id }),
+    commitReadingImport: (input: StorageRpcMap['commitReadingImport']['params']) =>
+      storageRpc.call('commitReadingImport', input),
+    undoReadingImport: (batchId: string) =>
+      storageRpc.call('undoReadingImport', { batch_id: batchId }),  };
 }
 
 function createMediaClient() {

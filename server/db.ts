@@ -2,6 +2,10 @@ import crypto from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import {
+  createAuthorFeedbackMethods,
+  type AuthorFeedbackRepositoryMethods,
+} from './authorFeedbackDb';
 
 export type GroupMode = 'byo_epub' | 'author_beta';
 export type PlanTier = 'free' | 'book_club_pro' | 'author_pass';
@@ -57,6 +61,11 @@ export const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 /** OTP codes are stored as SHA-256 hex digests, never in plaintext. */
 export function hashOtpCode(code: string): string {
   return crypto.createHash('sha256').update(code, 'utf8').digest('hex');
+}
+
+/** Circle calendar-feed tokens are stored as SHA-256 hex digests, never in plaintext. */
+export function hashCircleCalendarToken(token: string): string {
+  return crypto.createHash('sha256').update(token, 'utf8').digest('hex');
 }
 
 export interface GroupRecord {
@@ -268,6 +277,84 @@ export interface CreateMilestoneInput {
   created_at?: number;
 }
 
+/**
+ * The one active host-authored reading plan for a Circle ("Circle Rhythm").
+ * The plan field is the validated ReadingPlan JSON from src/core/circles
+ * (stored edition-independently: milestone fractions, labels, due dates);
+ * the server never generates plans. Version starts at 1 and increments on
+ * every PUT.
+ */
+export interface GroupReadingPlanRecord {
+  group_id: string;
+  plan: unknown;
+  updated_by: string;
+  updated_at: number;
+  version: number;
+}
+
+/** A host-scheduled timed live session for a Circle. Epoch-ms timestamps. */
+export interface ScheduledSessionRecord {
+  id: string;
+  group_id: string;
+  title: string;
+  starts_at: number;
+  duration_minutes: number;
+  /** Fraction of the book covered by the session (0..1), or null when unset. */
+  spoiler_scope_fraction: number | null;
+  /** Free-form chapter-scope label, or null when unset. */
+  scope_label: string | null;
+  created_by: string;
+  created_at: number;
+  updated_at: number;
+  /** Epoch ms when cancelled; cancelled sessions stay as STATUS:CANCELLED feed events. */
+  cancelled_at: number | null;
+  /** ICS SEQUENCE: starts at 0, increments on every edit and on cancel. */
+  sequence: number;
+}
+
+export interface CreateScheduledSessionInput {
+  group_id: string;
+  title: string;
+  starts_at: number;
+  duration_minutes: number;
+  spoiler_scope_fraction?: number | null;
+  scope_label?: string | null;
+  created_by: string;
+  created_at?: number;
+}
+
+export interface UpdateScheduledSessionInput {
+  title?: string;
+  starts_at?: number;
+  duration_minutes?: number;
+  spoiler_scope_fraction?: number | null;
+  scope_label?: string | null;
+  updated_at?: number;
+}
+
+/**
+ * A revocable per-member calendar-feed credential. Only the SHA-256 hash of
+ * the raw token is stored; the raw token is returned once at creation.
+ */
+export interface CircleCalendarTokenRecord {
+  id: string;
+  token_hash: string;
+  group_id: string;
+  user_id: string;
+  created_at: number;
+  revoked_at: number | null;
+}
+
+export interface CreatedCircleCalendarToken {
+  id: string;
+  /** Raw token — returned to the caller exactly once, never stored. */
+  token: string;
+  group_id: string;
+  user_id: string;
+  created_at: number;
+  revoked_at: number | null;
+}
+
 /** One message in a Circle's spoiler-gated Chapter Lounge. */
 export interface GroupMessageRecord {
   id: string;
@@ -476,7 +563,7 @@ export interface CreateAbuseReportInput {
   created_at?: number;
 }
 
-export interface ServerRepository {
+export interface ServerRepository extends AuthorFeedbackRepositoryMethods {
   createGroup(input: CreateGroupInput): GroupRecord;
   getGroup(id: string): GroupRecord | null;
   getGroupByPaystackReference(reference: string): GroupRecord | null;
@@ -681,6 +768,40 @@ export interface ServerRepository {
   listMilestones(groupId: string): GroupMilestoneRecord[];
   createMilestone(input: CreateMilestoneInput): GroupMilestoneRecord;
   deleteMilestone(groupId: string, milestoneId: string): boolean;
+  getReadingPlan(groupId: string): GroupReadingPlanRecord | null;
+  putReadingPlan(
+    groupId: string,
+    plan: unknown,
+    updatedBy: string,
+    now?: number
+  ): GroupReadingPlanRecord;
+  deleteReadingPlan(groupId: string): boolean;
+  listScheduledSessions(groupId: string): ScheduledSessionRecord[];
+  getScheduledSession(groupId: string, sessionId: string): ScheduledSessionRecord | null;
+  createScheduledSession(input: CreateScheduledSessionInput): ScheduledSessionRecord;
+  /** Applies a validated patch and bumps sequence by 1. Null when missing or already cancelled. */
+  updateScheduledSession(
+    groupId: string,
+    sessionId: string,
+    patch: UpdateScheduledSessionInput
+  ): ScheduledSessionRecord | null;
+  /** Soft-cancel: stamps cancelled_at and bumps sequence. Idempotent when already cancelled. */
+  cancelScheduledSession(
+    groupId: string,
+    sessionId: string,
+    now?: number
+  ): ScheduledSessionRecord | null;
+  /** Mints a calendar token; the raw token is returned once and never stored. */
+  createCalendarToken(
+    groupId: string,
+    userId: string,
+    now?: number
+  ): CreatedCircleCalendarToken;
+  /** Internal lookup by stored hash (feed resolution and tests); never exposed over HTTP. */
+  getCalendarTokenByHash(tokenHash: string): CircleCalendarTokenRecord | null;
+  getCalendarTokenById(tokenId: string): CircleCalendarTokenRecord | null;
+  revokeCalendarToken(groupId: string, tokenId: string, now?: number): boolean;
+  revokeAllCalendarTokensForUser(groupId: string, userId: string, now?: number): number;
   pushVaultOp(vaultId: string, opId: string, hlc: string, ciphertextJson: string): VaultOpRecord;
   listVaultOpsSince(vaultId: string, sinceSeq: number): { rows: VaultOpRecord[]; latest_seq: number };
   publishEdition(
@@ -1019,6 +1140,63 @@ CREATE TABLE IF NOT EXISTS group_milestones (
 CREATE INDEX IF NOT EXISTS idx_group_milestones_group
   ON group_milestones(group_id, due_at);
 
+-- Circle Rhythm: one active host-authored reading plan per Circle. The plan
+-- JSON is validated against the src/core/circles ReadingPlan invariants
+-- before it is stored; version increments on every save.
+CREATE TABLE IF NOT EXISTS group_reading_plans (
+  group_id TEXT PRIMARY KEY,
+  plan_json TEXT NOT NULL,
+  updated_by TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  version INTEGER NOT NULL DEFAULT 1
+);
+
+-- Circle Rhythm: durable monotonic plan version per Circle. Kept when the
+-- active plan is deleted so recreating it never reuses a lower version and
+-- calendar clients never see milestone SEQUENCE go backwards.
+CREATE TABLE IF NOT EXISTS group_reading_plan_versions (
+  group_id TEXT PRIMARY KEY,
+  last_version INTEGER NOT NULL DEFAULT 0
+);
+
+-- Circle Rhythm: host-scheduled timed live sessions. sequence is the ICS
+-- SEQUENCE (increments on edit/cancel); cancelled sessions are kept so the
+-- feed can publish STATUS:CANCELLED under the stable UID.
+CREATE TABLE IF NOT EXISTS group_scheduled_sessions (
+  id TEXT PRIMARY KEY,
+  group_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  starts_at INTEGER NOT NULL,
+  duration_minutes INTEGER NOT NULL,
+  spoiler_scope_fraction REAL,
+  scope_label TEXT,
+  created_by TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  cancelled_at INTEGER,
+  sequence INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_group_scheduled_sessions_group
+  ON group_scheduled_sessions(group_id, starts_at);
+
+-- Circle Rhythm: revocable calendar-feed tokens. Only SHA-256 hashes are
+-- stored; validity also requires the owner's current membership, so kicked
+-- readers and archived Circles lose feed access without token cleanup.
+CREATE TABLE IF NOT EXISTS group_calendar_tokens (
+  id TEXT PRIMARY KEY,
+  token_hash TEXT NOT NULL UNIQUE,
+  group_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  revoked_at INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_group_calendar_tokens_group_user
+  ON group_calendar_tokens(group_id, user_id);
+CREATE INDEX IF NOT EXISTS idx_group_calendar_tokens_hash
+  ON group_calendar_tokens(token_hash);
+
 CREATE TABLE IF NOT EXISTS group_messages (
   id TEXT PRIMARY KEY,
   group_id TEXT NOT NULL,
@@ -1199,6 +1377,107 @@ CREATE TABLE IF NOT EXISTS user_blocks (
 
 CREATE INDEX IF NOT EXISTS idx_user_blocks_blocker
   ON user_blocks(blocker_user_id);
+
+-- Author Feedback Loop: anchored passage prompts, private responses,
+-- grounded revision digests, and per-reader feedback status + history.
+CREATE TABLE IF NOT EXISTS passage_prompts (
+  id TEXT PRIMARY KEY,
+  group_id TEXT NOT NULL,
+  revision_id TEXT NOT NULL,
+  previous_revision_id TEXT,
+  source_prompt_id TEXT,
+  block_index INTEGER NOT NULL,
+  start_offset INTEGER NOT NULL,
+  end_offset INTEGER NOT NULL,
+  exact TEXT NOT NULL,
+  prefix TEXT NOT NULL DEFAULT '',
+  suffix TEXT NOT NULL DEFAULT '',
+  question TEXT NOT NULL,
+  response_type TEXT NOT NULL CHECK(response_type IN ('text', 'voice', 'single_choice', 'multi_choice', 'rating')),
+  options_json TEXT,
+  rating_min REAL,
+  rating_max REAL,
+  required INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open', 'closed', 'unresolved')),
+  created_by TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  closed_at INTEGER,
+  migration_reason TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_passage_prompts_group_revision
+  ON passage_prompts(group_id, revision_id);
+CREATE INDEX IF NOT EXISTS idx_passage_prompts_group_status
+  ON passage_prompts(group_id, status);
+
+CREATE TABLE IF NOT EXISTS prompt_responses (
+  id TEXT PRIMARY KEY,
+  prompt_id TEXT NOT NULL,
+  group_id TEXT NOT NULL,
+  reader_id TEXT NOT NULL,
+  revision_id TEXT NOT NULL,
+  value_json TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  UNIQUE(prompt_id, reader_id, revision_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_prompt_responses_group_prompt
+  ON prompt_responses(group_id, prompt_id);
+
+CREATE TABLE IF NOT EXISTS revision_digests (
+  id TEXT PRIMARY KEY,
+  group_id TEXT NOT NULL,
+  revision_id TEXT NOT NULL,
+  previous_revision_id TEXT,
+  status TEXT NOT NULL DEFAULT 'draft' CHECK(status IN ('draft', 'published', 'stale')),
+  content_json TEXT NOT NULL,
+  sources_json TEXT NOT NULL DEFAULT '{}',
+  created_by TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  published_at INTEGER,
+  published_by TEXT,
+  stale_at INTEGER,
+  stale_for_revision_id TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_revision_digests_group_revision
+  ON revision_digests(group_id, revision_id);
+
+CREATE TABLE IF NOT EXISTS reader_feedback_status (
+  id TEXT PRIMARY KEY,
+  group_id TEXT NOT NULL,
+  reader_id TEXT NOT NULL,
+  revision_id TEXT NOT NULL,
+  target_kind TEXT NOT NULL CHECK(target_kind IN ('prompt_response', 'triage_note', 'retest')),
+  target_id TEXT NOT NULL,
+  prompt_id TEXT,
+  response_id TEXT,
+  note_id TEXT,
+  status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open', 'addressed', 'retest_requested', 'retested')),
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  UNIQUE(group_id, reader_id, target_kind, target_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_reader_feedback_group_reader
+  ON reader_feedback_status(group_id, reader_id);
+
+CREATE TABLE IF NOT EXISTS reader_feedback_history (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  record_id TEXT NOT NULL,
+  group_id TEXT NOT NULL,
+  from_status TEXT,
+  to_status TEXT NOT NULL,
+  actor_id TEXT NOT NULL,
+  note TEXT,
+  at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_reader_feedback_history_record
+  ON reader_feedback_history(record_id, id);
 
 CREATE TABLE IF NOT EXISTS abuse_reports (
   id TEXT PRIMARY KEY,
@@ -1422,6 +1701,24 @@ export function createServerRepository(
     db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;');
   }
   db.exec(SERVER_SCHEMA_SQL);
+
+  // Backfill monotonic plan versions for databases created before the version
+  // ledger existed (and keep the max when it already has an entry).
+  const existingPlanVersions = db
+    .prepare('SELECT group_id, version FROM group_reading_plans')
+    .all() as Array<{ group_id: unknown; version: unknown }>;
+  if (existingPlanVersions.length > 0) {
+    const stmtSeedPlanVersion = db.prepare(`
+      INSERT INTO group_reading_plan_versions (group_id, last_version)
+      VALUES (?, ?)
+      ON CONFLICT(group_id) DO UPDATE SET
+        last_version = MAX(group_reading_plan_versions.last_version, excluded.last_version)
+    `);
+    for (const row of existingPlanVersions) {
+      const version = Number(row.version);
+      stmtSeedPlanVersion.run(String(row.group_id), Number.isFinite(version) ? Math.max(0, Math.trunc(version)) : 0);
+    }
+  }
 
   const groupCols = db.prepare('PRAGMA table_info(groups)').all() as Array<{ name: string }>;
   if (!groupCols.some((c) => c.name === 'host_public_jwk')) {
@@ -1896,6 +2193,50 @@ export function createServerRepository(
       author_color: strOrNull(row.author_color),
       body: String(row.body),
       created_at: Number(row.created_at),
+    };
+  }
+
+  function mapReadingPlanRow(row: Record<string, unknown>): GroupReadingPlanRecord {
+    let plan: unknown = null;
+    try {
+      plan = JSON.parse(String(row.plan_json)) as unknown;
+    } catch {
+      plan = null;
+    }
+    return {
+      group_id: String(row.group_id),
+      plan,
+      updated_by: String(row.updated_by),
+      updated_at: Number(row.updated_at),
+      version: Number(row.version),
+    };
+  }
+
+  function mapScheduledSessionRow(row: Record<string, unknown>): ScheduledSessionRecord {
+    return {
+      id: String(row.id),
+      group_id: String(row.group_id),
+      title: String(row.title),
+      starts_at: Number(row.starts_at),
+      duration_minutes: Number(row.duration_minutes),
+      spoiler_scope_fraction: numOrNull(row.spoiler_scope_fraction),
+      scope_label: strOrNull(row.scope_label),
+      created_by: String(row.created_by),
+      created_at: Number(row.created_at),
+      updated_at: Number(row.updated_at),
+      cancelled_at: numOrNull(row.cancelled_at),
+      sequence: Number(row.sequence),
+    };
+  }
+
+  function mapCalendarTokenRow(row: Record<string, unknown>): CircleCalendarTokenRecord {
+    return {
+      id: String(row.id),
+      token_hash: String(row.token_hash),
+      group_id: String(row.group_id),
+      user_id: String(row.user_id),
+      created_at: Number(row.created_at),
+      revoked_at: numOrNull(row.revoked_at),
     };
   }
 
@@ -3019,6 +3360,219 @@ export function createServerRepository(
       return Number(info.changes ?? 0) > 0;
     },
 
+    getReadingPlan(groupId) {
+      const row = db
+        .prepare('SELECT * FROM group_reading_plans WHERE group_id = ?')
+        .get(groupId) as Record<string, unknown> | undefined;
+      return row ? mapReadingPlanRow(row) : null;
+    },
+
+    putReadingPlan(groupId, plan, updatedBy, now = Date.now()) {
+      const planJson = JSON.stringify(plan);
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const active = db
+          .prepare('SELECT version FROM group_reading_plans WHERE group_id = ?')
+          .get(groupId) as { version?: unknown } | undefined;
+        const ledger = db
+          .prepare('SELECT last_version FROM group_reading_plan_versions WHERE group_id = ?')
+          .get(groupId) as { last_version?: unknown } | undefined;
+        const activeVersion = Number(active?.version ?? 0);
+        const lastVersion = Number(ledger?.last_version ?? 0);
+        const previous = Math.max(
+          Number.isFinite(activeVersion) ? activeVersion : 0,
+          Number.isFinite(lastVersion) ? lastVersion : 0
+        );
+        const version = previous + 1;
+        db.prepare(
+          'INSERT INTO group_reading_plans (group_id, plan_json, updated_by, updated_at, version) ' +
+            'VALUES (?, ?, ?, ?, ?) ' +
+            'ON CONFLICT(group_id) DO UPDATE SET ' +
+            'plan_json = excluded.plan_json, updated_by = excluded.updated_by, ' +
+            'updated_at = excluded.updated_at, version = excluded.version'
+        ).run(groupId, planJson, updatedBy, now, version);
+        db.prepare(
+          'INSERT INTO group_reading_plan_versions (group_id, last_version) VALUES (?, ?) ' +
+            'ON CONFLICT(group_id) DO UPDATE SET ' +
+            'last_version = MAX(group_reading_plan_versions.last_version, excluded.last_version)'
+        ).run(groupId, version);
+        db.exec('COMMIT');
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
+      const row = db
+        .prepare('SELECT * FROM group_reading_plans WHERE group_id = ?')
+        .get(groupId) as Record<string, unknown>;
+      return mapReadingPlanRow(row);
+    },
+
+    deleteReadingPlan(groupId) {
+      const info = db
+        .prepare('DELETE FROM group_reading_plans WHERE group_id = ?')
+        .run(groupId);
+      return Number(info.changes ?? 0) > 0;
+    },
+
+    listScheduledSessions(groupId) {
+      const rows = db
+        .prepare(
+          'SELECT * FROM group_scheduled_sessions WHERE group_id = ? ' +
+            'ORDER BY starts_at ASC, created_at ASC, id ASC'
+        )
+        .all(groupId) as Record<string, unknown>[];
+      return rows.map(mapScheduledSessionRow);
+    },
+
+    getScheduledSession(groupId, sessionId) {
+      const row = db
+        .prepare('SELECT * FROM group_scheduled_sessions WHERE group_id = ? AND id = ?')
+        .get(groupId, sessionId) as Record<string, unknown> | undefined;
+      return row ? mapScheduledSessionRow(row) : null;
+    },
+
+    createScheduledSession(input) {
+      const id = crypto.randomUUID();
+      const now = input.created_at ?? Date.now();
+      db.prepare(
+        'INSERT INTO group_scheduled_sessions (id, group_id, title, starts_at, duration_minutes, ' +
+          'spoiler_scope_fraction, scope_label, created_by, created_at, updated_at, cancelled_at, sequence) ' +
+          'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0)'
+      ).run(
+        id,
+        input.group_id,
+        input.title,
+        input.starts_at,
+        input.duration_minutes,
+        input.spoiler_scope_fraction ?? null,
+        input.scope_label ?? null,
+        input.created_by,
+        now,
+        now
+      );
+      const row = db
+        .prepare('SELECT * FROM group_scheduled_sessions WHERE id = ?')
+        .get(id) as Record<string, unknown>;
+      return mapScheduledSessionRow(row);
+    },
+
+    updateScheduledSession(groupId, sessionId, patch) {
+      const updatedAt = patch.updated_at ?? Date.now();
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const existing = db
+          .prepare('SELECT * FROM group_scheduled_sessions WHERE group_id = ? AND id = ?')
+          .get(groupId, sessionId) as Record<string, unknown> | undefined;
+        if (!existing || existing.cancelled_at != null) {
+          db.exec('ROLLBACK');
+          return null;
+        }
+        const current = mapScheduledSessionRow(existing);
+        db.prepare(
+          'UPDATE group_scheduled_sessions SET title = ?, starts_at = ?, duration_minutes = ?, ' +
+            'spoiler_scope_fraction = ?, scope_label = ?, updated_at = ?, sequence = sequence + 1 ' +
+            'WHERE group_id = ? AND id = ?'
+        ).run(
+          patch.title ?? current.title,
+          patch.starts_at ?? current.starts_at,
+          patch.duration_minutes ?? current.duration_minutes,
+          patch.spoiler_scope_fraction !== undefined
+            ? patch.spoiler_scope_fraction
+            : current.spoiler_scope_fraction,
+          patch.scope_label !== undefined ? patch.scope_label : current.scope_label,
+          updatedAt,
+          groupId,
+          sessionId
+        );
+        db.exec('COMMIT');
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
+      const row = db
+        .prepare('SELECT * FROM group_scheduled_sessions WHERE group_id = ? AND id = ?')
+        .get(groupId, sessionId) as Record<string, unknown>;
+      return mapScheduledSessionRow(row);
+    },
+
+    cancelScheduledSession(groupId, sessionId, now = Date.now()) {
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const existing = db
+          .prepare('SELECT * FROM group_scheduled_sessions WHERE group_id = ? AND id = ?')
+          .get(groupId, sessionId) as Record<string, unknown> | undefined;
+        if (!existing) {
+          db.exec('ROLLBACK');
+          return null;
+        }
+        if (existing.cancelled_at == null) {
+          db.prepare(
+            'UPDATE group_scheduled_sessions SET cancelled_at = ?, updated_at = ?, ' +
+              'sequence = sequence + 1 WHERE group_id = ? AND id = ?'
+          ).run(now, now, groupId, sessionId);
+        }
+        db.exec('COMMIT');
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
+      const row = db
+        .prepare('SELECT * FROM group_scheduled_sessions WHERE group_id = ? AND id = ?')
+        .get(groupId, sessionId) as Record<string, unknown>;
+      return mapScheduledSessionRow(row);
+    },
+
+    createCalendarToken(groupId, userId, now = Date.now()) {
+      const token = crypto.randomBytes(32).toString('base64url');
+      const id = crypto.randomUUID();
+      db.prepare(
+        'INSERT INTO group_calendar_tokens (id, token_hash, group_id, user_id, created_at, revoked_at) ' +
+          'VALUES (?, ?, ?, ?, ?, NULL)'
+      ).run(id, hashCircleCalendarToken(token), groupId, userId, now);
+      return {
+        id,
+        token,
+        group_id: groupId,
+        user_id: userId,
+        created_at: now,
+        revoked_at: null,
+      };
+    },
+
+    getCalendarTokenByHash(tokenHash) {
+      const row = db
+        .prepare('SELECT * FROM group_calendar_tokens WHERE token_hash = ?')
+        .get(tokenHash) as Record<string, unknown> | undefined;
+      return row ? mapCalendarTokenRow(row) : null;
+    },
+
+    getCalendarTokenById(tokenId) {
+      const row = db
+        .prepare('SELECT * FROM group_calendar_tokens WHERE id = ?')
+        .get(tokenId) as Record<string, unknown> | undefined;
+      return row ? mapCalendarTokenRow(row) : null;
+    },
+
+    revokeCalendarToken(groupId, tokenId, now = Date.now()) {
+      const info = db
+        .prepare(
+          'UPDATE group_calendar_tokens SET revoked_at = ? ' +
+            'WHERE group_id = ? AND id = ? AND revoked_at IS NULL'
+        )
+        .run(now, groupId, tokenId);
+      return Number(info.changes ?? 0) > 0;
+    },
+
+    revokeAllCalendarTokensForUser(groupId, userId, now = Date.now()) {
+      const info = db
+        .prepare(
+          'UPDATE group_calendar_tokens SET revoked_at = ? ' +
+            'WHERE group_id = ? AND user_id = ? AND revoked_at IS NULL'
+        )
+        .run(now, groupId, userId);
+      return Number(info.changes ?? 0);
+    },
+
     listGroupMessages(groupId, chapterIndex = null, limit = 100) {
       const safeLimit = Number.isFinite(limit) ? Math.max(1, Math.trunc(limit)) : 100;
       const rows =
@@ -3890,6 +4444,8 @@ export function createServerRepository(
         throw err;
       }
     },
+
+    ...createAuthorFeedbackMethods(db),
 
     ping() {
       const row = db.prepare('SELECT 1 AS ok').get() as { ok?: number } | undefined;

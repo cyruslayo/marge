@@ -9,6 +9,7 @@ import { matchMentionedMembers } from '../src/core/mentions';
 import { isDiscoverCategory } from '../src/core/discover';
 import {
   createServerRepository,
+  hashCircleCalendarToken,
   SESSION_TTL_MS,
   type GroupMode,
   type GroupRecord,
@@ -25,6 +26,43 @@ import {
   type UserRecord,
 } from './db';
 import { signR2Request } from './r2Signer';
+import {
+  buildCircleCalendarFeed,
+  normalizeReadingPlan,
+  validateSessionFields,
+  SESSION_MAX_END_AT_MS,
+} from './circleRhythm';
+import {
+  aggregatePromptResponses,
+  assembleRevisionDigest,
+  authorize,
+  editDigest,
+  isBlockUnlockedForReader,
+  migratePassagePrompt,
+  publishRevisionDigest,
+  transitionReaderFeedback,
+  validateDigestGrounding,
+  type AuthorFeedbackRole,
+  type DigestAssemblyInput,
+  type PromptResponse,
+  type PromptResponseType,
+  type ReaderFeedbackRecord,
+  type ReaderFeedbackStatus,
+  type RevisionDigest,
+} from '../src/core/authorFeedback';
+import type { CanonicalDocument } from '../src/core/types';
+import {
+  feedbackStatusToApi,
+  passagePromptToApi,
+  passagePromptToCore,
+  promptResponseToApi,
+  promptResponseToCore,
+  revisionDigestToApi,
+  revisionDigestToCore,
+  type FeedbackTargetKind,
+  type PassagePromptRecord,
+  type ReaderFeedbackStatusRecord,
+} from './authorFeedbackDb';
 
 export interface GoogleIdentity {
   sub: string;
@@ -1526,6 +1564,629 @@ export function createMargeServer(options: MargeServerOptions = {}) {
   }
 
   /**
+   * Circle Rhythm read gate (reading plan, scheduled sessions): in auth mode
+   * only current members pass, resolved exactly like annotations/checkpoints
+   * (session member or capability guest). Archived Circles therefore read as
+   * NOT_A_MEMBER for non-hosts (isMemberActor is false) and stay readable by
+   * the host. Legacy requireAuth:false flows keep the open milestone reads.
+   */
+  function requireCircleRhythmRead(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    group: GroupRecord
+  ): boolean {
+    if (!requireAuth) return true;
+    const actorId = requestActorId(req, group.id);
+    if (!actorId) {
+      sendJson(res, 401, {
+        error: 'Sign in to view this Circle rhythm',
+        code: 'AUTH_REQUIRED',
+      });
+      return false;
+    }
+    if (!isMemberActor(group, actorId)) {
+      sendJson(res, 403, {
+        error: 'Only Circle members can view this Circle rhythm',
+        code: 'NOT_A_MEMBER',
+      });
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * Circle Rhythm host-write gate, following the milestone endpoints:
+   * session-only (a capability guest token never counts as the host), so in
+   * auth mode signed-out callers get 401 and signed-in non-hosts 403.
+   * Legacy requireAuth:false with no session may proceed, and the returned
+   * effective host id falls back to the Circle host (dev/test convention).
+   * Returns the effective host user id, or null after writing the error.
+   */
+  function requireCircleRhythmHost(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    group: GroupRecord,
+    action: string
+  ): string | null {
+    const sessionUser = userFromRequest(req);
+    if (requireAuth && !sessionUser) {
+      sendJson(res, 401, {
+        error: 'Sign in to ' + action,
+        code: 'AUTH_REQUIRED',
+      });
+      return null;
+    }
+    if (sessionUser && sessionUser.id !== group.host_user_id) {
+      sendJson(res, 403, {
+        error: 'Only the Circle host can ' + action,
+        code: 'HOST_ONLY',
+      });
+      return null;
+    }
+    return sessionUser?.id ?? group.host_user_id;
+  }
+
+  /** Archived Circles reject Circle Rhythm writes with 410, like joins and annotation posts. */
+  function circleRhythmArchived(res: http.ServerResponse, group: GroupRecord): boolean {
+    if (group.archived_at == null) return false;
+    sendJson(res, 410, {
+      error: 'This Circle has been archived',
+      code: 'CIRCLE_ARCHIVED',
+    });
+    return true;
+  }
+
+  /* ---------------------------------------------------------------- */
+  /* Author Feedback Loop helpers                                      */
+  /*                                                                     */
+  /* Server resolution feeding the pure policy in                       */
+  /* src/core/authorFeedback/policy.ts: session host = editor ('host'), */
+  /* active member rows (session or capability) = 'member', anyone     */
+  /* else = 'guest'/'none'. Banned readers resolve to 'removed'.       */
+  /* Spoiler unlock uses the reader's stored progress high-water       */
+  /* block (monotonic furthest-ever) and fails closed with no row.     */
+  /* ---------------------------------------------------------------- */
+
+  type AfMembership = 'active' | 'removed' | 'none';
+
+  interface AfActor {
+    userId: string;
+    role: AuthorFeedbackRole;
+    membershipStatus: AfMembership;
+    isEditor: boolean;
+    isCapability: boolean;
+  }
+
+  function afActor(req: http.IncomingMessage, group: GroupRecord): AfActor | null {
+    const sessionUser = userFromRequest(req);
+    const capabilityId = sessionUser ? null : capabilityUserId(req, group.id);
+    const userId = sessionUser?.id ?? capabilityId;
+    if (!userId) return null;
+    const isEditor = sessionUser?.id === group.host_user_id;
+    const banned = repo.isBannedFromGroup(group.id, userId);
+    const accessClosed = group.access_until != null && group.access_until <= Date.now();
+    const memberRow = userId === group.host_user_id || repo.isMember(group.id, userId);
+    let membershipStatus: AfMembership = 'none';
+    if (banned) membershipStatus = 'removed';
+    else if (memberRow && (isEditor || !accessClosed)) membershipStatus = 'active';
+    return {
+      userId,
+      role: isEditor ? 'host' : memberRow ? 'member' : 'guest',
+      membershipStatus,
+      isEditor,
+      isCapability: capabilityId != null,
+    };
+  }
+
+  function afCoreActor(actor: AfActor): { userId: string; role: AuthorFeedbackRole } {
+    return { userId: actor.userId, role: actor.role };
+  }
+
+  /**
+   * Spoiler unlock for an anchored prompt. Block indices are edition-relative,
+   * so the stored high-water block is only compared when the reader's progress
+   * row is for the same revision (matching cts_hash). Across editions or draft
+   * revisions, unlock uses edition-independent whole-book progress against the
+   * prompt block's share of the prompt revision's stored block map (cumulative
+   * words through that block); missing progress_pct or block map fails closed.
+   */
+  function afIsUnlocked(
+    group: GroupRecord,
+    userId: string,
+    prompt: Pick<PassagePromptRecord, 'block_index' | 'revision_id'>
+  ): boolean {
+    const row = repo.listProgress(group.id).find((p) => p.user_id === userId);
+    if (!row) return false;
+    const revisionRef = typeof prompt.revision_id === 'string' ? prompt.revision_id.trim() : '';
+    if (!revisionRef) return false;
+    const revision = afResolveRevision(group, revisionRef);
+    if (!revision || !revision.ctsHash) return false;
+    if (row.cts_hash && row.cts_hash === revision.ctsHash) {
+      return isBlockUnlockedForReader(prompt.block_index, {
+        furthestBlockIndex: row.high_water_block,
+      });
+    }
+    const pct = row.progress_pct;
+    if (typeof pct !== 'number' || !Number.isFinite(pct)) return false;
+    const blocks = repo.listRevisionBlocks(group.id, revision.ctsHash);
+    if (blocks.length === 0) return false;
+    const promptPos = blocks.findIndex((b) => b.block_index === prompt.block_index);
+    if (promptPos < 0) return false;
+    const blockWords = (b: { word_count: number }): number =>
+      Number.isFinite(b.word_count) && b.word_count > 0 ? b.word_count : 0;
+    const totalWords = blocks.reduce((sum, b) => sum + blockWords(b), 0);
+    const promptFraction =
+      totalWords > 0
+        ? blocks.slice(0, promptPos + 1).reduce((sum, b) => sum + blockWords(b), 0) / totalWords
+        : (promptPos + 1) / blocks.length;
+    if (!Number.isFinite(promptFraction) || promptFraction <= 0) return false;
+    const readerFraction = Math.min(1, Math.max(0, pct / 100));
+    return readerFraction >= promptFraction;
+  }
+
+  /** Canonical revision resolution: numeric revision id, revision_number, or the legacy group cts_hash. */
+  function afResolveRevision(
+    group: GroupRecord,
+    raw: unknown
+  ): { revisionId: string; ctsHash: string; revisionNumber: number | null } | null {
+    const revisions = repo.listRevisions(group.id);
+    if (raw != null && String(raw).trim().length > 0) {
+      const value = String(raw).trim();
+      // Always prefer a real revision row so hash and numeric aliases resolve
+      // to the same canonical numeric revisionId (including the current
+      // revision, whose hash mirrors groups.cts_hash).
+      const byCts = revisions.find((r) => r.cts_hash === value);
+      if (byCts) {
+        return { revisionId: String(byCts.id), ctsHash: byCts.cts_hash, revisionNumber: byCts.revision_number };
+      }
+      if (/^\d+$/.test(value)) {
+        const numeric = Number(value);
+        const byId = revisions.find((r) => r.id === numeric);
+        if (byId) {
+          return { revisionId: String(byId.id), ctsHash: byId.cts_hash, revisionNumber: byId.revision_number };
+        }
+        const byNumber = revisions.find((r) => r.revision_number === numeric);
+        if (byNumber) {
+          return {
+            revisionId: String(byNumber.id),
+            ctsHash: byNumber.cts_hash,
+            revisionNumber: byNumber.revision_number,
+          };
+        }
+      }
+      // Legacy Circles with no revision rows still address their document by
+      // the denormalised group cts_hash.
+      if (value === group.cts_hash) {
+        return { revisionId: value, ctsHash: value, revisionNumber: null };
+      }
+      return null;
+    }
+    const current = repo.getCurrentRevision(group.id);
+    if (current) {
+      return {
+        revisionId: String(current.id),
+        ctsHash: current.cts_hash,
+        revisionNumber: current.revision_number,
+      };
+    }
+    return { revisionId: group.cts_hash, ctsHash: group.cts_hash, revisionNumber: null };
+  }
+
+  function afPreviousRevisionId(
+    group: GroupRecord,
+    revisionId: string,
+    explicit: unknown
+  ): { previousRevisionId: string | null } | { error: string } {
+    if (explicit !== undefined) {
+      if (explicit === null) return { previousRevisionId: null };
+      const resolved = afResolveRevision(group, explicit);
+      if (!resolved) return { error: 'previous_revision_id does not belong to this Circle' };
+      return { previousRevisionId: resolved.revisionId };
+    }
+    const revisions = repo.listRevisions(group.id);
+    const index = revisions.findIndex((r) => String(r.id) === revisionId);
+    if (index > 0) return { previousRevisionId: String(revisions[index - 1].id) };
+    return { previousRevisionId: null };
+  }
+
+  async function afRequireEditor(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    group: GroupRecord,
+    body: unknown
+  ): Promise<string | null> {
+    const ok = await requireHostMutation(req, res, group, body, {
+      editorial: group.mode === 'author_beta',
+      failClosed: group.mode === 'author_beta',
+    });
+    if (!ok) return null;
+    return sessionActorId(req) ?? group.host_user_id;
+  }
+
+  function afArchivedWrite(res: http.ServerResponse, group: GroupRecord): boolean {
+    if (group.archived_at == null) return false;
+    sendJson(res, 410, { error: 'This Circle has been archived', code: 'CIRCLE_ARCHIVED' });
+    return true;
+  }
+
+  function afDenyReasonStatus(reason: string): { status: number; code: string } {
+    switch (reason) {
+      case 'prompt_not_open':
+        return { status: 409, code: 'PROMPT_NOT_OPEN' };
+      case 'prompt_unresolved':
+        return { status: 409, code: 'PROMPT_UNRESOLVED' };
+      case 'spoiler_locked':
+        return { status: 403, code: 'SPOILER_LOCKED' };
+      case 'draft':
+        return { status: 403, code: 'DRAFT' };
+      case 'digest_not_published':
+        return { status: 403, code: 'DIGEST_NOT_PUBLISHED' };
+      case 'not_respondent':
+        return { status: 403, code: 'NOT_RESPONDENT' };
+      case 'forbidden_role':
+        return { status: 403, code: 'FORBIDDEN_ROLE' };
+      case 'guest':
+      case 'not_member':
+      case 'removed':
+        return { status: 403, code: 'NOT_A_MEMBER' };
+      case 'archived':
+        return { status: 410, code: 'CIRCLE_ARCHIVED' };
+      case 'archived_read':
+        return { status: 403, code: 'NOT_A_MEMBER' };
+      default:
+        return { status: 403, code: 'FORBIDDEN' };
+    }
+  }
+
+  const AF_RESPONSE_TYPES: readonly PromptResponseType[] = [
+    'text',
+    'voice',
+    'single_choice',
+    'multi_choice',
+    'rating',
+  ];
+
+  function afValidateChoiceOptions(raw: unknown): { options: string[] } | { error: string } {
+    if (!Array.isArray(raw) || raw.length < 2 || raw.length > 20) {
+      return { error: 'options must be an array of 2-20 choices' };
+    }
+    const options: string[] = [];
+    for (const entry of raw) {
+      if (typeof entry !== 'string' || entry.trim().length === 0 || entry.length > 200) {
+        return { error: 'each option must be a nonempty string of at most 200 characters' };
+      }
+      if (options.includes(entry)) return { error: 'options must be unique' };
+      options.push(entry);
+    }
+    return { options };
+  }
+
+  function afValidatePromptConfig(input: {
+    responseType: unknown;
+    options: unknown;
+    ratingMin: unknown;
+    ratingMax: unknown;
+  }): { responseType: PromptResponseType; options: string[] | null; ratingMin: number | null; ratingMax: number | null } | { error: string } {
+    if (
+      typeof input.responseType !== 'string' ||
+      !AF_RESPONSE_TYPES.includes(input.responseType as PromptResponseType)
+    ) {
+      return { error: 'response_type must be one of ' + AF_RESPONSE_TYPES.join(', ') };
+    }
+    const responseType = input.responseType as PromptResponseType;
+    const hasOptions = input.options !== undefined && input.options !== null &&
+      !(Array.isArray(input.options) && input.options.length === 0);
+    let options: string[] | null = null;
+    if (responseType === 'single_choice' || responseType === 'multi_choice') {
+      const checked = afValidateChoiceOptions(input.options);
+      if ('error' in checked) return checked;
+      options = checked.options;
+    } else if (hasOptions) {
+      return { error: 'options only apply to single_choice and multi_choice prompts' };
+    }
+    let ratingMin: number | null = null;
+    let ratingMax: number | null = null;
+    if (responseType === 'rating') {
+      ratingMin = input.ratingMin == null ? 1 : Number(input.ratingMin);
+      ratingMax = input.ratingMax == null ? 5 : Number(input.ratingMax);
+      if (!Number.isFinite(ratingMin) || !Number.isFinite(ratingMax) || !(ratingMin < ratingMax)) {
+        return { error: 'rating_min must be less than rating_max' };
+      }
+      if (ratingMin < -1000 || ratingMax > 1000) {
+        return { error: 'rating bounds must stay within -1000..1000' };
+      }
+    }
+    return { responseType, options, ratingMin, ratingMax };
+  }
+
+  function afValidateResponseValue(
+    prompt: PassagePromptRecord,
+    raw: unknown,
+    flat: Record<string, unknown>
+  ): { value: PromptResponse['value'] } | { error: string } {
+    let candidate: Record<string, unknown> = {};
+    if (raw != null && typeof raw === 'object' && !Array.isArray(raw)) {
+      candidate = raw as Record<string, unknown>;
+    } else if (flat.text !== undefined || flat.choice !== undefined) {
+      candidate = flat;
+    } else if (flat.rating !== undefined) {
+      candidate = flat;
+    } else if (flat.choices !== undefined) {
+      candidate = flat;
+    } else if (flat.audio_ref !== undefined || flat.audioRef !== undefined || flat.transcript !== undefined) {
+      candidate = flat;
+    }
+    const kind = (candidate.kind as string | undefined) ?? prompt.response_type;
+    if (kind !== prompt.response_type) {
+      return { error: 'value kind must match the prompt response_type' };
+    }
+    switch (prompt.response_type) {
+      case 'text': {
+        const text = candidate.text;
+        if (typeof text !== 'string' || text.trim().length === 0) {
+          return { error: 'text response must be nonempty' };
+        }
+        if (text.length > 5000) return { error: 'text response exceeds 5000 characters' };
+        return { value: { kind: 'text', text } };
+      }
+      case 'voice': {
+        const audioRef = (candidate.audio_ref ?? candidate.audioRef) as unknown;
+        const transcript = candidate.transcript as unknown;
+        const durationMs = (candidate.duration_ms ?? candidate.durationMs) as unknown;
+        if (audioRef != null && (typeof audioRef !== 'string' || audioRef.length > 2000)) {
+          return { error: 'audio_ref must be a string of at most 2000 characters' };
+        }
+        if (transcript != null && (typeof transcript !== 'string' || transcript.length > 10000)) {
+          return { error: 'transcript must be a string of at most 10000 characters' };
+        }
+        if (audioRef == null && transcript == null) {
+          return { error: 'voice response needs audio_ref or transcript' };
+        }
+        if (
+          durationMs != null &&
+          (typeof durationMs !== 'number' || !Number.isFinite(durationMs) || durationMs < 0 || durationMs > 3_600_000)
+        ) {
+          return { error: 'duration_ms must be between 0 and 3600000' };
+        }
+        return {
+          value: {
+            kind: 'voice',
+            ...(typeof audioRef === 'string' ? { audioRef } : {}),
+            ...(typeof transcript === 'string' ? { transcript } : {}),
+            ...(typeof durationMs === 'number' ? { durationMs } : {}),
+          },
+        };
+      }
+      case 'single_choice': {
+        const choice = candidate.choice;
+        if (typeof choice !== 'string' || !(prompt.options ?? []).includes(choice)) {
+          return { error: 'choice must be one of the prompt options' };
+        }
+        return { value: { kind: 'single_choice', choice } };
+      }
+      case 'multi_choice': {
+        const choices = candidate.choices;
+        if (!Array.isArray(choices) || choices.length === 0) {
+          return { error: 'choices must be a nonempty array' };
+        }
+        if (choices.length > (prompt.options ?? []).length) {
+          return { error: 'choices must not exceed the prompt options' };
+        }
+        const seen = new Set<string>();
+        for (const choice of choices) {
+          if (typeof choice !== 'string' || !(prompt.options ?? []).includes(choice)) {
+            return { error: 'each choice must be one of the prompt options' };
+          }
+          if (seen.has(choice)) return { error: 'choices must be unique' };
+          seen.add(choice);
+        }
+        return { value: { kind: 'multi_choice', choices: choices as string[] } };
+      }
+      case 'rating': {
+        const rating = candidate.rating;
+        const min = prompt.rating_min ?? 1;
+        const max = prompt.rating_max ?? 5;
+        if (typeof rating !== 'number' || !Number.isFinite(rating) || rating < min || rating > max) {
+          return { error: `rating must be between ${min} and ${max}` };
+        }
+        return { value: { kind: 'rating', rating } };
+      }
+    }
+  }
+
+  function afFeedbackToCore(record: ReaderFeedbackStatusRecord): ReaderFeedbackRecord {
+    return {
+      id: record.id,
+      groupId: record.group_id,
+      readerId: record.reader_id,
+      revisionId: record.revision_id,
+      ...(record.prompt_id ? { promptId: record.prompt_id } : {}),
+      ...(record.response_id ? { responseId: record.response_id } : {}),
+      ...(record.note_id ? { noteId: record.note_id } : {}),
+      status: record.status,
+      history: record.history,
+    };
+  }
+
+  function afTriageStatusToFeedback(status: string | null): ReaderFeedbackStatus {
+    if (status === 'addressed') return 'addressed';
+    if (status === 'verified') return 'retested';
+    if (status === 'retest_requested') return 'retest_requested';
+    return 'open';
+  }
+
+  /**
+   * Build the grounded assembly input for a digest from server-resolved
+   * sources (annotation triage sidecars, prompt-response feedback
+   * records, prompts of this revision) plus validated caller-supplied
+   * diff hunks / retests / old-new texts. Optional id filters restrict
+   * the server sources; unknown filter ids are an error, never silently
+   * widened. Foreign caller sources are rejected here; anything else
+   * foreign is excluded by the core assembler and then fails grounding
+   * when a supplied digest cites it.
+   */
+  function afDigestAssemblyInput(
+    group: GroupRecord,
+    revisionId: string,
+    previousRevisionId: string | null,
+    opts: {
+      diffHunks?: unknown;
+      retests?: unknown;
+      oldText?: unknown;
+      newText?: unknown;
+      triageNoteIds?: unknown;
+      promptIds?: unknown;
+      feedbackIds?: unknown;
+      digestId?: string;
+      createdAt?: number;
+    }
+  ): DigestAssemblyInput | { error: string } {
+    const groupId = group.id;
+    const stringIdList = (raw: unknown, field: string): string[] | { error: string } => {
+      if (raw === undefined) return [];
+      if (!Array.isArray(raw) || raw.some((v) => typeof v !== 'string' || v.trim().length === 0)) {
+        return { error: field + ' must be an array of nonempty strings' };
+      }
+      return raw as string[];
+    };
+    const triageFilter = stringIdList(opts.triageNoteIds, 'triage_note_ids');
+    if ('error' in triageFilter) return triageFilter;
+    const promptFilter = stringIdList(opts.promptIds, 'prompt_ids');
+    if ('error' in promptFilter) return promptFilter;
+    const feedbackFilter = stringIdList(opts.feedbackIds, 'feedback_ids');
+    if ('error' in feedbackFilter) return feedbackFilter;
+
+    let diffHunks: DigestAssemblyInput['diffHunks'];
+    if (opts.diffHunks !== undefined) {
+      if (!Array.isArray(opts.diffHunks)) return { error: 'diff_hunks must be an array' };
+      for (const hunk of opts.diffHunks) {
+        const h = hunk as Record<string, unknown> | null;
+        if (!h || typeof h !== 'object' || typeof h.id !== 'string' || h.id.trim().length === 0) {
+          return { error: 'each diff_hunk needs a nonempty id' };
+        }
+        if (h.groupId !== undefined && h.groupId !== groupId) {
+          return { error: 'diff_hunk belongs to another Circle' };
+        }
+        if (h.group_id !== undefined && h.group_id !== groupId) {
+          return { error: 'diff_hunk belongs to another Circle' };
+        }
+        if (h.revisionId !== undefined && h.revisionId !== revisionId) {
+          return { error: 'diff_hunk belongs to another revision' };
+        }
+        if (h.revision_id !== undefined && String(h.revision_id) !== revisionId) {
+          return { error: 'diff_hunk belongs to another revision' };
+        }
+      }
+      diffHunks = opts.diffHunks as DigestAssemblyInput['diffHunks'];
+    }
+    let retests: DigestAssemblyInput['retests'];
+    if (opts.retests !== undefined) {
+      if (!Array.isArray(opts.retests)) return { error: 'retests must be an array' };
+      for (const retest of opts.retests) {
+        const r = retest as Record<string, unknown> | null;
+        if (!r || typeof r !== 'object' || typeof r.id !== 'string' || r.id.trim().length === 0) {
+          return { error: 'each retest needs a nonempty id' };
+        }
+        if (r.verdict !== 'passed' && r.verdict !== 'failed' && r.verdict !== 'pending') {
+          return { error: 'retest verdict must be passed, failed, or pending' };
+        }
+        const rg = (r.groupId ?? r.group_id) as unknown;
+        if (rg !== undefined && rg !== groupId) return { error: 'retest belongs to another Circle' };
+        const rr = (r.revisionId ?? r.revision_id) as unknown;
+        if (rr !== undefined && String(rr) !== revisionId) {
+          return { error: 'retest belongs to another revision' };
+        }
+      }
+      retests = opts.retests as DigestAssemblyInput['retests'];
+    }
+    if (opts.oldText !== undefined && typeof opts.oldText !== 'string') {
+      return { error: 'old_text must be a string' };
+    }
+    if (opts.newText !== undefined && typeof opts.newText !== 'string') {
+      return { error: 'new_text must be a string' };
+    }
+
+    const triageAll = repo.listAnnotationTriage(groupId);
+    if (triageFilter.length > 0) {
+      const known = new Set(triageAll.map((t) => t.annotation_id));
+      const missing = triageFilter.find((id) => !known.has(id));
+      if (missing) return { error: 'triage note not found in this Circle: ' + missing };
+    }
+    const triageNotes = triageAll
+      .filter((t) => triageFilter.length === 0 || triageFilter.includes(t.annotation_id))
+      .map((t) => ({
+        id: t.annotation_id,
+        groupId,
+        status: afTriageStatusToFeedback(t.triage_status),
+        ...(t.triage_note ? { text: t.triage_note } : {}),
+      }));
+
+    const feedbackAll = repo.listFeedbackStatus(groupId);
+    if (feedbackFilter.length > 0) {
+      const known = new Set(feedbackAll.map((f) => f.id));
+      const missing = feedbackFilter.find((id) => !known.has(id));
+      if (missing) return { error: 'feedback record not found in this Circle: ' + missing };
+    }
+    const feedbackRecords = feedbackAll
+      .filter((f) => f.target_kind === 'prompt_response')
+      .filter((f) => feedbackFilter.length === 0 || feedbackFilter.includes(f.id))
+      .map((f) => afFeedbackToCore(f));
+
+    const promptsAll = repo.listPassagePrompts(groupId);
+    if (promptFilter.length > 0) {
+      const known = new Set(promptsAll.map((p) => p.id));
+      const missing = promptFilter.find((id) => !known.has(id));
+      if (missing) return { error: 'prompt not found in this Circle: ' + missing };
+    }
+    const promptOutcomes = promptsAll
+      .filter((p) => p.revision_id === revisionId)
+      .filter((p) => promptFilter.length === 0 || promptFilter.includes(p.id))
+      .map((p) => ({
+        id: p.id,
+        groupId,
+        promptId: p.id,
+        revisionId: p.revision_id,
+        status: p.status,
+        responseCount: repo.listPromptResponses(groupId, p.id, p.revision_id).length,
+      }));
+
+    return {
+      groupId,
+      revisionId,
+      previousRevisionId,
+      ...(opts.digestId !== undefined ? { digestId: opts.digestId } : {}),
+      ...(opts.createdAt !== undefined ? { createdAt: opts.createdAt } : {}),
+      ...(diffHunks !== undefined ? { diffHunks } : {}),
+      ...(typeof opts.oldText === 'string' ? { oldText: opts.oldText } : {}),
+      ...(typeof opts.newText === 'string' ? { newText: opts.newText } : {}),
+      triageNotes,
+      feedbackRecords,
+      promptOutcomes,
+      ...(retests !== undefined ? { retests } : {}),
+    };
+  }
+
+  /** Host/editor gate for read surfaces that must never leak to peers (session host only). */
+  function afEditorReadGate(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    group: GroupRecord,
+    action: string
+  ): boolean {
+    if (!requireAuth) return true;
+    const sessionUser = userFromRequest(req);
+    if (!sessionUser && !afActor(req, group)) {
+      sendJson(res, 401, { error: 'Sign in to ' + action, code: 'AUTH_REQUIRED' });
+      return false;
+    }
+    if (!sessionUser || sessionUser.id !== group.host_user_id) {
+      sendJson(res, 403, { error: 'Only the Circle host can ' + action, code: 'HOST_ONLY' });
+      return false;
+    }
+    return true;
+  }
+
+  /**
    * Host-mutation gate shared by revisions/checkpoints/forms/triage.
    * If the Circle enrolled a host signing key, a valid ECDSA signature is required.
    * Otherwise the caller's session must be the host. With neither credential the
@@ -2952,6 +3613,10 @@ export function createMargeServer(options: MargeServerOptions = {}) {
             label: body.label ?? null,
           });
           repo.claimBlobKey(body.author_epub_key, groupId);
+          // Author Feedback: a fresh revision supersedes older digests.
+          if (!sameDraftRetry) {
+            repo.markOlderDigestsStale(groupId, String(created.id));
+          }
           const actor = userFromRequest(req);
           for (const member of repo.listMembers(groupId)) {
             if (!member.user_id || member.user_id === group.host_user_id) continue;
@@ -3825,6 +4490,397 @@ export function createMargeServer(options: MargeServerOptions = {}) {
         return;
       }
 
+
+      // GET /api/calendar/:token.ics — Circle Rhythm feed subscription.
+      // The token is the only credential (no login); only its SHA-256 hash is
+      // stored. Every failure (invalid, revoked, removed member, banned,
+      // access-closed, archived or missing Circle) is the same 404 so the
+      // endpoint is not an oracle. Feed events carry only titles, scope and
+      // times — never notes, annotations, member names or reading pace.
+      const calendarFeedMatch = pathname.match(/^\/api\/calendar\/([^/]+)\.ics$/);
+      if (method === 'GET' && calendarFeedMatch) {
+        const feedNotFound = () =>
+          sendJson(res, 404, { error: 'Calendar feed not found', code: 'CALENDAR_FEED_NOT_FOUND' });
+        let rawToken = '';
+        try {
+          rawToken = decodeURIComponent(calendarFeedMatch[1]);
+        } catch {
+          feedNotFound();
+          return;
+        }
+        try {
+          if (!rawToken || rawToken.length > 200) {
+            feedNotFound();
+            return;
+          }
+          const presentedHash = hashCircleCalendarToken(rawToken);
+          const record = repo.getCalendarTokenByHash(presentedHash);
+          if (!record || record.revoked_at != null) {
+            feedNotFound();
+            return;
+          }
+          const storedDigest = Buffer.from(record.token_hash, 'hex');
+          const presentedDigest = Buffer.from(presentedHash, 'hex');
+          if (
+            storedDigest.length !== presentedDigest.length ||
+            !crypto.timingSafeEqual(storedDigest, presentedDigest)
+          ) {
+            feedNotFound();
+            return;
+          }
+          const feedGroup = repo.getGroup(record.group_id);
+          if (!feedGroup || feedGroup.archived_at != null) {
+            feedNotFound();
+            return;
+          }
+          if (
+            repo.isBannedFromGroup(feedGroup.id, record.user_id) ||
+            !isMemberActor(feedGroup, record.user_id)
+          ) {
+            feedNotFound();
+            return;
+          }
+          const planRecord = repo.getReadingPlan(feedGroup.id);
+          const ics = buildCircleCalendarFeed({
+            groupId: feedGroup.id,
+            plan: planRecord ? planRecord.plan : null,
+            planVersion: planRecord ? planRecord.version : 0,
+            sessions: repo.listScheduledSessions(feedGroup.id),
+            nowUtcMs: Date.now(),
+          });
+          res.writeHead(200, {
+            'Content-Type': 'text/calendar; charset=utf-8',
+            'Cache-Control': 'no-store',
+            'Content-Disposition': 'attachment; filename="marge-circle-calendar.ics"',
+            'X-Content-Type-Options': 'nosniff',
+          });
+          res.end(ics);
+        } catch {
+          // Never log the token-bearing path here: the outer catch prints it.
+          console.error('[marge-calendar] failed to build feed');
+          if (!res.headersSent) {
+            sendJson(res, 500, { error: 'Could not build calendar feed' });
+          }
+        }
+        return;
+      }
+
+      // GET/PUT/DELETE /api/groups/:id/reading-plan — Circle Rhythm plan.
+      // One active host-authored plan per Circle (generated client-side from
+      // src/core/circles; the server only validates and stores it). GET is
+      // member-readable and returns plan:null when unset; writes are
+      // host-only, bump version, and reject archived Circles with 410.
+      const readingPlanMatch = pathname.match(/^\/api\/groups\/([^/]+)\/reading-plan$/);
+      if (readingPlanMatch) {
+        const groupId = decodeURIComponent(readingPlanMatch[1]);
+        const group = repo.getGroup(groupId);
+        if (!group) {
+          sendJson(res, 404, { error: 'Group not found' });
+          return;
+        }
+        if (method === 'GET') {
+          if (!requireCircleRhythmRead(req, res, group)) return;
+          const record = repo.getReadingPlan(groupId);
+          sendJson(
+            res,
+            200,
+            record
+              ? {
+                  group_id: record.group_id,
+                  plan: record.plan,
+                  version: record.version,
+                  updated_by: record.updated_by,
+                  updated_at: record.updated_at,
+                }
+              : {
+                  group_id: groupId,
+                  plan: null,
+                  version: 0,
+                  updated_by: null,
+                  updated_at: null,
+                }
+          );
+          return;
+        }
+        if (method === 'PUT') {
+          const updatedBy = requireCircleRhythmHost(req, res, group, 'manage the reading plan');
+          if (!updatedBy) return;
+          if (circleRhythmArchived(res, group)) return;
+          const raw = await readRawBody(req);
+          let body: unknown;
+          try {
+            body = JSON.parse(raw.toString('utf8') || '{}') as unknown;
+          } catch {
+            sendJson(res, 400, { error: 'Request body must be valid JSON', code: 'INVALID_JSON' });
+            return;
+          }
+          const candidate: unknown =
+            body !== null &&
+            typeof body === 'object' &&
+            !Array.isArray(body) &&
+            'plan' in (body as Record<string, unknown>)
+              ? (body as Record<string, unknown>).plan
+              : body;
+          const normalized = normalizeReadingPlan(candidate);
+          if (!normalized.ok) {
+            sendJson(res, 400, {
+              error: 'Invalid reading plan',
+              code: 'INVALID_READING_PLAN',
+              errors: normalized.errors,
+            });
+            return;
+          }
+          const saved = repo.putReadingPlan(groupId, normalized.plan, updatedBy);
+          sendJson(res, 200, {
+            group_id: saved.group_id,
+            plan: saved.plan,
+            version: saved.version,
+            updated_by: saved.updated_by,
+            updated_at: saved.updated_at,
+          });
+          return;
+        }
+        if (method === 'DELETE') {
+          const updatedBy = requireCircleRhythmHost(req, res, group, 'manage the reading plan');
+          if (!updatedBy) return;
+          if (circleRhythmArchived(res, group)) return;
+          const deleted = repo.deleteReadingPlan(groupId);
+          if (!deleted) {
+            sendJson(res, 404, { error: 'Reading plan not found', code: 'READING_PLAN_NOT_FOUND' });
+            return;
+          }
+          sendJson(res, 200, { ok: true, deleted: true });
+          return;
+        }
+      }
+
+      // GET/POST /api/groups/:id/sessions and PATCH/DELETE .../sessions/:sid.
+      // Host-only writes, member-readable lists. DELETE soft-cancels: the row
+      // is kept, sequence increments, and the feed publishes STATUS:CANCELLED
+      // under the stable UID. Re-deleting a cancelled session is idempotent.
+      const sessionsMatch = pathname.match(/^\/api\/groups\/([^/]+)\/sessions$/);
+      const sessionItemMatch = pathname.match(/^\/api\/groups\/([^/]+)\/sessions\/([^/]+)$/);
+      if (sessionsMatch || sessionItemMatch) {
+        const groupId = decodeURIComponent((sessionsMatch ?? sessionItemMatch)![1]);
+        const group = repo.getGroup(groupId);
+        if (!group) {
+          sendJson(res, 404, { error: 'Group not found' });
+          return;
+        }
+        if (sessionsMatch && method === 'GET') {
+          if (!requireCircleRhythmRead(req, res, group)) return;
+          sendJson(res, 200, { sessions: repo.listScheduledSessions(groupId) });
+          return;
+        }
+        if (sessionsMatch && method === 'POST') {
+          const createdBy = requireCircleRhythmHost(req, res, group, 'schedule live sessions');
+          if (!createdBy) return;
+          if (circleRhythmArchived(res, group)) return;
+          const raw = await readRawBody(req);
+          let body: unknown;
+          try {
+            body = JSON.parse(raw.toString('utf8') || '{}') as unknown;
+          } catch {
+            sendJson(res, 400, { error: 'Request body must be valid JSON', code: 'INVALID_JSON' });
+            return;
+          }
+          const validated = validateSessionFields(body, 'create');
+          if (!validated.ok) {
+            sendJson(res, 400, {
+              error: 'Invalid session',
+              code: 'INVALID_SESSION',
+              errors: validated.errors,
+            });
+            return;
+          }
+          const session = repo.createScheduledSession({
+            group_id: groupId,
+            title: validated.fields.title as string,
+            starts_at: validated.fields.starts_at as number,
+            duration_minutes: validated.fields.duration_minutes as number,
+            spoiler_scope_fraction: validated.fields.spoiler_scope_fraction ?? null,
+            scope_label: validated.fields.scope_label ?? null,
+            created_by: createdBy,
+          });
+          sendJson(res, 201, session);
+          return;
+        }
+        if (sessionItemMatch && method === 'PATCH') {
+          const sessionId = decodeURIComponent(sessionItemMatch[2]);
+          const updatedBy = requireCircleRhythmHost(req, res, group, 'schedule live sessions');
+          if (!updatedBy) return;
+          if (circleRhythmArchived(res, group)) return;
+          const existing = repo.getScheduledSession(groupId, sessionId);
+          if (!existing) {
+            sendJson(res, 404, { error: 'Session not found', code: 'SESSION_NOT_FOUND' });
+            return;
+          }
+          if (existing.cancelled_at != null) {
+            sendJson(res, 409, { error: 'This session has been cancelled', code: 'SESSION_CANCELLED' });
+            return;
+          }
+          const raw = await readRawBody(req);
+          let body: unknown;
+          try {
+            body = JSON.parse(raw.toString('utf8') || '{}') as unknown;
+          } catch {
+            sendJson(res, 400, { error: 'Request body must be valid JSON', code: 'INVALID_JSON' });
+            return;
+          }
+          const validated = validateSessionFields(body, 'patch');
+          if (!validated.ok) {
+            sendJson(res, 400, {
+              error: 'Invalid session',
+              code: 'INVALID_SESSION',
+              errors: validated.errors,
+            });
+            return;
+          }
+          const mergedStart = validated.fields.starts_at ?? existing.starts_at;
+          const mergedDuration = validated.fields.duration_minutes ?? existing.duration_minutes;
+          if (mergedStart + mergedDuration * 60_000 > SESSION_MAX_END_AT_MS) {
+            sendJson(res, 400, {
+              error: 'Invalid session',
+              code: 'INVALID_SESSION',
+              errors: ['Session must end by 2100.'],
+            });
+            return;
+          }
+          const updated = repo.updateScheduledSession(groupId, sessionId, validated.fields);
+          if (!updated) {
+            sendJson(res, 409, { error: 'This session has been cancelled', code: 'SESSION_CANCELLED' });
+            return;
+          }
+          sendJson(res, 200, updated);
+          return;
+        }
+        if (sessionItemMatch && method === 'DELETE') {
+          const sessionId = decodeURIComponent(sessionItemMatch[2]);
+          const updatedBy = requireCircleRhythmHost(req, res, group, 'schedule live sessions');
+          if (!updatedBy) return;
+          if (circleRhythmArchived(res, group)) return;
+          const cancelled = repo.cancelScheduledSession(groupId, sessionId);
+          if (!cancelled) {
+            sendJson(res, 404, { error: 'Session not found', code: 'SESSION_NOT_FOUND' });
+            return;
+          }
+          sendJson(res, 200, { ok: true, cancelled: true, session: cancelled });
+          return;
+        }
+      }
+
+      // POST /api/groups/:id/calendar-token — mint a feed token for oneself.
+      // DELETE .../calendar-token revokes all of the caller's tokens;
+      // DELETE .../calendar-token/:tokenId revokes one token (own tokens, or
+      // any token when the caller is the Circle host session). Revocation is
+      // allowed on archived Circles. The raw token is returned exactly once.
+      const calendarTokenMatch = pathname.match(/^\/api\/groups\/([^/]+)\/calendar-token$/);
+      const calendarTokenItemMatch = pathname.match(
+        /^\/api\/groups\/([^/]+)\/calendar-token\/([^/]+)$/
+      );
+      if (calendarTokenMatch || calendarTokenItemMatch) {
+        const groupId = decodeURIComponent((calendarTokenMatch ?? calendarTokenItemMatch)![1]);
+        const group = repo.getGroup(groupId);
+        if (!group) {
+          sendJson(res, 404, { error: 'Group not found' });
+          return;
+        }
+        const resolveTokenActor = async (): Promise<string | null> => {
+          const actorId = requestActorId(req, groupId);
+          if (actorId) return actorId;
+          if (requireAuth) return null;
+          // Legacy dev flow: fall back to a body user_id, like putMember.
+          try {
+            const raw = await readRawBody(req);
+            const parsed = JSON.parse(raw.toString('utf8') || '{}') as { user_id?: unknown };
+            return typeof parsed.user_id === 'string' && parsed.user_id.trim()
+              ? parsed.user_id.trim()
+              : null;
+          } catch (err) {
+            if (err instanceof HttpError) throw err;
+            return null;
+          }
+        };
+        if (calendarTokenMatch && method === 'POST') {
+          const actorId = await resolveTokenActor();
+          if (requireAuth && !actorId) {
+            sendJson(res, 401, { error: 'Sign in to create a calendar feed', code: 'AUTH_REQUIRED' });
+            return;
+          }
+          if (!actorId) {
+            sendJson(res, 400, { error: 'Missing user_id' });
+            return;
+          }
+          if (!isMemberActor(group, actorId)) {
+            sendJson(res, 403, { error: 'Only Circle members can create a calendar feed', code: 'NOT_A_MEMBER' });
+            return;
+          }
+          if (circleRhythmArchived(res, group)) return;
+          const created = repo.createCalendarToken(groupId, actorId);
+          sendJson(res, 201, {
+            token_id: created.id,
+            token: created.token,
+            feed_path: '/api/calendar/' + created.token + '.ics',
+            group_id: created.group_id,
+            user_id: created.user_id,
+            created_at: created.created_at,
+          });
+          return;
+        }
+        if (calendarTokenMatch && method === 'DELETE') {
+          const actorId = await resolveTokenActor();
+          if (requireAuth && !actorId) {
+            sendJson(res, 401, { error: 'Sign in to revoke a calendar feed', code: 'AUTH_REQUIRED' });
+            return;
+          }
+          if (!actorId) {
+            sendJson(res, 400, { error: 'Missing user_id' });
+            return;
+          }
+          if (!isMemberActor(group, actorId)) {
+            sendJson(res, 403, { error: 'Only Circle members can revoke a calendar feed', code: 'NOT_A_MEMBER' });
+            return;
+          }
+          const revoked = repo.revokeAllCalendarTokensForUser(groupId, actorId);
+          sendJson(res, 200, { ok: true, revoked });
+          return;
+        }
+        if (calendarTokenItemMatch && method === 'DELETE') {
+          const tokenId = decodeURIComponent(calendarTokenItemMatch[2]);
+          const actorId = await resolveTokenActor();
+          if (requireAuth && !actorId) {
+            sendJson(res, 401, { error: 'Sign in to revoke a calendar feed', code: 'AUTH_REQUIRED' });
+            return;
+          }
+          if (!actorId) {
+            sendJson(res, 400, { error: 'Missing user_id' });
+            return;
+          }
+          if (!isMemberActor(group, actorId)) {
+            sendJson(res, 403, { error: 'Only Circle members can revoke a calendar feed', code: 'NOT_A_MEMBER' });
+            return;
+          }
+          const existingToken = repo.getCalendarTokenById(tokenId);
+          const sessionHost = sessionActorId(req);
+          const canRevokeAny = sessionHost != null && sessionHost === group.host_user_id;
+          if (
+            !existingToken ||
+            existingToken.group_id !== groupId ||
+            (existingToken.user_id !== actorId && !canRevokeAny)
+          ) {
+            sendJson(res, 404, { error: 'Calendar token not found', code: 'CALENDAR_TOKEN_NOT_FOUND' });
+            return;
+          }
+          if (existingToken.revoked_at != null) {
+            sendJson(res, 200, { ok: true, revoked: false, already_revoked: true, token_id: tokenId });
+            return;
+          }
+          repo.revokeCalendarToken(groupId, tokenId);
+          sendJson(res, 200, { ok: true, revoked: true, token_id: tokenId });
+          return;
+        }
+      }
+
       // GET/POST /api/groups/:id/messages — spoiler-gated Chapter Lounge.
       const loungeMatch = pathname.match(/^\/api\/groups\/([^/]+)\/messages$/);
       if (loungeMatch) {
@@ -4176,6 +5232,1238 @@ export function createMargeServer(options: MargeServerOptions = {}) {
         }
       }
 
+      /* ---------------------------------------------------------------- */
+      /* Author Feedback Loop: passage prompts, private responses,       */
+      /* grounded revision digests, reader feedback status.              */
+      /*                                                                 */
+      /* Identity is always server-resolved (session host = editor;      */
+      /* session/capability members = readers); body actor fields are    */
+      /* ignored. Visibility follows src/core/authorFeedback/policy.ts   */
+      /* via authorize(): members see only open/closed prompts whose     */
+      /* anchored block their stored progress has unlocked (fail         */
+      /* closed with no progress row) and only published digests;        */
+      /* response lists/aggregates are host-only. Archived Circles:      */
+      /* writes 410, member reads 403, host reads work.                  */
+      /* ---------------------------------------------------------------- */
+
+      const afJsonBody = async (req: http.IncomingMessage): Promise<Record<string, any>> => {
+        const raw = await readRawBody(req);
+        if (raw.length === 0) return {};
+        const parsed = JSON.parse(raw.toString('utf8')) as Record<string, any>;
+        return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+      };
+
+      const afGroupOr404 = (groupId: string): GroupRecord | null => repo.getGroup(groupId);
+
+      const afPromptOr404 = (
+        res: http.ServerResponse,
+        group: GroupRecord,
+        promptId: string
+      ): PassagePromptRecord | null => {
+        const prompt = repo.getPassagePrompt(group.id, promptId);
+        if (!prompt) {
+          sendJson(res, 404, { error: 'Passage prompt not found in this Circle' });
+          return null;
+        }
+        return prompt;
+      };
+
+      const afCanViewPrompt = (
+        res: http.ServerResponse,
+        group: GroupRecord,
+        actor: AfActor,
+        prompt: PassagePromptRecord
+      ): boolean => {
+        const decision = authorize('prompt.view', {
+          actor: afCoreActor(actor),
+          groupId: group.id,
+          membershipStatus: actor.membershipStatus,
+          circleArchived: group.archived_at != null,
+          isBlockUnlocked: actor.isEditor ? undefined : afIsUnlocked(group, actor.userId, prompt),
+          prompt: passagePromptToCore(prompt),
+        });
+        if (decision.allowed) return true;
+        const mapped = afDenyReasonStatus(decision.reason);
+        sendJson(res, mapped.status, { error: 'This prompt is not visible to you', code: mapped.code, reason: decision.reason });
+        return false;
+      };
+
+      // POST/GET /api/groups/:id/passage-prompts
+      const afPromptsMatch = pathname.match(/^\/api\/groups\/([^/]+)\/passage-prompts$/);
+      if (afPromptsMatch) {
+        const groupId = decodeURIComponent(afPromptsMatch[1]);
+        const group = afGroupOr404(groupId);
+        if (!group) {
+          sendJson(res, 404, { error: 'Group not found' });
+          return;
+        }
+        if (method === 'POST') {
+          let body: Record<string, any>;
+          try {
+            body = await afJsonBody(req);
+          } catch {
+            sendJson(res, 400, { error: 'Invalid JSON body' });
+            return;
+          }
+          const editorId = await afRequireEditor(req, res, group, body);
+          if (!editorId) return;
+          if (afArchivedWrite(res, group)) return;
+          const resolved = afResolveRevision(group, body.revision_id ?? body.revisionId);
+          if (!resolved) {
+            sendJson(res, 400, { error: 'revision_id does not belong to this Circle' });
+            return;
+          }
+          const question = typeof body.question === 'string' ? body.question.trim() : '';
+          if (!question || question.length > 1000) {
+            sendJson(res, 400, { error: 'question must be 1-1000 characters' });
+            return;
+          }
+          const config = afValidatePromptConfig({
+            responseType: body.response_type ?? body.responseType,
+            options: body.options,
+            ratingMin: body.rating_min ?? body.ratingMin,
+            ratingMax: body.rating_max ?? body.ratingMax,
+          });
+          if ('error' in config) {
+            sendJson(res, 400, { error: config.error });
+            return;
+          }
+          const anchorRaw = (body.anchor ?? {}) as Record<string, any>;
+          const blockIndex = Number(anchorRaw.block_index ?? anchorRaw.blockIndex);
+          const start = Number(anchorRaw.start_offset ?? anchorRaw.start);
+          const end = Number(anchorRaw.end_offset ?? anchorRaw.end);
+          const exact = anchorRaw.exact as unknown;
+          const prefix = (anchorRaw.prefix ?? '') as unknown;
+          const suffix = (anchorRaw.suffix ?? '') as unknown;
+          if (!Number.isInteger(blockIndex) || blockIndex < 0 || blockIndex > 1_000_000) {
+            sendJson(res, 400, { error: 'anchor.block_index must be a nonnegative integer' });
+            return;
+          }
+          if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end <= start) {
+            sendJson(res, 400, { error: 'anchor offsets must satisfy 0 <= start < end' });
+            return;
+          }
+          if (typeof exact !== 'string' || exact.length === 0 || exact.length > 5000) {
+            sendJson(res, 400, { error: 'anchor.exact must be 1-5000 characters' });
+            return;
+          }
+          if (end - start !== exact.length) {
+            sendJson(res, 400, { error: 'anchor offsets must span exactly the anchor text' });
+            return;
+          }
+          if (typeof prefix !== 'string' || prefix.length > 1000 || typeof suffix !== 'string' || suffix.length > 1000) {
+            sendJson(res, 400, { error: 'anchor prefix/suffix must be strings of at most 1000 characters' });
+            return;
+          }
+          const blockText = (body.block_text ?? anchorRaw.block_text) as unknown;
+          if (blockText !== undefined) {
+            if (typeof blockText !== 'string' || blockText.length > 200000) {
+              sendJson(res, 400, { error: 'block_text must be a string of at most 200000 characters' });
+              return;
+            }
+            if (blockText.slice(start, end) !== exact) {
+              sendJson(res, 400, { error: 'anchor does not match block_text at the given offsets' });
+              return;
+            }
+            if (prefix.length > 0 && !blockText.slice(0, start).endsWith(prefix)) {
+              sendJson(res, 400, { error: 'anchor prefix does not precede the anchored text' });
+              return;
+            }
+            if (suffix.length > 0 && !blockText.slice(end).startsWith(suffix)) {
+              sendJson(res, 400, { error: 'anchor suffix does not follow the anchored text' });
+              return;
+            }
+          }
+          const storedBlocks = repo.listRevisionBlocks(groupId, resolved.ctsHash);
+          if (storedBlocks.length > 0 && !storedBlocks.some((b) => b.block_index === blockIndex)) {
+            sendJson(res, 400, { error: 'anchor block is not in the revision block map' });
+            return;
+          }
+          const id =
+            typeof body.id === 'string' && body.id.trim().length > 0 && body.id.length <= 200
+              ? body.id.trim()
+              : crypto.randomUUID();
+          if (repo.getPassagePrompt(groupId, id)) {
+            sendJson(res, 409, { error: 'A prompt with this id already exists', code: 'PROMPT_EXISTS' });
+            return;
+          }
+          const created = repo.createPassagePrompt({
+            id,
+            group_id: groupId,
+            revision_id: resolved.revisionId,
+            block_index: blockIndex,
+            start_offset: start,
+            end_offset: end,
+            exact,
+            prefix,
+            suffix,
+            question,
+            response_type: config.responseType,
+            options: config.options,
+            rating_min: config.ratingMin,
+            rating_max: config.ratingMax,
+            required: body.required === true,
+            created_by: editorId,
+          });
+          sendJson(res, 201, passagePromptToApi(created));
+          return;
+        }
+        if (method === 'GET') {
+          let actor: AfActor;
+          if (requireAuth) {
+            const resolvedActor = afActor(req, group);
+            if (!resolvedActor) {
+              sendJson(res, 401, { error: 'Sign in to view passage prompts', code: 'AUTH_REQUIRED' });
+              return;
+            }
+            actor = resolvedActor;
+          } else {
+            actor = {
+              userId: sessionActorId(req) ?? group.host_user_id,
+              role: 'host',
+              membershipStatus: 'active',
+              isEditor: true,
+              isCapability: false,
+            };
+          }
+          if (actor.membershipStatus !== 'active' && !actor.isEditor) {
+            sendJson(res, 403, { error: 'Only Circle members can view passage prompts', code: 'NOT_A_MEMBER' });
+            return;
+          }
+          if (group.archived_at != null && !actor.isEditor) {
+            sendJson(res, 403, { error: 'Only Circle members can view passage prompts', code: 'NOT_A_MEMBER' });
+            return;
+          }
+          const revisionParam = url.searchParams.get('revision_id') ?? url.searchParams.get('revisionId');
+          let revisionFilter: string | null = null;
+          if (revisionParam) {
+            const resolved = afResolveRevision(group, revisionParam);
+            if (!resolved) {
+              sendJson(res, 400, { error: 'revision_id does not belong to this Circle' });
+              return;
+            }
+            revisionFilter = resolved.revisionId;
+          }
+          const visible = repo
+            .listPassagePrompts(groupId, revisionFilter)
+            .filter((prompt) =>
+              authorize('prompt.view', {
+                actor: afCoreActor(actor),
+                groupId,
+                membershipStatus: actor.membershipStatus,
+                circleArchived: group.archived_at != null,
+                isBlockUnlocked: actor.isEditor
+                  ? undefined
+                  : afIsUnlocked(group, actor.userId, prompt),
+                prompt: passagePromptToCore(prompt),
+              }).allowed
+            );
+          sendJson(res, 200, { prompts: visible.map(passagePromptToApi) });
+          return;
+        }
+      }
+
+      // PUT/POST/GET/DELETE /api/groups/:id/passage-prompts/:pid/responses/me
+      const afResponseMeMatch = pathname.match(
+        /^\/api\/groups\/([^/]+)\/passage-prompts\/([^/]+)\/responses\/me$/
+      );
+      if (afResponseMeMatch && (method === 'PUT' || method === 'POST' || method === 'GET' || method === 'DELETE')) {
+        const groupId = decodeURIComponent(afResponseMeMatch[1]);
+        const promptId = decodeURIComponent(afResponseMeMatch[2]);
+        const group = afGroupOr404(groupId);
+        if (!group) {
+          sendJson(res, 404, { error: 'Group not found' });
+          return;
+        }
+        const prompt = afPromptOr404(res, group, promptId);
+        if (!prompt) return;
+        let body: Record<string, any> = {};
+        if (method === 'PUT' || method === 'POST') {
+          try {
+            body = await afJsonBody(req);
+          } catch {
+            sendJson(res, 400, { error: 'Invalid JSON body' });
+            return;
+          }
+          const actor = afActor(req, group);
+          if (requireAuth && !actor) {
+            sendJson(res, 401, { error: 'Sign in to respond to this prompt', code: 'AUTH_REQUIRED' });
+            return;
+          }
+          const readerId = actor?.userId ?? (requireAuth ? null : (body.user_id ?? body.reader_id));
+          if (!readerId || typeof readerId !== 'string') {
+            sendJson(res, 400, { error: 'Missing user_id' });
+            return;
+          }
+          if (afArchivedWrite(res, group)) return;
+          const effectiveActor: AfActor = actor ?? {
+            userId: readerId,
+            role: 'member',
+            membershipStatus: repo.isMember(groupId, readerId) ? 'active' : 'none',
+            isEditor: false,
+            isCapability: false,
+          };
+          const decision = authorize('prompt.respond', {
+            actor: afCoreActor(effectiveActor),
+            groupId,
+            membershipStatus: effectiveActor.membershipStatus,
+            isBlockUnlocked: afIsUnlocked(group, readerId, prompt),
+            prompt: passagePromptToCore(prompt),
+            response: { readerId },
+          });
+          if (!decision.allowed) {
+            const mapped = afDenyReasonStatus(decision.reason);
+            sendJson(res, mapped.status, {
+              error: 'You cannot respond to this prompt',
+              code: mapped.code,
+              reason: decision.reason,
+            });
+            return;
+          }
+          const validated = afValidateResponseValue(prompt, body.value ?? body, body);
+          if ('error' in validated) {
+            sendJson(res, 400, { error: validated.error });
+            return;
+          }
+          const { record, created } = repo.upsertPromptResponse({
+            prompt_id: prompt.id,
+            group_id: groupId,
+            reader_id: readerId,
+            revision_id: prompt.revision_id,
+            value: validated.value,
+          });
+          // Every prompt response opens a feedback-status record for its reader.
+          const existingFeedback = repo.getFeedbackStatusByTarget(
+            groupId,
+            readerId,
+            'prompt_response',
+            record.id
+          );
+          if (!existingFeedback) {
+            repo.createFeedbackStatusRecord({
+              id: crypto.randomUUID(),
+              group_id: groupId,
+              reader_id: readerId,
+              revision_id: prompt.revision_id,
+              target_kind: 'prompt_response',
+              target_id: record.id,
+              prompt_id: prompt.id,
+              response_id: record.id,
+              actor_id: readerId,
+            });
+          }
+          sendJson(res, created ? 201 : 200, promptResponseToApi(record));
+          return;
+        }
+        // GET / DELETE own response
+        const actor = afActor(req, group);
+        if (requireAuth && !actor) {
+          sendJson(res, 401, { error: 'Sign in to manage your response', code: 'AUTH_REQUIRED' });
+          return;
+        }
+        const readerId = actor?.userId ?? group.host_user_id;
+        if (group.archived_at != null && !actor?.isEditor && requireAuth) {
+          sendJson(res, 403, { error: 'Only Circle members can view passage prompts', code: 'NOT_A_MEMBER' });
+          return;
+        }
+        if (actor && actor.membershipStatus !== 'active' && !actor.isEditor && requireAuth) {
+          sendJson(res, 403, { error: 'Only Circle members can manage responses', code: 'NOT_A_MEMBER' });
+          return;
+        }
+        const revisionParam = url.searchParams.get('revision_id') ?? url.searchParams.get('revisionId');
+        let revisionId: string | undefined;
+        if (revisionParam) {
+          const resolved = afResolveRevision(group, revisionParam);
+          if (!resolved) {
+            sendJson(res, 400, { error: 'revision_id does not belong to this Circle' });
+            return;
+          }
+          revisionId = resolved.revisionId;
+        }
+        if (method === 'GET') {
+          const own = repo.getPromptResponse(groupId, prompt.id, readerId, revisionId ?? prompt.revision_id);
+          if (!own) {
+            sendJson(res, 404, { error: 'No response yet', code: 'NO_RESPONSE' });
+            return;
+          }
+          const decision = authorize('response.view', {
+            actor: afCoreActor(actor ?? { userId: readerId, role: 'member', membershipStatus: 'active', isEditor: false, isCapability: false }),
+            groupId,
+            membershipStatus: actor?.membershipStatus ?? 'active',
+            circleArchived: group.archived_at != null,
+            response: promptResponseToCore(own),
+          });
+          if (!decision.allowed) {
+            const mapped = afDenyReasonStatus(decision.reason);
+            sendJson(res, mapped.status, { error: 'You cannot view this response', code: mapped.code, reason: decision.reason });
+            return;
+          }
+          sendJson(res, 200, promptResponseToApi(own));
+          return;
+        }
+        // DELETE withdraw own response
+        if (group.archived_at != null) {
+          sendJson(res, 410, { error: 'This Circle has been archived', code: 'CIRCLE_ARCHIVED' });
+          return;
+        }
+        const removed = repo.deletePromptResponse(groupId, prompt.id, readerId, revisionId ?? prompt.revision_id);
+        if (!removed) {
+          sendJson(res, 404, { error: 'No response yet', code: 'NO_RESPONSE' });
+          return;
+        }
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      // GET /api/groups/:id/passage-prompts/:pid/responses + /aggregate (host only)
+      const afPromptTriageMatch = pathname.match(
+        /^\/api\/groups\/([^/]+)\/passage-prompts\/([^/]+)\/(responses|aggregate)$/
+      );
+      if (afPromptTriageMatch && method === 'GET') {
+        const groupId = decodeURIComponent(afPromptTriageMatch[1]);
+        const promptId = decodeURIComponent(afPromptTriageMatch[2]);
+        const surface = afPromptTriageMatch[3];
+        const group = afGroupOr404(groupId);
+        if (!group) {
+          sendJson(res, 404, { error: 'Group not found' });
+          return;
+        }
+        if (!afEditorReadGate(req, res, group, surface === 'aggregate' ? 'view prompt aggregates' : 'view prompt responses')) {
+          return;
+        }
+        const prompt = afPromptOr404(res, group, promptId);
+        if (!prompt) return;
+        const revisionParam = url.searchParams.get('revision_id') ?? url.searchParams.get('revisionId');
+        let revisionId = prompt.revision_id;
+        if (revisionParam) {
+          const resolved = afResolveRevision(group, revisionParam);
+          if (!resolved) {
+            sendJson(res, 400, { error: 'revision_id does not belong to this Circle' });
+            return;
+          }
+          revisionId = resolved.revisionId;
+        }
+        const records = repo.listPromptResponses(groupId, prompt.id, revisionId);
+        if (surface === 'responses') {
+          sendJson(res, 200, { responses: records.map(promptResponseToApi) });
+          return;
+        }
+        const eligibleReaderIds = repo
+          .listMembers(groupId)
+          .map((m) => m.user_id)
+          .filter((id) => id !== group.host_user_id);
+        const aggregation = aggregatePromptResponses(
+          passagePromptToCore(prompt),
+          records.map(promptResponseToCore),
+          eligibleReaderIds
+        );
+        sendJson(res, 200, {
+          aggregate: {
+            ...aggregation,
+            responses: records.map(promptResponseToApi),
+          },
+        });
+        return;
+      }
+
+      // POST /api/groups/:id/passage-prompts/:pid/migrate (host only)
+      const afPromptMigrateMatch = pathname.match(
+        /^\/api\/groups\/([^/]+)\/passage-prompts\/([^/]+)\/migrate$/
+      );
+      if (afPromptMigrateMatch && method === 'POST') {
+        const groupId = decodeURIComponent(afPromptMigrateMatch[1]);
+        const promptId = decodeURIComponent(afPromptMigrateMatch[2]);
+        const group = afGroupOr404(groupId);
+        if (!group) {
+          sendJson(res, 404, { error: 'Group not found' });
+          return;
+        }
+        let body: Record<string, any>;
+        try {
+          body = await afJsonBody(req);
+        } catch {
+          sendJson(res, 400, { error: 'Invalid JSON body' });
+          return;
+        }
+        const editorId = await afRequireEditor(req, res, group, body);
+        if (!editorId) return;
+        if (afArchivedWrite(res, group)) return;
+        const prompt = afPromptOr404(res, group, promptId);
+        if (!prompt) return;
+        const targetRaw = body.target_revision_id ?? body.to_revision_id ?? body.revision_id ?? body.targetRevisionId;
+        if (targetRaw == null) {
+          sendJson(res, 400, { error: 'target_revision_id is required' });
+          return;
+        }
+        const target = afResolveRevision(group, targetRaw);
+        if (!target) {
+          sendJson(res, 400, { error: 'target_revision_id does not belong to this Circle' });
+          return;
+        }
+        const rawBlocks = (body.blocks ?? body.document?.blocks ?? body.document_blocks) as unknown;
+        if (!Array.isArray(rawBlocks) || rawBlocks.length === 0) {
+          sendJson(res, 400, {
+            error: 'Migration requires the target revision block texts (the server stores block hashes only)',
+            code: 'MIGRATION_TEXTS_REQUIRED',
+          });
+          return;
+        }
+        if (rawBlocks.length > 10000) {
+          sendJson(res, 400, { error: 'too many blocks to migrate against' });
+          return;
+        }
+        const blocks: CanonicalDocument['blocks'] = [];
+        for (let i = 0; i < rawBlocks.length; i++) {
+          const entry = rawBlocks[i] as Record<string, any> | null;
+          if (!entry || typeof entry.text !== 'string') {
+            sendJson(res, 400, { error: 'each migration block needs text' });
+            return;
+          }
+          blocks.push({
+            block_index: typeof entry.block_index === 'number' ? entry.block_index : i,
+            text: entry.text,
+            normalized_text: '',
+            chapter_index: typeof entry.chapter_index === 'number' ? entry.chapter_index : 0,
+          });
+        }
+        const newDocument: CanonicalDocument = {
+          cts_hash: target.ctsHash,
+          shingle_signature: [],
+          title: '',
+          total_blocks: blocks.length,
+          blocks,
+        };
+        const result = migratePassagePrompt(passagePromptToCore(prompt), {
+          newRevisionId: target.revisionId,
+          newDocument,
+        });
+        const updated = repo.updatePassagePrompt(groupId, prompt.id, {
+          anchor: {
+            revision_id: result.prompt.revisionId,
+            previous_revision_id: result.previousRevisionId,
+            block_index: result.prompt.anchor.blockIndex,
+            start_offset: result.prompt.anchor.start,
+            end_offset: result.prompt.anchor.end,
+            exact: result.prompt.anchor.exact,
+            prefix: result.prompt.anchor.prefix,
+            suffix: result.prompt.anchor.suffix,
+            status: result.prompt.status,
+            migration_reason: result.status === 'unresolved' ? result.reason : null,
+          },
+        });
+        if (!updated) {
+          sendJson(res, 404, { error: 'Passage prompt not found in this Circle' });
+          return;
+        }
+        sendJson(res, 200, {
+          prompt: passagePromptToApi(updated),
+          migration: {
+            status: result.status,
+            previous_revision_id: result.previousRevisionId,
+            ...(result.status === 'mapped'
+              ? { matched_block_index: result.matchedBlockIndex }
+              : { reason: result.reason }),
+          },
+        });
+        return;
+      }
+
+      // GET/PATCH/DELETE /api/groups/:id/passage-prompts/:pid
+      const afPromptSingleMatch = pathname.match(/^\/api\/groups\/([^/]+)\/passage-prompts\/([^/]+)$/);
+      if (afPromptSingleMatch && (method === 'GET' || method === 'PATCH' || method === 'DELETE')) {
+        const groupId = decodeURIComponent(afPromptSingleMatch[1]);
+        const promptId = decodeURIComponent(afPromptSingleMatch[2]);
+        const group = afGroupOr404(groupId);
+        if (!group) {
+          sendJson(res, 404, { error: 'Group not found' });
+          return;
+        }
+        if (method === 'GET') {
+          const prompt = afPromptOr404(res, group, promptId);
+          if (!prompt) return;
+          let actor: AfActor;
+          if (requireAuth) {
+            const resolvedActor = afActor(req, group);
+            if (!resolvedActor) {
+              sendJson(res, 401, { error: 'Sign in to view this prompt', code: 'AUTH_REQUIRED' });
+              return;
+            }
+            actor = resolvedActor;
+          } else {
+            actor = {
+              userId: sessionActorId(req) ?? group.host_user_id,
+              role: 'host',
+              membershipStatus: 'active',
+              isEditor: true,
+              isCapability: false,
+            };
+          }
+          if (!afCanViewPrompt(res, group, actor, prompt)) return;
+          sendJson(res, 200, passagePromptToApi(prompt));
+          return;
+        }
+        if (method === 'DELETE') {
+          // Optional JSON body; an empty DELETE canonicalizes to {} so a
+          // host signature over {} verifies consistently with other routes.
+          let body: Record<string, any>;
+          try {
+            body = await afJsonBody(req);
+          } catch {
+            sendJson(res, 400, { error: 'Invalid JSON body' });
+            return;
+          }
+          const editorId = await afRequireEditor(req, res, group, body);
+          if (!editorId) return;
+          if (afArchivedWrite(res, group)) return;
+          const prompt = afPromptOr404(res, group, promptId);
+          if (!prompt) return;
+          repo.deletePassagePrompt(groupId, prompt.id);
+          sendJson(res, 200, { ok: true });
+          return;
+        }
+        // PATCH editor edit/close
+        let body: Record<string, any>;
+        try {
+          body = await afJsonBody(req);
+        } catch {
+          sendJson(res, 400, { error: 'Invalid JSON body' });
+          return;
+        }
+        const editorId = await afRequireEditor(req, res, group, body);
+        if (!editorId) return;
+        if (afArchivedWrite(res, group)) return;
+        const prompt = afPromptOr404(res, group, promptId);
+        if (!prompt) return;
+        const patch: Parameters<typeof repo.updatePassagePrompt>[2] = {};
+        if (body.question !== undefined) {
+          const question = typeof body.question === 'string' ? body.question.trim() : '';
+          if (!question || question.length > 1000) {
+            sendJson(res, 400, { error: 'question must be 1-1000 characters' });
+            return;
+          }
+          patch.question = question;
+        }
+        if (body.required !== undefined) {
+          if (typeof body.required !== 'boolean') {
+            sendJson(res, 400, { error: 'required must be a boolean' });
+            return;
+          }
+          patch.required = body.required;
+        }
+        if (body.status !== undefined) {
+          if (body.status !== 'open' && body.status !== 'closed') {
+            sendJson(res, 400, { error: 'status must be open or closed (unresolved comes from migration)' });
+            return;
+          }
+          if (body.status === 'open' && prompt.status === 'unresolved') {
+            sendJson(res, 409, {
+              error: 'An unresolved prompt cannot be reopened without remapping its anchor',
+              code: 'PROMPT_UNRESOLVED',
+            });
+            return;
+          }
+          patch.status = body.status;
+        }
+        const touchesConfig =
+          body.response_type !== undefined || body.responseType !== undefined ||
+          body.options !== undefined || body.rating_min !== undefined || body.ratingMin !== undefined ||
+          body.rating_max !== undefined || body.ratingMax !== undefined;
+        if (touchesConfig) {
+          const config = afValidatePromptConfig({
+            responseType: body.response_type ?? body.responseType ?? prompt.response_type,
+            options: body.options !== undefined ? body.options : prompt.options,
+            ratingMin:
+              body.rating_min !== undefined ? body.rating_min : body.ratingMin !== undefined ? body.ratingMin : prompt.rating_min,
+            ratingMax:
+              body.rating_max !== undefined ? body.rating_max : body.ratingMax !== undefined ? body.ratingMax : prompt.rating_max,
+          });
+          if ('error' in config) {
+            sendJson(res, 400, { error: config.error });
+            return;
+          }
+          patch.response_type = config.responseType;
+          patch.options = config.options;
+          patch.rating_min = config.ratingMin;
+          patch.rating_max = config.ratingMax;
+        }
+        const updated = repo.updatePassagePrompt(groupId, prompt.id, patch);
+        if (!updated) {
+          sendJson(res, 404, { error: 'Passage prompt not found in this Circle' });
+          return;
+        }
+        sendJson(res, 200, passagePromptToApi(updated));
+        return;
+      }
+
+      // POST /api/groups/:id/digests/:did/publish (idempotent)
+      const afDigestPublishMatch = pathname.match(/^\/api\/groups\/([^/]+)\/digests\/([^/]+)\/publish$/);
+      if (afDigestPublishMatch && method === 'POST') {
+        const groupId = decodeURIComponent(afDigestPublishMatch[1]);
+        const digestId = decodeURIComponent(afDigestPublishMatch[2]);
+        const group = afGroupOr404(groupId);
+        if (!group) {
+          sendJson(res, 404, { error: 'Group not found' });
+          return;
+        }
+        let body: Record<string, any> = {};
+        try {
+          body = await afJsonBody(req);
+        } catch {
+          sendJson(res, 400, { error: 'Invalid JSON body' });
+          return;
+        }
+        const editorId = await afRequireEditor(req, res, group, body);
+        if (!editorId) return;
+        if (afArchivedWrite(res, group)) return;
+        const digest = repo.getRevisionDigest(groupId, digestId);
+        if (!digest) {
+          sendJson(res, 404, { error: 'Digest not found in this Circle' });
+          return;
+        }
+        if (digest.status === 'stale') {
+          sendJson(res, 409, { error: 'A stale digest cannot be published', code: 'DIGEST_STALE' });
+          return;
+        }
+        if (digest.status === 'published') {
+          sendJson(res, 200, revisionDigestToApi(digest));
+          return;
+        }
+        const input = afDigestAssemblyInput(group, digest.revision_id, digest.previous_revision_id, {
+          diffHunks: digest.sources.diff_hunks,
+          retests: digest.sources.retests,
+          oldText: digest.sources.old_text,
+          newText: digest.sources.new_text,
+          triageNoteIds: digest.sources.triage_note_ids,
+          promptIds: digest.sources.prompt_ids,
+          feedbackIds: digest.sources.feedback_ids,
+          digestId: digest.id,
+        });
+        if ('error' in input) {
+          sendJson(res, 400, { error: input.error });
+          return;
+        }
+        const now = Date.now();
+        const result = publishRevisionDigest(revisionDigestToCore(digest), {
+          actor: { userId: editorId, role: 'host' },
+          groupId,
+          membershipStatus: 'active',
+        }, { at: now, groundingInput: input });
+        if (!result.ok) {
+          if (result.reason === 'invalid_grounding') {
+            sendJson(res, 422, {
+              error: 'Digest is not grounded in its sources',
+              code: 'DIGEST_NOT_GROUNDED',
+              errors: result.errors ?? [],
+            });
+          } else if (result.reason === 'stale') {
+            sendJson(res, 409, { error: 'A stale digest cannot be published', code: 'DIGEST_STALE' });
+          } else {
+            const mapped = afDenyReasonStatus(result.reason);
+            sendJson(res, mapped.status, { error: 'Digest cannot be published', code: mapped.code, reason: result.reason });
+          }
+          return;
+        }
+        const updated = repo.updateRevisionDigest(groupId, digest.id, {
+          status: 'published',
+          published_at: digest.published_at ?? now,
+          published_by: digest.published_by ?? editorId,
+          now,
+        });
+        sendJson(res, 200, revisionDigestToApi(updated ?? digest));
+        return;
+      }
+
+      // GET/PATCH /api/groups/:id/digests/:did
+      const afDigestSingleMatch = pathname.match(/^\/api\/groups\/([^/]+)\/digests\/([^/]+)$/);
+      if (afDigestSingleMatch && (method === 'GET' || method === 'PATCH')) {
+        const groupId = decodeURIComponent(afDigestSingleMatch[1]);
+        const digestId = decodeURIComponent(afDigestSingleMatch[2]);
+        const group = afGroupOr404(groupId);
+        if (!group) {
+          sendJson(res, 404, { error: 'Group not found' });
+          return;
+        }
+        if (method === 'GET') {
+          const digest = repo.getRevisionDigest(groupId, digestId);
+          if (!digest) {
+            sendJson(res, 404, { error: 'Digest not found in this Circle' });
+            return;
+          }
+          let actor: AfActor;
+          if (requireAuth) {
+            const resolvedActor = afActor(req, group);
+            if (!resolvedActor) {
+              sendJson(res, 401, { error: 'Sign in to view this digest', code: 'AUTH_REQUIRED' });
+              return;
+            }
+            actor = resolvedActor;
+          } else {
+            actor = {
+              userId: sessionActorId(req) ?? group.host_user_id,
+              role: 'host',
+              membershipStatus: 'active',
+              isEditor: true,
+              isCapability: false,
+            };
+          }
+          const decision = authorize('digest.view', {
+            actor: afCoreActor(actor),
+            groupId,
+            membershipStatus: actor.membershipStatus,
+            circleArchived: group.archived_at != null,
+            digest: revisionDigestToCore(digest),
+          });
+          if (!decision.allowed) {
+            const mapped = afDenyReasonStatus(decision.reason);
+            sendJson(res, mapped.status, { error: 'This digest is not visible to you', code: mapped.code, reason: decision.reason });
+            return;
+          }
+          sendJson(res, 200, revisionDigestToApi(digest));
+          return;
+        }
+        // PATCH editor text edits (citations are immutable, per core editDigest)
+        let body: Record<string, any>;
+        try {
+          body = await afJsonBody(req);
+        } catch {
+          sendJson(res, 400, { error: 'Invalid JSON body' });
+          return;
+        }
+        const editorId = await afRequireEditor(req, res, group, body);
+        if (!editorId) return;
+        if (afArchivedWrite(res, group)) return;
+        const digest = repo.getRevisionDigest(groupId, digestId);
+        if (!digest) {
+          sendJson(res, 404, { error: 'Digest not found in this Circle' });
+          return;
+        }
+        if (digest.status === 'stale') {
+          sendJson(res, 409, { error: 'A stale digest cannot be edited', code: 'DIGEST_STALE' });
+          return;
+        }
+        let edits: Array<{ itemId: string; text: string }> = [];
+        if (Array.isArray(body.edits)) {
+          for (const entry of body.edits) {
+            const e = entry as Record<string, any> | null;
+            if (!e || typeof e !== 'object') {
+              sendJson(res, 400, { error: 'each edit needs item_id and text' });
+              return;
+            }
+            const itemId = (e.item_id ?? e.itemId ?? e.id) as unknown;
+            if (typeof itemId !== 'string' || itemId.length === 0 || typeof e.text !== 'string') {
+              sendJson(res, 400, { error: 'each edit needs item_id and text' });
+              return;
+            }
+            edits.push({ itemId, text: e.text });
+          }
+        } else if (body.sections && typeof body.sections === 'object') {
+          // Full-sections payloads: only item text is taken; citations never change.
+          for (const sectionItems of Object.values(body.sections as Record<string, unknown>)) {
+            if (!Array.isArray(sectionItems)) continue;
+            for (const item of sectionItems) {
+              const it = item as Record<string, any> | null;
+              if (it && typeof it.id === 'string' && typeof it.text === 'string') {
+                edits.push({ itemId: it.id, text: it.text });
+              }
+            }
+          }
+        }
+        if (edits.length === 0) {
+          sendJson(res, 400, { error: 'Provide edits: [{item_id, text}]' });
+          return;
+        }
+        const now = Date.now();
+        const result = editDigest(revisionDigestToCore(digest), edits, {
+          actor: { userId: editorId, role: 'host' },
+          groupId,
+          membershipStatus: 'active',
+        }, { at: now });
+        if (!result.ok) {
+          if (result.reason === 'stale') {
+            sendJson(res, 409, { error: 'A stale digest cannot be edited', code: 'DIGEST_STALE' });
+          } else if (result.reason === 'unknown_item' || result.reason === 'empty_text') {
+            sendJson(res, 400, { error: 'Digest edit rejected: ' + result.reason, code: result.reason.toUpperCase() });
+          } else {
+            const mapped = afDenyReasonStatus(result.reason);
+            sendJson(res, mapped.status, { error: 'Digest cannot be edited', code: mapped.code, reason: result.reason });
+          }
+          return;
+        }
+        const updated = repo.updateRevisionDigest(groupId, digest.id, {
+          sections: result.digest.sections,
+          counts: result.digest.counts,
+          now,
+        });
+        sendJson(res, 200, revisionDigestToApi(updated ?? digest));
+        return;
+      }
+
+      // POST/GET /api/groups/:id/digests
+      const afDigestsMatch = pathname.match(/^\/api\/groups\/([^/]+)\/digests$/);
+      if (afDigestsMatch && (method === 'POST' || method === 'GET')) {
+        const groupId = decodeURIComponent(afDigestsMatch[1]);
+        const group = afGroupOr404(groupId);
+        if (!group) {
+          sendJson(res, 404, { error: 'Group not found' });
+          return;
+        }
+        if (method === 'GET') {
+          let actor: AfActor;
+          if (requireAuth) {
+            const resolvedActor = afActor(req, group);
+            if (!resolvedActor) {
+              sendJson(res, 401, { error: 'Sign in to view digests', code: 'AUTH_REQUIRED' });
+              return;
+            }
+            actor = resolvedActor;
+          } else {
+            actor = {
+              userId: sessionActorId(req) ?? group.host_user_id,
+              role: 'host',
+              membershipStatus: 'active',
+              isEditor: true,
+              isCapability: false,
+            };
+          }
+          if (actor.membershipStatus !== 'active' && !actor.isEditor) {
+            sendJson(res, 403, { error: 'Only Circle members can view digests', code: 'NOT_A_MEMBER' });
+            return;
+          }
+          if (group.archived_at != null && !actor.isEditor) {
+            sendJson(res, 403, { error: 'Only Circle members can view digests', code: 'NOT_A_MEMBER' });
+            return;
+          }
+          const revisionParam = url.searchParams.get('revision_id') ?? url.searchParams.get('revisionId');
+          let revisionFilter: string | null = null;
+          if (revisionParam) {
+            const resolved = afResolveRevision(group, revisionParam);
+            if (!resolved) {
+              sendJson(res, 400, { error: 'revision_id does not belong to this Circle' });
+              return;
+            }
+            revisionFilter = resolved.revisionId;
+          }
+          const visible = repo
+            .listRevisionDigests(groupId, revisionFilter)
+            .filter((digest) =>
+              authorize('digest.view', {
+                actor: afCoreActor(actor),
+                groupId,
+                membershipStatus: actor.membershipStatus,
+                circleArchived: group.archived_at != null,
+                digest: revisionDigestToCore(digest),
+              }).allowed
+            );
+          sendJson(res, 200, { digests: visible.map(revisionDigestToApi) });
+          return;
+        }
+        // POST create draft (assemble, or validate supplied content)
+        let body: Record<string, any>;
+        try {
+          body = await afJsonBody(req);
+        } catch {
+          sendJson(res, 400, { error: 'Invalid JSON body' });
+          return;
+        }
+        const editorId = await afRequireEditor(req, res, group, body);
+        if (!editorId) return;
+        if (afArchivedWrite(res, group)) return;
+        const resolved = afResolveRevision(group, body.revision_id ?? body.revisionId);
+        if (!resolved) {
+          sendJson(res, 400, { error: 'revision_id does not belong to this Circle' });
+          return;
+        }
+        const previous = afPreviousRevisionId(group, resolved.revisionId, body.previous_revision_id ?? body.previousRevisionId);
+        if ('error' in previous) {
+          sendJson(res, 400, { error: previous.error });
+          return;
+        }
+        const digestId =
+          typeof body.id === 'string' && body.id.trim().length > 0 && body.id.length <= 200
+            ? body.id.trim()
+            : crypto.randomUUID();
+        if (repo.getRevisionDigest(groupId, digestId)) {
+          sendJson(res, 409, { error: 'A digest with this id already exists', code: 'DIGEST_EXISTS' });
+          return;
+        }
+        const now = Date.now();
+        const input = afDigestAssemblyInput(group, resolved.revisionId, previous.previousRevisionId, {
+          diffHunks: body.diff_hunks ?? body.diffHunks,
+          retests: body.retests,
+          oldText: body.old_text ?? body.oldText,
+          newText: body.new_text ?? body.newText,
+          triageNoteIds: body.triage_note_ids ?? body.triageNoteIds,
+          promptIds: body.prompt_ids ?? body.promptIds,
+          feedbackIds: body.feedback_ids ?? body.feedbackIds,
+          digestId,
+          createdAt: now,
+        });
+        if ('error' in input) {
+          sendJson(res, 400, { error: input.error });
+          return;
+        }
+        const supplied = (body.digest ?? body.content) as Record<string, any> | undefined;
+        const suppliedSections = (body.sections ?? supplied?.sections) as unknown;
+        if (suppliedSections !== undefined) {
+          const sections = suppliedSections as RevisionDigest['sections'];
+          if (!sections || typeof sections !== 'object' || Array.isArray(sections)) {
+            sendJson(res, 400, { error: 'digest sections must be an object' });
+            return;
+          }
+          for (const section of ['what_changed', 'what_we_heard', 'still_open'] as const) {
+            if (!Array.isArray((sections as Record<string, unknown>)[section])) {
+              sendJson(res, 400, { error: 'digest section ' + section + ' must be an array' });
+              return;
+            }
+          }
+          const candidate: RevisionDigest = {
+            id: digestId,
+            groupId,
+            revisionId: resolved.revisionId,
+            previousRevisionId: previous.previousRevisionId,
+            status: 'draft',
+            sections,
+            counts: (supplied?.counts ?? body.counts ?? {
+              what_changed: sections.what_changed.length,
+              what_we_heard: sections.what_we_heard.length,
+              still_open: sections.still_open.length,
+              total: sections.what_changed.length + sections.what_we_heard.length + sections.still_open.length,
+            }) as RevisionDigest['counts'],
+          };
+          const validation = validateDigestGrounding(candidate, input);
+          if (!validation.valid) {
+            sendJson(res, 422, {
+              error: 'Digest is not grounded in its sources',
+              code: 'DIGEST_NOT_GROUNDED',
+              errors: validation.errors,
+            });
+            return;
+          }
+          const created = repo.createRevisionDigest({
+            id: digestId,
+            group_id: groupId,
+            revision_id: resolved.revisionId,
+            previous_revision_id: previous.previousRevisionId,
+            sections: candidate.sections,
+            counts: candidate.counts,
+            sources: {
+              ...(Array.isArray(body.diff_hunks ?? body.diffHunks) ? { diff_hunks: (body.diff_hunks ?? body.diffHunks) as unknown[] } : {}),
+              ...(Array.isArray(body.retests) ? { retests: body.retests as unknown[] } : {}),
+              ...(typeof (body.old_text ?? body.oldText) === 'string' ? { old_text: (body.old_text ?? body.oldText) as string } : {}),
+              ...(typeof (body.new_text ?? body.newText) === 'string' ? { new_text: (body.new_text ?? body.newText) as string } : {}),
+              ...(Array.isArray(body.triage_note_ids ?? body.triageNoteIds) ? { triage_note_ids: (body.triage_note_ids ?? body.triageNoteIds) as string[] } : {}),
+              ...(Array.isArray(body.prompt_ids ?? body.promptIds) ? { prompt_ids: (body.prompt_ids ?? body.promptIds) as string[] } : {}),
+              ...(Array.isArray(body.feedback_ids ?? body.feedbackIds) ? { feedback_ids: (body.feedback_ids ?? body.feedbackIds) as string[] } : {}),
+            },
+            created_by: editorId,
+            now,
+          });
+          sendJson(res, 201, revisionDigestToApi(created));
+          return;
+        }
+        const assembled = assembleRevisionDigest(input);
+        const created = repo.createRevisionDigest({
+          id: digestId,
+          group_id: groupId,
+          revision_id: resolved.revisionId,
+          previous_revision_id: previous.previousRevisionId,
+          sections: assembled.sections,
+          counts: assembled.counts,
+          sources: {
+            ...(Array.isArray(body.diff_hunks ?? body.diffHunks) ? { diff_hunks: (body.diff_hunks ?? body.diffHunks) as unknown[] } : {}),
+            ...(Array.isArray(body.retests) ? { retests: body.retests as unknown[] } : {}),
+            ...(typeof (body.old_text ?? body.oldText) === 'string' ? { old_text: (body.old_text ?? body.oldText) as string } : {}),
+            ...(typeof (body.new_text ?? body.newText) === 'string' ? { new_text: (body.new_text ?? body.newText) as string } : {}),
+            ...(Array.isArray(body.triage_note_ids ?? body.triageNoteIds) ? { triage_note_ids: (body.triage_note_ids ?? body.triageNoteIds) as string[] } : {}),
+            ...(Array.isArray(body.prompt_ids ?? body.promptIds) ? { prompt_ids: (body.prompt_ids ?? body.promptIds) as string[] } : {}),
+            ...(Array.isArray(body.feedback_ids ?? body.feedbackIds) ? { feedback_ids: (body.feedback_ids ?? body.feedbackIds) as string[] } : {}),
+          },
+          created_by: editorId,
+          now,
+        });
+        sendJson(res, 201, revisionDigestToApi(created));
+        return;
+      }
+
+      // GET /api/groups/:id/feedback-status/me
+      const afFeedbackMeMatch = pathname.match(/^\/api\/groups\/([^/]+)\/feedback-status\/me$/);
+      if (afFeedbackMeMatch && method === 'GET') {
+        const groupId = decodeURIComponent(afFeedbackMeMatch[1]);
+        const group = afGroupOr404(groupId);
+        if (!group) {
+          sendJson(res, 404, { error: 'Group not found' });
+          return;
+        }
+        const actor = afActor(req, group);
+        if (requireAuth && !actor) {
+          sendJson(res, 401, { error: 'Sign in to view your feedback status', code: 'AUTH_REQUIRED' });
+          return;
+        }
+        const readerId = actor?.userId ?? group.host_user_id;
+        if (requireAuth && actor && actor.membershipStatus !== 'active' && !actor.isEditor) {
+          sendJson(res, 403, { error: 'Only Circle members can view feedback status', code: 'NOT_A_MEMBER' });
+          return;
+        }
+        if (requireAuth && group.archived_at != null && actor && !actor.isEditor) {
+          sendJson(res, 403, { error: 'Only Circle members can view feedback status', code: 'NOT_A_MEMBER' });
+          return;
+        }
+        const records = repo.listFeedbackStatusForReader(groupId, readerId);
+        sendJson(res, 200, { records: records.map(feedbackStatusToApi) });
+        return;
+      }
+
+      // PATCH /api/groups/:id/feedback-status/:targetKind/:targetId
+      const afFeedbackTargetMatch = pathname.match(
+        /^\/api\/groups\/([^/]+)\/feedback-status\/([^/]+)\/([^/]+)$/
+      );
+      if (afFeedbackTargetMatch && method === 'PATCH') {
+        const groupId = decodeURIComponent(afFeedbackTargetMatch[1]);
+        const targetKindRaw = decodeURIComponent(afFeedbackTargetMatch[2]);
+        const targetId = decodeURIComponent(afFeedbackTargetMatch[3]);
+        const group = afGroupOr404(groupId);
+        if (!group) {
+          sendJson(res, 404, { error: 'Group not found' });
+          return;
+        }
+        let body: Record<string, any>;
+        try {
+          body = await afJsonBody(req);
+        } catch {
+          sendJson(res, 400, { error: 'Invalid JSON body' });
+          return;
+        }
+        const actor = afActor(req, group);
+        if (requireAuth && !actor) {
+          sendJson(res, 401, { error: 'Sign in to update feedback status', code: 'AUTH_REQUIRED' });
+          return;
+        }
+        if (afArchivedWrite(res, group)) return;
+        if (
+          targetKindRaw !== 'prompt_response' &&
+          targetKindRaw !== 'triage_note' &&
+          targetKindRaw !== 'retest'
+        ) {
+          sendJson(res, 400, { error: 'targetKind must be prompt_response, triage_note, or retest' });
+          return;
+        }
+        const targetKind = targetKindRaw as FeedbackTargetKind;
+        const to = (body.status ?? body.to) as unknown;
+        const allowedStatuses: ReaderFeedbackStatus[] = ['open', 'addressed', 'retest_requested', 'retested'];
+        if (typeof to !== 'string' || !allowedStatuses.includes(to as ReaderFeedbackStatus)) {
+          sendJson(res, 400, { error: 'status must be one of ' + allowedStatuses.join(', ') });
+          return;
+        }
+        if (body.note !== undefined && (typeof body.note !== 'string' || body.note.length > 1000)) {
+          sendJson(res, 400, { error: 'note must be a string of at most 1000 characters' });
+          return;
+        }
+        // Resolve the feedback target server-side; body reader fields never win.
+        let readerId: string;
+        let revisionId: string;
+        let promptId: string | null = null;
+        let responseId: string | null = null;
+        let noteId: string | null = null;
+        let existing = targetKind === 'retest' ? repo.getFeedbackStatusRecord(groupId, targetId) : null;
+        if (targetKind === 'prompt_response') {
+          const response = repo.getPromptResponseById(groupId, targetId);
+          if (!response) {
+            sendJson(res, 404, { error: 'Response not found in this Circle' });
+            return;
+          }
+          readerId = response.reader_id;
+          revisionId = response.revision_id;
+          promptId = response.prompt_id;
+          responseId = response.id;
+          existing = repo.getFeedbackStatusByTarget(groupId, readerId, 'prompt_response', response.id);
+        } else if (targetKind === 'triage_note') {
+          const annotation = repo.getAnnotation(targetId);
+          if (!annotation || annotation.group_id !== groupId) {
+            sendJson(res, 404, { error: 'Note not found in this Circle' });
+            return;
+          }
+          readerId = annotation.author_id;
+          revisionId = afResolveRevision(group, null)?.revisionId ?? group.cts_hash;
+          noteId = annotation.id;
+          existing = repo.getFeedbackStatusByTarget(groupId, readerId, 'triage_note', annotation.id);
+        } else {
+          if (!existing) {
+            sendJson(res, 404, { error: 'Feedback record not found in this Circle' });
+            return;
+          }
+          readerId = existing.reader_id;
+          revisionId = existing.revision_id;
+          promptId = existing.prompt_id;
+          responseId = existing.response_id;
+          noteId = existing.note_id;
+        }
+        const now = Date.now();
+        const transient: ReaderFeedbackRecord = existing
+          ? afFeedbackToCore(existing)
+          : {
+              id: crypto.randomUUID(),
+              groupId,
+              readerId,
+              revisionId,
+              ...(promptId ? { promptId } : {}),
+              ...(responseId ? { responseId } : {}),
+              ...(noteId ? { noteId } : {}),
+              status: 'open',
+              history: [{ from: null, to: 'open', actorId: readerId, at: now }],
+            };
+        const effectiveActor: AfActor = actor ?? {
+          userId: sessionActorId(req) ?? group.host_user_id,
+          role: 'host',
+          membershipStatus: 'active',
+          isEditor: true,
+          isCapability: false,
+        };
+        const result = transitionReaderFeedback(transient, to as ReaderFeedbackStatus, {
+          actor: afCoreActor(effectiveActor),
+          groupId,
+          membershipStatus: effectiveActor.membershipStatus,
+        }, { at: now, ...(typeof body.note === 'string' ? { note: body.note } : {}) });
+        if (!result.ok) {
+          if (result.reason === 'invalid_transition') {
+            sendJson(res, 409, { error: 'That feedback transition is not allowed', code: 'INVALID_TRANSITION' });
+          } else {
+            const mapped = afDenyReasonStatus(result.reason);
+            sendJson(res, mapped.status, { error: 'You cannot transition this feedback', code: mapped.code, reason: result.reason });
+          }
+          return;
+        }
+        let recordId = existing?.id;
+        if (!existing) {
+          const createdRecord = repo.createFeedbackStatusRecord({
+            id: transient.id,
+            group_id: groupId,
+            reader_id: readerId,
+            revision_id: revisionId,
+            target_kind: targetKind,
+            target_id: targetKind === 'prompt_response' ? (responseId as string) : targetKind === 'triage_note' ? (noteId as string) : targetId,
+            prompt_id: promptId,
+            response_id: responseId,
+            note_id: noteId,
+            actor_id: readerId,
+            now,
+          });
+          recordId = createdRecord.id;
+        }
+        const updated = repo.transitionFeedbackStatus(
+          groupId,
+          recordId as string,
+          to as ReaderFeedbackStatus,
+          effectiveActor.userId,
+          typeof body.note === 'string' ? body.note : null,
+          now
+        );
+        if (!updated) {
+          sendJson(res, 404, { error: 'Feedback record not found in this Circle' });
+          return;
+        }
+        sendJson(res, 200, { record: feedbackStatusToApi(updated) });
+        return;
+      }
       // GET /api/discover?q=&category=&kind=all|clubs|editions
       // Public marketplace: only non-archived Open Book Clubs and published tracks.
       if (method === 'GET' && pathname === '/api/discover') {

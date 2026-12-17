@@ -61,7 +61,7 @@ export function NoteEntry({ note, roster, now, canDelete, onDelete, onOpen }: No
         &ldquo;{note.anchor.exact}&rdquo;
       </p>
 
-      {note.type === 'comment' && note.body_text && (
+      {(note.type === 'comment' || note.type === 'highlight') && note.body_text && (
         <p className="text-sm leading-relaxed text-stone-900 select-text">{note.body_text}</p>
       )}
 

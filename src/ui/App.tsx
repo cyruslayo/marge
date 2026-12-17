@@ -1,6 +1,12 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { extractVaultFromUrl } from '../core/qrSvg';
-import type { StorageStatus, StoredDocumentWithProgress } from '../workers/rpcTypes';
+import { normalizeText } from '../core/textNormalize';
+import { isUnsortedRecord } from './captureFlow';
+import type {
+  StorageStatus,
+  StoredDocumentWithProgress,
+  StoredReadingRecord,
+} from '../workers/rpcTypes';
 import {
   getCachedMe,
   getClientUserId,
@@ -11,6 +17,7 @@ import {
   type MeResponse,
 } from '../workers/syncClient';
 import { onBookDeleted, storageClient } from '../workers/workerClient';
+import { linkRecordAndPlaceQuotes } from './CompanionBooks';
 import { LibraryShelf } from './LibraryShelf';
 import type { PendingJump } from './ReaderView';
 import { loadSampleBook } from './sampleBook';
@@ -53,6 +60,106 @@ function shouldStartOnLanding(): boolean {
 /** The notebook on screen: one book (by hash) or every book. */
 type NotesView = { kind: 'book'; ctsHash: string } | { kind: 'all' };
 
+/**
+ * Pick the single unlinked companion whose title AND known author both
+ * match a new document. Title-only matches are never enough: both sides
+ * must have a non-empty author that normalizes equal. Already-linked
+ * records (any non-null linked_doc_hash) are never candidates.
+ */
+export function findAutoLinkCompanion(
+  records: readonly StoredReadingRecord[],
+  doc: StoredDocumentWithProgress
+): StoredReadingRecord | null {
+  const wantedTitle = normalizeText(typeof doc.title === 'string' ? doc.title : '');
+  const docAuthor = typeof doc.author === 'string' ? doc.author.trim() : '';
+  if (!wantedTitle || !docAuthor) return null;
+  const wantedAuthor = normalizeText(docAuthor);
+  const matches = records.filter((record) => {
+    if (isUnsortedRecord(record)) return false;
+    if (record.linked_doc_hash != null) return false;
+    const title = typeof record.title === 'string' ? record.title : '';
+    if (normalizeText(title) !== wantedTitle) return false;
+    const recordAuthor = typeof record.author === 'string' ? record.author.trim() : '';
+    if (!recordAuthor) return false;
+    return normalizeText(recordAuthor) === wantedAuthor;
+  });
+  return matches.length === 1 ? matches[0] : null;
+}
+
+export interface AutoLinkCompanionOptions {
+  doc: StoredDocumentWithProgress;
+  authorId: string;
+  /** Fresh storage read; defaults to storageClient.listReadingRecords. */
+  listRecords?: () => Promise<unknown>;
+  /** Link and place quotes; defaults to linkRecordAndPlaceQuotes. */
+  linkRecord?: (args: {
+    record: StoredReadingRecord;
+    doc: StoredDocumentWithProgress;
+    authorId: string;
+  }) => Promise<unknown>;
+  /** Checked before linking so cancelled effects never write. */
+  isCancelled?: () => boolean;
+}
+
+export interface AutoLinkCompanionOutcome {
+  linked: boolean;
+  recordId: string | null;
+  /** Fresh records from storage (with the linked record updated), or null. */
+  records: StoredReadingRecord[] | null;
+  reason: 'storage_unavailable' | 'cancelled' | 'no_unique_match' | 'link_failed' | null;
+}
+
+/**
+ * Re-read reading records from storage immediately before deciding, so a
+ * companion linked manually on the shelf (or by an earlier run) can never
+ * be silently re-pointed at a newly added book. Best-effort: unavailable
+ * storage or ambiguous matches skip linking and leave the records fresh
+ * for the caller's local state.
+ */
+export async function autoLinkCompanionForDocument(
+  options: AutoLinkCompanionOptions
+): Promise<AutoLinkCompanionOutcome> {
+  const { doc, authorId, isCancelled } = options;
+  const listRecords =
+    options.listRecords ??
+    (() => {
+      if (typeof storageClient.listReadingRecords !== 'function') {
+        return Promise.reject(new Error('Reading records are unavailable.'));
+      }
+      return storageClient.listReadingRecords({});
+    });
+  let rows: unknown;
+  try {
+    rows = await listRecords();
+  } catch {
+    return { linked: false, recordId: null, records: null, reason: 'storage_unavailable' };
+  }
+  if (!Array.isArray(rows)) {
+    return { linked: false, recordId: null, records: null, reason: 'storage_unavailable' };
+  }
+  const freshRecords = rows as StoredReadingRecord[];
+  if (isCancelled?.()) {
+    return { linked: false, recordId: null, records: freshRecords, reason: 'cancelled' };
+  }
+  const record = findAutoLinkCompanion(freshRecords, doc);
+  if (!record) {
+    return { linked: false, recordId: null, records: freshRecords, reason: 'no_unique_match' };
+  }
+  const linkRecord = options.linkRecord ?? linkRecordAndPlaceQuotes;
+  try {
+    await linkRecord({ record, doc, authorId });
+  } catch {
+    return { linked: false, recordId: null, records: freshRecords, reason: 'link_failed' };
+  }
+  const recordId = record.id;
+  const records = freshRecords.map((r) =>
+    r.id === recordId
+      ? { ...r, linked_doc_hash: doc.cts_hash, linked_document_available: true }
+      : r
+  );
+  return { linked: true, recordId, records, reason: null };
+}
+
 export default function App() {
   const [userId] = useState(() => getClientUserId());
   // Unknown until storage answers, so the warning does not flash on every start.
@@ -86,6 +193,9 @@ export default function App() {
     'book_club_pro'
   );
   const [upgradeSponsorGroupId, setUpgradeSponsorGroupId] = useState<string | null>(null);
+  const [companionRecords, setCompanionRecords] = useState<StoredReadingRecord[]>([]);
+  const [companionRecordsLoaded, setCompanionRecordsLoaded] = useState(false);
+  const prevDocumentHashesRef = useRef<ReadonlySet<string> | null>(null);
 
   useEffect(() => {
     if (import.meta.env.MODE === 'test') return;
@@ -101,6 +211,63 @@ export default function App() {
       active = false;
     };
   }, []);
+
+  // Companion reading records, loaded once so a book ingested later can be
+  // matched to its imported highlights without a manual re-import.
+  useEffect(() => {
+    let active = true;
+    void (async () => {
+      try {
+        if (typeof storageClient.listReadingRecords === 'function') {
+          const rows = await storageClient.listReadingRecords({});
+          if (active) setCompanionRecords(Array.isArray(rows) ? rows : []);
+        }
+      } catch {
+        // Companion matching is best-effort; the shelf link picker still works.
+      } finally {
+        if (active) setCompanionRecordsLoaded(true);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // When a newly added book exactly matches one unlinked companion record
+  // (title AND known author), link it and place its quotes right away.
+  // Runs in App so it also fires while the newly added book opens straight
+  // into the reader, where the shelf is unmounted. Reads records fresh from
+  // storage before linking so a stale mount-time snapshot cannot re-point a
+  // companion that was already linked manually.
+  useEffect(() => {
+    if (!companionRecordsLoaded) return;
+    const hashes = new Set(documents.map((d) => d.cts_hash));
+    const previous = prevDocumentHashesRef.current;
+    prevDocumentHashesRef.current = hashes;
+    if (!previous || storageMode !== 'opfs') return;
+    const added = documents.filter((d) => !previous.has(d.cts_hash));
+    if (added.length === 0) return;
+    let cancelled = false;
+    void (async () => {
+      let latestRecords: StoredReadingRecord[] | null = null;
+      for (const doc of added) {
+        if (cancelled) break;
+        const outcome = await autoLinkCompanionForDocument({
+          doc,
+          authorId: userId,
+          isCancelled: () => cancelled,
+        });
+        if (outcome.records) latestRecords = outcome.records;
+        if (cancelled) break;
+      }
+      if (!cancelled && latestRecords) {
+        setCompanionRecords(latestRecords);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [documents, companionRecords, companionRecordsLoaded, storageMode, userId]);
 
   const openAccount = useCallback((reason?: string) => {
     setAuthReason(reason ?? null);

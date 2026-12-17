@@ -210,7 +210,8 @@ export function notesToMarkdown(input: MarkdownExportInput): string {
       const when = new Date(note.created_at).toISOString();
       lines.push(`### ${kindLabel(note)} by ${author} (${when})`, '');
       lines.push(`> ${note.anchor.exact.replace(/\n+/g, ' ')}`, '');
-      if (note.type === 'comment' && note.body_text) lines.push(note.body_text, '');
+      if ((note.type === 'comment' || note.type === 'highlight') && note.body_text)
+        lines.push(note.body_text, '');
       if (note.type === 'voice') lines.push('_Voice memo (audio is kept in the app)._', '');
     }
   }

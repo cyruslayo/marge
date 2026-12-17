@@ -5,23 +5,53 @@ const APP_SHELL = ['/', '/index.html', '/manifest.webmanifest'];
 const SHARE_CACHE = 'marge-share-v1';
 const SHARED_FILE_PATH = '/__shared-file';
 
+const SHARED_TEXT_PATH = '/__shared-text';
+
 /**
  * "Share to Marge": the manifest share target POSTs a multipart form here.
- * The file is parked in its own cache so the app can pick it up after the
- * redirect, then the browser is sent back to the shelf.
+ * Files are parked in cache so the app can pick them up after the redirect.
+ * Text/title/URL shares are parked alongside as a small JSON payload; the
+ * library screen turns that into a capture draft. Nothing is fetched.
  */
 async function handleShareTarget(request) {
   try {
     const formData = await request.formData();
+    const cache = await caches.open(SHARE_CACHE);
+    const fileUrl = new URL(SHARED_FILE_PATH, self.location.origin).href;
+    const textUrl = new URL(SHARED_TEXT_PATH, self.location.origin).href;
+    const clearSlot = async (url) => {
+      if (typeof cache.delete !== 'function') return;
+      try {
+        await cache.delete(url);
+      } catch {
+        // Best-effort: the new share still writes its own slot below.
+      }
+    };
+    const textPart = (name) => {
+      const value = formData.get(name);
+      return typeof value === 'string' ? value : '';
+    };
+    const title = textPart('title');
+    const text = textPart('text');
+    const url = textPart('url');
     const file = formData.get('file');
     if (file instanceof File) {
+      // Last write wins: clear any unconsumed text share so this file opens.
+      await clearSlot(textUrl);
       const headers = new Headers();
       headers.set('Content-Type', file.type || 'application/octet-stream');
       headers.set('X-Shared-Filename', encodeURIComponent(file.name));
-      const cache = await caches.open(SHARE_CACHE);
+      await cache.put(new Request(fileUrl), new Response(file, { headers }));
+      return Response.redirect(new URL('/?shared=1', self.location.origin).href, 303);
+    }
+    if (title.trim() || text.trim() || url.trim()) {
+      // Last write wins: clear any unconsumed file share so this text opens.
+      await clearSlot(fileUrl);
       await cache.put(
-        new Request(new URL(SHARED_FILE_PATH, self.location.origin).href),
-        new Response(file, { headers })
+        new Request(textUrl),
+        new Response(JSON.stringify({ title, text, url }), {
+          headers: { 'Content-Type': 'application/json' },
+        })
       );
       return Response.redirect(new URL('/?shared=1', self.location.origin).href, 303);
     }

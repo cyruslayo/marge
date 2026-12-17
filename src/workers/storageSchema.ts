@@ -31,6 +31,15 @@ import type {
   VaultConfig,
   VisibleAnnotation,
   VoicePrefetchItem,
+  ImportBatchSummary,
+  ImportedHighlightAlignment,
+  ReadingImportUndoSnapshot,
+  ReadingRecordFields,
+  SourceProgress,
+  StoredImportBatch,
+  StoredImportSource,
+  StoredImportedHighlight,
+  StoredReadingRecord,
 } from './rpcTypes';
 
 export type SqlBindValue = string | number | Uint8Array | null;
@@ -275,9 +284,106 @@ CREATE TABLE IF NOT EXISTS vault_config (
   last_seq INTEGER NOT NULL DEFAULT 0,
   updated_at INTEGER NOT NULL
 );
+
+-- Companion reading (v8): user-book relationships, import provenance, and
+-- canonical imported highlights. Additive only; existing databases gain the
+-- tables empty. No foreign keys, matching the rest of this schema — integrity
+-- is enforced by the reading-import engine in readingImportStorage.ts.
+CREATE TABLE IF NOT EXISTS reading_records (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  author TEXT,
+  identifiers_json TEXT,
+  linked_doc_hash TEXT,
+  cover_asset_id TEXT,
+  cover_style_json TEXT,
+  status TEXT NOT NULL DEFAULT 'reading',
+  source_progress_json TEXT,
+  import_source_id TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  hlc TEXT,
+  deleted_at INTEGER
+);
+
+-- One document is linked by at most one active record. Soft-deleted records
+-- and unlinked records do not participate.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_reading_records_linked_doc
+  ON reading_records(linked_doc_hash)
+  WHERE linked_doc_hash IS NOT NULL AND deleted_at IS NULL;
+
+CREATE INDEX IF NOT EXISTS idx_reading_records_deleted
+  ON reading_records(deleted_at, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_reading_records_source
+  ON reading_records(import_source_id);
+
+CREATE TABLE IF NOT EXISTS import_sources (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  label TEXT,
+  metadata_json TEXT,
+  cursor_json TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  hlc TEXT
+);
+
+CREATE TABLE IF NOT EXISTS import_batches (
+  id TEXT PRIMARY KEY,
+  source_id TEXT,
+  created_at INTEGER NOT NULL,
+  undone_at INTEGER,
+  summary_json TEXT,
+  undo_snapshot_json TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_import_batches_source
+  ON import_batches(source_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS imported_highlights (
+  id TEXT PRIMARY KEY,
+  record_id TEXT NOT NULL,
+  import_source_id TEXT,
+  batch_id TEXT,
+  external_key TEXT,
+  dedupe_key TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'highlight',
+  quote TEXT,
+  note TEXT,
+  location TEXT,
+  location_start REAL,
+  location_end REAL,
+  page TEXT,
+  chapter TEXT,
+  color TEXT,
+  source_created_at TEXT,
+  source_updated_at TEXT,
+  provenance_json TEXT,
+  alignment_json TEXT,
+  materialized_annotation_ids_json TEXT NOT NULL DEFAULT '[]',
+  pinned_placement INTEGER NOT NULL DEFAULT 0,
+  user_edited_fields_json TEXT NOT NULL DEFAULT '[]',
+  source_removed_at INTEGER,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  hlc TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_imported_highlights_record
+  ON imported_highlights(record_id, chapter, location_start, id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_imported_highlights_dedupe
+  ON imported_highlights(record_id, dedupe_key);
+CREATE INDEX IF NOT EXISTS idx_imported_highlights_batch
+  ON imported_highlights(batch_id);
+CREATE INDEX IF NOT EXISTS idx_imported_highlights_external
+  ON imported_highlights(import_source_id, external_key)
+  WHERE external_key IS NOT NULL;
 `;
 
-export const CURRENT_SCHEMA_VERSION = 7;
+// v8: companion reading records, import sources/batches, and imported
+// highlights (additive tables in SCHEMA_MIGRATION_SQL; see section at end
+// of this file for their builders). Existing rows/tables are untouched.
+export const CURRENT_SCHEMA_VERSION = 8;
 
 export interface MigrationDbLike {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -1897,4 +2003,491 @@ export function buildInsertBookShelfSql(
 /** The metadata editor renames the shelf card without touching its EPUB facts. */
 export function buildUpdateDocumentTitleSql(ctsHash: string, title: string): SqlQuery {
   return { sql: 'UPDATE documents SET title = ? WHERE cts_hash = ?', params: [title, ctsHash] };
+}
+// --- Companion reading records & imports (v8) ---
+//
+// Builders/mappers for reading_records, import_sources, import_batches, and
+// imported_highlights. The transactional commit/undo engine that sequences
+// these statements lives in readingImportStorage.ts; builders here take
+// fully-normalized rows so the engine's merge logic stays in one place and
+// undo snapshots (full before-images) round-trip exactly.
+
+function parseJsonObject<T>(value: unknown): T | null {
+  if (typeof value !== 'string' || !value) return null;
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as T) : null;
+  } catch {
+    return null;
+  }
+}
+
+function parseJsonStringArray(value: unknown): string[] {
+  if (typeof value !== 'string' || !value) return [];
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+const READING_RECORD_COLUMNS = [
+  'id', 'title', 'author', 'identifiers_json', 'linked_doc_hash', 'cover_asset_id',
+  'cover_style_json', 'status', 'source_progress_json', 'import_source_id',
+  'created_at', 'updated_at', 'hlc', 'deleted_at',
+] as const;
+
+const READING_RECORD_SELECT = `
+  SELECT
+    r.id AS id,
+    r.title AS title,
+    r.author AS author,
+    r.identifiers_json AS identifiers_json,
+    r.linked_doc_hash AS linked_doc_hash,
+    r.cover_asset_id AS cover_asset_id,
+    r.cover_style_json AS cover_style_json,
+    r.status AS status,
+    r.source_progress_json AS source_progress_json,
+    r.import_source_id AS import_source_id,
+    r.created_at AS created_at,
+    r.updated_at AS updated_at,
+    r.hlc AS hlc,
+    r.deleted_at AS deleted_at,
+    (SELECT COUNT(*) FROM imported_highlights h WHERE h.record_id = r.id) AS highlight_count,
+    (SELECT COUNT(*) FROM imported_highlights h
+      WHERE h.record_id = r.id AND h.materialized_annotation_ids_json <> '[]') AS placed_highlight_count,
+    d.title AS linked_document_title,
+    CASE WHEN d.cts_hash IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM deleted_documents x WHERE x.cts_hash = r.linked_doc_hash)
+    THEN 1 ELSE 0 END AS linked_document_available
+  FROM reading_records r
+  LEFT JOIN documents d ON d.cts_hash = r.linked_doc_hash
+`;
+
+export function mapRowToReadingRecordFields(row: Record<string, unknown>): ReadingRecordFields {
+  return {
+    id: String(row.id),
+    title: String(row.title ?? ''),
+    author: nullableString(row.author),
+    identifiers: parseJsonObject<Record<string, string>>(row.identifiers_json),
+    linked_doc_hash: nullableString(row.linked_doc_hash),
+    cover_asset_id: nullableString(row.cover_asset_id),
+    cover_style: parseJsonObject<Record<string, unknown>>(row.cover_style_json),
+    status: String(row.status ?? 'reading'),
+    source_progress: parseJsonObject<SourceProgress>(row.source_progress_json),
+    import_source_id: nullableString(row.import_source_id),
+    created_at: Number(row.created_at ?? 0),
+    updated_at: Number(row.updated_at ?? 0),
+    hlc: nullableString(row.hlc),
+    deleted_at: row.deleted_at == null ? null : Number(row.deleted_at),
+  };
+}
+
+export function mapRowToStoredReadingRecord(row: Record<string, unknown>): StoredReadingRecord {
+  return {
+    ...mapRowToReadingRecordFields(row),
+    highlight_count: Number(row.highlight_count ?? 0),
+    placed_highlight_count: Number(row.placed_highlight_count ?? 0),
+    linked_document_title: nullableString(row.linked_document_title),
+    linked_document_available: Number(row.linked_document_available ?? 0) === 1,
+  };
+}
+
+export function buildListReadingRecordsSql(includeDeleted = false): SqlQuery {
+  return {
+    sql: `${READING_RECORD_SELECT}
+      WHERE (? = 1 OR r.deleted_at IS NULL)
+      ORDER BY r.updated_at DESC, r.id ASC`,
+    params: [includeDeleted ? 1 : 0],
+  };
+}
+
+export function buildGetReadingRecordSql(id: string, includeDeleted = false): SqlQuery {
+  return {
+    sql: `${READING_RECORD_SELECT}
+      WHERE r.id = ? AND (? = 1 OR r.deleted_at IS NULL)
+      LIMIT 1`,
+    params: [id, includeDeleted ? 1 : 0],
+  };
+}
+
+/** The raw stored row including soft-deleted rows (engine reads before-images from this). */
+export function buildGetReadingRecordRowSql(id: string): SqlQuery {
+  return {
+    sql: `SELECT ${READING_RECORD_COLUMNS.join(', ')} FROM reading_records WHERE id = ?`,
+    params: [id],
+  };
+}
+
+export function buildGetReadingRecordByDocumentHashSql(linkedDocHash: string): SqlQuery {
+  return {
+    sql: `${READING_RECORD_SELECT}
+      WHERE r.linked_doc_hash = ? AND r.deleted_at IS NULL
+      ORDER BY r.id ASC
+      LIMIT 1`,
+    params: [linkedDocHash],
+  };
+}
+
+export function buildUpsertReadingRecordRowSql(row: ReadingRecordFields): SqlQuery {
+  return {
+    sql: `
+      INSERT INTO reading_records (${READING_RECORD_COLUMNS.join(', ')})
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        title = excluded.title,
+        author = excluded.author,
+        identifiers_json = excluded.identifiers_json,
+        linked_doc_hash = excluded.linked_doc_hash,
+        cover_asset_id = excluded.cover_asset_id,
+        cover_style_json = excluded.cover_style_json,
+        status = excluded.status,
+        source_progress_json = excluded.source_progress_json,
+        import_source_id = excluded.import_source_id,
+        created_at = excluded.created_at,
+        updated_at = excluded.updated_at,
+        hlc = excluded.hlc,
+        deleted_at = excluded.deleted_at
+    `,
+    params: [
+      row.id,
+      row.title,
+      row.author,
+      row.identifiers ? JSON.stringify(row.identifiers) : null,
+      row.linked_doc_hash,
+      row.cover_asset_id,
+      row.cover_style ? JSON.stringify(row.cover_style) : null,
+      row.status,
+      row.source_progress ? JSON.stringify(row.source_progress) : null,
+      row.import_source_id,
+      row.created_at,
+      row.updated_at,
+      row.hlc,
+      row.deleted_at,
+    ],
+  };
+}
+
+/** Hard delete; only the undo engine uses this, for rows the batch created. */
+export function buildDeleteReadingRecordRowSql(id: string): SqlQuery {
+  return { sql: 'DELETE FROM reading_records WHERE id = ?', params: [id] };
+}
+
+export function buildSoftDeleteReadingRecordSql(id: string, now: number, hlc: string): SqlQuery {
+  return {
+    sql: `UPDATE reading_records SET deleted_at = ?, updated_at = ?, hlc = ?
+          WHERE id = ? AND deleted_at IS NULL`,
+    params: [now, now, hlc, id],
+  };
+}
+
+export function buildRestoreReadingRecordSql(id: string, now: number, hlc: string): SqlQuery {
+  return {
+    sql: `UPDATE reading_records SET deleted_at = NULL, updated_at = ?, hlc = ?
+          WHERE id = ? AND deleted_at IS NOT NULL`,
+    params: [now, hlc, id],
+  };
+}
+
+/** Document purge only: the record and its highlights survive; the link does not. */
+export function buildClearReadingRecordLinkSql(linkedDocHash: string, now: number, hlc: string): SqlQuery {
+  return {
+    sql: `UPDATE reading_records
+          SET linked_doc_hash = NULL, updated_at = ?, hlc = ?
+          WHERE linked_doc_hash = ?`,
+    params: [now, hlc, linkedDocHash],
+  };
+}
+
+const IMPORT_SOURCE_COLUMNS = [
+  'id', 'kind', 'label', 'metadata_json', 'cursor_json', 'created_at', 'updated_at', 'hlc',
+] as const;
+
+export function mapRowToImportSource(row: Record<string, unknown>): StoredImportSource {
+  return {
+    id: String(row.id),
+    kind: String(row.kind ?? ''),
+    label: nullableString(row.label),
+    metadata: parseJsonObject<Record<string, unknown>>(row.metadata_json),
+    cursor: parseJsonObject<Record<string, unknown>>(row.cursor_json),
+    created_at: Number(row.created_at ?? 0),
+    updated_at: Number(row.updated_at ?? 0),
+    hlc: nullableString(row.hlc),
+  };
+}
+
+export function buildGetImportSourceSql(id: string): SqlQuery {
+  return {
+    sql: `SELECT ${IMPORT_SOURCE_COLUMNS.join(', ')} FROM import_sources WHERE id = ?`,
+    params: [id],
+  };
+}
+
+export const SQL_LIST_IMPORT_SOURCES = `
+  SELECT ${IMPORT_SOURCE_COLUMNS.join(', ')}
+  FROM import_sources
+  ORDER BY created_at ASC, id ASC
+`;
+
+export function buildUpsertImportSourceRowSql(row: StoredImportSource): SqlQuery {
+  return {
+    sql: `
+      INSERT INTO import_sources (${IMPORT_SOURCE_COLUMNS.join(', ')})
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        kind = excluded.kind,
+        label = excluded.label,
+        metadata_json = excluded.metadata_json,
+        cursor_json = excluded.cursor_json,
+        created_at = excluded.created_at,
+        updated_at = excluded.updated_at,
+        hlc = excluded.hlc
+    `,
+    params: [
+      row.id,
+      row.kind,
+      row.label,
+      row.metadata ? JSON.stringify(row.metadata) : null,
+      row.cursor ? JSON.stringify(row.cursor) : null,
+      row.created_at,
+      row.updated_at,
+      row.hlc,
+    ],
+  };
+}
+
+export function buildDeleteImportSourceRowSql(id: string): SqlQuery {
+  return { sql: 'DELETE FROM import_sources WHERE id = ?', params: [id] };
+}
+
+const IMPORTED_HIGHLIGHT_COLUMNS = [
+  'id', 'record_id', 'import_source_id', 'batch_id', 'external_key', 'dedupe_key', 'kind',
+  'quote', 'note', 'location', 'location_start', 'location_end', 'page', 'chapter', 'color',
+  'source_created_at', 'source_updated_at', 'provenance_json', 'alignment_json',
+  'materialized_annotation_ids_json', 'pinned_placement', 'user_edited_fields_json',
+  'source_removed_at', 'created_at', 'updated_at', 'hlc',
+] as const;
+
+export function mapRowToImportedHighlight(row: Record<string, unknown>): StoredImportedHighlight {
+  return {
+    id: String(row.id),
+    record_id: String(row.record_id),
+    import_source_id: nullableString(row.import_source_id),
+    batch_id: nullableString(row.batch_id),
+    external_key: nullableString(row.external_key),
+    dedupe_key: String(row.dedupe_key ?? ''),
+    kind: String(row.kind ?? 'highlight'),
+    quote: nullableString(row.quote),
+    note: nullableString(row.note),
+    location: nullableString(row.location),
+    location_start: row.location_start == null ? null : Number(row.location_start),
+    location_end: row.location_end == null ? null : Number(row.location_end),
+    page: nullableString(row.page),
+    chapter: nullableString(row.chapter),
+    color: nullableString(row.color),
+    source_created_at: nullableString(row.source_created_at),
+    source_updated_at: nullableString(row.source_updated_at),
+    provenance: parseJsonObject<Record<string, unknown>>(row.provenance_json),
+    alignment: parseJsonObject<ImportedHighlightAlignment>(row.alignment_json),
+    materialized_annotation_ids: parseJsonStringArray(row.materialized_annotation_ids_json),
+    pinned_placement: Number(row.pinned_placement ?? 0) === 1,
+    user_edited_fields: parseJsonStringArray(row.user_edited_fields_json),
+    source_removed_at: row.source_removed_at == null ? null : Number(row.source_removed_at),
+    created_at: Number(row.created_at ?? 0),
+    updated_at: Number(row.updated_at ?? 0),
+    hlc: nullableString(row.hlc),
+  };
+}
+
+export function buildGetImportedHighlightSql(id: string): SqlQuery {
+  return {
+    sql: `SELECT ${IMPORTED_HIGHLIGHT_COLUMNS.join(', ')} FROM imported_highlights WHERE id = ?`,
+    params: [id],
+  };
+}
+
+export function buildFindImportedHighlightByDedupeSql(recordId: string, dedupeKey: string): SqlQuery {
+  return {
+    sql: `SELECT ${IMPORTED_HIGHLIGHT_COLUMNS.join(', ')}
+          FROM imported_highlights WHERE record_id = ? AND dedupe_key = ? LIMIT 1`,
+    params: [recordId, dedupeKey],
+  };
+}
+
+export function buildListImportedHighlightsSql(recordId: string): SqlQuery {
+  return {
+    sql: `
+      SELECT ${IMPORTED_HIGHLIGHT_COLUMNS.join(', ')}
+      FROM imported_highlights
+      WHERE record_id = ?
+      ORDER BY chapter COLLATE NOCASE ASC,
+               (location_start IS NULL) ASC, location_start ASC,
+               (source_created_at IS NULL) ASC, source_created_at ASC,
+               (page IS NULL) ASC, page ASC,
+               id ASC
+    `,
+    params: [recordId],
+  };
+}
+
+export function buildUpsertImportedHighlightRowSql(row: StoredImportedHighlight): SqlQuery {
+  return {
+    sql: `
+      INSERT INTO imported_highlights (${IMPORTED_HIGHLIGHT_COLUMNS.join(', ')})
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        record_id = excluded.record_id,
+        import_source_id = excluded.import_source_id,
+        batch_id = excluded.batch_id,
+        external_key = excluded.external_key,
+        dedupe_key = excluded.dedupe_key,
+        kind = excluded.kind,
+        quote = excluded.quote,
+        note = excluded.note,
+        location = excluded.location,
+        location_start = excluded.location_start,
+        location_end = excluded.location_end,
+        page = excluded.page,
+        chapter = excluded.chapter,
+        color = excluded.color,
+        source_created_at = excluded.source_created_at,
+        source_updated_at = excluded.source_updated_at,
+        provenance_json = excluded.provenance_json,
+        alignment_json = excluded.alignment_json,
+        materialized_annotation_ids_json = excluded.materialized_annotation_ids_json,
+        pinned_placement = excluded.pinned_placement,
+        user_edited_fields_json = excluded.user_edited_fields_json,
+        source_removed_at = excluded.source_removed_at,
+        created_at = excluded.created_at,
+        updated_at = excluded.updated_at,
+        hlc = excluded.hlc
+    `,
+    params: [
+      row.id,
+      row.record_id,
+      row.import_source_id,
+      row.batch_id,
+      row.external_key,
+      row.dedupe_key,
+      row.kind,
+      row.quote,
+      row.note,
+      row.location,
+      row.location_start,
+      row.location_end,
+      row.page,
+      row.chapter,
+      row.color,
+      row.source_created_at,
+      row.source_updated_at,
+      row.provenance ? JSON.stringify(row.provenance) : null,
+      row.alignment ? JSON.stringify(row.alignment) : null,
+      JSON.stringify(row.materialized_annotation_ids),
+      row.pinned_placement ? 1 : 0,
+      JSON.stringify(row.user_edited_fields),
+      row.source_removed_at,
+      row.created_at,
+      row.updated_at,
+      row.hlc,
+    ],
+  };
+}
+
+export function buildDeleteImportedHighlightRowSql(id: string): SqlQuery {
+  return { sql: 'DELETE FROM imported_highlights WHERE id = ?', params: [id] };
+}
+
+/** Document purge only: materializations went with the document; forget the links. */
+export function buildClearImportedHighlightMaterializationsSql(
+  recordId: string,
+  now: number,
+  hlc: string
+): SqlQuery {
+  return {
+    sql: `UPDATE imported_highlights
+          SET materialized_annotation_ids_json = '[]', pinned_placement = 0, updated_at = ?, hlc = ?
+          WHERE record_id = ?`,
+    params: [now, hlc, recordId],
+  };
+}
+
+export function mapRowToImportBatch(row: Record<string, unknown>): StoredImportBatch {
+  const hasSnapshot =
+    Number(row.has_undo_snapshot ?? 0) === 1 ||
+    (typeof row.undo_snapshot_json === 'string' && row.undo_snapshot_json.length > 0);
+  let snapshot: ReadingImportUndoSnapshot | null = null;
+  if (hasSnapshot) {
+    try {
+      snapshot = JSON.parse(String(row.undo_snapshot_json)) as ReadingImportUndoSnapshot;
+    } catch {
+      snapshot = null;
+    }
+  }
+  return {
+    id: String(row.id),
+    source_id: nullableString(row.source_id),
+    created_at: Number(row.created_at ?? 0),
+    undone_at: row.undone_at == null ? null : Number(row.undone_at),
+    summary: parseJsonObject<ImportBatchSummary>(row.summary_json),
+    has_undo_snapshot: hasSnapshot,
+    undo_snapshot: snapshot,
+  };
+}
+
+export function buildGetImportBatchSql(id: string, includeSnapshot = true): SqlQuery {
+  const snapshotCol = includeSnapshot ? 'undo_snapshot_json' : 'NULL AS undo_snapshot_json';
+  return {
+    sql: `SELECT id, source_id, created_at, undone_at, summary_json, ${snapshotCol}
+          FROM import_batches WHERE id = ?`,
+    params: [id],
+  };
+}
+
+export function buildListImportBatchesSql(sourceId?: string): SqlQuery {
+  if (sourceId) {
+    return {
+      sql: `SELECT id, source_id, created_at, undone_at, summary_json,
+                   (undo_snapshot_json IS NOT NULL) AS has_undo_snapshot,
+                   NULL AS undo_snapshot_json
+            FROM import_batches WHERE source_id = ?
+            ORDER BY created_at DESC, id ASC`,
+      params: [sourceId],
+    };
+  }
+  return {
+    sql: `SELECT id, source_id, created_at, undone_at, summary_json,
+                 (undo_snapshot_json IS NOT NULL) AS has_undo_snapshot,
+                 NULL AS undo_snapshot_json
+          FROM import_batches
+          ORDER BY created_at DESC, id ASC`,
+    params: [],
+  };
+}
+
+export function buildInsertImportBatchSql(batch: {
+  id: string;
+  source_id: string | null;
+  created_at: number;
+  summary: ImportBatchSummary | null;
+  undo_snapshot: ReadingImportUndoSnapshot;
+}): SqlQuery {
+  return {
+    sql: `INSERT INTO import_batches (id, source_id, created_at, undone_at, summary_json, undo_snapshot_json)
+          VALUES (?, ?, ?, NULL, ?, ?)`,
+    params: [
+      batch.id,
+      batch.source_id,
+      batch.created_at,
+      batch.summary ? JSON.stringify(batch.summary) : null,
+      JSON.stringify(batch.undo_snapshot),
+    ],
+  };
+}
+
+export function buildMarkImportBatchUndoneSql(id: string, now: number): SqlQuery {
+  return {
+    sql: 'UPDATE import_batches SET undone_at = ? WHERE id = ? AND undone_at IS NULL',
+    params: [now, id],
+  };
 }
