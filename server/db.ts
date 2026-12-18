@@ -1690,8 +1690,18 @@ export function generateInviteToken(): string {
   return token;
 }
 
+/**
+ * SQLite file location. The container sets DB_PATH=/data/marge.sqlite, which is
+ * the path Litestream replicates to R2; ignoring it would put the live database
+ * on ephemeral disk with no backup. Local dev falls back to server/marge-server.db.
+ */
+export function defaultServerDbPath(env: NodeJS.ProcessEnv = process.env): string {
+  const fromEnv = env.DB_PATH?.trim();
+  return fromEnv ? path.resolve(fromEnv) : path.resolve(process.cwd(), 'server/marge-server.db');
+}
+
 export function createServerRepository(
-  dbPath: string = path.resolve(process.cwd(), 'server/marge-server.db')
+  dbPath: string = defaultServerDbPath()
 ): ServerRepository {
   if (dbPath !== ':memory:') {
     mkdirSync(path.dirname(dbPath), { recursive: true });
