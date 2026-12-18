@@ -1,0 +1,102 @@
+@font-face {
+  font-family: "Charter";
+  src: url("/fonts/Charter-Regular.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Charter";
+  src: url("/fonts/Charter-Italic.woff2") format("woff2");
+  font-weight: 400;
+  font-style: italic;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Charter";
+  src: url("/fonts/Charter-Bold.woff2") format("woff2");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Source Serif 4";
+  src: url("/fonts/SourceSerif4-Roman-latin.woff2") format("woff2");
+  font-weight: 200 900;
+  font-style: normal;
+  font-display: swap;
+}
+
+:root {
+  color-scheme: light;
+  --ink: #1c1917;
+  --muted: #6b645f;
+  --rule: #e5dfd5;
+  --paper: #faf8f5;
+  --accent: #b45309;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--paper);
+  color: var(--ink);
+  font-family: "Charter", Georgia, serif;
+  font-size: 1.0625rem;
+  line-height: 1.65;
+  -webkit-text-size-adjust: 100%;
+}
+
+header, main, footer {
+  max-width: 42rem;
+  margin: 0 auto;
+  padding: 0 1.25rem;
+}
+
+header {
+  padding-top: 2rem;
+  padding-bottom: 1rem;
+  border-bottom: 1px solid var(--rule);
+}
+
+.brand {
+  font-family: "Source Serif 4", Georgia, serif;
+  font-weight: 600;
+  font-size: 1.25rem;
+  color: var(--ink);
+  text-decoration: none;
+}
+
+h1, h2 {
+  font-family: "Source Serif 4", Georgia, serif;
+  line-height: 1.25;
+  text-wrap: balance;
+}
+
+h1 { font-size: 2rem; margin: 2rem 0 0.25rem; }
+h2 { font-size: 1.25rem; margin: 2.25rem 0 0.5rem; }
+
+.updated { color: var(--muted); font-size: 0.9375rem; margin-top: 0; }
+
+p, li { text-wrap: pretty; }
+ul { padding-left: 1.25rem; }
+li + li { margin-top: 0.35rem; }
+
+a { color: var(--accent); text-underline-offset: 0.15em; }
+a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 2px; }
+
+footer {
+  margin-top: 3rem;
+  padding-top: 1.25rem;
+  padding-bottom: 2.5rem;
+  border-top: 1px solid var(--rule);
+  color: var(--muted);
+  font-size: 0.875rem;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1.25rem;
+}
+
+footer a { color: var(--muted); }
+footer a:hover { color: var(--ink); }

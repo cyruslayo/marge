@@ -160,6 +160,12 @@ export function GettingStartedFooter({
             >
               Open Library
             </button>
+            <a href="/privacy.html" className="transition-colors hover:text-[#1C1917]">
+              Privacy
+            </a>
+            <a href="/terms.html" className="transition-colors hover:text-[#1C1917]">
+              Terms
+            </a>
           </div>
         </div>
       </footer>

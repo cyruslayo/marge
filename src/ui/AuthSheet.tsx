@@ -414,6 +414,17 @@ export function AuthSheet({
                 Signing in links your reading circles and plan to this email. Your EPUB files never
                 leave this device.
               </p>
+              <p className="text-[11px] leading-relaxed text-stone-500">
+                By continuing you agree to the{' '}
+                <a href="/terms.html" target="_blank" rel="noopener" className="underline hover:text-stone-800">
+                  Terms
+                </a>{' '}
+                and{' '}
+                <a href="/privacy.html" target="_blank" rel="noopener" className="underline hover:text-stone-800">
+                  Privacy Policy
+                </a>
+                .
+              </p>
             </form>
           ) : (
             <form className="space-y-4" onSubmit={(e) => void handleCodeSubmit(e)}>

@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Privacy Policy · Marge</title>
+  <meta name="description" content="What Marge stores, where it stores it, and who else sees it.">
+  <link rel="icon" href="/icons/icon-192.png">
+  <link rel="stylesheet" href="/legal.css">
+</head>
+<body>
+  <header>
+    <a class="brand" href="/">Marge</a>
+  </header>
+
+  <main>
+    <h1>Privacy Policy</h1>
+    <p class="updated">Last updated 18 December 2026</p>
+
+    <p>Marge is a reading app built to work on your device first. Most of what you do in Marge never leaves your device. This page explains what does, why, and who else is involved.</p>
+
+    <h2>What stays on your device</h2>
+    <p>Your library, the books you open, your highlights, notes, reading progress and voice memos are stored in your browser's private storage on your device. Marge does not need an account for personal reading, and we cannot see this data.</p>
+    <p>Some features use small AI models (speech-to-text and text search) that run inside your browser. The first time you use them, your browser downloads the model files from Hugging Face. Your text and audio are not sent to Hugging Face.</p>
+
+    <h2>Your account</h2>
+    <p>You need an account to create or join a Circle (a shared reading group) or to buy a paid plan. You can sign in two ways:</p>
+    <ul>
+      <li><strong>Email code.</strong> We store your email address and send you a one-time code. We keep only a scrambled (hashed) copy of the code, and it expires after 10 minutes.</li>
+      <li><strong>Google.</strong> Google tells us your Google account ID, email address and name. We store those three things. We do not store your profile picture or anything else from your Google account.</li>
+    </ul>
+    <p>You can also choose a display name and colour that other members of your Circles see. When you sign in, we set a cookie (<code>marge_session</code>) that keeps you signed in for up to 30 days. We store only a hashed copy of it. We do not use advertising or tracking cookies.</p>
+
+    <h2>What we store when you use Circles</h2>
+    <p>Circles are how readers share margins. To make that work, our server stores what you share with a Circle: your annotations and notes on the shared book, your reading progress (so spoilers can be hidden from people behind you), messages, and any files you attach, such as voice memos. The book files you read are not uploaded, unless you are an author sharing a manuscript with an Author Beta Circle.</p>
+    <p><strong>Editions.</strong> If you publish an Edition (a commentary track on a book), its notes, voice memos and your creator name are stored on our server and can be opened by anyone you share the link with.</p>
+    <p><strong>End-to-end encryption.</strong> A Circle host can turn on end-to-end encryption. When it is on, the text of annotations, the passages they point to and attached files are encrypted on your device with a key we never receive. We can still see basic details needed to deliver them, such as who wrote an item, when, and which book and Circle it belongs to. Encryption is off unless the host turns it on.</p>
+    <p><strong>Personal sync.</strong> If you use personal vault sync, your progress, notes and links are encrypted on your device before upload. We store only the encrypted copy.</p>
+
+    <h2>Author Beta reading statistics</h2>
+    <p>If you join an Author Beta Circle and agree to share reading statistics, Marge records how long you spend on each part of the manuscript and whether you re-read it. This is linked to a pseudonymous key, not your name or email. Only the Circle host sees totals across readers. You can turn this off at any time, and doing so deletes the statistics you have already shared with that Circle.</p>
+
+    <h2>Services we use</h2>
+    <ul>
+      <li><strong>Cloudflare</strong> hosts Marge, its database and stored files, and keeps short-lived request logs for running and securing the service.</li>
+      <li><strong>Google</strong> checks your sign-in when you use "Sign in with Google".</li>
+      <li><strong>Resend</strong> delivers sign-in codes by email. It receives your email address and the code.</li>
+      <li><strong>Paystack</strong> processes payments. It receives your email address, the amount and which plan you are buying. We never see or store your card details.</li>
+      <li><strong>OpenAI</strong> transcribes voice memos when that feature is enabled: if on-device transcription fails, or for voice memos posted to a Circle without end-to-end encryption, the audio is sent to OpenAI's speech-to-text service. Memos in encrypted Circles are never sent.</li>
+      <li><strong>Your browser's push service</strong> (for example Google, Apple or Mozilla) delivers notifications if you turn them on.</li>
+    </ul>
+    <p>We do not sell your data, show ads or use third-party analytics.</p>
+
+    <h2>How long we keep data</h2>
+    <p>We keep your account and the data you shared with Circles while your account exists. Backups of our database are kept for 7 days. Expired sign-in codes and sessions stop working and are not used again.</p>
+
+    <h2>Your choices and rights</h2>
+    <ul>
+      <li>You can use Marge for personal reading without an account.</li>
+      <li>You can sign out at any time, which ends your session.</li>
+      <li>To get a copy of your account data, correct it, or have your account and Circle data deleted, email us at the address below. We will respond within 30 days.</li>
+    </ul>
+
+    <h2>Children</h2>
+    <p>Marge is not directed at children under 13, and we do not knowingly collect their data.</p>
+
+    <h2>Changes</h2>
+    <p>If we change this policy, we will update the date at the top of this page. For significant changes, we will tell signed-in users in the app.</p>
+
+    <h2>Contact</h2>
+    <p>Questions or requests: <a href="mailto:support@marge.app">support@marge.app</a></p>
+  </main>
+
+  <footer>
+    <a href="/">Marge home</a>
+    <a href="/terms.html">Terms of Service</a>
+  </footer>
+</body>
+</html>
