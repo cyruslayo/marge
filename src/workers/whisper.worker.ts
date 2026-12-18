@@ -25,7 +25,13 @@ async function getTranscriber(
         'automatic-speech-recognition',
         'Xenova/whisper-tiny.en',
         {
-          dtype: 'q8',
+          // 8-bit weights run poorly on WebGPU and cost accuracy there, so the GPU
+          // path uses a full-precision encoder and a 4-bit decoder (the pairing
+          // transformers.js recommends for Whisper on WebGPU, ~120 MB). WASM keeps
+          // q8 (~41 MB), where 8-bit works well.
+          dtype: hasWebGpu
+            ? { encoder_model: 'fp32', decoder_model_merged: 'q4' }
+            : 'q8',
           device: hasWebGpu ? 'webgpu' : 'wasm',
           progress_callback: (info: unknown) => {
             const p = (info as { progress?: unknown } | null)?.progress;
