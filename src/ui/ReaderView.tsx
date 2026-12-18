@@ -1131,7 +1131,6 @@ export function ReaderView({
           selection={selection}
           groupId={activeGroupId}
           authorId={userId}
-          chapters={doc?.chapters ?? []}
           hasE2eeKey={hasE2eeKey}
           onSaved={(saved) => {
             clearActiveSwipeHighlight();
