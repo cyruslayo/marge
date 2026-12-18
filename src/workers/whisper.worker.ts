@@ -1,3 +1,5 @@
+import { hfFetch } from './hfFetch';
+
 interface WhisperRpcRequest {
   id: string;
   pcm: Float32Array;
@@ -17,6 +19,7 @@ async function getTranscriber(
     pipelinePromise = (async () => {
       const { pipeline, env } = await import('@huggingface/transformers');
       env.allowLocalModels = false;
+      env.fetch = hfFetch;
       const hasWebGpu = typeof navigator !== 'undefined' && 'gpu' in navigator;
       const transcriber = await pipeline(
         'automatic-speech-recognition',

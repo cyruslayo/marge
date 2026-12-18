@@ -33,6 +33,8 @@
  * preferred device fails.
  */
 
+import { hfFetch } from './hfFetch';
+
 export type EmbeddingDevicePreference = 'wasm' | 'webgpu' | 'auto';
 export type EmbeddingDevice = 'wasm' | 'webgpu';
 
@@ -309,6 +311,7 @@ async function defaultLoadPipeline(
 ): Promise<FeatureExtractor> {
   const { pipeline, env } = await import('@huggingface/transformers');
   env.allowLocalModels = false;
+  env.fetch = hfFetch;
   const extractor = await pipeline('feature-extraction', options.modelId, {
     dtype: options.dtype,
     device: options.device,
