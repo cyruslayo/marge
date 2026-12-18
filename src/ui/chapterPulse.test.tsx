@@ -403,7 +403,7 @@ describe('no AI, synthesis, or billing copy', () => {
 
   it('is clean in the not-synced state', async () => {
     await renderSheet({ isSyncedGroup: false });
-    expect(container.textContent).toContain('Start or Share Reading Circle');
+    expect(container.textContent).toContain('Start or join a reading circle');
     expectClean(container.textContent ?? '');
     expect(backend.storage.getChapterHotspots).not.toHaveBeenCalled();
     expect(backend.progress).not.toHaveBeenCalled();

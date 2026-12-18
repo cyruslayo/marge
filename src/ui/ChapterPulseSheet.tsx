@@ -820,16 +820,15 @@ export function ChapterPulseSheet({
       subtitle={
         isSyncedGroup
           ? `${chapterTitle} · ${connectionStatus}`
-          : 'Connect a reading circle to see where it gathers'
+          : 'See how your reading circle is moving through the book'
       }
     >
       <div className="space-y-4 pb-3">
         {!isSyncedGroup ? (
           <div className="space-y-3 rounded-2xl border p-4" style={CARD_STYLE}>
             <p className="text-xs leading-relaxed" style={MUTED_STYLE}>
-              Start or join a reading circle to see the passages your circle annotated most, take
-              everyone there with <strong>Zoom for Context</strong>, and follow each reader’s
-              progress through the book.
+              Read with friends to see which passages they mark most, bring everyone to the same
+              page in one tap, and see how far each person has read.
             </p>
             <button
               type="button"
@@ -843,7 +842,7 @@ export function ChapterPulseSheet({
               }}
               className="min-h-[44px] w-full rounded-xl bg-stone-900 px-4 text-sm font-medium text-white cursor-pointer"
             >
-              Start or Share Reading Circle
+              Start or join a reading circle
             </button>
           </div>
         ) : (
