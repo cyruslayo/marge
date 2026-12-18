@@ -141,23 +141,40 @@ function internalTarget(href: string, chapterPath: string, chapterBaseDir: strin
   };
 }
 
+const NOTE_TAGS = new Set(['aside', 'div', 'li', 'dl', 'section', 'p']);
+
 function noteKind(el: Element): NoteEntry['kind'] | null {
   const tag = localName(el);
-  if (tag !== 'aside' && tag !== 'div' && tag !== 'li') return null;
+  if (!NOTE_TAGS.has(tag)) return null;
   const types = tokens(el.attribs['epub:type']);
   const roles = tokens(el.attribs.role);
   if (types.includes('footnote') || roles.includes('doc-footnote')) return 'footnote';
   if (types.includes('endnote') || types.includes('rearnote') || roles.includes('doc-endnote')) {
     return 'endnote';
   }
+  // Converters such as Calibre mark notes only by class, sometimes with a numeric suffix:
+  // <dl class="footnote" id="note_3">, <dl class="footnote1">. Not the plural container.
+  const classes = tokens(el.attribs.class);
+  if (classes.some((c) => /^footnote\d*$/i.test(c))) return 'footnote';
+  if (classes.some((c) => /^endnote\d*$/i.test(c))) return 'endnote';
   return null;
+}
+
+function isNoteref(el: Element): boolean {
+  return (
+    tokens(el.attribs['epub:type']).includes('noteref') ||
+    tokens(el.attribs.role).includes('doc-noteref') ||
+    tokens(el.attribs.class).includes('noteref')
+  );
 }
 
 function isBacklink(el: Element): boolean {
   return (
     tokens(el.attribs['epub:type']).includes('backlink') ||
     tokens(el.attribs.role).includes('doc-backlink') ||
-    /^[\s↩↑↵⏎^︎️]+$/.test(textContent(el))
+    /^[\s↩↑↵⏎^︎️]+$/.test(textContent(el)) ||
+    // "←3", "[←3]", "↩ 12": an arrow plus the note number.
+    /^[\s[(]*[←↩↑][\s\d]*[\])]*\s*$/.test(textContent(el))
   );
 }
 
@@ -399,12 +416,7 @@ export function extractBlocks(dom: Document, options: ExtractOptions): ExtractRe
         const href = el.attribs.href?.trim();
         if (!href || !isSafeHref(href)) return children;
         const link: Extract<InlineNode, { type: 'link' }> = { type: 'link', href, children };
-        if (
-          tokens(el.attribs['epub:type']).includes('noteref') ||
-          tokens(el.attribs.role).includes('doc-noteref')
-        ) {
-          link.noteref = true;
-        }
+        if (isNoteref(el)) link.noteref = true;
         if (!isExternalHref(href)) {
           pendingLinks.push({ node: link, ...internalTarget(href, chapterPath, chapterBaseDir) });
         }
@@ -512,7 +524,8 @@ export function extractBlocks(dom: Document, options: ExtractOptions): ExtractRe
       lang: langOf(el) ?? ctx.lang,
     });
     const paragraphs = blocks
-      .filter((b) => b.kind !== 'image')
+      // Brackets left around a removed backlink ("[←3]" → "[]") are not a paragraph.
+      .filter((b) => b.kind !== 'image' && /[\p{L}\p{N}]/u.test(b.text))
       .map((b) => b.inlines ?? [{ type: 'text' as const, text: b.text }]);
     for (const block of blocks) noteLinks.push(...(block.pendingLinks ?? []));
     insideNote = false;

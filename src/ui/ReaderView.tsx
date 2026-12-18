@@ -1494,7 +1494,7 @@ export function ReaderView({
           className="fixed bottom-20 left-1/2 z-40 flex w-[calc(100%-2rem)] max-w-md -translate-x-1/2 items-center justify-between gap-2 rounded-2xl border px-3.5 py-2.5 shadow-lg"
         >
           <div className="min-w-0 flex-1 text-xs">
-            <p className="font-semibold">Unsealed prediction</p>
+            <p className="font-semibold">A held-back note is now visible</p>
             <p className="truncate opacity-80">{unsealedToast.body_text ?? unsealedToast.anchor.exact}</p>
           </div>
           <button
@@ -1512,7 +1512,7 @@ export function ReaderView({
           <button
             type="button"
             onClick={() => setUnsealedToast(null)}
-            aria-label="Dismiss unsealed prediction"
+            aria-label="Dismiss revealed note"
             className="min-h-[34px] min-w-[34px] shrink-0 rounded-xl text-xs opacity-70 cursor-pointer"
           >
             ✕

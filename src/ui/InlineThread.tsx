@@ -176,7 +176,7 @@ export function InlineThread({ annotations, onClose, bare = false }: InlineThrea
               style={{ color: 'var(--reader-muted, #A8A29E)' }}
               className="text-[11px] capitalize"
             >
-              {ann.unlock_at_block != null ? 'prediction' : isReply ? 'reply' : ann.type}
+              {ann.unlock_at_block != null ? 'reveal later' : isReply ? 'reply' : ann.type}
             </span>
           </div>
           <div className="flex items-center gap-1">
@@ -247,10 +247,10 @@ export function InlineThread({ annotations, onClose, bare = false }: InlineThrea
             className="rounded-xl border border-dashed px-3 py-2 text-xs"
           >
             <span className="font-medium">
-              Sealed time-capsule until {ann.unlock_chapter_title || `block ${ann.unlock_at_block}`}
+              Hidden until {ann.unlock_chapter_title || 'a later chapter'}
             </span>
             <span className="block text-[11px] opacity-80">
-              Keep reading to unseal this prediction.
+              Keep reading to reveal this note.
             </span>
           </div>
         ) : (

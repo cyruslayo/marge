@@ -67,6 +67,7 @@ export function ActionDock({
   const [dictionary, setDictionary] = useState<DictionaryResult | null>(null);
   const [commentText, setCommentText] = useState('');
   const [sealChapterIdx, setSealChapterIdx] = useState<string>('');
+  const [revealMenu, setRevealMenu] = useState<'closed' | 'quick' | 'all'>('closed');
   const [linkQuery, setLinkQuery] = useState('');
   const [linkHits, setLinkHits] = useState<Array<{ cts_hash: string; doc_title: string; block_index: number; snippet: string }>>([]);
   const [linkNote, setLinkNote] = useState('');
@@ -175,9 +176,17 @@ export function ActionDock({
     simulateVoiceNote,
   } = useVoiceRecorder();
 
+  const revealMenuOpenRef = useRef(false);
+  revealMenuOpenRef.current = revealMenu !== 'closed';
+
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
+      // Escape closes the "Reveal later" popover first, not the whole note.
+      if (revealMenuOpenRef.current) {
+        setRevealMenu('closed');
+        return;
+      }
       cancelRecording();
       onCancel();
     };
@@ -264,7 +273,11 @@ export function ActionDock({
     try {
       const targetChapter =
         sealChapterIdx !== ''
-          ? chapters.find((c) => c.chapter_index === Number(sealChapterIdx))
+          ? chapters.find(
+              (c) =>
+                c.chapter_index === Number(sealChapterIdx) &&
+                c.start_block > selection.anchor.block_index
+            )
           : undefined;
       const now = Date.now();
       const annotation: Annotation = {
@@ -598,6 +611,100 @@ export function ActionDock({
   const primary =
     'min-h-[44px] rounded-xl marge-primary px-5 text-sm font-medium transition-transform duration-100 ease-out active:scale-[0.97] disabled:opacity-40 cursor-pointer';
 
+  // "Reveal later": hold a note back until the circle reaches a later chapter. Works the same
+  // for a plot hunch in a novel and a "the author will get to this" note in non-fiction.
+  const laterChapters = chapters.filter((c) => c.start_block > selection.anchor.block_index);
+  const chapterLabel = (c: ChapterMeta) => c.title || `Chapter ${c.chapter_index + 1}`;
+  const revealTarget =
+    sealChapterIdx !== ''
+      ? laterChapters.find((c) => c.chapter_index === Number(sealChapterIdx))
+      : undefined;
+  const pickReveal = (c: ChapterMeta | null) => {
+    setSealChapterIdx(c ? String(c.chapter_index) : '');
+    setRevealMenu('closed');
+  };
+  const nextChapter = laterChapters[0];
+  const finalChapter = laterChapters.length > 1 ? laterChapters[laterChapters.length - 1] : undefined;
+  const revealOption =
+    'flex min-h-[44px] w-full flex-col items-start justify-center rounded-lg px-3 py-1.5 text-left marge-hover cursor-pointer';
+
+  const revealControl = (
+    <div className="relative mr-auto min-w-0">
+      <button
+        type="button"
+        aria-haspopup="dialog"
+        aria-expanded={revealMenu !== 'closed'}
+        onClick={() => setRevealMenu(revealMenu === 'closed' ? 'quick' : 'closed')}
+        className={`flex min-h-[44px] max-w-full items-center gap-1.5 rounded-xl px-2.5 text-xs font-medium marge-hover cursor-pointer ${
+          revealTarget ? '' : 'marge-muted'
+        }`}
+      >
+        <svg aria-hidden="true" viewBox="0 0 16 16" className="h-3.5 w-3.5 shrink-0" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round">
+          <circle cx="8" cy="8" r="6.25" />
+          <path d="M8 4.75V8l2.25 1.5" />
+        </svg>
+        <span className="truncate">
+          {revealTarget ? `Hidden until ${chapterLabel(revealTarget)}` : 'Reveal later'}
+        </span>
+      </button>
+      {revealMenu !== 'closed' && (
+        <div
+          role="dialog"
+          aria-label="Reveal later"
+          className="absolute bottom-full left-0 z-10 mb-1.5 w-72 max-w-[calc(100vw-2rem)] rounded-2xl border marge-panel p-1.5 shadow-xl animate-fade-in"
+        >
+          <p className="px-3 pb-1.5 pt-1 text-xs marge-muted">
+            Your circle sees this when they reach…
+          </p>
+          {revealMenu === 'quick' ? (
+            <>
+              <button type="button" onClick={() => pickReveal(nextChapter)} className={revealOption}>
+                <span className="text-sm font-medium">Next chapter</span>
+                <span className="w-full truncate text-xs marge-muted">{chapterLabel(nextChapter)}</span>
+              </button>
+              {finalChapter && (
+                <button type="button" onClick={() => pickReveal(finalChapter)} className={revealOption}>
+                  <span className="text-sm font-medium">Final chapter</span>
+                  <span className="w-full truncate text-xs marge-muted">{chapterLabel(finalChapter)}</span>
+                </button>
+              )}
+              {laterChapters.length > 2 && (
+                <button type="button" onClick={() => setRevealMenu('all')} className={revealOption}>
+                  <span className="text-sm font-medium">Choose a chapter…</span>
+                </button>
+              )}
+            </>
+          ) : (
+            <div className="max-h-[40vh] overflow-y-auto overscroll-contain">
+              {laterChapters.map((c) => (
+                <button
+                  key={c.chapter_index}
+                  type="button"
+                  aria-pressed={revealTarget?.chapter_index === c.chapter_index}
+                  onClick={() => pickReveal(c)}
+                  className={`${revealOption} text-sm ${
+                    revealTarget?.chapter_index === c.chapter_index ? 'font-semibold' : ''
+                  }`}
+                >
+                  <span className="w-full truncate">{chapterLabel(c)}</span>
+                </button>
+              ))}
+            </div>
+          )}
+          {revealTarget && (
+            <button
+              type="button"
+              onClick={() => pickReveal(null)}
+              className="mt-1 flex min-h-[40px] w-full items-center rounded-lg border-t px-3 text-left text-xs marge-muted marge-hover cursor-pointer"
+            >
+              Show it right away instead
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+
   return (
     <div className="fixed inset-0 z-50">
       <div
@@ -638,26 +745,8 @@ export function ActionDock({
               placeholder="Write a thought for your reading circle..."
               className="w-full resize-none rounded-xl border marge-field p-3 text-base"
             />
-            {chapters.some((c) => c.start_block > selection.anchor.block_index) && (
-              <label className="flex items-center justify-between gap-2 text-xs marge-muted">
-                <span>Seal until chapter (time capsule)</span>
-                <select
-                  value={sealChapterIdx}
-                  onChange={(e) => setSealChapterIdx(e.target.value)}
-                  className="max-w-[180px] rounded-lg border marge-field px-2 py-1 text-xs"
-                >
-                  <option value="">Visible immediately</option>
-                  {chapters
-                    .filter((c) => c.start_block > selection.anchor.block_index)
-                    .map((c) => (
-                      <option key={c.chapter_index} value={String(c.chapter_index)}>
-                        {c.title || `Chapter ${c.chapter_index + 1}`}
-                      </option>
-                    ))}
-                </select>
-              </label>
-            )}
-            <div className="flex justify-end gap-2">
+            <div className="flex items-center justify-end gap-2">
+              {laterChapters.length > 0 && revealControl}
               <button type="button" onClick={onCancel} className={quiet}>
                 Cancel
               </button>

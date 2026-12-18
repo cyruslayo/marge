@@ -525,4 +525,23 @@ describe('EPUB DOM compiler', () => {
       { noteref: true, note_key: 'b.xhtml#en1' },
     ]);
   });
+
+  it('lifts class-marked converter notes so their files never become chapters', async () => {
+    // Calibre output: one file per note, a "[←N]" backlink, classes instead of epub:type.
+    const doc = await compileBody(
+      `<p>Claim<sup><a id="back_note_1" href="b.xhtml#note_1" class="noteref">1</a></sup></p>`,
+      '',
+      `<dl id="note_1" class="footnote1"><dt>[<a href="a.xhtml#back_note_1">←1</a>]</dt>
+         <dd><p> The source.</p></dd></dl>`
+    );
+
+    expect(textsOf(doc)).toEqual(['Claim1']);
+    expect(doc.chapters).toHaveLength(1);
+    expect(doc.notes!['b.xhtml#note_1']).toMatchObject({
+      kind: 'footnote',
+      paragraphs: [[{ type: 'text', text: 'The source.' }]],
+    });
+    const link = doc.blocks[0].inlines!.find((n) => n.type === 'sup');
+    expect(JSON.stringify(link)).toContain('"noteref":true');
+  });
 });
