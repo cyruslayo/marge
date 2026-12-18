@@ -19,3 +19,5 @@ reports/
 
 # Landing-page capture sources (regenerable via scripts/capture-landing-videos.mjs)
 reference/
+playwright-report/
+test-results/

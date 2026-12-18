@@ -5,6 +5,9 @@
   "compatibility_date": "2026-01-01",
   "compatibility_flags": ["nodejs_compat"],
 
+  // Keep Worker and container logs queryable in the dashboard.
+  "observability": { "enabled": true },
+
   // Static SPA output. Everything not listed in run_worker_first is served
   // straight from the nearest Cloudflare PoP (including Lagos, LOS).
   "assets": {
@@ -19,6 +22,9 @@
     {
       "class_name": "MargeContainer",
       "image": "./Dockerfile",
+      // 1 GiB / 1/4 vCPU. The default "dev" type (256 MiB, 1/16 vCPU) is too small to boot
+      // the tsx-compiled server plus its dependencies.
+      "instance_type": "basic",
       "max_instances": 1
     }
   ],
@@ -56,10 +62,14 @@
     "staging": {
       "name": "marge-staging",
       "workers_dev": true,
+      "observability": { "enabled": true },
       "containers": [
         {
           "class_name": "MargeContainer",
           "image": "./Dockerfile",
+          // 1 GiB / 1/4 vCPU. The default "dev" type (256 MiB, 1/16 vCPU) is too small to boot
+          // the tsx-compiled server plus its dependencies.
+          "instance_type": "basic",
           "max_instances": 1
         }
       ],

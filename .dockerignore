@@ -11,3 +11,13 @@ server/blobs
 .env
 .env.*
 .claude
+# Dev, test and capture artifacts: never needed in the image, and they bloat
+# the build context sent to Docker/Podman.
+.github
+.wrangler
+.stryker-tmp
+docs
+reference
+reports
+playwright-report
+test-results
