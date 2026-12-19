@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { CanonicalBlock, CanonicalDocument } from '../core/types';
+import { sentenceIndexAt, splitSentences, wordStartAt, type TextSpan } from './readAloudText';
 
 export type ReadAloudRate = 0.8 | 1 | 1.25 | 1.5 | 2;
 export type ReadAloudStatus = 'idle' | 'playing' | 'paused';
@@ -45,7 +46,7 @@ function speechSupported(): boolean {
 }
 
 /** Only prose-like blocks are spoken; images, dividers, tables and code are skipped. */
-function isReadableBlock(block: CanonicalBlock): boolean {
+export function isReadableBlock(block: CanonicalBlock): boolean {
   if (!block.text || !block.text.trim()) return false;
   return block.kind !== 'image' && block.kind !== 'scene_break' && block.kind !== 'table' && block.kind !== 'pre';
 }
@@ -61,27 +62,48 @@ function findReadable(
   return -1;
 }
 
+/** The stretch of a block being spoken now, as offsets into `block.text`. */
+export interface ReadAloudRange {
+  blockIndex: number;
+  chapterIndex: number;
+  start: number;
+  end: number;
+}
+
 interface UseReadAloudOptions {
   doc: CanonicalDocument | null;
+  /** Called as the voice reaches each word, when the voice reports word boundaries. */
+  onWord?: (blockIndex: number, charIndex: number) => void;
+}
+
+/** Where speech is: a block (by position in `doc.blocks`), a sentence, and where in it. */
+interface Cursor {
+  position: number;
+  sentence: number;
+  from: number;
 }
 
 /**
- * Offline read-aloud built on the browser's own speech synthesis. Speaks one block at a
+ * Offline read-aloud built on the browser's own speech synthesis. Speaks one sentence at a
  * time, advancing through readable text, and stops cleanly when the book closes or the
- * component unmounts. The chosen speed and voice are remembered on this device.
+ * component unmounts. Sentence-sized utterances let the reader follow exactly what is being
+ * said (and avoid engines that drop long utterances). The chosen speed and voice are
+ * remembered on this device.
  */
-export function useReadAloud({ doc }: UseReadAloudOptions) {
+export function useReadAloud({ doc, onWord }: UseReadAloudOptions) {
   const [supported] = useState(speechSupported);
   const [status, setStatusState] = useState<ReadAloudStatus>('idle');
-  const [activeBlockIndex, setActiveBlockIndex] = useState<number | null>(null);
+  const [activeRange, setActiveRange] = useState<ReadAloudRange | null>(null);
   const [rate, setRateState] = useState<ReadAloudRate>(loadRate);
   const [voiceURI, setVoiceURIState] = useState<string>(() => readStored(VOICE_KEY) ?? '');
   const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
 
   const docRef = useRef(doc);
   docRef.current = doc;
+  const onWordRef = useRef(onWord);
+  onWordRef.current = onWord;
   const statusRef = useRef<ReadAloudStatus>('idle');
-  const positionRef = useRef(-1);
+  const cursorRef = useRef<Cursor | null>(null);
   const rateRef = useRef(rate);
   rateRef.current = rate;
   const voiceURIRef = useRef(voiceURI);
@@ -90,6 +112,17 @@ export function useReadAloud({ doc }: UseReadAloudOptions) {
   // Bumped whenever speech is replaced or stopped, so stale callbacks stay silent.
   const sequenceRef = useRef(0);
   const mountedRef = useRef(true);
+  const sentenceCacheRef = useRef(new Map<CanonicalBlock, TextSpan[]>());
+
+  const sentencesOf = useCallback((block: CanonicalBlock): TextSpan[] => {
+    const cache = sentenceCacheRef.current;
+    let spans = cache.get(block);
+    if (!spans) {
+      spans = splitSentences(block.text);
+      cache.set(block, spans);
+    }
+    return spans;
+  }, []);
 
   const setStatus = useCallback((next: ReadAloudStatus) => {
     statusRef.current = next;
@@ -97,28 +130,64 @@ export function useReadAloud({ doc }: UseReadAloudOptions) {
   }, []);
 
   const finish = useCallback(() => {
-    positionRef.current = -1;
-    setActiveBlockIndex(null);
+    cursorRef.current = null;
+    setActiveRange(null);
     setStatus('idle');
   }, [setStatus]);
 
   // The utterance callback needs to call back into speak; a ref keeps the cycle stable.
-  const speakRef = useRef<(position: number) => void>(() => {});
+  const speakRef = useRef<(cursor: Cursor) => void>(() => {});
+
+  /** The first sentence of the next readable block after `position`, if any. */
+  const nextBlockCursor = useCallback(
+    (position: number, direction: 1 | -1 = 1): Cursor | null => {
+      const blocks = docRef.current?.blocks ?? [];
+      for (let i = findReadable(blocks, position + direction, direction); i >= 0; ) {
+        const spans = sentencesOf(blocks[i]);
+        if (spans.length > 0) return { position: i, sentence: 0, from: spans[0].start };
+        i = findReadable(blocks, i + direction, direction);
+      }
+      return null;
+    },
+    [sentencesOf]
+  );
+
+  const advance = useCallback(
+    (cursor: Cursor) => {
+      const blocks = docRef.current?.blocks ?? [];
+      const block = blocks[cursor.position];
+      const spans = block ? sentencesOf(block) : [];
+      const following =
+        cursor.sentence + 1 < spans.length
+          ? { position: cursor.position, sentence: cursor.sentence + 1, from: spans[cursor.sentence + 1].start }
+          : nextBlockCursor(cursor.position);
+      if (following) speakRef.current(following);
+      else finish();
+    },
+    [finish, nextBlockCursor, sentencesOf]
+  );
 
   const speakAt = useCallback(
-    (position: number) => {
+    (cursor: Cursor) => {
       const synth = getSynth();
       const blocks = docRef.current?.blocks ?? [];
-      const block = blocks[position];
+      const block = blocks[cursor.position];
       if (!synth || !block) {
         finish();
         return;
       }
-      const text = block.text.trim();
-      if (!isReadableBlock(block)) {
-        const next = findReadable(blocks, position + 1, 1);
-        if (next >= 0) speakRef.current(next);
+      const spans = isReadableBlock(block) ? sentencesOf(block) : [];
+      const span = spans[cursor.sentence];
+      if (!span) {
+        const next = nextBlockCursor(cursor.position);
+        if (next) speakRef.current(next);
         else finish();
+        return;
+      }
+      const from = Math.max(span.start, Math.min(cursor.from, span.end));
+      const text = block.text.slice(from, span.end);
+      if (!text.trim()) {
+        advance(cursor);
         return;
       }
 
@@ -128,8 +197,14 @@ export function useReadAloud({ doc }: UseReadAloudOptions) {
       // guard above keeps that callback from advancing the new one.
       synth.cancel();
 
-      positionRef.current = position;
-      setActiveBlockIndex(block.block_index);
+      const current = { ...cursor, from };
+      cursorRef.current = current;
+      setActiveRange({
+        blockIndex: block.block_index,
+        chapterIndex: block.chapter_index,
+        start: from,
+        end: span.end,
+      });
       setStatus('playing');
 
       const utterance = new SpeechSynthesisUtterance(text);
@@ -142,11 +217,14 @@ export function useReadAloud({ doc }: UseReadAloudOptions) {
         utterance.lang = chosen.lang;
       }
 
+      utterance.onboundary = (event) => {
+        if (sequence !== sequenceRef.current || !mountedRef.current) return;
+        if (event.name && event.name !== 'word') return;
+        onWordRef.current?.(block.block_index, from + event.charIndex);
+      };
       utterance.onend = () => {
         if (sequence !== sequenceRef.current || !mountedRef.current) return;
-        const next = findReadable(blocks, position + 1, 1);
-        if (next >= 0) speakRef.current(next);
-        else finish();
+        advance(current);
       };
       utterance.onerror = (event) => {
         if (sequence !== sequenceRef.current || !mountedRef.current) return;
@@ -157,7 +235,7 @@ export function useReadAloud({ doc }: UseReadAloudOptions) {
 
       synth.speak(utterance);
     },
-    [finish, setStatus]
+    [advance, finish, nextBlockCursor, sentencesOf, setStatus]
   );
 
   useEffect(() => {
@@ -179,17 +257,35 @@ export function useReadAloud({ doc }: UseReadAloudOptions) {
     return () => synth.removeEventListener('voiceschanged', load);
   }, [supported]);
 
+  /**
+   * Start reading at a block, optionally part-way in (`charOffset` into `block.text`, such as
+   * the first word visible on the page). A non-readable block starts at the next readable one.
+   */
+  /**
+   * Start reading at a block, optionally part-way in (`charOffset` into `block.text`, such as
+   * the first word visible on the page). A non-readable block starts at the next readable one.
+   */
   const start = useCallback(
-    (startBlockIndex: number) => {
+    (startBlockIndex: number, charOffset = 0) => {
       if (!supported) return;
       const blocks = docRef.current?.blocks;
       if (!blocks || blocks.length === 0) return;
       let position = blocks.findIndex((block) => block.block_index >= startBlockIndex);
       if (position < 0) position = blocks.length - 1;
-      if (!isReadableBlock(blocks[position])) position = findReadable(blocks, position + 1, 1);
-      if (position >= 0) speakAt(position);
+      const exact = blocks[position].block_index === startBlockIndex;
+      if (isReadableBlock(blocks[position])) {
+        const spans = sentencesOf(blocks[position]);
+        const offset = exact ? wordStartAt(blocks[position].text, charOffset) : 0;
+        const sentence = sentenceIndexAt(spans, offset);
+        if (sentence >= 0) {
+          speakAt({ position, sentence, from: Math.max(offset, spans[sentence].start) });
+          return;
+        }
+      }
+      const next = nextBlockCursor(position);
+      if (next) speakAt(next);
     },
-    [speakAt, supported]
+    [nextBlockCursor, sentencesOf, speakAt, supported]
   );
 
   const stop = useCallback(() => {
@@ -214,28 +310,29 @@ export function useReadAloud({ doc }: UseReadAloudOptions) {
 
   const nextBlock = useCallback(() => {
     if (!supported) return;
-    const blocks = docRef.current?.blocks ?? [];
-    const next = findReadable(blocks, positionRef.current + 1, 1);
-    if (next >= 0) speakAt(next);
-  }, [speakAt, supported]);
+    const cursor = cursorRef.current;
+    if (!cursor) return;
+    const next = nextBlockCursor(cursor.position);
+    if (next) speakAt(next);
+  }, [nextBlockCursor, speakAt, supported]);
 
   const prevBlock = useCallback(() => {
     if (!supported) return;
-    const blocks = docRef.current?.blocks ?? [];
-    const current = positionRef.current;
-    const prev = findReadable(blocks, current - 1, -1);
-    if (prev >= 0) speakAt(prev);
-    else if (current >= 0) speakAt(current);
-  }, [speakAt, supported]);
+    const cursor = cursorRef.current;
+    if (!cursor) return;
+    const prev = nextBlockCursor(cursor.position, -1);
+    if (prev) speakAt(prev);
+    else speakAt({ position: cursor.position, sentence: 0, from: 0 });
+  }, [nextBlockCursor, speakAt, supported]);
 
   const setRate = useCallback(
     (next: ReadAloudRate) => {
       rateRef.current = next;
       setRateState(next);
       writeStored(RATE_KEY, String(next));
-      // A live utterance keeps its old speed, so restart the same block at the new rate.
-      if (statusRef.current === 'playing' && positionRef.current >= 0) {
-        speakRef.current(positionRef.current);
+      // A live utterance keeps its old speed, so restart the same sentence at the new rate.
+      if (statusRef.current === 'playing' && cursorRef.current) {
+        speakRef.current(cursorRef.current);
       }
     },
     []
@@ -251,8 +348,8 @@ export function useReadAloud({ doc }: UseReadAloudOptions) {
       voiceURIRef.current = uri;
       setVoiceURIState(uri);
       writeStored(VOICE_KEY, uri);
-      if (statusRef.current === 'playing' && positionRef.current >= 0) {
-        speakRef.current(positionRef.current);
+      if (statusRef.current === 'playing' && cursorRef.current) {
+        speakRef.current(cursorRef.current);
       }
     },
     []
@@ -264,6 +361,7 @@ export function useReadAloud({ doc }: UseReadAloudOptions) {
   useEffect(() => {
     if (previousHashRef.current === bookHash) return;
     previousHashRef.current = bookHash;
+    sentenceCacheRef.current = new Map();
     stop();
   }, [bookHash, stop]);
 
@@ -279,7 +377,8 @@ export function useReadAloud({ doc }: UseReadAloudOptions) {
   return {
     supported,
     status,
-    activeBlockIndex,
+    activeBlockIndex: activeRange?.blockIndex ?? null,
+    activeRange,
     rate,
     voices,
     voiceURI,

@@ -3,7 +3,7 @@ import type { ChapterNavTarget, PendingPageTarget } from './ReaderCanvas';
 import { scrollBehavior } from './motion';
 import type { ReaderReadingMode } from './readerPrefs';
 
-const PAGE_GAP_PX = 32;
+export const PAGE_GAP_PX = 32;
 
 interface UsePaginatedNavigationOptions {
   readingMode: ReaderReadingMode;
@@ -31,6 +31,9 @@ export function usePaginatedNavigation({
   const [currentPage, setCurrentPage] = useState(0);
   const [totalPages, setTotalPages] = useState(1);
   const [animateTurn, setAnimateTurn] = useState(false);
+  // Counts page measurements (a resize, a font change, a new chapter laid out), so a page
+  // change that comes from reflow can be told apart from a turn.
+  const [layoutVersion, setLayoutVersion] = useState(0);
   const [returnLocation, setReturnLocation] = useState<{
     chapterIndex: number;
     scrollY: number;
@@ -69,6 +72,7 @@ export function usePaginatedNavigation({
   const handlePageMetricsChange = useCallback(
     (measuredTotal: number, resolvedPage?: number) => {
       setTotalPages(measuredTotal);
+      setLayoutVersion((v) => v + 1);
       if (typeof resolvedPage === 'number') {
         setCurrentPage(Math.max(0, Math.min(measuredTotal - 1, resolvedPage)));
       } else {
@@ -170,6 +174,30 @@ export function usePaginatedNavigation({
     [activeChapterIndex, canvasEl, currentPage, onBeforeJump, readingMode, setActiveChapterIndex, totalPages]
   );
 
+  /**
+   * Show the page that holds a client x-coordinate in the current chapter, with the usual
+   * turn animation. Unlike `jumpToLocation` it leaves sheets and the selection alone, so
+   * read-aloud can turn pages under the reader without interrupting them.
+   */
+  const showPageAt = useCallback(
+    (clientLeft: number): number | null => {
+      if (readingMode !== 'paginated' || !canvasEl) return null;
+      const vpWidth = canvasEl.parentElement?.clientWidth ?? 0;
+      if (vpWidth <= 0) return null;
+      const relLeft = Math.max(0, clientLeft - canvasEl.getBoundingClientRect().left);
+      const target = Math.max(
+        0,
+        Math.min(totalPages - 1, Math.floor((relLeft + 1) / (vpWidth + PAGE_GAP_PX)))
+      );
+      if (target !== currentPage) {
+        setAnimateTurn(Math.abs(target - currentPage) === 1);
+        setCurrentPage(target);
+      }
+      return target;
+    },
+    [canvasEl, currentPage, readingMode, totalPages]
+  );
+
   const returnToPreviousSpot = useCallback(() => {
     if (!returnLocation) return;
     const target = returnLocation;
@@ -198,12 +226,14 @@ export function usePaginatedNavigation({
     currentPage,
     totalPages,
     animateTurn,
+    layoutVersion,
     hasReturnLocation: Boolean(returnLocation),
     pendingPageTargetRef,
     handlePageMetricsChange,
     handleTurnPage,
     handleScrubPage,
     jumpToLocation,
+    showPageAt,
     returnToPreviousSpot,
     dismissReturnLocation,
   };

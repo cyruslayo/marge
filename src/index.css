@@ -395,6 +395,12 @@
   touch-action: pan-y;
 }
 
+/* The sentence being read aloud. Only the words on screen light up, never a whole paragraph. */
+::highlight(read-aloud) {
+  background-color: var(--reader-highlight-rest, rgba(217, 119, 6, 0.18));
+  color: inherit;
+}
+
 ::highlight(active-swipe) {
   background-color: var(--reader-highlight, rgba(217, 119, 6, 0.28));
   color: inherit;

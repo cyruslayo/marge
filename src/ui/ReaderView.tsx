@@ -39,7 +39,21 @@ import { NoteSheet } from './NoteSheet';
 import { CommentaryBar } from './CommentaryBar';
 import { ReadAloudBar } from './ReadAloudBar';
 import { scrollBehavior } from './motion';
-import { useReadAloud } from './useReadAloud';
+import { isReadableBlock, useReadAloud } from './useReadAloud';
+import {
+  canHighlightSentences,
+  charRect,
+  clearReadAloudHighlight,
+  findReadAloudStart,
+  firstRangeRect,
+  setReadAloudHighlight,
+  type ReadAloudStartPoint,
+} from './readAloudFollow';
+import { rangeForOffsets } from './domOffsets';
+import { PAGE_GAP_PX } from './usePaginatedNavigation';
+
+/** Height of the reader's top bar in the scroll view: text under it does not count as seen. */
+const READ_ALOUD_TOP_PX = 80;
 
 const ChapterPulseSheet = lazy(() =>
   import('./ChapterPulseSheet').then((m) => ({ default: m.ChapterPulseSheet }))
@@ -194,7 +208,14 @@ export function ReaderView({
     userId,
   });
 
-  const readAloud = useReadAloud({ doc });
+  // Word boundaries arrive from the speech engine; the handler needs navigation set up below.
+  const readAloudWordRef = useRef<(blockIndex: number, charIndex: number) => void>(() => {});
+  const readAloud = useReadAloud({
+    doc,
+    onWord: useCallback((blockIndex: number, charIndex: number) => {
+      readAloudWordRef.current(blockIndex, charIndex);
+    }, []),
+  });
 
   const updatePrefs = useCallback((patch: Partial<ReaderPrefs>) => {
     setPrefs((prev) => {
@@ -717,39 +738,141 @@ export function ReaderView({
     tracker.lastBlock = currentBlockIndex;
   }, [doc, currentBlockIndex]);
 
-  // Follow the spoken paragraph: turn the page in paginated mode, or bring it into view.
-  const lastAutoScrolledRef = useRef<number | null>(null);
-  useEffect(() => {
-    const index = readAloud.activeBlockIndex;
-    if (index == null || !doc || loading) return;
-    if (lastAutoScrolledRef.current === index) return;
-    const block = doc.blocks.find((b) => b.block_index === index);
-    if (!block) return;
-    lastAutoScrolledRef.current = index;
-    if (prefs.readingMode === 'paginated' || block.chapter_index !== activeChapterIndex) {
-      nav.jumpToLocation(block.chapter_index, index);
+  // Read-aloud follows the page and the page follows read-aloud. `followedPageRef` is the
+  // page read-aloud last showed (page -1: any page of that chapter, while a chapter change
+  // it asked for lands). Any other page change while playing is the reader's own turn.
+  const followedPageRef = useRef<{ chapter: number; page: number } | null>(null);
+  const lastFollowRef = useRef<string | null>(null);
+  const readingModeRef = useRef(prefs.readingMode);
+  readingModeRef.current = prefs.readingMode;
+  const showPageAtRef = useRef(nav.showPageAt);
+  showPageAtRef.current = nav.showPageAt;
+  const activeChapterRef = useRef(activeChapterIndex);
+  activeChapterRef.current = activeChapterIndex;
+
+  /** Turn to (or scroll to) where `rect` is, so the words being spoken are on screen. */
+  const bringReadAloudIntoView = useCallback((rect: { left: number; top: number; bottom: number }) => {
+    if (readingModeRef.current === 'paginated') {
+      const page = showPageAtRef.current(rect.left);
+      if (page !== null) followedPageRef.current = { chapter: activeChapterRef.current, page };
       return;
     }
-    const el = canvasEl?.querySelector<HTMLElement>(`[data-block-index="${index}"]`);
-    if (!el) return;
-    const rect = el.getBoundingClientRect();
-    if (rect.top < 80 || rect.bottom > window.innerHeight - 80) {
-      el.scrollIntoView({ behavior: scrollBehavior(), block: 'center' });
+    // The spoken line stays clear of the read-aloud bar as well as the bottom of the screen.
+    const bar = document.querySelector('[aria-label="Read aloud controls"]');
+    const barTop = bar ? bar.getBoundingClientRect().top - 16 : window.innerHeight;
+    const bottomLimit = Math.min(window.innerHeight - READ_ALOUD_TOP_PX, barTop);
+    if (rect.top < READ_ALOUD_TOP_PX || rect.bottom > bottomLimit) {
+      window.scrollBy({ top: rect.top - READ_ALOUD_TOP_PX - 16, behavior: scrollBehavior() });
     }
+  }, []);
+
+  // A sentence that runs onto the next page turns it at the word that crosses over, when the
+  // voice reports word boundaries; otherwise the next sentence turns it.
+  readAloudWordRef.current = (blockIndex, charIndex) => {
+    const el = canvasEl?.querySelector(`[data-block-index="${blockIndex}"]`);
+    const rect = el ? charRect(el, charIndex) : null;
+    if (rect) bringReadAloudIntoView(rect);
+  };
+
+  // Highlight exactly the sentence being spoken and keep it on screen.
+  useEffect(() => {
+    const active = readAloud.activeRange;
+    if (!active) {
+      lastFollowRef.current = null;
+      followedPageRef.current = null;
+      clearReadAloudHighlight();
+      return;
+    }
+    if (!doc || loading) return;
+    if (active.chapterIndex !== activeChapterIndex) {
+      const key = `chapter:${active.chapterIndex}:${active.blockIndex}`;
+      if (lastFollowRef.current === key) return;
+      lastFollowRef.current = key;
+      followedPageRef.current = { chapter: active.chapterIndex, page: -1 };
+      nav.jumpToLocation(active.chapterIndex, active.blockIndex);
+      return;
+    }
+    // Reflow (such as the bar opening) can move the sentence to another page: follow it again.
+    const key = `${active.blockIndex}:${active.start}:${nav.layoutVersion}`;
+    if (lastFollowRef.current === key) return;
+    // A tick later, so a page resolved for a new chapter has been applied first (a timer, not
+    // a frame, so it still runs while the tab is in the background). The key is recorded only
+    // once it runs: a re-render that cancels it schedules it again.
+    const timer = window.setTimeout(() => {
+      const el = canvasEl?.querySelector(`[data-block-index="${active.blockIndex}"]`);
+      const range = el ? rangeForOffsets(el, active.start, active.end) : null;
+      if (!range) return;
+      lastFollowRef.current = key;
+      setReadAloudHighlight(range);
+      const rect = firstRangeRect(range);
+      if (rect) bringReadAloudIntoView(rect);
+    }, 0);
+    return () => window.clearTimeout(timer);
   }, [
-    readAloud.activeBlockIndex,
+    readAloud.activeRange,
     doc,
     loading,
-    prefs.readingMode,
     activeChapterIndex,
     canvasEl,
     nav.jumpToLocation,
+    nav.layoutVersion,
+    bringReadAloudIntoView,
   ]);
 
+  useEffect(() => clearReadAloudHighlight, []);
+
+  /** The first word on screen, where reading starts. */
+  const findReadAloudStartPoint = useCallback((): ReadAloudStartPoint | null => {
+    if (!doc || !canvasEl) return null;
+    const readable = new Set(
+      chapterBlocks.filter(isReadableBlock).map((block) => block.block_index)
+    );
+    const viewport =
+      prefs.readingMode === 'paginated'
+        ? {
+            mode: 'paginated' as const,
+            currentPage: nav.currentPage,
+            stride: (canvasEl.parentElement?.clientWidth ?? 0) + PAGE_GAP_PX,
+          }
+        : { mode: 'scroll' as const, topOffset: READ_ALOUD_TOP_PX };
+    return findReadAloudStart(canvasEl, viewport, (index) => readable.has(index));
+  }, [doc, canvasEl, chapterBlocks, prefs.readingMode, nav.currentPage]);
+
+  const startReadAloudHere = useCallback(() => {
+    const point = findReadAloudStartPoint();
+    followedPageRef.current = { chapter: activeChapterIndex, page: nav.currentPage };
+    if (point) readAloud.start(point.blockIndex, point.charOffset);
+    else readAloud.start(chapterStartBlock);
+  }, [findReadAloudStartPoint, readAloud, activeChapterIndex, nav.currentPage, chapterStartBlock]);
+
+  // Turning the page by hand while listening moves the reading to the top of the new page.
+  const readAloudPlaying = readAloud.status === 'playing';
+  const seenLayoutVersionRef = useRef(nav.layoutVersion);
+  useEffect(() => {
+    const reflowed = seenLayoutVersionRef.current !== nav.layoutVersion;
+    seenLayoutVersionRef.current = nav.layoutVersion;
+    if (!readAloudPlaying || prefs.readingMode !== 'paginated' || loading) return;
+    const followed = followedPageRef.current;
+    if (!followed) return;
+    if (followed.chapter === activeChapterIndex) {
+      if (followed.page === nav.currentPage) return;
+      // The chapter read-aloud asked for is still settling; its follow records the page.
+      if (followed.page === -1) return;
+      // The page moved because the text reflowed, not because the reader turned it; the
+      // follow effect brings the spoken sentence back into view.
+      if (reflowed) return;
+    }
+    // A tick later, once the turned page is laid out.
+    const timer = window.setTimeout(() => startReadAloudHere(), 0);
+    return () => window.clearTimeout(timer);
+    // Only page and chapter changes matter here; startReadAloudHere reads the latest layout.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [nav.currentPage, nav.layoutVersion, activeChapterIndex, readAloudPlaying, prefs.readingMode, loading]);
+
   const toggleReadAloud = useCallback(() => {
-    if (readAloud.status === 'idle') readAloud.start(currentBlockIndex);
+    if (readAloud.status === 'idle') startReadAloudHere();
     else readAloud.stop();
-  }, [readAloud, currentBlockIndex]);
+  }, [readAloud, startReadAloudHere]);
 
   const toggleCurrentBookmark = useCallback(async () => {
     if (!doc || !currentBlock || typeof storageClient.toggleBookmark !== 'function') return;
@@ -1022,7 +1145,8 @@ export function ReaderView({
         pendingPageTargetRef={nav.pendingPageTargetRef}
         wasRecentSwipe={wasRecentSwipe}
         pulsedBlockIndex={pulsedBlockIndex}
-        activeReadBlockIndex={readAloud.activeBlockIndex}
+        activeReadBlockIndex={canHighlightSentences() ? null : readAloud.activeBlockIndex}
+        reserveReadAloudBar={readAloud.status !== 'idle'}
         onCanvasRef={setCanvasEl}
         onCenterTap={() => setChromeVisible((prev) => !prev)}
         onTurnPage={nav.handleTurnPage}
@@ -1401,6 +1525,7 @@ export function ReaderView({
       />
 
       <ReadAloudBar
+        raised={chromeVisible || activeSheet !== 'none'}
         status={readAloud.status}
         rate={readAloud.rate}
         voices={readAloud.voices}
