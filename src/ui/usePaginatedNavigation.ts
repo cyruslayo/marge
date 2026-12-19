@@ -38,6 +38,12 @@ export function usePaginatedNavigation({
   } | null>(null);
 
   const pendingPageTargetRef = useRef<PendingPageTarget>(null);
+  // The page count belongs to the chapter it was measured in. Until the open chapter is
+  // measured, `totalPages` is a placeholder (or the last chapter's count) and must not be
+  // read as "on the last page".
+  const [measuredChapterIndex, setMeasuredChapterIndex] = useState<number | null>(null);
+  const activeChapterRef = useRef(activeChapterIndex);
+  activeChapterRef.current = activeChapterIndex;
   const pendingScrollRef = useRef<{
     blockIndex?: number;
     anchorId?: string;
@@ -69,6 +75,7 @@ export function usePaginatedNavigation({
   const handlePageMetricsChange = useCallback(
     (measuredTotal: number, resolvedPage?: number) => {
       setTotalPages(measuredTotal);
+      setMeasuredChapterIndex(activeChapterRef.current);
       if (typeof resolvedPage === 'number') {
         setCurrentPage(Math.max(0, Math.min(measuredTotal - 1, resolvedPage)));
       } else {
@@ -197,6 +204,8 @@ export function usePaginatedNavigation({
   return {
     currentPage,
     totalPages,
+    /** True once the open chapter's pages have been counted. */
+    pagesMeasured: measuredChapterIndex === activeChapterIndex,
     animateTurn,
     hasReturnLocation: Boolean(returnLocation),
     pendingPageTargetRef,
