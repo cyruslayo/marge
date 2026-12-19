@@ -35,6 +35,7 @@ import {
 } from './circleRhythmClient';
 import { setTelemetryConsent } from './useReadingTelemetry';
 import { BottomSheet } from './BottomSheet';
+import { indexDocumentText } from './documentIndex';
 import { ProfileEditor } from './ProfileEditor';
 
 interface GroupSheetProps {
@@ -222,6 +223,11 @@ export function GroupSheet({
       language: ingested.language ?? null,
       cover_asset_id: ingested.cover_asset_id ?? null,
     });
+    // Index the new book's text so search finds it without a reload (see sampleBook.ts).
+    await mediaClient
+      .readCanonicalDocument(ingested.opfs_cts_path)
+      .then((canon) => indexDocumentText(storageClient, ingested.cts_hash, canon))
+      .catch(() => {});
     const updated = onDocumentsChanged ? await onDocumentsChanged() : await storageClient.listDocuments();
     const doc =
       updated.find((d) => d.cts_hash === ingested.cts_hash) ?? {

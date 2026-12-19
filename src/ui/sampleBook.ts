@@ -2,6 +2,7 @@ import { strToU8, zipSync } from 'fflate';
 import type { CanonicalDocument } from '../core/types';
 import type { StoredDocumentWithProgress } from '../workers/rpcTypes';
 import { mediaClient, storageClient } from '../workers/workerClient';
+import { indexDocumentText } from './documentIndex';
 import { DEFAULT_GROUP_ID, extractCtsAnchor } from './readerHelpers';
 
 export const SAMPLE_BOOK_ID = 'glass-archipelago';
@@ -19,7 +20,8 @@ function findSampleBook(
 }
 
 export interface SampleBookDeps {
-  storage: Pick<typeof storageClient, 'listDocuments' | 'upsertDocument' | 'upsertDocumentMeta'>;
+  storage: Pick<typeof storageClient, 'listDocuments' | 'upsertDocument' | 'upsertDocumentMeta'> &
+    Partial<Pick<typeof storageClient, 'indexDocumentBlocks'>>;
   media: Pick<typeof mediaClient, 'ingestEpub' | 'readCanonicalDocument'>;
   seed: (doc: CanonicalDocument) => Promise<void>;
 }
@@ -48,7 +50,11 @@ export async function loadSampleBook(
     language: ingested.language ?? null,
     cover_asset_id: ingested.cover_asset_id ?? null,
   });
-  await seed(await media.readCanonicalDocument(ingested.opfs_cts_path));
+  const canonical = await media.readCanonicalDocument(ingested.opfs_cts_path);
+  // Indexed here, not by the backfill: the backfill runs once per page load and may have
+  // already started, so a sample added later would not be searchable until reload.
+  await indexDocumentText(storage, ingested.cts_hash, canonical);
+  await seed(canonical);
   return ingested.cts_hash;
 }
 

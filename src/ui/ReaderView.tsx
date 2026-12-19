@@ -95,6 +95,7 @@ import {
   useOneSwipe,
 } from './useOneSwipe';
 import { usePaginatedNavigation } from './usePaginatedNavigation';
+import { indexDocumentText } from './documentIndex';
 import { useReaderDocument } from './useReaderDocument';
 import { useShieldGuardedFocus } from './useShieldGuardedFocus';
 
@@ -472,7 +473,7 @@ export function ReaderView({
     if (!doc || !draftPreview || !groupMeta) return;
     setDraftError(null);
     try {
-      const { ingested, summary } = draftPreview;
+      const { ingested, summary, newDoc } = draftPreview;
       await storageClient.upsertDocument({
         cts_hash: ingested.cts_hash,
         title: ingested.title,
@@ -486,6 +487,7 @@ export function ReaderView({
         language: ingested.language ?? null,
         cover_asset_id: ingested.cover_asset_id ?? null,
       });
+      await indexDocumentText(storageClient, ingested.cts_hash, newDoc);
       // Carry own notes onto the new draft where their anchor still resolves.
       for (const item of summary.items) {
         if (item.classification === 'resolved_or_removed') continue;
