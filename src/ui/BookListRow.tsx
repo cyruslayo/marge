@@ -1,6 +1,7 @@
 import type { BookEntryProps } from './BookCard';
 import { BookCover } from './BookCover';
 import { BookMenu } from './BookMenu';
+import { BookmarkRibbons } from './BookmarkRibbons';
 import { CircleIndicator } from './CircleIndicator';
 import {
   formatProgressLabel,
@@ -23,6 +24,8 @@ export function BookListRow({
   onNotes,
   onAddToShelf,
   onEditDetails,
+  bookmarks = [],
+  onOpenBookmark,
 }: BookEntryProps) {
   const pct = progressOf(doc);
   const activity = latestActivityAt(doc);
@@ -77,7 +80,8 @@ export function BookListRow({
   }
 
   return (
-    <div className="flex items-center gap-3 rounded-2xl border border-stone-200 bg-white p-3 shadow-xs transition-all duration-100 ease-out hover:border-stone-300 hover:shadow-md">
+    <div className="rounded-2xl border border-stone-200 bg-white p-3 shadow-xs transition-all duration-100 ease-out hover:border-stone-300 hover:shadow-md">
+    <div className="flex items-center gap-3">
       <button
         type="button"
         onClick={() => onOpen(doc)}
@@ -107,6 +111,12 @@ export function BookListRow({
           onAddToShelf={onAddToShelf ? () => onAddToShelf(doc) : undefined}
         />
       </div>
+    </div>
+      {onOpenBookmark && bookmarks.length > 0 && (
+        <div className="mt-2.5">
+          <BookmarkRibbons bookmarks={bookmarks} onOpen={(b) => onOpenBookmark(doc, b)} />
+        </div>
+      )}
     </div>
   );
 }

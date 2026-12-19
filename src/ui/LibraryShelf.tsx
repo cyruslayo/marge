@@ -1,5 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import type {
+  Bookmark,
   ReadingStats,
   Shelf,
   StorageMode,
@@ -20,7 +21,8 @@ import {
 } from '../workers/syncClient';
 import { mediaClient, storageClient } from '../workers/workerClient';
 import { BillingSheet } from './BillingSheet';
-import { BookCard } from './BookCard';
+import { BookCard, progressAndRecency } from './BookCard';
+import { BookmarkRibbons } from './BookmarkRibbons';
 import { BookCover } from './BookCover';
 import { BookListRow } from './BookListRow';
 import { BookMenu } from './BookMenu';
@@ -38,7 +40,6 @@ import { isUnsortedRecord, isUnsortedRecordId } from './captureFlow';
 import { ProfileEditor } from './ProfileEditor';
 import { removeBlockedUser, useBlockedUsers } from './SafetyActions';
 import {
-  formatProgressLabel,
   isFinished,
   progressOf,
 } from './libraryProgress';
@@ -223,6 +224,7 @@ export function LibraryShelf({
   const circles = useLibraryCircles(documents);
   // Visible note totals per book, for the chips. Offline or failing storage shows none.
   const [noteCounts, setNoteCounts] = useState<Record<string, number>>({});
+  const [bookmarksByDoc, setBookmarksByDoc] = useState<Record<string, Bookmark[]>>({});
   const [readingStats, setReadingStats] = useState<ReadingStats | null>(null);
   const { canInstall, isIosHint, install, dismiss: dismissInstall } = usePwaInstall();
   // A file handed over by the OS share sheet is opened once, on the boot that receives it.
@@ -314,6 +316,32 @@ export function LibraryShelf({
       cancelled = true;
     };
   }, [documents, readerId]);
+  // Bookmarks show on their books, so a ribbon set in the reader is waiting here on return.
+  useEffect(() => {
+    if (typeof storageClient.listAllBookmarks !== 'function') return;
+    let cancelled = false;
+    void storageClient
+      .listAllBookmarks()
+      .then((all) => {
+        if (cancelled) return;
+        const grouped: Record<string, Bookmark[]> = {};
+        for (const bookmark of all) (grouped[bookmark.cts_hash] ??= []).push(bookmark);
+        setBookmarksByDoc(grouped);
+      })
+      .catch(() => {
+        // Keep the last ribbons in place when storage is busy.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [documents]);
+  const openBookmark = useCallback(
+    (doc: StoredDocumentWithProgress, bookmark: Bookmark) => {
+      if (onOpenBookAtBlock) onOpenBookAtBlock(doc, bookmark.block_index);
+      else onOpenBook(doc);
+    },
+    [onOpenBook, onOpenBookAtBlock]
+  );
   // The bell badge refreshes when the app regains focus or the inbox closes.
   useEffect(() => {
     if (!me?.user) {
@@ -1470,7 +1498,7 @@ export function LibraryShelf({
                           <p className="truncate text-sm text-stone-600">{heroDoc.author}</p>
                         )}
                         <p className="text-xs text-stone-500">
-                          {formatProgressLabel(heroDoc)}
+                          {progressAndRecency(heroDoc)}
                         </p>
                       </button>
                     </div>
@@ -1508,6 +1536,15 @@ export function LibraryShelf({
                       />
                     </div>
                   </div>
+
+                  {(bookmarksByDoc[heroDoc.cts_hash]?.length ?? 0) > 0 && (
+                    <div className="mt-4">
+                      <BookmarkRibbons
+                        bookmarks={bookmarksByDoc[heroDoc.cts_hash]}
+                        onOpen={(b) => openBookmark(heroDoc, b)}
+                      />
+                    </div>
+                  )}
                 </div>
               </section>
             )}
@@ -1564,6 +1601,8 @@ export function LibraryShelf({
                       onRemove={(d) => void removeBooks([d])}
                       onEditDetails={setMetaDoc}
                       onAddToShelf={setShelfPickerDoc}
+                      bookmarks={bookmarksByDoc[doc.cts_hash]}
+                      onOpenBookmark={openBookmark}
                     />
                   ))}
                 </div>
@@ -1584,6 +1623,8 @@ export function LibraryShelf({
                       onRemove={(d) => void removeBooks([d])}
                       onEditDetails={setMetaDoc}
                       onAddToShelf={setShelfPickerDoc}
+                      bookmarks={bookmarksByDoc[doc.cts_hash]}
+                      onOpenBookmark={openBookmark}
                     />
                   ))}
                 </div>

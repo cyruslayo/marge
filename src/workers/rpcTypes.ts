@@ -863,6 +863,10 @@ export interface StorageRpcMap {
     params: { cts_hash: string };
     result: Bookmark[];
   };
+  listAllBookmarks: {
+    params: undefined;
+    result: Bookmark[];
+  };
   toggleBookmark: {
     params: ToggleBookmarkInput;
     result: { bookmarked: boolean; bookmark: Bookmark | null };

@@ -275,16 +275,32 @@ export function ReaderView({
     [pulseBlock]
   );
 
-  // A notebook jump lands after the saved position is restored (that happens in a layout
-  // effect once loading ends), so it waits one frame. Debrief mode is not turned on.
+  // A notebook or library-bookmark jump lands after the saved position is restored (a layout
+  // effect once loading ends) and after web fonts settle, since a font swap re-counts the
+  // pages and would otherwise leave the reader a page short of the mark.
   useEffect(() => {
     if (!pendingJump || loading || !doc) return;
-    const frame = window.requestAnimationFrame(() => {
-      const target = doc.blocks.find((b) => b.block_index === pendingJump.blockIndex);
-      if (target) pulseBlock(target.chapter_index, target.block_index);
-      onPendingJumpHandled?.();
+    let cancelled = false;
+    let frame = 0;
+    const fontsReady: Promise<unknown> =
+      typeof document !== 'undefined' && document.fonts?.ready
+        ? document.fonts.ready
+        : Promise.resolve();
+    void fontsReady.then(() => {
+      if (cancelled) return;
+      frame = window.requestAnimationFrame(() => {
+        frame = window.requestAnimationFrame(() => {
+          if (cancelled) return;
+          const target = doc.blocks.find((b) => b.block_index === pendingJump.blockIndex);
+          if (target) pulseBlock(target.chapter_index, target.block_index);
+          onPendingJumpHandled?.();
+        });
+      });
     });
-    return () => window.cancelAnimationFrame(frame);
+    return () => {
+      cancelled = true;
+      window.cancelAnimationFrame(frame);
+    };
   }, [pendingJump, loading, doc, pulseBlock, onPendingJumpHandled]);
 
   // Jumps past the watermark wait for the reader while the shield is on. Others jump at once.
@@ -546,10 +562,16 @@ export function ReaderView({
   }, []);
 
   // How far through this chapter, 0 at the start and 1 at the end in both reading modes.
+  // Before the open chapter's pages are counted, the saved spot stands in, so a placeholder
+  // page count never reads as the end of the book and never sets off the finished message.
+  const savedChapterRatio =
+    position?.chapterIndex === activeChapterIndex ? position.chapterRatio : 0;
   const chapterFraction = isPaginated
-    ? nav.totalPages > 1
-      ? nav.currentPage / (nav.totalPages - 1)
-      : 1
+    ? !nav.pagesMeasured
+      ? savedChapterRatio
+      : nav.totalPages > 1
+        ? nav.currentPage / (nav.totalPages - 1)
+        : 1
     : position?.chapterIndex === activeChapterIndex
       ? position.chapterRatio
       : 0;
@@ -559,8 +581,10 @@ export function ReaderView({
 
   // Lets the position flush record the percent shown here, including the paginated last page.
   useEffect(() => {
-    if (doc) progressPctRef.current = currentProgressPct;
-  }, [doc, currentProgressPct, progressPctRef]);
+    if (!doc) return;
+    // An unmeasured page count is a guess; the save falls back to the saved spot instead.
+    progressPctRef.current = isPaginated && !nav.pagesMeasured ? null : currentProgressPct;
+  }, [doc, currentProgressPct, progressPctRef, isPaginated, nav.pagesMeasured]);
 
   // The finished card celebrates what this reader actually left in the book.
   const bookHighlights = useMemo(() => {
@@ -597,6 +621,8 @@ export function ReaderView({
   const finishCelebratedRef = useRef(false);
   useEffect(() => {
     if (!doc || currentProgressPct < 100 || docMeta.finished_at != null) return;
+    // Only a counted page can prove the reader reached the end.
+    if (isPaginated && !nav.pagesMeasured) return;
     if (finishCelebratedRef.current) return;
     finishCelebratedRef.current = true;
     const key = `marge:finished-card:${docMeta.cts_hash}`;
@@ -607,7 +633,7 @@ export function ReaderView({
       // Session storage can be blocked; still celebrate once for this mount.
     }
     setFinishedBanner(true);
-  }, [doc, currentProgressPct, docMeta.cts_hash, docMeta.finished_at]);
+  }, [doc, currentProgressPct, docMeta.cts_hash, docMeta.finished_at, isPaginated, nav.pagesMeasured]);
 
   const refreshBookmarks = useCallback(async () => {
     if (!doc || typeof storageClient.listBookmarks !== 'function') return;

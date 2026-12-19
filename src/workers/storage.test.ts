@@ -29,6 +29,7 @@ import {
   buildDeleteBookmarkSql,
   buildFindBookmarkAtSql,
   buildListBookmarksSql,
+  buildListAllBookmarksSql,
   buildSaveBookmarkSql,
   mapRowToBookmark,
   buildMarkSampleSql,
@@ -2103,6 +2104,17 @@ describe('Sprint 2B: highlight inks and bookmarks', () => {
     execQuery(db, buildDeleteBookmarkSql(found[0].id));
     expect(allQuery(db, buildListBookmarksSql('book-1')).map(mapRowToBookmark)).toHaveLength(1);
     expect(allQuery(db, buildListBookmarksSql('book-1')).map(mapRowToBookmark)[0].block_index).toBe(10);
+  });
+
+  it('lists every ribbon across books, newest first, for the library shelf', () => {
+    const db = new DatabaseSync(':memory:');
+    db.exec(SCHEMA_MIGRATION_SQL);
+    const base = { chapter_index: 0, chapter_title: null, snippet: 'x' };
+    execQuery(db, buildSaveBookmarkSql({ ...base, id: 'a', cts_hash: 'book-1', block_index: 3, created_at: 100 }));
+    execQuery(db, buildSaveBookmarkSql({ ...base, id: 'b', cts_hash: 'book-2', block_index: 9, created_at: 300 }));
+    execQuery(db, buildSaveBookmarkSql({ ...base, id: 'c', cts_hash: 'book-1', block_index: 1, created_at: 200 }));
+    const all = allQuery(db, buildListAllBookmarksSql()).map(mapRowToBookmark);
+    expect(all.map((b) => b.id)).toEqual(['b', 'c', 'a']);
   });
 });
 

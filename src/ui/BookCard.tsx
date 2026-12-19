@@ -1,8 +1,14 @@
-import type { StoredDocumentWithProgress } from '../workers/rpcTypes';
+import type { Bookmark, StoredDocumentWithProgress } from '../workers/rpcTypes';
 import { BookCover } from './BookCover';
 import { BookMenu } from './BookMenu';
+import { BookmarkRibbons } from './BookmarkRibbons';
 import { CircleIndicator } from './CircleIndicator';
-import { formatProgressLabel, progressOf } from './libraryProgress';
+import {
+  formatProgressLabel,
+  formatRelativeTime,
+  latestActivityAt,
+  progressOf,
+} from './libraryProgress';
 import type { CircleSummary } from './useLibraryCircles';
 
 /** Props shared by the grid card and the list row. */
@@ -23,6 +29,17 @@ export interface BookEntryProps {
   onAddToShelf?: (doc: StoredDocumentWithProgress) => void;
   /** Opens the metadata & cover editor for this book. */
   onEditDetails?: (doc: StoredDocumentWithProgress) => void;
+  /** This book's bookmarks, newest first. */
+  bookmarks?: Bookmark[];
+  /** Opens the book on a bookmarked page. */
+  onOpenBookmark?: (doc: StoredDocumentWithProgress, bookmark: Bookmark) => void;
+}
+
+/** "42% read · last read yesterday", the line under a book's title. */
+export function progressAndRecency(doc: StoredDocumentWithProgress, now = Date.now()): string {
+  const label = formatProgressLabel(doc);
+  const activity = latestActivityAt(doc);
+  return activity > 0 ? `${label} · last read ${formatRelativeTime(activity, now)}` : label;
 }
 
 /**
@@ -42,6 +59,8 @@ export function BookCard({
   onNotes,
   onAddToShelf,
   onEditDetails,
+  bookmarks = [],
+  onOpenBookmark,
 }: BookEntryProps) {
   const pct = progressOf(doc);
 
@@ -83,33 +102,48 @@ export function BookCard({
 
   return (
     <div className="group flex flex-col justify-between rounded-2xl border border-stone-200 bg-white p-5 text-left shadow-xs transition-all duration-100 ease-out hover:border-stone-300 hover:shadow-md">
-      <div className="flex items-start justify-between gap-2">
-        <div className="flex min-w-0 flex-1 items-start gap-3">
-          <BookCover
-            ctsHash={doc.cts_hash}
-            title={doc.title}
-            author={doc.author}
-            coverAssetId={doc.cover_asset_id}
-            className="w-16"
-          />
-          <button
-            type="button"
-            onClick={() => onOpen(doc)}
-            className="min-w-0 flex-1 space-y-1.5 text-left cursor-pointer"
-          >
-            <h3 className="marge-serif text-lg font-semibold leading-snug text-stone-900 group-hover:text-amber-900">
-              {doc.title}
-            </h3>
-            {doc.author && <p className="truncate text-xs text-stone-600">{doc.author}</p>}
-            <p className="text-xs text-stone-500">{formatProgressLabel(doc)}</p>
-          </button>
-        </div>
+      <div className="flex min-w-0 items-start gap-3">
+        <BookCover
+          ctsHash={doc.cts_hash}
+          title={doc.title}
+          author={doc.author}
+          coverAssetId={doc.cover_asset_id}
+          className="w-16"
+        />
+        <button
+          type="button"
+          onClick={() => onOpen(doc)}
+          className="min-w-0 flex-1 space-y-1.5 text-left cursor-pointer"
+        >
+          <h3 className="marge-serif text-lg font-semibold leading-snug text-stone-900 group-hover:text-amber-900">
+            {doc.title}
+          </h3>
+          {doc.author && <p className="truncate text-xs text-stone-600">{doc.author}</p>}
+        </button>
+      </div>
+
+      <div className="mt-4 h-1.5 w-full overflow-hidden rounded-full bg-stone-100">
+        <div style={{ width: `${pct}%` }} className="h-full rounded-full bg-amber-700 transition-all" />
+      </div>
+
+      <div className="mt-2 flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
+        <p className="min-w-0 text-xs text-stone-500">{progressAndRecency(doc)}</p>
         <div className="flex shrink-0 items-center gap-1.5">
-          {noteCount > 0 && (
-            <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-900" aria-label={`${noteCount} notes`}>
-              {noteCount} {noteCount === 1 ? 'note' : 'notes'}
-            </span>
-          )}
+          {noteCount > 0 &&
+            (onNotes ? (
+              <button
+                type="button"
+                onClick={() => onNotes(doc)}
+                aria-label={`Open ${noteCount} ${noteCount === 1 ? 'note' : 'notes'}`}
+                className="min-h-[34px] rounded-full bg-amber-100 px-2.5 text-[11px] font-semibold text-amber-900 hover:bg-amber-200/70 active:scale-95 cursor-pointer"
+              >
+                {noteCount} {noteCount === 1 ? 'note' : 'notes'}
+              </button>
+            ) : (
+              <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-900" aria-label={`${noteCount} notes`}>
+                {noteCount} {noteCount === 1 ? 'note' : 'notes'}
+              </span>
+            ))}
           <CircleIndicator circle={circle} />
           <button
             type="button"
@@ -128,9 +162,11 @@ export function BookCard({
         </div>
       </div>
 
-      <div className="mt-4 h-1.5 w-full overflow-hidden rounded-full bg-stone-100">
-        <div style={{ width: `${pct}%` }} className="h-full rounded-full bg-amber-700 transition-all" />
-      </div>
+      {onOpenBookmark && bookmarks.length > 0 && (
+        <div className="mt-3">
+          <BookmarkRibbons bookmarks={bookmarks} onOpen={(b) => onOpenBookmark(doc, b)} />
+        </div>
+      )}
     </div>
   );
 }
