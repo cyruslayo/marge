@@ -2,8 +2,6 @@ import shieldDesktopImg from '../assets/screens-v2/marge-shield-desktop.png';
 import shieldMobileImg from '../assets/screens-v2/marge-shield-mobile.png';
 import voiceDesktopImg from '../assets/screens-v2/marge-voice-desktop.png';
 import voiceMobileImg from '../assets/screens-v2/marge-voice-mobile.png';
-import pulseDesktopImg from '../assets/screens-v2/marge-pulse-desktop.png';
-import pulseMobileImg from '../assets/screens-v2/marge-pulse-mobile.png';
 import { ResponsiveAppScreen } from './ResponsiveAppScreen';
 
 export function InteractiveSolutionsSection() {
@@ -24,17 +22,17 @@ export function InteractiveSolutionsSection() {
               textWrap: 'balance',
             }}
           >
-            See the three mechanics that keep every chapter spoiler-free.
+            See how Marge keeps every chapter spoiler-free.
           </h2>
         </div>
 
-        {/* 01. Spoiler Shield — real screen capture */}
+        {/* 01. Spoiler-safe — real screen capture */}
         <div
-          id="spoiler-shield"
+          id="spoiler-safe"
           className="mt-16 grid grid-cols-1 gap-10 border-t border-[#E5DFD5] pt-14 lg:mt-20 lg:grid-cols-12 lg:items-center lg:gap-16 lg:pt-18 scroll-mt-20"
         >
           <div className="lg:col-span-5 space-y-5">
-            <p className="text-xs font-medium tracking-wide text-[#B45309]">01. Spoiler Shield</p>
+            <p className="text-xs font-medium tracking-wide text-[#B45309]">01. Spoiler-safe</p>
             <h3
               className="marge-font-source-serif font-semibold tracking-tight text-[#1C1917] leading-[1.12]"
               style={{
@@ -61,9 +59,9 @@ export function InteractiveSolutionsSection() {
               desktopReducedSrc={shieldDesktopImg}
               mobileReducedSrc={shieldMobileImg}
               alt="Looping demo of Marge Reader: a friend's margin note stays hidden until the page is turned, then unlocks on the next page"
-              windowTitle="Marge Reader · Spoiler Shield"
+              windowTitle="Marge Reader · Spoiler-safe"
               metaRight={<span>Screen demo</span>}
-              fallbackTitle="Spoiler Shield"
+              fallbackTitle="Spoiler-safe"
               fallbackDetail="Notes stay behind your page until you catch up."
             />
           </div>
@@ -110,56 +108,14 @@ export function InteractiveSolutionsSection() {
           </div>
         </div>
 
-        {/* 03. Chapter Pulse — real screen capture */}
-        <div
-          id="chapter-pulse"
-          className="mt-20 grid grid-cols-1 gap-10 border-t border-[#E5DFD5] pt-14 lg:mt-28 lg:grid-cols-12 lg:items-center lg:gap-16 lg:pt-18 scroll-mt-20"
-        >
-          <div className="lg:col-span-5 space-y-5">
-            <p className="text-xs font-medium tracking-wide text-[#B45309]">03. Chapter Pulse</p>
-            <h3
-              className="marge-font-source-serif font-semibold tracking-tight text-[#1C1917] leading-[1.12]"
-              style={{
-                fontSize: 'clamp(1.65rem, 2.5vw, 2.3rem)',
-                textWrap: 'balance',
-              }}
-            >
-              Feel friends on the page, never ahead.
-            </h3>
-            <p className="max-w-[44ch] text-[15px] leading-[1.68] text-[#5C554F]">
-              Quiet chapter markers show who’s reading along tonight while keeping every note past
-              your current chapter out of sight. Set the pace, vote on a chapter poll, and step into
-              the Lounge when you finish.
-            </p>
-            <p className="pt-1 text-xs font-medium text-[#6B645F]">
-              See the poll, the reading pace, and the Chapter Lounge in action.
-            </p>
-          </div>
-
-          <div className="lg:col-span-7">
-            <ResponsiveAppScreen
-              testId="chapter-pulse-demo"
-              desktopSrc="/previews/v2/marge-pulse-desktop.mp4"
-              mobileSrc="/previews/v2/marge-pulse-mobile.mp4"
-              desktopReducedSrc={pulseDesktopImg}
-              mobileReducedSrc={pulseMobileImg}
-              alt="Looping demo of Marge Chapter Pulse: reading goal and pacing, a chapter poll, and the Chapter Lounge"
-              windowTitle="Chapter Pulse · The Glass Archipelago"
-              metaRight={<span>Screen demo</span>}
-              fallbackTitle="Chapter Pulse"
-              fallbackDetail="See who's reading tonight and talk once you finish the chapter."
-            />
-          </div>
-        </div>
-
-        {/* 04–05. Supporting guarantees — airy, hairline-divided */}
+        {/* 03–04. Supporting guarantees — airy, hairline-divided */}
         <div
           id="circles"
           className="mt-20 border-t border-[#E5DFD5] pt-14 lg:mt-28 lg:pt-18 scroll-mt-20"
         >
           <div className="grid grid-cols-1 gap-10 md:grid-cols-2 md:gap-12">
             <div className="space-y-4">
-              <p className="text-xs font-medium text-[#B45309]">04. Edition Matching</p>
+              <p className="text-xs font-medium text-[#B45309]">03. Edition Matching</p>
               <h3 className="marge-font-source-serif text-xl font-semibold text-[#1C1917]">
                 Different editions, exact same sentence.
               </h3>
@@ -194,13 +150,14 @@ export function InteractiveSolutionsSection() {
             </div>
 
             <div className="space-y-4">
-              <p className="text-xs font-medium text-[#B45309]">05. Local-First Privacy</p>
+              <p className="text-xs font-medium text-[#B45309]">04. Local-First Privacy</p>
               <h3 className="marge-font-source-serif text-xl font-semibold text-[#1C1917]">
                 Your books stay on your device.
               </h3>
               <p className="text-sm leading-[1.65] text-[#5C554F]">
-                EPUB files are stored locally in your browser’s private storage. Read offline on
-                flights, and export your full notebook to Markdown anytime.
+                Import EPUB, PDF, DOCX, or Markdown files, or bring in Kindle and Readwise highlights.
+                Books stay in your browser’s private storage, read offline on flights, and export
+                your notebook to Markdown anytime.
               </p>
               <div className="rounded-lg border border-[#E5DFD5] bg-[#F5F1EB] p-3.5 pt-3 text-xs space-y-2">
                 <div className="flex items-center justify-between text-[#1C1917]">

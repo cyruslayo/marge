@@ -382,7 +382,7 @@ export const SpoilerShieldDemo = memo(function SpoilerShieldDemo({
             <ShieldCheck className="h-4 w-4 text-[#B45309]" aria-hidden="true" />
           )}
           {shieldedCount > 0
-            ? 'Spoiler Shield guarding later chapters'
+            ? 'Spoiler-safe: later chapters stay hidden'
             : 'Caught up — every note open beside you'}
         </span>
         <div className="flex items-center gap-3">
@@ -391,7 +391,7 @@ export const SpoilerShieldDemo = memo(function SpoilerShieldDemo({
           </span>
           <ReplayAction
             visible={completed || manual}
-            label="Spoiler Shield"
+            label="Spoiler-safe"
             reducedMotion={reducedMotion}
             onReplay={handleReplay}
           />

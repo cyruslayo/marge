@@ -13,7 +13,8 @@ interface HostJumpToastProps {
 }
 
 /**
- * A non-blocking notice that the host jumped past the watermark. Reading carries on underneath.
+ * A non-blocking notice that the host has moved to a passage you have not reached yet. Reading
+ * carries on underneath.
  * The live region stays mounted so new notices are announced.
  */
 export function HostJumpToast({ pending, raised, onJump, onDismiss }: HostJumpToastProps) {
@@ -41,18 +42,18 @@ export function HostJumpToast({ pending, raised, onJump, onDismiss }: HostJumpTo
           }}
           className="pointer-events-auto flex min-h-[44px] max-w-md items-center gap-2 rounded-full border py-1 pl-4 pr-1.5 text-sm shadow-lg animate-fade-in"
         >
-          <span>Your host jumped ahead of where you&apos;ve read.</span>
+          <span>Your host moved to a passage you haven&apos;t reached yet.</span>
           <button
             type="button"
             onClick={onJump}
             className="min-h-[40px] rounded-full bg-amber-700 px-3 font-semibold text-white active:scale-95 cursor-pointer"
           >
-            Jump
+            Go there
           </button>
           <button
             type="button"
             onClick={onDismiss}
-            aria-label="Dismiss host notice"
+            aria-label="Dismiss"
             style={{ color: 'var(--reader-muted)' }}
             className="flex min-h-[40px] min-w-[40px] items-center justify-center rounded-full cursor-pointer marge-hover"
           >

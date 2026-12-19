@@ -41,6 +41,7 @@ import {
   buildInsertNoteFtsSql,
   buildListAnnotationReactionOpsSql,
   buildListBookmarksSql,
+  buildListAllBookmarksSql,
   buildListDocumentAudioPathsSql,
   buildListDueOutboxSql,
   buildListPassageLinksSql,
@@ -808,6 +809,12 @@ export async function handleStorageRpc<M extends keyof StorageRpcMap>(
       const db = await ensureDb();
       const { cts_hash } = params as StorageRpcMap['listBookmarks']['params'];
       const q = buildListBookmarksSql(cts_hash);
+      return queryRows(db, q.sql, q.params).map(mapRowToBookmark) as StorageRpcMap[M]['result'];
+    }
+
+    case 'listAllBookmarks': {
+      const db = await ensureDb();
+      const q = buildListAllBookmarksSql();
       return queryRows(db, q.sql, q.params).map(mapRowToBookmark) as StorageRpcMap[M]['result'];
     }
 

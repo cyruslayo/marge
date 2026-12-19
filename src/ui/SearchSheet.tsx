@@ -10,6 +10,8 @@ interface SearchSheetProps {
   /** When set, scopes search to one book; when omitted, searches the whole library. */
   ctsHash?: string;
   title?: string;
+  /** Prefills the query, e.g. from the shelf's "Search your notes for" row. Optional. */
+  initialQuery?: string;
   onJumpToBlock: (ctsHash: string, blockIndex: number) => void;
 }
 
@@ -39,9 +41,14 @@ export function SearchSheet({
   onClose,
   ctsHash,
   title,
+  initialQuery,
   onJumpToBlock,
 }: SearchSheetProps) {
-  const [query, setQuery] = useState('');
+  const [query, setQuery] = useState(initialQuery ?? '');
+  // Each time the sheet opens, start from the query it was given.
+  useEffect(() => {
+    if (open) setQuery(initialQuery ?? '');
+  }, [open, initialQuery]);
   const [hits, setHits] = useState<SearchHit[]>([]);
   const [searching, setSearching] = useState(false);
 

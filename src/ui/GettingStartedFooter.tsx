@@ -12,7 +12,7 @@ const START_STEPS = [
     number: '01.',
     title: 'Drop an EPUB—or open Chapter I',
     detail:
-      'Add any DRM-free EPUB from your device, or explore the built-in sample edition of The Glass Archipelago right away.',
+      'Import an EPUB, PDF, DOCX, or Markdown file, or explore the built-in sample edition of The Glass Archipelago right away.',
   },
   {
     number: '02.',
@@ -128,7 +128,7 @@ export function GettingStartedFooter({
               Marge
             </span>
             <span aria-hidden="true">·</span>
-            <span>Quiet reading with spoiler-shielded shared margins</span>
+            <span>Quiet reading with spoiler-safe shared margins</span>
           </div>
 
           <div className="flex flex-wrap items-center gap-5">
@@ -141,10 +141,10 @@ export function GettingStartedFooter({
             </button>
             <button
               type="button"
-              onClick={() => onNavigateSection('spoiler-shield')}
+              onClick={() => onNavigateSection('spoiler-safe')}
               className="transition-colors hover:text-[#1C1917] cursor-pointer"
             >
-              Spoiler Shield
+              Spoiler-safe
             </button>
             <button
               type="button"

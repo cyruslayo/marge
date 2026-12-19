@@ -10,6 +10,7 @@
  * and never persists it.
  */
 import {
+  generateReadingPlan,
   isValidCivilDateString,
   type Milestone,
   type ReadingPlan,
@@ -357,6 +358,55 @@ function validateSessionInput(input: SessionInput): void {
   if (errors.length > 0) {
     throw new CircleRhythmHttpError(errors.join(' '), 0, 'INVALID_SESSION_INPUT', errors);
   }
+}
+
+/** Today's date on the local calendar, `YYYY-MM-DD`. */
+export function localTodayCivilDate(now: Date = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+}
+
+/**
+ * The "Finish by" date is the plan's targetDate. The server stores whole plans,
+ * so setting or clearing the date regenerates the plan from its existing units
+ * and schedule and saves it back through PUT /reading-plan.
+ *
+ * With no plan yet, `fallback` supplies the single unit (the whole book) and the
+ * start date. Throws ReadingPlanError when the date cannot be planned (for
+ * example a finish date before the start date).
+ */
+export function planWithFinishBy(
+  current: ReadingPlan | null,
+  targetDate: string | null,
+  fallback: { title: string; weight: number; startDate: string }
+): ReadingPlan {
+  const units: ReadingUnit[] = current
+    ? current.units
+    : [{ title: fallback.title, weight: fallback.weight }];
+  return generateReadingPlan({
+    units,
+    startDate: current ? current.startDate : fallback.startDate,
+    targetDate,
+    allowedWeekdays: current ? current.allowedWeekdays : undefined,
+    blackoutDates: current ? current.blackoutDates : undefined,
+  });
+}
+
+/**
+ * "Finish by 14 Feb" (adds the year when it is not the current one). Returns
+ * null for a missing or malformed date so callers can skip the line.
+ */
+export function formatFinishByLabel(targetDate: string | null | undefined, now: Date = new Date()): string | null {
+  if (!targetDate || !isValidCivilDateString(targetDate)) return null;
+  const [y, m, d] = targetDate.split('-').map(Number);
+  const sameYear = y === now.getFullYear();
+  const day = new Intl.DateTimeFormat(undefined, {
+    day: 'numeric',
+    month: 'short',
+    ...(sameYear ? {} : { year: 'numeric' }),
+    timeZone: 'UTC',
+  }).format(new Date(Date.UTC(y, m - 1, d)));
+  return `Finish by ${day}`;
 }
 
 export function createCircleRhythmClient(options: CircleRhythmClientOptions = {}): CircleRhythmClient {

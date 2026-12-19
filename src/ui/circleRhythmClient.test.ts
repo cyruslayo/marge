@@ -4,7 +4,10 @@ import {
   buildCalendarFeedUrl,
   createCircleRhythmClient,
   CircleRhythmHttpError,
+  formatFinishByLabel,
   isReadingPlan,
+  localTodayCivilDate,
+  planWithFinishBy,
   type CircleSession,
 } from './circleRhythmClient';
 
@@ -279,5 +282,64 @@ describe('circleRhythmClient error handling', () => {
     await clientWith(fetchFn).getReadingPlan('g1', { signal: controller.signal });
     const [, init] = fetchFn.mock.calls[0] as unknown as [string, RequestInit];
     expect(init.signal).toBe(controller.signal);
+  });
+});
+describe('finish-by date on the reading plan', () => {
+  it('regenerates an existing plan with the new target and keeps its units and schedule', () => {
+    const current = makePlan();
+    const next = planWithFinishBy(current, '2099-03-01', {
+      title: 'Ignored',
+      weight: 1,
+      startDate: '2000-01-01',
+    });
+    expect(next.targetDate).toBe('2099-03-01');
+    expect(next.startDate).toBe(current.startDate);
+    expect(next.units).toEqual(current.units);
+    expect(next.allowedWeekdays).toEqual(current.allowedWeekdays);
+    // The final milestone snaps to an allowed reading day on or before the target.
+    const lastDue = next.milestones[next.milestones.length - 1].dueDate;
+    expect(lastDue).not.toBeNull();
+    expect(lastDue! <= '2099-03-01').toBe(true);
+  });
+
+  it('clears the target date while keeping the plan', () => {
+    const dated = planWithFinishBy(makePlan(), '2099-03-01', {
+      title: 'Ignored',
+      weight: 1,
+      startDate: '2000-01-01',
+    });
+    const cleared = planWithFinishBy(dated, null, { title: 'Ignored', weight: 1, startDate: '2000-01-01' });
+    expect(cleared.targetDate).toBeNull();
+    expect(cleared.units).toEqual(dated.units);
+    expect(cleared.milestones.every((m) => m.dueDate === null)).toBe(true);
+  });
+
+  it('builds a one-unit plan from the fallback when the circle has no plan yet', () => {
+    const plan = planWithFinishBy(null, '2099-03-01', {
+      title: 'The Lantern',
+      weight: 1,
+      startDate: '2099-01-01',
+    });
+    expect(plan.units).toEqual([{ title: 'The Lantern', weight: 1 }]);
+    expect(plan.startDate).toBe('2099-01-01');
+    expect(plan.targetDate).toBe('2099-03-01');
+  });
+
+  it('rejects a finish date before the start date', () => {
+    expect(() =>
+      planWithFinishBy(null, '2000-01-01', { title: 'Book', weight: 1, startDate: '2099-01-01' })
+    ).toThrow();
+  });
+
+  it('formats a label and omits the year in the current year', () => {
+    const now = new Date(2026, 5, 1);
+    expect(formatFinishByLabel('2026-02-14', now)).toMatch(/^Finish by .*14/);
+    expect(formatFinishByLabel('2027-02-14', now)).toMatch(/2027/);
+    expect(formatFinishByLabel(null, now)).toBeNull();
+    expect(formatFinishByLabel('not-a-date', now)).toBeNull();
+  });
+
+  it('gives today as a local civil date', () => {
+    expect(localTodayCivilDate(new Date(2026, 11, 18, 23, 30))).toBe('2026-12-18');
   });
 });

@@ -351,7 +351,7 @@ export function resolveActiveBeat(progress: number, totalBeats: number): number 
   return Math.min(totalBeats - 1, Math.floor(p * totalBeats));
 }
 
-/** Spoiler Shield rule: notes anchored at or before the reader's chapter are visible. */
+/** Spoiler-safe rule: notes anchored at or before the reader's chapter are visible. */
 export function isNoteRevealed(noteChapter: number, readerChapter: number): boolean {
   return noteChapter <= readerChapter;
 }

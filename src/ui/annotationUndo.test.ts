@@ -198,7 +198,7 @@ async function tapMark() {
 
 async function writeNote(text: string) {
   await choosePassage();
-  await press('Comment');
+  await press('Note');
   const field = document.querySelector('textarea')!;
   await act(async () => {
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, text);
@@ -207,10 +207,16 @@ async function writeNote(text: string) {
   await press('Save');
 }
 
+/** From the note composer, the mic opens the recorder. */
+async function openMemoRecorder() {
+  await press('Record a voice note');
+  await press('Start Mic');
+}
+
 async function recordMemo() {
   await choosePassage();
-  await press('Voice');
-  await press('Start Mic');
+  await press('Note');
+  await openMemoRecorder();
 }
 
 describe('Cancel, Undo and Delete', () => {
@@ -246,9 +252,10 @@ describe('Cancel, Undo and Delete', () => {
 
     await tapMark();
     expect(document.querySelector('[aria-label="Margin thread"]')).toBeNull();
-    for (const name of ['Remove highlight', 'Comment', 'Voice', 'Close menu']) {
+    for (const name of ['Remove highlight', 'Note', 'Close menu']) {
       expect(button(name), name).toBeDefined();
     }
+    expect(button('Voice')).toBeUndefined();
     expect(button('Copy quote')).toBeUndefined();
 
     await press('Remove highlight');
@@ -261,7 +268,7 @@ describe('Cancel, Undo and Delete', () => {
   it('cancels a draft note, and undoes both adding and deleting one', async () => {
     await openReader();
     await choosePassage();
-    await press('Comment');
+    await press('Note');
     await press('Cancel');
     expect(document.querySelector('textarea')).toBeNull();
     expect(rows()).toHaveLength(0);
@@ -288,7 +295,8 @@ describe('Cancel, Undo and Delete', () => {
     await press('Discard');
     expect(backend.recorderCancelled).toBe(cancelled + 1);
 
-    await recordMemo();
+    // Discard returns to the note composer, so the mic is pressed again from there.
+    await openMemoRecorder();
     await press('Stop');
     expect(button('Play')).toBeDefined();
     expect(button('Save')).toBeDefined();

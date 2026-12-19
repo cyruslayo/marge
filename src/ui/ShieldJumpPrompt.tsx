@@ -8,8 +8,8 @@ interface ShieldJumpPromptProps {
 }
 
 /**
- * Asks before a Zoom for Context jumps past the watermark. "Stay" is the focused default, and
- * Escape or a click outside the card also stays.
+ * Asks before a jump to a passage that holds notes from later in the book. "Stay here" is the
+ * focused default, and Escape or a click outside the card also stays.
  */
 export function ShieldJumpPrompt({ open, onJump, onStay }: ShieldJumpPromptProps) {
   const dialogRef = useRef<HTMLDivElement | null>(null);
@@ -53,7 +53,7 @@ export function ShieldJumpPrompt({ open, onJump, onStay }: ShieldJumpPromptProps
         className="w-full max-w-sm rounded-2xl border p-5 shadow-2xl outline-none"
       >
         <p id="shield-jump-title" className="text-base leading-relaxed">
-          This passage is ahead of where you&apos;ve read. Jump anyway?
+          You&apos;re about to see notes from later in the book.
         </p>
         <div className="mt-5 flex justify-end gap-2">
           <button
@@ -66,14 +66,14 @@ export function ShieldJumpPrompt({ open, onJump, onStay }: ShieldJumpPromptProps
             }}
             className="min-h-[44px] rounded-xl border px-4 text-sm font-medium cursor-pointer marge-hover"
           >
-            Stay
+            Stay here
           </button>
           <button
             type="button"
             onClick={onJump}
             className="min-h-[44px] rounded-xl bg-amber-700 px-4 text-sm font-semibold text-white active:scale-95 cursor-pointer"
           >
-            Jump
+            Go anyway
           </button>
         </div>
       </div>

@@ -11,7 +11,9 @@ import {
   type MeResponse,
   type NotificationPrefs,
 } from '../workers/syncClient';
+import { FEATURES } from '../config/features';
 import { BottomSheet } from './BottomSheet';
+import { countVisibleUnread, isVisibleNotification } from './notificationVisibility';
 
 interface NotificationsSheetProps {
   open: boolean;
@@ -25,15 +27,17 @@ interface NotificationsSheetProps {
 
 type PushState = 'unknown' | 'unsupported' | 'blocked' | 'off' | 'on' | 'working';
 
+// Simplicity audit 4.10: keep only replies and invites. Live Stage (4.3) and
+// author beta drafts (Author Beta Circle) are hidden while their flags are off.
 const PREF_ROWS: Array<{
   key: 'replies' | 'circle_activity' | 'live_stage' | 'host_alerts';
   label: string;
   hint: string;
 }> = [
   { key: 'replies', label: 'Replies', hint: 'Someone answers a note you wrote' },
-  { key: 'circle_activity', label: 'Circle activity', hint: 'New notes and voice memos in your Circles' },
+  { key: 'circle_activity', label: 'Circle activity', hint: 'New notes in your Circles' },
   { key: 'live_stage', label: 'Live Stage', hint: 'A Circle starts reading together live' },
-  { key: 'host_alerts', label: 'Host alerts', hint: 'Join requests and new author drafts' },
+  { key: 'host_alerts', label: 'Host alerts', hint: 'Join requests to your Circles' },
 ];
 
 function urlBase64ToUint8Array(base64: string): Uint8Array<ArrayBuffer> {
@@ -82,6 +86,7 @@ export function NotificationsSheet({
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const signedIn = Boolean(me?.user);
+  const visibleItems = items.filter(isVisibleNotification);
 
   const publishUnread = useCallback(
     (count: number) => {
@@ -109,7 +114,7 @@ export function NotificationsSheet({
       .then(([list, nextPrefs]) => {
         if (cancelled) return;
         setItems(list.notifications);
-        publishUnread(list.unread_count);
+        publishUnread(countVisibleUnread(list.notifications));
         setPrefs(nextPrefs);
       })
       .catch(() => {
@@ -250,12 +255,13 @@ export function NotificationsSheet({
   async function markAllRead() {
     if (!signedIn || unread === 0) return;
     try {
-      const result = await markNotificationsRead({ all: true });
+      await markNotificationsRead({ all: true });
       const readAt = Date.now();
       setItems((current) =>
         current.map((item) => (item.read_at == null ? { ...item, read_at: readAt } : item))
       );
-      publishUnread(result.unread_count);
+      // "All" covers hidden kinds too, so nothing visible or hidden stays unread.
+      publishUnread(0);
     } catch {
       setNotice('Could not mark notifications read.');
     }
@@ -340,7 +346,7 @@ export function NotificationsSheet({
             {prefs && (
               <fieldset className="space-y-1 border-t border-stone-100 pt-3">
                 <legend className="sr-only">Notification categories</legend>
-                {PREF_ROWS.map((row) => (
+                {PREF_ROWS.filter((row) => row.key !== 'live_stage' || FEATURES.liveStage).map((row) => (
                   <label
                     key={row.key}
                     className="flex min-h-[44px] cursor-pointer items-center justify-between gap-3 rounded-lg px-1 hover:bg-stone-50"
@@ -384,16 +390,16 @@ export function NotificationsSheet({
 
           {loading ? (
             <p className="py-8 text-center text-sm text-stone-500">Loading notifications…</p>
-          ) : items.length === 0 ? (
+          ) : visibleItems.length === 0 ? (
             <div className="rounded-2xl border border-stone-200 bg-white p-6 text-center">
               <p className="text-sm text-stone-700">No notifications yet.</p>
               <p className="mt-1 text-xs text-stone-500">
-                Replies, Circle notes and Live Stage alerts will appear here.
+                Replies and Circle notes will appear here.
               </p>
             </div>
           ) : (
             <ul className="space-y-2">
-              {items.map((item) => (
+              {visibleItems.map((item) => (
                 <li key={item.id}>
                   <button
                     type="button"

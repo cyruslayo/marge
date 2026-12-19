@@ -30,6 +30,7 @@ import {
   type WebRtcSignalPayload,
 } from '../workers/syncClient';
 import { ActionDock } from './ActionDock';
+import { FEATURES } from '../config/features';
 import { CheckpointCard } from './CheckpointCard';
 import { BetaFormCard, isBetaFormDone } from './BetaFormCard';
 import { HostJumpToast } from './HostJumpToast';
@@ -39,11 +40,22 @@ import { NoteSheet } from './NoteSheet';
 import { CommentaryBar } from './CommentaryBar';
 import { ReadAloudBar } from './ReadAloudBar';
 import { scrollBehavior } from './motion';
-import { useReadAloud } from './useReadAloud';
+import { isReadableBlock, useReadAloud } from './useReadAloud';
+import {
+  canHighlightSentences,
+  charRect,
+  clearReadAloudHighlight,
+  findReadAloudStart,
+  firstRangeRect,
+  setReadAloudHighlight,
+  type ReadAloudStartPoint,
+} from './readAloudFollow';
+import { rangeForOffsets } from './domOffsets';
+import { PAGE_GAP_PX } from './usePaginatedNavigation';
 
-const ChapterPulseSheet = lazy(() =>
-  import('./ChapterPulseSheet').then((m) => ({ default: m.ChapterPulseSheet }))
-);
+/** Height of the reader's top bar in the scroll view: text under it does not count as seen. */
+const READ_ALOUD_TOP_PX = 80;
+
 const GroupSheet = lazy(() => import('./GroupSheet').then((m) => ({ default: m.GroupSheet })));
 const SearchSheet = lazy(() => import('./SearchSheet').then((m) => ({ default: m.SearchSheet })));
 const ShareCardSheet = lazy(() =>
@@ -69,6 +81,7 @@ import {
 import { applyDocumentTheme, loadReaderPrefs, type ReaderPrefs, saveReaderPrefs } from './readerPrefs';
 import { computeProgressPct } from './readingPosition';
 import { ShieldJumpPrompt } from './ShieldJumpPrompt';
+import { CircleSheet } from './CircleSheet';
 import { ThreadPanel, useSidePanelFits } from './ThreadPanel';
 import { TocSheet } from './TocSheet';
 import { TypographySheet } from './TypographySheet';
@@ -114,7 +127,7 @@ interface ReaderViewProps {
 /** How long the pulse on a jumped-to block lasts. */
 const PULSE_MS = 2400;
 
-type ActiveSheet = 'none' | 'toc' | 'typography' | 'group' | 'pulse' | 'search';
+type ActiveSheet = 'none' | 'toc' | 'typography' | 'group' | 'circle' | 'search';
 const HINT_DISMISSED_KEY = 'marge:reader-hint-dismissed';
 
 export function ReaderView({
@@ -134,7 +147,6 @@ export function ReaderView({
   const [userId] = useState(() => getClientUserId());
   const activeGroupId = groupId || DEFAULT_GROUP_ID;
 
-  const [debriefMode, setDebriefMode] = useState(false);
   const [selection, setSelection] = useState<SelectionResult | null>(null);
   const [activeThread, setActiveThread] = useState<ActiveThreadState | null>(null);
   const [activeSheet, setActiveSheet] = useState<ActiveSheet>('none');
@@ -187,14 +199,20 @@ export function ReaderView({
     bumpAnnotations,
   } = useReaderDocument({
     docMeta,
-    debriefMode,
     canvasEl,
     readingMode: prefs.readingMode,
     groupId: activeGroupId,
     userId,
   });
 
-  const readAloud = useReadAloud({ doc });
+  // Word boundaries arrive from the speech engine; the handler needs navigation set up below.
+  const readAloudWordRef = useRef<(blockIndex: number, charIndex: number) => void>(() => {});
+  const readAloud = useReadAloud({
+    doc,
+    onWord: useCallback((blockIndex: number, charIndex: number) => {
+      readAloudWordRef.current(blockIndex, charIndex);
+    }, []),
+  });
 
   const updatePrefs = useCallback((patch: Partial<ReaderPrefs>) => {
     setPrefs((prev) => {
@@ -255,7 +273,7 @@ export function ReaderView({
     }, []),
   });
 
-  /** Scroll to a block and pulse it. Leaves debrief mode as it is. */
+  /** Scroll to a block and pulse it. */
   const pulseBlock = useCallback(
     (targetChapter: number, blockIndex: number) => {
       nav.jumpToLocation(targetChapter, blockIndex, undefined, true);
@@ -267,32 +285,40 @@ export function ReaderView({
     [nav]
   );
 
-  const focusAndPulseBlock = useCallback(
-    (targetChapter: number, blockIndex: number) => {
-      setDebriefMode(true);
-      pulseBlock(targetChapter, blockIndex);
-    },
-    [pulseBlock]
-  );
-
-  // A notebook jump lands after the saved position is restored (that happens in a layout
-  // effect once loading ends), so it waits one frame. Debrief mode is not turned on.
+  // A notebook or library-bookmark jump lands after the saved position is restored (a layout
+  // effect once loading ends) and after web fonts settle, since a font swap re-counts the
+  // pages and would otherwise leave the reader a page short of the mark.
   useEffect(() => {
     if (!pendingJump || loading || !doc) return;
-    const frame = window.requestAnimationFrame(() => {
-      const target = doc.blocks.find((b) => b.block_index === pendingJump.blockIndex);
-      if (target) pulseBlock(target.chapter_index, target.block_index);
-      onPendingJumpHandled?.();
+    let cancelled = false;
+    let frame = 0;
+    const fontsReady: Promise<unknown> =
+      typeof document !== 'undefined' && document.fonts?.ready
+        ? document.fonts.ready
+        : Promise.resolve();
+    void fontsReady.then(() => {
+      if (cancelled) return;
+      frame = window.requestAnimationFrame(() => {
+        frame = window.requestAnimationFrame(() => {
+          if (cancelled) return;
+          const target = doc.blocks.find((b) => b.block_index === pendingJump.blockIndex);
+          if (target) pulseBlock(target.chapter_index, target.block_index);
+          onPendingJumpHandled?.();
+        });
+      });
     });
-    return () => window.cancelAnimationFrame(frame);
+    return () => {
+      cancelled = true;
+      window.cancelAnimationFrame(frame);
+    };
   }, [pendingJump, loading, doc, pulseBlock, onPendingJumpHandled]);
 
   // Jumps past the watermark wait for the reader while the shield is on. Others jump at once.
   const shieldGuard = useShieldGuardedFocus({
     doc,
-    shieldOn: !debriefMode,
+    shieldOn: true,
     highWaterBlock,
-    focus: focusAndPulseBlock,
+    focus: pulseBlock,
   });
 
   const commentary = useCommentaryMode(annotationsByBlock);
@@ -331,10 +357,8 @@ export function ReaderView({
     roster,
     isSyncedGroup,
     hasE2eeKey,
-    lastLoungeMessage,
     syncOutgoingAnnotation,
     syncOutgoingDeletion,
-    broadcastHostFocus,
     sendWs,
   } = useGroupSync({
     doc,
@@ -360,10 +384,11 @@ export function ReaderView({
   const groupEntitlements = groupMeta?.entitlements ?? null;
   const liveStageAllowed = groupEntitlements?.liveStageAllowed ?? false;
 
+  // Live Stage is parked (Simplicity audit): with the flag off the hook stays inert.
   const liveStage = useLiveStage({
     doc,
     userId,
-    isSyncedGroup,
+    isSyncedGroup: isSyncedGroup && FEATURES.liveStage,
     sendWs,
     onPulseBlock: pulseBlock,
   });
@@ -371,10 +396,11 @@ export function ReaderView({
   webrtcHandlerRef.current = (from, p) => void liveStage.handleWebRtcSignal(from, p);
   stageControlHandlerRef.current = liveStage.handleStageControl;
 
+  // Reading-time collection belongs to Chapter Pulse analytics, so it stays off until that flag is on.
   useReadingTelemetry({
     ctsHash: doc?.cts_hash,
     groupId: activeGroupId,
-    groupMode: groupMeta?.mode,
+    groupMode: FEATURES.pulseAnalytics ? groupMeta?.mode : undefined,
     activeBlockIndex: position?.blockIndex ?? highWaterBlock,
     blockMeta: (blockIndex) => {
       const blk = doc?.blocks.find((b) => b.block_index === blockIndex);
@@ -401,6 +427,7 @@ export function ReaderView({
   const [dismissedDraftRevision, setDismissedDraftRevision] = useState<number | null>(null);
 
   const pendingDraftRevision =
+    FEATURES.authorBeta &&
     isSyncedGroup &&
     groupMeta?.mode === 'author_beta' &&
     groupMeta.current_revision &&
@@ -488,16 +515,21 @@ export function ReaderView({
       return;
     }
     let active = true;
-    void listGroupCheckpoints(activeGroupId)
-      .then((list) => {
-        if (active) setCheckpoints(list);
-      })
-      .catch(() => {});
-    void listBetaForms(activeGroupId)
-      .then((list) => {
-        if (active) setBetaForms(list);
-      })
-      .catch(() => {});
+    // Parked features (Simplicity audit): skip each fetch while its flag is off.
+    if (FEATURES.checkpoints) {
+      void listGroupCheckpoints(activeGroupId)
+        .then((list) => {
+          if (active) setCheckpoints(list);
+        })
+        .catch(() => {});
+    }
+    if (FEATURES.authorBeta) {
+      void listBetaForms(activeGroupId)
+        .then((list) => {
+          if (active) setBetaForms(list);
+        })
+        .catch(() => {});
+    }
     return () => {
       active = false;
     };
@@ -505,14 +537,14 @@ export function ReaderView({
 
   // Every synced Circle can host chapter polls, not only author_beta Circles.
   const activeCheckpoint =
-    isSyncedGroup
+    isSyncedGroup && FEATURES.checkpoints
       ? checkpoints.find(
           (cp) => cp.chapter_index === activeChapterIndex && !dismissedCheckpoints.has(cp.id)
         ) ?? null
       : null;
   // Card queue: forms take precedence over polls at the same chapter end.
   const activeForm =
-    isSyncedGroup
+    isSyncedGroup && FEATURES.authorBeta
       ? betaForms.find(
           (f) =>
             f.kind === 'chapter' &&
@@ -522,7 +554,7 @@ export function ReaderView({
         ) ?? null
       : null;
   const finalForm =
-    isSyncedGroup && groupMeta?.mode === 'author_beta'
+    FEATURES.authorBeta && isSyncedGroup && groupMeta?.mode === 'author_beta'
       ? betaForms.find(
           (f) => f.kind === 'final' && !dismissedForms.has(f.id) && !isBetaFormDone(f.id, userId)
         ) ?? null
@@ -546,10 +578,16 @@ export function ReaderView({
   }, []);
 
   // How far through this chapter, 0 at the start and 1 at the end in both reading modes.
+  // Before the open chapter's pages are counted, the saved spot stands in, so a placeholder
+  // page count never reads as the end of the book and never sets off the finished message.
+  const savedChapterRatio =
+    position?.chapterIndex === activeChapterIndex ? position.chapterRatio : 0;
   const chapterFraction = isPaginated
-    ? nav.totalPages > 1
-      ? nav.currentPage / (nav.totalPages - 1)
-      : 1
+    ? !nav.pagesMeasured
+      ? savedChapterRatio
+      : nav.totalPages > 1
+        ? nav.currentPage / (nav.totalPages - 1)
+        : 1
     : position?.chapterIndex === activeChapterIndex
       ? position.chapterRatio
       : 0;
@@ -559,8 +597,10 @@ export function ReaderView({
 
   // Lets the position flush record the percent shown here, including the paginated last page.
   useEffect(() => {
-    if (doc) progressPctRef.current = currentProgressPct;
-  }, [doc, currentProgressPct, progressPctRef]);
+    if (!doc) return;
+    // An unmeasured page count is a guess; the save falls back to the saved spot instead.
+    progressPctRef.current = isPaginated && !nav.pagesMeasured ? null : currentProgressPct;
+  }, [doc, currentProgressPct, progressPctRef, isPaginated, nav.pagesMeasured]);
 
   // The finished card celebrates what this reader actually left in the book.
   const bookHighlights = useMemo(() => {
@@ -597,6 +637,8 @@ export function ReaderView({
   const finishCelebratedRef = useRef(false);
   useEffect(() => {
     if (!doc || currentProgressPct < 100 || docMeta.finished_at != null) return;
+    // Only a counted page can prove the reader reached the end.
+    if (isPaginated && !nav.pagesMeasured) return;
     if (finishCelebratedRef.current) return;
     finishCelebratedRef.current = true;
     const key = `marge:finished-card:${docMeta.cts_hash}`;
@@ -607,7 +649,7 @@ export function ReaderView({
       // Session storage can be blocked; still celebrate once for this mount.
     }
     setFinishedBanner(true);
-  }, [doc, currentProgressPct, docMeta.cts_hash, docMeta.finished_at]);
+  }, [doc, currentProgressPct, docMeta.cts_hash, docMeta.finished_at, isPaginated, nav.pagesMeasured]);
 
   const refreshBookmarks = useCallback(async () => {
     if (!doc || typeof storageClient.listBookmarks !== 'function') return;
@@ -717,39 +759,141 @@ export function ReaderView({
     tracker.lastBlock = currentBlockIndex;
   }, [doc, currentBlockIndex]);
 
-  // Follow the spoken paragraph: turn the page in paginated mode, or bring it into view.
-  const lastAutoScrolledRef = useRef<number | null>(null);
-  useEffect(() => {
-    const index = readAloud.activeBlockIndex;
-    if (index == null || !doc || loading) return;
-    if (lastAutoScrolledRef.current === index) return;
-    const block = doc.blocks.find((b) => b.block_index === index);
-    if (!block) return;
-    lastAutoScrolledRef.current = index;
-    if (prefs.readingMode === 'paginated' || block.chapter_index !== activeChapterIndex) {
-      nav.jumpToLocation(block.chapter_index, index);
+  // Read-aloud follows the page and the page follows read-aloud. `followedPageRef` is the
+  // page read-aloud last showed (page -1: any page of that chapter, while a chapter change
+  // it asked for lands). Any other page change while playing is the reader's own turn.
+  const followedPageRef = useRef<{ chapter: number; page: number } | null>(null);
+  const lastFollowRef = useRef<string | null>(null);
+  const readingModeRef = useRef(prefs.readingMode);
+  readingModeRef.current = prefs.readingMode;
+  const showPageAtRef = useRef(nav.showPageAt);
+  showPageAtRef.current = nav.showPageAt;
+  const activeChapterRef = useRef(activeChapterIndex);
+  activeChapterRef.current = activeChapterIndex;
+
+  /** Turn to (or scroll to) where `rect` is, so the words being spoken are on screen. */
+  const bringReadAloudIntoView = useCallback((rect: { left: number; top: number; bottom: number }) => {
+    if (readingModeRef.current === 'paginated') {
+      const page = showPageAtRef.current(rect.left);
+      if (page !== null) followedPageRef.current = { chapter: activeChapterRef.current, page };
       return;
     }
-    const el = canvasEl?.querySelector<HTMLElement>(`[data-block-index="${index}"]`);
-    if (!el) return;
-    const rect = el.getBoundingClientRect();
-    if (rect.top < 80 || rect.bottom > window.innerHeight - 80) {
-      el.scrollIntoView({ behavior: scrollBehavior(), block: 'center' });
+    // The spoken line stays clear of the read-aloud bar as well as the bottom of the screen.
+    const bar = document.querySelector('[aria-label="Read aloud controls"]');
+    const barTop = bar ? bar.getBoundingClientRect().top - 16 : window.innerHeight;
+    const bottomLimit = Math.min(window.innerHeight - READ_ALOUD_TOP_PX, barTop);
+    if (rect.top < READ_ALOUD_TOP_PX || rect.bottom > bottomLimit) {
+      window.scrollBy({ top: rect.top - READ_ALOUD_TOP_PX - 16, behavior: scrollBehavior() });
     }
+  }, []);
+
+  // A sentence that runs onto the next page turns it at the word that crosses over, when the
+  // voice reports word boundaries; otherwise the next sentence turns it.
+  readAloudWordRef.current = (blockIndex, charIndex) => {
+    const el = canvasEl?.querySelector(`[data-block-index="${blockIndex}"]`);
+    const rect = el ? charRect(el, charIndex) : null;
+    if (rect) bringReadAloudIntoView(rect);
+  };
+
+  // Highlight exactly the sentence being spoken and keep it on screen.
+  useEffect(() => {
+    const active = readAloud.activeRange;
+    if (!active) {
+      lastFollowRef.current = null;
+      followedPageRef.current = null;
+      clearReadAloudHighlight();
+      return;
+    }
+    if (!doc || loading) return;
+    if (active.chapterIndex !== activeChapterIndex) {
+      const key = `chapter:${active.chapterIndex}:${active.blockIndex}`;
+      if (lastFollowRef.current === key) return;
+      lastFollowRef.current = key;
+      followedPageRef.current = { chapter: active.chapterIndex, page: -1 };
+      nav.jumpToLocation(active.chapterIndex, active.blockIndex);
+      return;
+    }
+    // Reflow (such as the bar opening) can move the sentence to another page: follow it again.
+    const key = `${active.blockIndex}:${active.start}:${nav.layoutVersion}`;
+    if (lastFollowRef.current === key) return;
+    // A tick later, so a page resolved for a new chapter has been applied first (a timer, not
+    // a frame, so it still runs while the tab is in the background). The key is recorded only
+    // once it runs: a re-render that cancels it schedules it again.
+    const timer = window.setTimeout(() => {
+      const el = canvasEl?.querySelector(`[data-block-index="${active.blockIndex}"]`);
+      const range = el ? rangeForOffsets(el, active.start, active.end) : null;
+      if (!range) return;
+      lastFollowRef.current = key;
+      setReadAloudHighlight(range);
+      const rect = firstRangeRect(range);
+      if (rect) bringReadAloudIntoView(rect);
+    }, 0);
+    return () => window.clearTimeout(timer);
   }, [
-    readAloud.activeBlockIndex,
+    readAloud.activeRange,
     doc,
     loading,
-    prefs.readingMode,
     activeChapterIndex,
     canvasEl,
     nav.jumpToLocation,
+    nav.layoutVersion,
+    bringReadAloudIntoView,
   ]);
 
+  useEffect(() => clearReadAloudHighlight, []);
+
+  /** The first word on screen, where reading starts. */
+  const findReadAloudStartPoint = useCallback((): ReadAloudStartPoint | null => {
+    if (!doc || !canvasEl) return null;
+    const readable = new Set(
+      chapterBlocks.filter(isReadableBlock).map((block) => block.block_index)
+    );
+    const viewport =
+      prefs.readingMode === 'paginated'
+        ? {
+            mode: 'paginated' as const,
+            currentPage: nav.currentPage,
+            stride: (canvasEl.parentElement?.clientWidth ?? 0) + PAGE_GAP_PX,
+          }
+        : { mode: 'scroll' as const, topOffset: READ_ALOUD_TOP_PX };
+    return findReadAloudStart(canvasEl, viewport, (index) => readable.has(index));
+  }, [doc, canvasEl, chapterBlocks, prefs.readingMode, nav.currentPage]);
+
+  const startReadAloudHere = useCallback(() => {
+    const point = findReadAloudStartPoint();
+    followedPageRef.current = { chapter: activeChapterIndex, page: nav.currentPage };
+    if (point) readAloud.start(point.blockIndex, point.charOffset);
+    else readAloud.start(chapterStartBlock);
+  }, [findReadAloudStartPoint, readAloud, activeChapterIndex, nav.currentPage, chapterStartBlock]);
+
+  // Turning the page by hand while listening moves the reading to the top of the new page.
+  const readAloudPlaying = readAloud.status === 'playing';
+  const seenLayoutVersionRef = useRef(nav.layoutVersion);
+  useEffect(() => {
+    const reflowed = seenLayoutVersionRef.current !== nav.layoutVersion;
+    seenLayoutVersionRef.current = nav.layoutVersion;
+    if (!readAloudPlaying || prefs.readingMode !== 'paginated' || loading) return;
+    const followed = followedPageRef.current;
+    if (!followed) return;
+    if (followed.chapter === activeChapterIndex) {
+      if (followed.page === nav.currentPage) return;
+      // The chapter read-aloud asked for is still settling; its follow records the page.
+      if (followed.page === -1) return;
+      // The page moved because the text reflowed, not because the reader turned it; the
+      // follow effect brings the spoken sentence back into view.
+      if (reflowed) return;
+    }
+    // A tick later, once the turned page is laid out.
+    const timer = window.setTimeout(() => startReadAloudHere(), 0);
+    return () => window.clearTimeout(timer);
+    // Only page and chapter changes matter here; startReadAloudHere reads the latest layout.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [nav.currentPage, nav.layoutVersion, activeChapterIndex, readAloudPlaying, prefs.readingMode, loading]);
+
   const toggleReadAloud = useCallback(() => {
-    if (readAloud.status === 'idle') readAloud.start(currentBlockIndex);
+    if (readAloud.status === 'idle') startReadAloudHere();
     else readAloud.stop();
-  }, [readAloud, currentBlockIndex]);
+  }, [readAloud, startReadAloudHere]);
 
   const toggleCurrentBookmark = useCallback(async () => {
     if (!doc || !currentBlock || typeof storageClient.toggleBookmark !== 'function') return;
@@ -856,11 +1000,10 @@ export function ReaderView({
   const isSealed = useCallback(
     (ann: VisibleAnnotation) => {
       if (ann.unlock_at_block == null) return false;
-      if (debriefMode) return false;
       if (isOwnAnnotation(ann, userId, getOwnUserIds())) return false;
       return highWaterBlock < ann.unlock_at_block;
     },
-    [debriefMode, userId, highWaterBlock]
+    [userId, highWaterBlock]
   );
 
   const openShareCard = useCallback((payload: ShareCardQuotePayload) => {
@@ -964,16 +1107,12 @@ export function ReaderView({
         progressPct={currentProgressPct}
         chapterNumber={currentChapterNumber}
         chapterFraction={chapterFraction}
-        debriefMode={debriefMode}
         hasChapters={chapterList.length > 1}
         hasReturnLocation={nav.hasReturnLocation}
         syncStatus={connectionStatus}
         hasActiveGroup={isSyncedGroup}
         isBookmarked={isCurrentBookmarked}
         onToggleBookmark={() => void toggleCurrentBookmark()}
-        listening={readAloud.status !== 'idle'}
-        readAloudSupported={readAloud.supported}
-        onToggleListen={toggleReadAloud}
         remainingChapterWords={remainingWords.chapter}
         remainingBookWords={remainingWords.book}
         onBack={() => {
@@ -983,11 +1122,10 @@ export function ReaderView({
         onOpenToc={() => setActiveSheet('toc')}
         onOpenTypography={() => setActiveSheet('typography')}
         onOpenGroup={() => setActiveSheet('group')}
-        onOpenPulse={() => setActiveSheet('pulse')}
+        onOpenCircle={() => setActiveSheet('circle')}
         onOpenSearch={() => setActiveSheet('search')}
         commentaryEnabled={commentary.enabled}
         onToggleCommentary={() => commentary.setEnabled((v) => !v)}
-        onToggleSpoilerShield={() => setDebriefMode((prev) => !prev)}
         onScrubPage={nav.handleScrubPage}
         onReturnToPreviousSpot={nav.returnToPreviousSpot}
         onDismissReturnLocation={nav.dismissReturnLocation}
@@ -1022,7 +1160,8 @@ export function ReaderView({
         pendingPageTargetRef={nav.pendingPageTargetRef}
         wasRecentSwipe={wasRecentSwipe}
         pulsedBlockIndex={pulsedBlockIndex}
-        activeReadBlockIndex={readAloud.activeBlockIndex}
+        activeReadBlockIndex={canHighlightSentences() ? null : readAloud.activeBlockIndex}
+        reserveReadAloudBar={readAloud.status !== 'idle'}
         onCanvasRef={setCanvasEl}
         onCenterTap={() => setChromeVisible((prev) => !prev)}
         onTurnPage={nav.handleTurnPage}
@@ -1055,10 +1194,18 @@ export function ReaderView({
         progressPct={currentProgressPct}
         bookmarks={bookmarks}
         onClose={() => setActiveSheet('none')}
-        onSelectEntry={(ch, blk, anchor) => nav.jumpToLocation(ch, blk, anchor, false)}
+        onSelectEntry={(ch, blk, anchor) => {
+          // An entry without a block goes to its chapter's first block, which is what the guard checks.
+          const guardBlock = blk ?? chapterList.find((c) => c.chapter_index === ch)?.start_block ?? 0;
+          shieldGuard.requestJump(guardBlock, isSyncedGroup, () =>
+            nav.jumpToLocation(ch, blk, anchor, false)
+          );
+        }}
         onSelectBookmark={(bookmark) => {
           setActiveSheet('none');
-          nav.jumpToLocation(bookmark.chapter_index, bookmark.block_index, undefined, false);
+          shieldGuard.requestJump(bookmark.block_index, isSyncedGroup, () =>
+            nav.jumpToLocation(bookmark.chapter_index, bookmark.block_index, undefined, false)
+          );
         }}
         onDeleteBookmark={(bookmark) => {
           if (typeof storageClient.deleteBookmark !== 'function') return;
@@ -1074,6 +1221,9 @@ export function ReaderView({
         prefs={prefs}
         onClose={() => setActiveSheet('none')}
         onUpdatePrefs={updatePrefs}
+        listening={readAloud.status !== 'idle'}
+        readAloudSupported={readAloud.supported}
+        onToggleListen={toggleReadAloud}
       />
 
       {activeSheet === 'group' && (
@@ -1094,34 +1244,27 @@ export function ReaderView({
         </Suspense>
       )}
 
-      {activeSheet === 'pulse' && (
-        <Suspense fallback={null}>
-          <ChapterPulseSheet
-            open
-            onClose={() => setActiveSheet('none')}
-            doc={doc}
-            groupId={activeGroupId}
-            groupMode={groupMeta?.mode}
-            chapterIndex={activeChapterIndex}
-            connectionStatus={connectionStatus}
-            isSyncedGroup={isSyncedGroup}
-            chapterTitle={currentChapter?.title ?? bookTitle}
-            chapterStartBlock={chapterStartBlock}
-            chapterEndBlock={chapterEndBlock}
-            onZoomForContext={(blockIndex, exact) => {
-              shieldGuard.requestLocalFocus(blockIndex, exact, broadcastHostFocus);
-            }}
-            onOpenGroupSheet={() => setActiveSheet('group')}
-            entitlements={groupEntitlements}
-            isGuest={isGuest}
-            isHost={isHost}
-            viewerUserId={userId}
-            roster={roster}
-            lastLoungeMessage={lastLoungeMessage}
-            onRequireAuth={onRequireAuth}
-            onRequireUpgrade={onRequireUpgrade}
-          />
-        </Suspense>
+      {activeSheet === 'circle' && (
+        <CircleSheet
+          open
+          onClose={() => setActiveSheet('none')}
+          doc={doc}
+          groupId={activeGroupId}
+          isSyncedGroup={isSyncedGroup}
+          connectionStatus={connectionStatus}
+          chapterTitle={currentChapter?.title ?? bookTitle}
+          chapterStartBlock={chapterStartBlock}
+          chapterEndBlock={chapterEndBlock}
+          highWaterBlock={highWaterBlock}
+          annotationsByBlock={annotationsByBlock}
+          isSealed={isSealed}
+          roster={roster}
+          onInvite={() => setActiveSheet('group')}
+          onOpenNote={(blockIndex) => {
+            setActiveSheet('none');
+            shieldGuard.requestLocalFocus(blockIndex, undefined, () => {});
+          }}
+        />
       )}
 
       {selection && (
@@ -1147,7 +1290,7 @@ export function ReaderView({
             })
           }
           onLaser={
-            isSyncedGroup
+            isSyncedGroup && FEATURES.liveStage
               ? () => {
                   if (isGuest) {
                     cancelSelection();
@@ -1204,16 +1347,19 @@ export function ReaderView({
         onDismiss={dismissToast}
       />
 
-      <HostJumpToast
-        pending={shieldGuard.hostPrompt}
-        raised={chromeVisible && !selection}
-        onJump={shieldGuard.jumpHostAhead}
-        onDismiss={shieldGuard.dismissHostPrompt}
-      />
+      {/* Host page-sync belongs to the parked live stage, so the notice waits with it. */}
+      {FEATURES.liveStage && (
+        <HostJumpToast
+          pending={shieldGuard.hostPrompt}
+          raised={chromeVisible && !selection}
+          onJump={shieldGuard.jumpHostAhead}
+          onDismiss={shieldGuard.dismissHostPrompt}
+        />
+      )}
 
       <ShieldJumpPrompt
         open={shieldGuard.localPrompt !== null}
-        onJump={() => shieldGuard.confirmLocalJump(broadcastHostFocus)}
+        onJump={() => shieldGuard.confirmLocalJump(() => {})}
         onStay={shieldGuard.stayLocal}
       />
 
@@ -1343,6 +1489,7 @@ export function ReaderView({
         </div>
       )}
 
+      {FEATURES.liveStage && (
       <CommentaryBar
         enabled={commentary.enabled}
         playing={commentary.playing}
@@ -1399,8 +1546,10 @@ export function ReaderView({
             : undefined
         }
       />
+      )}
 
       <ReadAloudBar
+        raised={chromeVisible || activeSheet !== 'none'}
         status={readAloud.status}
         rate={readAloud.rate}
         voices={readAloud.voices}
@@ -1591,10 +1740,11 @@ export function ReaderView({
             title={`Search “${bookTitle}”`}
             onJumpToBlock={(_hash, blockIndex) => {
               const targetBlock = doc?.blocks.find((b) => b.block_index === blockIndex);
-              if (targetBlock) {
+              if (!targetBlock) return;
+              shieldGuard.requestJump(blockIndex, isSyncedGroup, () => {
                 nav.jumpToLocation(targetBlock.chapter_index, blockIndex);
                 setPulsedBlockIndex(blockIndex);
-              }
+              });
             }}
           />
         </Suspense>

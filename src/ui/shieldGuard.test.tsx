@@ -36,8 +36,8 @@ const DOC = makeDoc('doc_shield');
 const OTHER_DOC = makeDoc('doc_other');
 
 const HIGH_WATER = 1;
-const PROMPT_COPY = "This passage is ahead of where you've read. Jump anyway?";
-const HOST_COPY = "Your host jumped ahead of where you've read.";
+const PROMPT_COPY = "You're about to see notes from later in the book.";
+const HOST_COPY = "Your host moved to a passage you haven't reached yet.";
 const TARGETS = [0, 1, 3, 999];
 
 interface HarnessProps {
@@ -184,7 +184,7 @@ describe('shield guard in the reader', () => {
       render(true, HIGH_WATER, OTHER_DOC);
       expect(hostToastShown()).toBe(false);
       expect(
-        Array.from(container.querySelectorAll('button')).some((b) => b.textContent === 'Jump')
+        Array.from(container.querySelectorAll('button')).some((b) => b.textContent === 'Go there')
       ).toBe(false);
       expect(focus).not.toHaveBeenCalled();
       expect(broadcast).not.toHaveBeenCalled();
@@ -224,7 +224,7 @@ describe('shield guard in the reader', () => {
     it('Stay changes nothing: no focus, no broadcast, and the prompt closes', () => {
       render();
       click('local 3');
-      click('Stay');
+      click('Stay here');
 
       expect(promptShown()).toBe(false);
       expect(focus).not.toHaveBeenCalled();
@@ -244,7 +244,7 @@ describe('shield guard in the reader', () => {
     it('Jump focuses the block and broadcasts it, as before', () => {
       render();
       click('local 3');
-      click('Jump');
+      click('Go anyway');
 
       expect(promptShown()).toBe(false);
       expect(focus).toHaveBeenCalledTimes(1);
@@ -303,7 +303,7 @@ describe('shield guard in the reader', () => {
     it('Jump focuses the block without re-broadcasting', () => {
       render();
       click('host 3');
-      click('Jump');
+      click('Go there');
 
       expect(hostToastShown()).toBe(false);
       expect(focus).toHaveBeenCalledTimes(1);
@@ -314,7 +314,7 @@ describe('shield guard in the reader', () => {
     it('dismissing the toast leaves the reader where it is', () => {
       render();
       click('host 3');
-      click('Dismiss host notice');
+      click('Dismiss');
 
       expect(hostToastShown()).toBe(false);
       expect(focus).not.toHaveBeenCalled();

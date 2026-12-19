@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type RefObject } from 'react';
+import { useEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
 import type { LibraryFilter, LibrarySort, LibraryView } from './libraryQuery';
 
 export const SORT_OPTIONS: ReadonlyArray<{ value: LibrarySort; label: string }> = [
@@ -17,34 +17,33 @@ export const FILTER_OPTIONS: ReadonlyArray<{ value: LibraryFilter; label: string
   { value: 'in_circle', label: 'In a circle' },
 ];
 
+const VIEW_OPTIONS: ReadonlyArray<{ value: LibraryView; label: string }> = [
+  { value: 'grid', label: 'Grid' },
+  { value: 'list', label: 'List' },
+];
+
 const FOCUS_RING =
   'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-700';
 
-interface SortMenuProps {
-  value: LibrarySort;
-  onChange: (sort: LibrarySort) => void;
-}
-
-/** Sort picker: a button that opens a menu of radio items. Escape and outside clicks close it. */
-function SortMenu({ value, onChange }: SortMenuProps) {
-  const [open, setOpen] = useState(false);
-  const rootRef = useRef<HTMLDivElement | null>(null);
-  const buttonRef = useRef<HTMLButtonElement | null>(null);
-  const menuRef = useRef<HTMLDivElement | null>(null);
-  const current = SORT_OPTIONS.find((o) => o.value === value) ?? SORT_OPTIONS[0];
-
+/** Shared open/close behaviour for the small menus: outside click and Escape close them. */
+function useMenuDismiss(
+  open: boolean,
+  rootRef: RefObject<HTMLDivElement | null>,
+  buttonRef: RefObject<HTMLButtonElement | null>,
+  close: () => void
+) {
   useEffect(() => {
     if (!open) return;
     const handlePointerDown = (event: PointerEvent) => {
-      if (!rootRef.current?.contains(event.target as Node)) setOpen(false);
+      if (!rootRef.current?.contains(event.target as Node)) close();
     };
-    // Capture phase, and stopped here: the Escape that closes this menu must not also exit
+    // Capture phase, and stopped here: the Escape that closes a menu must not also exit
     // selection mode, which listens further along.
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return;
       event.preventDefault();
       event.stopPropagation();
-      setOpen(false);
+      close();
       buttonRef.current?.focus();
     };
     document.addEventListener('pointerdown', handlePointerDown);
@@ -53,22 +52,80 @@ function SortMenu({ value, onChange }: SortMenuProps) {
       document.removeEventListener('pointerdown', handlePointerDown);
       document.removeEventListener('keydown', handleKeyDown, true);
     };
+    // close only calls setState, so the listeners stay correct although it is not in the deps.
   }, [open]);
+}
+
+/** Arrow / Home / End movement between the items of an open menu. */
+function moveMenuFocus(
+  event: React.KeyboardEvent<HTMLDivElement>,
+  menu: HTMLDivElement | null
+) {
+  const items = Array.from(
+    menu?.querySelectorAll<HTMLElement>('[role="menuitemradio"], [role="menuitem"]') ?? []
+  );
+  const index = items.indexOf(document.activeElement as HTMLElement);
+  if (event.key === 'ArrowDown') items[(index + 1) % items.length]?.focus();
+  if (event.key === 'ArrowUp') items[(index - 1 + items.length) % items.length]?.focus();
+  if (event.key === 'Home') items[0]?.focus();
+  if (event.key === 'End') items[items.length - 1]?.focus();
+  if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) event.preventDefault();
+}
+
+function MenuGroup({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <div role="group" aria-label={label}>
+      <p aria-hidden="true" className="px-3 pb-1 pt-2 text-[11px] font-semibold uppercase tracking-wider text-stone-500">
+        {label}
+      </p>
+      {children}
+    </div>
+  );
+}
+
+interface ViewMenuProps {
+  sort: LibrarySort;
+  onSortChange: (sort: LibrarySort) => void;
+  filter: LibraryFilter;
+  onFilterChange: (filter: LibraryFilter) => void;
+  /** Book counts per filter, computed after the search. */
+  counts: Record<LibraryFilter, number>;
+  view: LibraryView;
+  onViewChange: (view: LibraryView) => void;
+  onManageShelves: () => void;
+}
+
+/**
+ * The one control for how the shelf is arranged: sort, filter, layout, and shelf management.
+ * Each choice closes the menu, as the sort picker always has.
+ */
+function ViewMenu({
+  sort,
+  onSortChange,
+  filter,
+  onFilterChange,
+  counts,
+  view,
+  onViewChange,
+  onManageShelves,
+}: ViewMenuProps) {
+  const [open, setOpen] = useState(false);
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const buttonRef = useRef<HTMLButtonElement | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  const sortLabel = (SORT_OPTIONS.find((o) => o.value === sort) ?? SORT_OPTIONS[0]).label;
+  const filterLabel = (FILTER_OPTIONS.find((o) => o.value === filter) ?? FILTER_OPTIONS[0]).label;
+  const close = () => setOpen(false);
+
+  useMenuDismiss(open, rootRef, buttonRef, close);
 
   useEffect(() => {
     if (open) menuRef.current?.querySelector<HTMLElement>('[aria-checked="true"]')?.focus();
   }, [open]);
 
-  const moveFocus = (event: React.KeyboardEvent<HTMLDivElement>) => {
-    const items = Array.from(
-      menuRef.current?.querySelectorAll<HTMLElement>('[role="menuitemradio"]') ?? []
-    );
-    const index = items.indexOf(document.activeElement as HTMLElement);
-    if (event.key === 'ArrowDown') items[(index + 1) % items.length]?.focus();
-    if (event.key === 'ArrowUp') items[(index - 1 + items.length) % items.length]?.focus();
-    if (event.key === 'Home') items[0]?.focus();
-    if (event.key === 'End') items[items.length - 1]?.focus();
-    if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) event.preventDefault();
+  const finish = () => {
+    setOpen(false);
+    buttonRef.current?.focus();
   };
 
   return (
@@ -78,12 +135,11 @@ function SortMenu({ value, onChange }: SortMenuProps) {
         type="button"
         aria-haspopup="menu"
         aria-expanded={open}
-        aria-label={`Sort by ${current.label}`}
+        aria-label={`View: ${sortLabel}, ${filterLabel}, ${view} layout`}
         onClick={() => setOpen((v) => !v)}
         className={`flex min-h-[40px] items-center gap-1.5 rounded-xl border border-stone-200 bg-white px-3 text-sm font-medium text-stone-800 hover:bg-stone-50 cursor-pointer ${FOCUS_RING}`}
       >
-        <span className="text-stone-500">Sort:</span>
-        <span>{current.label}</span>
+        <span>View</span>
         <span aria-hidden="true" className="text-xs text-stone-500">
           ▾
         </span>
@@ -92,55 +148,205 @@ function SortMenu({ value, onChange }: SortMenuProps) {
         <div
           ref={menuRef}
           role="menu"
-          aria-label="Sort books"
-          onKeyDown={moveFocus}
-          className="absolute left-0 sm:left-auto sm:right-0 z-30 mt-1 min-w-[11rem] rounded-xl border border-stone-200 bg-white p-1 shadow-lg"
+          aria-label="View options"
+          onKeyDown={(event) => moveMenuFocus(event, menuRef.current)}
+          className="absolute left-0 sm:left-auto sm:right-0 z-30 mt-1 min-w-[13rem] rounded-xl border border-stone-200 bg-white p-1 shadow-lg"
         >
-          {SORT_OPTIONS.map((option) => {
-            const checked = option.value === value;
-            return (
-              <button
-                key={option.value}
-                type="button"
-                role="menuitemradio"
-                aria-checked={checked}
-                onClick={() => {
-                  onChange(option.value);
-                  setOpen(false);
-                  buttonRef.current?.focus();
-                }}
-                className={`flex min-h-[40px] w-full items-center justify-between rounded-lg px-3 text-left text-sm cursor-pointer hover:bg-stone-100 ${FOCUS_RING} ${
-                  checked ? 'font-semibold text-amber-900' : 'text-stone-800'
-                }`}
-              >
-                <span>{option.label}</span>
-                {checked && (
-                  <span aria-hidden="true" className="text-xs">
-                    ✓
+          <MenuGroup label="Sort">
+            {SORT_OPTIONS.map((option) => {
+              const checked = option.value === sort;
+              return (
+                <button
+                  key={option.value}
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={checked}
+                  onClick={() => {
+                    onSortChange(option.value);
+                    finish();
+                  }}
+                  className={`flex min-h-[40px] w-full items-center justify-between rounded-lg px-3 text-left text-sm cursor-pointer hover:bg-stone-100 ${FOCUS_RING} ${
+                    checked ? 'font-semibold text-amber-900' : 'text-stone-800'
+                  }`}
+                >
+                  <span>{option.label}</span>
+                  {checked && (
+                    <span aria-hidden="true" className="text-xs">
+                      ✓
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </MenuGroup>
+
+          <MenuGroup label="Show">
+            {FILTER_OPTIONS.map((option) => {
+              const checked = option.value === filter;
+              return (
+                <button
+                  key={option.value}
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={checked}
+                  onClick={() => {
+                    onFilterChange(option.value);
+                    finish();
+                  }}
+                  className={`flex min-h-[40px] w-full items-center justify-between rounded-lg px-3 text-left text-sm cursor-pointer hover:bg-stone-100 ${FOCUS_RING} ${
+                    checked ? 'font-semibold text-amber-900' : 'text-stone-800'
+                  }`}
+                >
+                  <span>{option.label}</span>
+                  <span className="flex items-center gap-2">
+                    <span className="tabular-nums text-xs text-stone-500">{counts[option.value]}</span>
+                    {checked && (
+                      <span aria-hidden="true" className="text-xs">
+                        ✓
+                      </span>
+                    )}
                   </span>
-                )}
-              </button>
-            );
-          })}
+                </button>
+              );
+            })}
+          </MenuGroup>
+
+          <MenuGroup label="Layout">
+            {VIEW_OPTIONS.map((option) => {
+              const checked = option.value === view;
+              return (
+                <button
+                  key={option.value}
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={checked}
+                  onClick={() => {
+                    onViewChange(option.value);
+                    finish();
+                  }}
+                  className={`flex min-h-[40px] w-full items-center justify-between rounded-lg px-3 text-left text-sm cursor-pointer hover:bg-stone-100 ${FOCUS_RING} ${
+                    checked ? 'font-semibold text-amber-900' : 'text-stone-800'
+                  }`}
+                >
+                  <span>{option.label}</span>
+                  {checked && (
+                    <span aria-hidden="true" className="text-xs">
+                      ✓
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </MenuGroup>
+
+          <div role="separator" className="my-1 h-px bg-stone-200" />
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              setOpen(false);
+              onManageShelves();
+            }}
+            className={`flex min-h-[40px] w-full items-center rounded-lg px-3 text-left text-sm text-stone-800 cursor-pointer hover:bg-stone-100 ${FOCUS_RING}`}
+          >
+            Manage shelves…
+          </button>
         </div>
       )}
     </div>
   );
 }
 
-const GridIcon = () => (
-  <svg viewBox="0 0 20 20" className="h-4 w-4 stroke-current" fill="none" strokeWidth="1.7" aria-hidden="true">
-    <rect x="3" y="3" width="6" height="6" rx="1" />
-    <rect x="11" y="3" width="6" height="6" rx="1" />
-    <rect x="3" y="11" width="6" height="6" rx="1" />
-    <rect x="11" y="11" width="6" height="6" rx="1" />
-  </svg>
-);
+interface ImportMenuProps {
+  /** Trigger content (icon and/or text). */
+  label: ReactNode;
+  /** Classes for the trigger button, so each place keeps its own look. */
+  buttonClassName: string;
+  disabled?: boolean;
+  /** Opens above the trigger (bottom tab bar) or below it (header, empty state). */
+  placement: 'above' | 'below';
+  onBookFile: () => void;
+  onReadingHistory: () => void;
+}
 
-const ListIcon = () => (
-  <svg viewBox="0 0 20 20" className="h-4 w-4 stroke-current" fill="none" strokeWidth="1.7" aria-hidden="true" strokeLinecap="round">
-    <path d="M7 5h10M7 10h10M7 15h10" />
-    <path d="M3.5 5h.01M3.5 10h.01M3.5 15h.01" />
+/**
+ * The one Import menu. The header, the bottom tab bar and the empty state all use it, so the
+ * two import paths (book files, and Kindle or Readwise highlights) live in one place.
+ */
+export function ImportMenu({
+  label,
+  buttonClassName,
+  disabled = false,
+  placement,
+  onBookFile,
+  onReadingHistory,
+}: ImportMenuProps) {
+  const [open, setOpen] = useState(false);
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const buttonRef = useRef<HTMLButtonElement | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  const close = () => setOpen(false);
+
+  useMenuDismiss(open, rootRef, buttonRef, close);
+
+  useEffect(() => {
+    if (open) menuRef.current?.querySelector<HTMLElement>('[role="menuitem"]')?.focus();
+  }, [open]);
+
+  const choose = (action: () => void) => {
+    setOpen(false);
+    action();
+  };
+
+  return (
+    <div ref={rootRef} className="relative">
+      <button
+        ref={buttonRef}
+        type="button"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        disabled={disabled}
+        onClick={() => setOpen((v) => !v)}
+        className={buttonClassName}
+      >
+        {label}
+      </button>
+      {open && (
+        <div
+          ref={menuRef}
+          role="menu"
+          aria-label="Import"
+          onKeyDown={(event) => moveMenuFocus(event, menuRef.current)}
+          className={`absolute z-30 w-[16rem] rounded-xl border border-stone-200 bg-white p-1 text-left shadow-lg ${
+            placement === 'above' ? 'bottom-full left-1/2 mb-2 -translate-x-1/2' : 'right-0 top-full mt-1'
+          }`}
+        >
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => choose(onBookFile)}
+            className={`flex min-h-[44px] w-full items-center rounded-lg px-3 text-left text-sm text-stone-800 cursor-pointer hover:bg-stone-100 ${FOCUS_RING}`}
+          >
+            Book file (EPUB, PDF, DOCX, Markdown)
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => choose(onReadingHistory)}
+            className={`flex min-h-[44px] w-full items-center rounded-lg px-3 text-left text-sm text-stone-800 cursor-pointer hover:bg-stone-100 ${FOCUS_RING}`}
+          >
+            Highlights from Kindle or Readwise
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+const SearchIcon = () => (
+  <svg viewBox="0 0 20 20" className="h-4 w-4 shrink-0 stroke-current" fill="none" strokeWidth="1.8" aria-hidden="true">
+    <circle cx="9" cy="9" r="5.5" />
+    <path d="M13.2 13.2L17 17" strokeLinecap="round" />
   </svg>
 );
 
@@ -148,6 +354,8 @@ interface LibraryToolbarProps {
   searchRef: RefObject<HTMLInputElement | null>;
   search: string;
   onSearchChange: (value: string) => void;
+  /** Opens the full-text search of the notes for this query. The single search on the shelf. */
+  onSearchNotes?: (query: string) => void;
   sort: LibrarySort;
   onSortChange: (sort: LibrarySort) => void;
   filter: LibraryFilter;
@@ -156,6 +364,7 @@ interface LibraryToolbarProps {
   counts: Record<LibraryFilter, number>;
   view: LibraryView;
   onViewChange: (view: LibraryView) => void;
+  onManageShelves: () => void;
   selecting: boolean;
   onToggleSelecting: () => void;
 }
@@ -164,6 +373,7 @@ export function LibraryToolbar({
   searchRef,
   search,
   onSearchChange,
+  onSearchNotes,
   sort,
   onSortChange,
   filter,
@@ -171,18 +381,20 @@ export function LibraryToolbar({
   counts,
   view,
   onViewChange,
+  onManageShelves,
   selecting,
   onToggleSelecting,
 }: LibraryToolbarProps) {
+  const query = search.trim();
   return (
-    <div className="space-y-3">
+    <div className="space-y-2">
       <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
         <div className="relative min-w-0 flex-1">
           <input
             ref={searchRef}
             type="search"
             aria-label="Search library"
-            placeholder="Search title or author"
+            placeholder="Search books and notes"
             value={search}
             onChange={(e) => onSearchChange(e.target.value)}
             onKeyDown={(e) => {
@@ -209,32 +421,16 @@ export function LibraryToolbar({
         </div>
 
         <div className="flex items-center justify-between gap-2 sm:justify-end">
-          <SortMenu value={sort} onChange={onSortChange} />
-
-          <div role="group" aria-label="View" className="flex shrink-0 rounded-xl border border-stone-200 bg-white p-0.5">
-            <button
-              type="button"
-              aria-label="Grid view"
-              aria-pressed={view === 'grid'}
-              onClick={() => onViewChange('grid')}
-              className={`flex h-9 w-9 items-center justify-center rounded-lg cursor-pointer ${FOCUS_RING} ${
-                view === 'grid' ? 'bg-stone-900 text-white' : 'text-stone-600 hover:bg-stone-100'
-              }`}
-            >
-              <GridIcon />
-            </button>
-            <button
-              type="button"
-              aria-label="List view"
-              aria-pressed={view === 'list'}
-              onClick={() => onViewChange('list')}
-              className={`flex h-9 w-9 items-center justify-center rounded-lg cursor-pointer ${FOCUS_RING} ${
-                view === 'list' ? 'bg-stone-900 text-white' : 'text-stone-600 hover:bg-stone-100'
-              }`}
-            >
-              <ListIcon />
-            </button>
-          </div>
+          <ViewMenu
+            sort={sort}
+            onSortChange={onSortChange}
+            filter={filter}
+            onFilterChange={onFilterChange}
+            counts={counts}
+            view={view}
+            onViewChange={onViewChange}
+            onManageShelves={onManageShelves}
+          />
 
           <button
             type="button"
@@ -251,33 +447,18 @@ export function LibraryToolbar({
         </div>
       </div>
 
-      <div
-        role="group"
-        aria-label="Filter books"
-        className="-mx-4 flex gap-2 overflow-x-auto px-4 pb-1 sm:mx-0 sm:flex-wrap sm:px-0"
-      >
-        {FILTER_OPTIONS.map((option) => {
-          const pressed = option.value === filter;
-          return (
-            <button
-              key={option.value}
-              type="button"
-              aria-pressed={pressed}
-              onClick={() => onFilterChange(option.value)}
-              className={`flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-full border px-3.5 text-sm cursor-pointer ${FOCUS_RING} ${
-                pressed
-                  ? 'border-stone-900 bg-stone-900 font-medium text-white'
-                  : 'border-stone-200 bg-white text-stone-700 hover:bg-stone-100'
-              }`}
-            >
-              <span>{option.label}</span>{' '}
-              <span className={`tabular-nums text-xs ${pressed ? 'text-stone-300' : 'text-stone-500'}`}>
-                {counts[option.value]}
-              </span>
-            </button>
-          );
-        })}
-      </div>
+      {query && onSearchNotes && (
+        <button
+          type="button"
+          onClick={() => onSearchNotes(query)}
+          className={`flex min-h-[40px] w-full items-center gap-2 rounded-xl border border-stone-200 bg-white px-3 text-left text-sm text-stone-800 hover:bg-stone-50 cursor-pointer ${FOCUS_RING}`}
+        >
+          <SearchIcon />
+          <span className="min-w-0 truncate">
+            Search your notes for “{query}”
+          </span>
+        </button>
+      )}
     </div>
   );
 }

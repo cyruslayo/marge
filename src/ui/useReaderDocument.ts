@@ -17,7 +17,6 @@ import type { ReaderReadingMode } from './readerPrefs';
 
 interface UseReaderDocumentOptions {
   docMeta: StoredDocumentWithProgress;
-  debriefMode: boolean;
   canvasEl: HTMLElement | null;
   readingMode: ReaderReadingMode;
   groupId?: string;
@@ -26,7 +25,6 @@ interface UseReaderDocumentOptions {
 
 export function useReaderDocument({
   docMeta,
-  debriefMode,
   canvasEl,
   readingMode,
   groupId = DEFAULT_GROUP_ID,
@@ -160,11 +158,11 @@ export function useReaderDocument({
       current_user_id: userId,
       start_block: 0,
       end_block: Math.max(0, doc.total_blocks - 1),
-      debrief_mode: debriefMode,
+      debrief_mode: false,
     });
     const blocked = new Set(getCachedBlockedUserIds());
     setAnnotations(blocked.size === 0 ? rows : rows.filter((row) => !blocked.has(row.author_id)));
-  }, [doc, debriefMode, groupId, userId]);
+  }, [doc, groupId, userId]);
 
   // Blocking someone hides their notes immediately, without waiting for a sync pass.
   useEffect(() => {

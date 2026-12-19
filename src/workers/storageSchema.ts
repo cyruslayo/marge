@@ -1797,6 +1797,18 @@ export function buildListBookmarksSql(ctsHash: string): SqlQuery {
   };
 }
 
+/** Every ribbon across the library, newest first, so the shelf can show where you left marks. */
+export function buildListAllBookmarksSql(): SqlQuery {
+  return {
+    sql: `
+      SELECT id, cts_hash, block_index, chapter_index, chapter_title, snippet, created_at
+      FROM bookmarks
+      ORDER BY created_at DESC, block_index ASC
+    `,
+    params: [],
+  };
+}
+
 /** The ribbon is one per block, so a second tap finds the existing row to remove. */
 export function buildFindBookmarkAtSql(ctsHash: string, blockIndex: number): SqlQuery {
   return {

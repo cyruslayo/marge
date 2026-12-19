@@ -9,6 +9,12 @@ import type { StoredDocumentWithProgress } from '../workers/rpcTypes';
 import { MAX_INBOX_TEXT_CHARS } from '../core/capture';
 import { LibraryShelf } from './LibraryShelf';
 
+// Capture Anywhere is parked (Simplicity audit); these tests exercise its share path, so turn it on here.
+vi.mock('../config/features', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../config/features')>();
+  return { ...actual, FEATURES: { ...actual.FEATURES, captureAnywhere: true } };
+});
+
 const backend = vi.hoisted(() => ({
   storage: {} as Record<string, (...args: never[]) => Promise<unknown>>,
   media: {} as Record<string, (...args: never[]) => Promise<unknown>>,
@@ -290,16 +296,29 @@ describe('share to marge', () => {
     expect(backend.calls).toEqual([]);
   });
 
-  it('declares text/title/url alongside files in the manifest share target', () => {
+  it('keeps the OS file share target in the manifest and drops text/URL params while Capture Anywhere is parked', () => {
     const manifest = JSON.parse(
       readFileSync(join(process.cwd(), 'public/manifest.webmanifest'), 'utf8')
     ) as {
-      share_target: { params: Record<string, unknown> };
+      share_target?: {
+        action?: string;
+        method?: string;
+        enctype?: string;
+        params?: Record<string, unknown>;
+      };
     };
-    expect(manifest.share_target.params.title).toBe('title');
-    expect(manifest.share_target.params.text).toBe('text');
-    expect(manifest.share_target.params.url).toBe('url');
-    const files = manifest.share_target.params.files as Array<{ accept: string[] }>;
+    const shareTarget = manifest.share_target;
+    expect(shareTarget).toBeDefined();
+    expect(shareTarget?.action).toBe('/share-target');
+    expect(shareTarget?.method).toBe('POST');
+    expect(shareTarget?.enctype).toBe('multipart/form-data');
+    const params = shareTarget?.params ?? {};
+    expect(params).not.toHaveProperty('text');
+    expect(params).not.toHaveProperty('url');
+    expect(params).not.toHaveProperty('title');
+    const files = params.files as Array<{ name: string; accept: string[] }>;
+    expect(Array.isArray(files)).toBe(true);
+    expect(files[0].name).toBe('file');
     expect(files[0].accept).toContain('.epub');
   });
 

@@ -1,5 +1,6 @@
 import { estimateReadingMinutes, formatTimeLeft } from '../core/readingStats';
 import type { ReaderReadingMode } from './readerPrefs';
+import { FEATURES } from '../config/features';
 
 interface ReaderChromeProps {
   visible: boolean;
@@ -15,18 +16,16 @@ interface ReaderChromeProps {
   chapterNumber: number;
   /** Scroll offset within the chapter, 0..1: the scroll-mode scrubber's coordinate. */
   chapterFraction: number;
-  debriefMode: boolean;
   hasChapters: boolean;
   hasReturnLocation?: boolean;
   onBack: () => void;
   onOpenToc: () => void;
   onOpenTypography: () => void;
-  onToggleSpoilerShield: () => void;
   onScrubPage: (value: number) => void;
   onReturnToPreviousSpot?: () => void;
   onDismissReturnLocation?: () => void;
   onOpenGroup?: () => void;
-  onOpenPulse?: () => void;
+  onOpenCircle?: () => void;
   onOpenSearch?: () => void;
   commentaryEnabled?: boolean;
   onToggleCommentary?: () => void;
@@ -35,10 +34,6 @@ interface ReaderChromeProps {
   /** The block in view is bookmarked. */
   isBookmarked?: boolean;
   onToggleBookmark?: () => void;
-  /** Read-aloud state, surfaced as a Listen button in the top bar. */
-  listening?: boolean;
-  readAloudSupported?: boolean;
-  onToggleListen?: () => void;
   /** Words from here to the end of the chapter and of the book, for the quiet estimate. */
   remainingChapterWords?: number;
   remainingBookWords?: number;
@@ -56,18 +51,16 @@ export function ReaderChrome({
   progressPct,
   chapterNumber,
   chapterFraction,
-  debriefMode,
   hasChapters,
   hasReturnLocation = false,
   onBack,
   onOpenToc,
   onOpenTypography,
-  onToggleSpoilerShield,
   onScrubPage,
   onReturnToPreviousSpot,
   onDismissReturnLocation,
   onOpenGroup,
-  onOpenPulse,
+  onOpenCircle,
   onOpenSearch,
   commentaryEnabled = false,
   onToggleCommentary,
@@ -75,9 +68,6 @@ export function ReaderChrome({
   hasActiveGroup = false,
   isBookmarked = false,
   onToggleBookmark,
-  listening = false,
-  readAloudSupported = true,
-  onToggleListen,
   remainingChapterWords = 0,
   remainingBookWords = 0,
 }: ReaderChromeProps) {
@@ -172,47 +162,7 @@ export function ReaderChrome({
           </div>
 
           <div className="flex items-center gap-1 shrink-0">
-            {onToggleListen && (
-              <button
-                type="button"
-                onClick={onToggleListen}
-                disabled={!readAloudSupported}
-                aria-pressed={listening}
-                aria-label={
-                  listening
-                    ? 'Stop reading aloud'
-                    : readAloudSupported
-                      ? 'Listen to this book'
-                      : 'Read aloud is not supported in this browser'
-                }
-                title={
-                  readAloudSupported
-                    ? listening
-                      ? 'Stop reading aloud'
-                      : 'Listen to this book'
-                    : 'Read aloud is not supported in this browser'
-                }
-                style={
-                  listening
-                    ? {
-                        backgroundColor: 'var(--reader-highlight)',
-                        color: 'var(--reader-accent)',
-                      }
-                    : undefined
-                }
-                className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl px-2 transition-transform duration-100 ease-out hover:opacity-80 active:scale-95 disabled:opacity-40 cursor-pointer"
-              >
-                <svg viewBox="0 0 20 20" className="h-4.5 w-4.5 stroke-current" fill="none" strokeWidth="1.7">
-                  <path
-                    d="M3.5 8.2h2.8l3.9-3.4v10.4l-3.9-3.4H3.5a.8.8 0 0 1-.8-.8V9a.8.8 0 0 1 .8-.8z"
-                    strokeLinejoin="round"
-                  />
-                  <path d="M13 7.4a3.6 3.6 0 0 1 0 5.2" strokeLinecap="round" />
-                  <path d="M15.2 5.4a6.4 6.4 0 0 1 0 9.2" strokeLinecap="round" />
-                </svg>
-              </button>
-            )}
-            {onToggleCommentary && (
+            {FEATURES.liveStage && onToggleCommentary && (
               <button
                 type="button"
                 onClick={onToggleCommentary}
@@ -287,7 +237,7 @@ export function ReaderChrome({
               <button
                 type="button"
                 onClick={onOpenGroup}
-                aria-label="Group & share settings"
+                aria-label="Share"
                 className="flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center gap-1.5 rounded-xl px-2 text-xs font-medium transition-transform duration-100 ease-out hover:opacity-80 active:scale-95 cursor-pointer"
               >
                 <span
@@ -301,7 +251,7 @@ export function ReaderChrome({
                           : 'bg-stone-300'
                   }`}
                 />
-                <span className="hidden sm:inline">{hasActiveGroup ? 'Circle' : 'Share'}</span>
+                <span className="hidden sm:inline">Share</span>
               </button>
             ) : (
               <div className="min-w-[44px] sm:min-w-[68px] shrink-0" aria-hidden="true" />
@@ -363,7 +313,7 @@ export function ReaderChrome({
         </div>
 
         {/* 4-Item Thumb-Zone Action Row */}
-        <div className="mx-auto grid max-w-2xl grid-cols-4 gap-1 px-2 pb-1">
+        <div className="mx-auto grid max-w-2xl grid-cols-3 gap-1 px-2 pb-1">
           <button
             type="button"
             disabled={!hasChapters}
@@ -385,43 +335,22 @@ export function ReaderChrome({
             <span>Display</span>
           </button>
 
-          <button
-            type="button"
-            onClick={onToggleSpoilerShield}
-            aria-pressed={debriefMode}
-            style={
-              debriefMode
-                ? {
-                    backgroundColor: 'var(--reader-highlight)',
-                    color: 'var(--reader-accent)',
-                  }
-                : undefined
-            }
-            className="flex min-h-[48px] flex-col items-center justify-center gap-0.5 rounded-xl px-1 text-[11px] font-medium transition-all duration-100 ease-out hover:opacity-80 active:scale-[0.97] cursor-pointer"
-          >
-            <svg viewBox="0 0 20 20" className="h-4.5 w-4.5 stroke-current" fill="none" strokeWidth="1.7">
-              <path
-                d="M10 2.5l6 2.5v4.5c0 4-2.6 6.8-6 8-3.4-1.2-6-4-6-8V5l6-2.5z"
-                strokeLinejoin="round"
-              />
-            </svg>
-            <span>{debriefMode ? 'Shield Off' : 'Shield On'}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={onOpenPulse}
-            aria-label="Chapter Pulse"
-            className="flex min-h-[48px] flex-col items-center justify-center gap-0.5 rounded-xl px-1 text-[11px] font-medium transition-transform duration-100 ease-out hover:opacity-80 active:scale-[0.97] cursor-pointer"
-          >
-            <svg viewBox="0 0 20 20" className="h-4.5 w-4.5 stroke-current" fill="none" strokeWidth="1.7">
-              <path
-                d="M7 9a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5zM13.5 10a2 2 0 1 0 0-4 2 2 0 0 0 0 4zM3.5 16c0-2.2 1.6-3.8 3.5-3.8s3.5 1.6 3.5 3.8M11 16c.2-1.7 1.3-3 2.8-3 1.5 0 2.7 1.2 2.7 3"
-                strokeLinecap="round"
-              />
-            </svg>
-            <span>Pulse</span>
-          </button>
+          {onOpenCircle && (
+            <button
+              type="button"
+              onClick={onOpenCircle}
+              aria-label="Circle"
+              className="flex min-h-[48px] flex-col items-center justify-center gap-0.5 rounded-xl px-1 text-[11px] font-medium transition-transform duration-100 ease-out hover:opacity-80 active:scale-[0.97] cursor-pointer"
+            >
+              <svg viewBox="0 0 20 20" className="h-4.5 w-4.5 stroke-current" fill="none" strokeWidth="1.7">
+                <path
+                  d="M7 9a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5zM13.5 10a2 2 0 1 0 0-4 2 2 0 0 0 0 4zM3.5 16c0-2.2 1.6-3.8 3.5-3.8s3.5 1.6 3.5 3.8M11 16c.2-1.7 1.3-3 2.8-3 1.5 0 2.7 1.2 2.7 3"
+                  strokeLinecap="round"
+                />
+              </svg>
+              <span>Circle</span>
+            </button>
+          )}
         </div>
       </nav>
 

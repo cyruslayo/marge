@@ -9,6 +9,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { StoredDocumentWithProgress, StoredReadingRecord } from '../workers/rpcTypes';
 import { LibraryShelf } from './LibraryShelf';
 
+// Recall search and From your margins are parked (Simplicity audit); turn them on for these tests.
+vi.mock('../config/features', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../config/features')>();
+  return {
+    ...actual,
+    FEATURES: { ...actual.FEATURES, smartSearch: true, resurfacing: true },
+  };
+});
+
 const backend = vi.hoisted(() => ({
   storage: {} as Record<string, (...args: never[]) => Promise<unknown>>,
   media: {} as Record<string, (...args: never[]) => Promise<unknown>>,

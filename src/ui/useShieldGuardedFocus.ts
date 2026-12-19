@@ -10,15 +10,16 @@ export type FocusBroadcast = (payload: {
   exact?: string;
 }) => void;
 
-/** A jump waiting for the reader's answer. */
+/** A jump waiting for the reader's answer. `go` replaces the default focus when a caller supplies it. */
 export interface PendingJump {
   blockIndex: number;
   exact?: string;
+  go?: () => void;
 }
 
 interface ShieldGuardOptions {
   doc: Pick<CanonicalDocument, 'blocks' | 'cts_hash'> | null;
-  /** True while the spoiler shield hides text (debrief mode off). */
+  /** True while the spoiler shield hides text. It is always on in the reader. */
   shieldOn: boolean;
   highWaterBlock: number;
   /** Turns the shield off and scrolls to and pulses the block. */
@@ -54,12 +55,33 @@ export function useShieldGuardedFocus({ doc, shieldOn, highWaterBlock, focus }: 
     [doc, shieldOn, highWaterBlock, focus]
   );
 
+  /**
+   * A caller's own navigation (search hit, contents entry, bookmark), guarded the same way.
+   * `inCircle` is passed by the caller: the guard only applies to a reader in a circle, and a
+   * solo reader's jump always runs at once. The jump runs at once unless the target is ahead
+   * of the watermark.
+   */
+  const requestJump = useCallback(
+    (blockIndex: number, inCircle: boolean, jump: () => void) => {
+      if (decideFocusJump(inCircle, blockIndex, highWaterBlock) === 'confirm') {
+        setLocalPrompt({ blockIndex, go: jump });
+        return;
+      }
+      jump();
+    },
+    [highWaterBlock]
+  );
+
   /** "Jump" on the local confirmation: the same jump as before, with the broadcast. */
   const confirmLocalJump = useCallback(
     (broadcast: FocusBroadcast) => {
       const pending = localPrompt;
       setLocalPrompt(null);
       if (!pending) return;
+      if (pending.go) {
+        pending.go();
+        return;
+      }
       applyHostFocus(doc, pending.blockIndex, pending.exact, focus, broadcast);
     },
     [doc, focus, localPrompt]
@@ -97,6 +119,7 @@ export function useShieldGuardedFocus({ doc, shieldOn, highWaterBlock, focus }: 
   return {
     localPrompt,
     requestLocalFocus,
+    requestJump,
     confirmLocalJump,
     stayLocal,
     hostPrompt,
