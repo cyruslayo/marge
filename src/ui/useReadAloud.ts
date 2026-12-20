@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { CanonicalBlock, CanonicalDocument } from '../core/types';
 import {
+  getCachedKokoroClip,
   isKokoroSupported,
   prefetchKokoro,
   synthesizeWithKokoro,
@@ -27,6 +28,7 @@ export const READ_ALOUD_RATES: readonly ReadAloudRate[] = [0.8, 1, 1.25, 1.5, 2]
 const RATE_KEY = 'marge:read-aloud-rate';
 const VOICE_KEY = 'marge:read-aloud-voice';
 const PREPARING_DELAY_MS = 150;
+const PREFETCH_DELAY_MS = 250;
 
 function readStored(key: string): string | null {
   try {
@@ -64,6 +66,8 @@ function speechSupported(): boolean {
 
 function formatProgressMessage(event: KokoroProgressEvent): string {
   if (event.phase === 'initializing') {
+    if (event.device === 'webgpu') return 'Initializing voice (GPU)…';
+    if (event.device === 'wasm') return 'Initializing voice (CPU)…';
     return 'Initializing voice…';
   }
   if (event.totalBytes && event.totalBytes > 1_000_000 && typeof event.loadedBytes === 'number') {
@@ -119,6 +123,7 @@ export interface NeuralPlayerLike {
 
 export interface KokoroEngineAdapter {
   isSupported(): boolean;
+  getCached?(text: string, voice: KokoroVoiceId, speed: number): KokoroAudioClip | null;
   synthesize(
     text: string,
     voice: KokoroVoiceId,
@@ -131,6 +136,7 @@ export interface KokoroEngineAdapter {
 
 const DEFAULT_KOKORO_ADAPTER: KokoroEngineAdapter = {
   isSupported: isKokoroSupported,
+  getCached: getCachedKokoroClip,
   synthesize: synthesizeWithKokoro,
   prefetch: prefetchKokoro,
   createPlayer: () => new NeuralAudioPlayer(),
@@ -207,6 +213,7 @@ export function useReadAloud({ doc, onWord, kokoro }: UseReadAloudOptions) {
   const neuralPlayerRef = useRef<NeuralPlayerLike | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
   const preparingTimerRef = useRef<number | null>(null);
+  const prefetchTimerRef = useRef<number | null>(null);
   const pendingNeuralClipRef = useRef<PendingNeuralClip | null>(null);
   // Bumped whenever speech is replaced or stopped, so stale callbacks stay silent.
   const sequenceRef = useRef(0);
@@ -227,6 +234,13 @@ export function useReadAloud({ doc, onWord, kokoro }: UseReadAloudOptions) {
     }
   }, []);
 
+  const clearPrefetchTimer = useCallback(() => {
+    if (prefetchTimerRef.current !== null) {
+      window.clearTimeout(prefetchTimerRef.current);
+      prefetchTimerRef.current = null;
+    }
+  }, []);
+
   const clearLoadingState = useCallback(() => {
     clearPreparingTimer();
     setLoadingProgress(null);
@@ -235,6 +249,7 @@ export function useReadAloud({ doc, onWord, kokoro }: UseReadAloudOptions) {
 
   const cancelInFlight = useCallback(() => {
     clearPreparingTimer();
+    clearPrefetchTimer();
     pendingNeuralClipRef.current = null;
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
@@ -242,7 +257,7 @@ export function useReadAloud({ doc, onWord, kokoro }: UseReadAloudOptions) {
     }
     neuralPlayerRef.current?.stop();
     getSynth()?.cancel();
-  }, [clearPreparingTimer]);
+  }, [clearPrefetchTimer, clearPreparingTimer]);
 
   const sentencesOf = useCallback((block: CanonicalBlock): TextSpan[] => {
     const cache = sentenceCacheRef.current;
@@ -387,24 +402,30 @@ export function useReadAloud({ doc, onWord, kokoro }: UseReadAloudOptions) {
         },
       });
 
-      // Prefetch three sentences ahead so playback flows continuously without gaps.
-      const next1 = peekNextCursor(cursor);
-      const nextText1 = next1 ? textForCursor(next1) : null;
-      if (nextText1) {
-        kokoroRef.current.prefetch(nextText1, voiceId, speed);
-      }
-      const next2 = next1 ? peekNextCursor(next1) : null;
-      const nextText2 = next2 ? textForCursor(next2) : null;
-      if (nextText2) {
-        kokoroRef.current.prefetch(nextText2, voiceId, speed);
-      }
-      const next3 = next2 ? peekNextCursor(next2) : null;
-      const nextText3 = next3 ? textForCursor(next3) : null;
-      if (nextText3) {
-        kokoroRef.current.prefetch(nextText3, voiceId, speed);
-      }
+      // Delay prefetch slightly so rapid skips or voice switches cancel before spawning dead worker jobs.
+      clearPrefetchTimer();
+      prefetchTimerRef.current = window.setTimeout(() => {
+        prefetchTimerRef.current = null;
+        if (
+          sequence !== sequenceRef.current ||
+          !mountedRef.current ||
+          statusRef.current !== 'playing'
+        ) {
+          return;
+        }
+        const next1 = peekNextCursor(cursor);
+        const nextText1 = next1 ? textForCursor(next1) : null;
+        if (nextText1) {
+          kokoroRef.current.prefetch(nextText1, voiceId, speed);
+        }
+        const next2 = next1 ? peekNextCursor(next1) : null;
+        const nextText2 = next2 ? textForCursor(next2) : null;
+        if (nextText2) {
+          kokoroRef.current.prefetch(nextText2, voiceId, speed);
+        }
+      }, PREFETCH_DELAY_MS);
     },
-    [advance, finish, getNeuralPlayer, peekNextCursor, textForCursor]
+    [advance, clearPrefetchTimer, finish, getNeuralPlayer, peekNextCursor, textForCursor]
   );
 
   const speakAt = useCallback(
@@ -453,9 +474,27 @@ export function useReadAloud({ doc, onWord, kokoro }: UseReadAloudOptions) {
         const player = getNeuralPlayer();
         player.unlock();
 
+        const speed = rateRef.current;
+
+        // Synchronous cache fast-path: play prefetched sentences on the exact same tick.
+        const cached = kokoroRef.current.getCached?.(text, voiceId, speed) ?? null;
+        if (cached) {
+          clearLoadingState();
+          playNeuralClip({
+            clip: cached,
+            cursor: current,
+            blockIndex: block.block_index,
+            from,
+            text,
+            voiceId,
+            speed,
+            sequence,
+          });
+          return;
+        }
+
         const controller = new AbortController();
         abortControllerRef.current = controller;
-        const speed = rateRef.current;
 
         clearPreparingTimer();
         setLoadingProgress(null);
@@ -465,13 +504,6 @@ export function useReadAloud({ doc, onWord, kokoro }: UseReadAloudOptions) {
           if (sequence !== sequenceRef.current || !mountedRef.current) return;
           setLoadingMessage((prev) => prev ?? 'Preparing voice…');
         }, PREPARING_DELAY_MS);
-
-        // Kick off prefetch immediately when the model is already warm so the worker stays busy.
-        const upcoming = peekNextCursor(current);
-        const upcomingText = upcoming ? textForCursor(upcoming) : null;
-        if (upcomingText) {
-          kokoroRef.current.prefetch(upcomingText, voiceId, speed);
-        }
 
         void kokoroRef.current
           .synthesize(text, voiceId, speed, {
@@ -687,6 +719,7 @@ export function useReadAloud({ doc, onWord, kokoro }: UseReadAloudOptions) {
       mountedRef.current = false;
       sequenceRef.current += 1;
       clearPreparingTimer();
+      clearPrefetchTimer();
       pendingNeuralClipRef.current = null;
       if (abortControllerRef.current) {
         abortControllerRef.current.abort();
@@ -696,7 +729,7 @@ export function useReadAloud({ doc, onWord, kokoro }: UseReadAloudOptions) {
       neuralPlayerRef.current = null;
       getSynth()?.cancel();
     };
-  }, [clearPreparingTimer]);
+  }, [clearPrefetchTimer, clearPreparingTimer]);
 
   return {
     supported,

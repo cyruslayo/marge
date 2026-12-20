@@ -399,41 +399,94 @@ describe('useReadAloud (Kokoro neural TTS)', () => {
     await unmount();
   });
 
-  it('synthesizes sentence by sentence, advances across blocks, and prefetches ahead', async () => {
+  it('synthesizes sentence by sentence, advances across blocks, and prefetches after settle delay', async () => {
+    vi.useFakeTimers();
+    try {
+      const { result, unmount } = await mountNeuralHook();
+      await act(async () => {
+        result.current!.start(0, 0);
+        await Promise.resolve();
+      });
+      expect(synthesize).toHaveBeenCalledWith(
+        'First one.',
+        'F1',
+        1,
+        expect.objectContaining({ signal: expect.any(AbortSignal) })
+      );
+      expect(player.unlock).toHaveBeenCalled();
+      expect(player.play).toHaveBeenCalledTimes(1);
+      // Prefetch waits for the 250ms settle window so rapid skips/voice switches don't lock the worker.
+      expect(prefetch).not.toHaveBeenCalled();
+
+      await act(async () => {
+        vi.advanceTimersByTime(260);
+      });
+      expect(prefetch).toHaveBeenCalledWith('Second one.', 'F1', 1);
+      expect(prefetch).toHaveBeenCalledWith('Third one.', 'F1', 1);
+
+      await act(async () => {
+        activeCallbacks!.onEnded();
+        await Promise.resolve();
+      });
+      expect(synthesize).toHaveBeenCalledWith('Second one.', 'F1', 1, expect.any(Object));
+
+      await act(async () => {
+        vi.advanceTimersByTime(260);
+      });
+      expect(prefetch).toHaveBeenLastCalledWith('Third one.', 'F1', 1);
+
+      await act(async () => {
+        activeCallbacks!.onEnded();
+        await Promise.resolve();
+      });
+      expect(result.current!.activeBlockIndex).toBe(2);
+
+      await act(async () => {
+        activeCallbacks!.onEnded();
+      });
+      expect(result.current!.status).toBe('idle');
+      await unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('plays cached clips synchronously without calling synthesize or showing loading', async () => {
+    const cachedClip = { pcm: new Float32Array([0.2, -0.2]), sampleRate: 44100 };
+    adapter.getCached = vi.fn(() => cachedClip);
     const { result, unmount } = await mountNeuralHook();
     await act(async () => {
       result.current!.start(0, 0);
-      await Promise.resolve();
     });
-    expect(synthesize).toHaveBeenCalledWith(
-      'First one.',
-      'F1',
-      1,
-      expect.objectContaining({ signal: expect.any(AbortSignal) })
-    );
-    expect(player.unlock).toHaveBeenCalled();
-    expect(player.play).toHaveBeenCalledTimes(1);
-    expect(prefetch).toHaveBeenCalledWith('Second one.', 'F1', 1);
-    expect(prefetch).toHaveBeenCalledWith('Third one.', 'F1', 1);
-
-    await act(async () => {
-      activeCallbacks!.onEnded();
-      await Promise.resolve();
-    });
-    expect(synthesize).toHaveBeenCalledWith('Second one.', 'F1', 1, expect.any(Object));
-    expect(prefetch).toHaveBeenCalledWith('Third one.', 'F1', 1);
-
-    await act(async () => {
-      activeCallbacks!.onEnded();
-      await Promise.resolve();
-    });
-    expect(result.current!.activeBlockIndex).toBe(2);
-
-    await act(async () => {
-      activeCallbacks!.onEnded();
-    });
-    expect(result.current!.status).toBe('idle');
+    expect(adapter.getCached).toHaveBeenCalledWith('First one.', 'F1', 1);
+    expect(synthesize).not.toHaveBeenCalled();
+    expect(player.play).toHaveBeenCalledWith(cachedClip.pcm, 44100, expect.any(Object));
+    expect(result.current!.loadingMessage).toBeNull();
     await unmount();
+  });
+
+  it('cancels stale prefetch when switching voices inside the settle window', async () => {
+    vi.useFakeTimers();
+    try {
+      const { result, unmount } = await mountNeuralHook();
+      await act(async () => {
+        result.current!.start(0, 0);
+        await Promise.resolve();
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(100);
+        result.current!.setVoice('supertonic:M1');
+        await Promise.resolve();
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(300);
+      });
+      expect(prefetch).not.toHaveBeenCalledWith(expect.any(String), 'F1', 1);
+      expect(prefetch).toHaveBeenCalledWith('Second one.', 'M1', 1);
+      await unmount();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('reports download progress with MB and phase and clears it once playback starts', async () => {
@@ -443,6 +496,7 @@ describe('useReadAloud (Kokoro neural TTS)', () => {
       phase: 'downloading' | 'initializing';
       loadedBytes?: number;
       totalBytes?: number;
+      device?: 'webgpu' | 'wasm';
     }) => void;
     synthesize.mockImplementation(
       (_text, _voice, _speed, opts) =>
@@ -471,9 +525,19 @@ describe('useReadAloud (Kokoro neural TTS)', () => {
         phase: 'initializing',
         loadedBytes: 326 * 1024 * 1024,
         totalBytes: 326 * 1024 * 1024,
+        device: 'webgpu',
       })
     );
-    expect(result.current!.loadingMessage).toBe('Initializing voice…');
+    expect(result.current!.loadingMessage).toBe('Initializing voice (GPU)…');
+
+    await act(async () =>
+      emitProgress({
+        progress: 100,
+        phase: 'initializing',
+        device: 'wasm',
+      })
+    );
+    expect(result.current!.loadingMessage).toBe('Initializing voice (CPU)…');
 
     await act(async () => {
       resolveSynth({ pcm: new Float32Array([0.1]), sampleRate: 24000 });

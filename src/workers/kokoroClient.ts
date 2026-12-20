@@ -10,6 +10,7 @@ export interface KokoroProgressEvent {
   phase: 'downloading' | 'initializing';
   loadedBytes?: number;
   totalBytes?: number;
+  device?: 'webgpu' | 'wasm';
 }
 
 export interface KokoroSynthesizeOptions {
@@ -24,6 +25,7 @@ interface WorkerMessage {
   phase?: 'downloading' | 'initializing';
   loadedBytes?: number;
   totalBytes?: number;
+  device?: 'webgpu' | 'wasm';
   ok?: boolean;
   pcm?: Float32Array;
   sampleRate?: number;
@@ -144,6 +146,7 @@ function handleWorkerMessage(event: MessageEvent<WorkerMessage>): void {
       phase: msg.phase === 'initializing' ? 'initializing' : 'downloading',
       loadedBytes: typeof msg.loadedBytes === 'number' ? msg.loadedBytes : undefined,
       totalBytes: typeof msg.totalBytes === 'number' ? msg.totalBytes : undefined,
+      device: msg.device === 'webgpu' || msg.device === 'wasm' ? msg.device : undefined,
     };
     for (const waiter of activeJob.waiters) {
       if (!waiter.aborted) waiter.onProgress?.(payload);
@@ -304,6 +307,16 @@ function enqueueSynthesis(
   queue.push(job);
   pumpQueue();
   return promise;
+}
+
+export function getCachedKokoroClip(
+  text: string,
+  voice: KokoroVoiceId,
+  speed: number
+): KokoroAudioClip | null {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  return getCached(getCacheKey(trimmed, voice, speed));
 }
 
 export function synthesizeWithKokoro(

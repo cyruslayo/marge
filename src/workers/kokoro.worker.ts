@@ -16,6 +16,7 @@ interface ProgressPayload {
   phase: 'downloading' | 'initializing';
   loadedBytes?: number;
   totalBytes?: number;
+  device?: 'webgpu' | 'wasm';
 }
 
 type ProgressReporter = (event: ProgressPayload) => void;
@@ -39,7 +40,8 @@ const VOICE_BASE_URL =
   'https://huggingface.co/open-world-group/Supertonic-3-ONNX/resolve/main/voices';
 const VOICE_CACHE_NAME = 'marge-supertonic-voices-v1';
 const DEFAULT_SAMPLE_RATE = 44100;
-const INFERENCE_STEPS = 5;
+const WEBGPU_INFERENCE_STEPS = 3;
+const WASM_INFERENCE_STEPS = 2;
 const SUB_CHUNK_GAP_MS = 60;
 
 // Single shared runtime across all 10 voices — switching voices never reloads the model.
@@ -49,7 +51,10 @@ const voiceCache = new Map<KokoroVoiceId, Float32Array>();
 
 async function pickExecutionConfig(skipWebGpu: boolean): Promise<{
   device: 'webgpu' | 'wasm';
-  dtype: 'fp16' | { text_encoder: 'fp32'; latent_denoiser: 'q8'; voice_decoder: 'fp32' };
+  dtype:
+    | 'fp16'
+    | 'fp32'
+    | { text_encoder: 'fp32'; latent_denoiser: 'q8'; voice_decoder: 'fp32' };
 }> {
   if (!skipWebGpu) {
     try {
@@ -59,8 +64,11 @@ async function pickExecutionConfig(skipWebGpu: boolean): Promise<{
         };
       };
       const adapter = await nav.gpu?.requestAdapter?.();
-      if (adapter?.features?.has?.('shader-f16')) {
-        return { device: 'webgpu', dtype: 'fp16' };
+      if (adapter) {
+        return {
+          device: 'webgpu',
+          dtype: adapter.features?.has?.('shader-f16') ? 'fp16' : 'fp32',
+        };
       }
     } catch {
       // Fall back to WASM mixed precision when WebGPU probing fails.
@@ -87,6 +95,10 @@ function getSupertonicRuntime(onProgress: ProgressReporter): Promise<SupertonicR
         // Single-threaded WASM avoids SharedArrayBuffer / COOP requirements.
         onnxEnv.wasm.numThreads = 1;
       }
+
+      const config = await pickExecutionConfig(forceWasm);
+      let activeDevice: 'webgpu' | 'wasm' = config.device;
+      let synthesizer: unknown;
 
       // Deduplicate ONNX file bytes by basename so transformers.js never double-counts.
       const onnxBytes = new Map<string, { loaded: number; total: number }>();
@@ -132,7 +144,13 @@ function getSupertonicRuntime(onProgress: ProgressReporter): Promise<SupertonicR
         if (totalBytes > 120_000_000 && totalLoaded >= totalBytes) {
           if (!sentInitializing) {
             sentInitializing = true;
-            onProgress({ progress: 100, phase: 'initializing', loadedBytes: totalLoaded, totalBytes });
+            onProgress({
+              progress: 100,
+              phase: 'initializing',
+              loadedBytes: totalLoaded,
+              totalBytes,
+              device: activeDevice,
+            });
           }
           return;
         }
@@ -141,12 +159,9 @@ function getSupertonicRuntime(onProgress: ProgressReporter): Promise<SupertonicR
           phase: 'downloading',
           loadedBytes: totalLoaded,
           totalBytes,
+          device: activeDevice,
         });
       };
-
-      const config = await pickExecutionConfig(forceWasm);
-      let activeDevice: 'webgpu' | 'wasm' = config.device;
-      let synthesizer: unknown;
 
       try {
         synthesizer = await pipeline('text-to-speech', MODEL_ID, {
@@ -262,10 +277,12 @@ async function synthesizeChunks(
   const segments: Float32Array[] = [];
   let sampleRate = DEFAULT_SAMPLE_RATE;
 
+  const steps = runtime.device === 'webgpu' ? WEBGPU_INFERENCE_STEPS : WASM_INFERENCE_STEPS;
+
   for (const chunk of chunks) {
     const out = await runtime.synthesizer(wrapSupertonicChunk(chunk, 'en'), {
       speaker_embeddings: voiceData,
-      num_inference_steps: INFERENCE_STEPS,
+      num_inference_steps: steps,
       speed,
     });
     if (typeof out?.sampling_rate === 'number' && out.sampling_rate > 0) {
