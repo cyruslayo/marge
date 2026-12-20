@@ -178,7 +178,13 @@ export function useReadAloud({ doc, onWord, kokoro }: UseReadAloudOptions) {
   const [rate, setRateState] = useState<ReadAloudRate>(loadRate);
   const [voiceURI, setVoiceURIState] = useState<string>(() => {
     const stored = readStored(VOICE_KEY);
-    if (stored !== null) return stored;
+    if (stored !== null) {
+      // Auto-migrate stale kokoro:* preferences from earlier builds to Piper default.
+      if (stored.startsWith('kokoro:')) {
+        return DEFAULT_KOKORO_VOICE_URI;
+      }
+      return stored;
+    }
     return (kokoro ?? DEFAULT_KOKORO_ADAPTER).isSupported() ? DEFAULT_KOKORO_VOICE_URI : '';
   });
   const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
@@ -381,10 +387,16 @@ export function useReadAloud({ doc, onWord, kokoro }: UseReadAloudOptions) {
         },
       });
 
-      const next = peekNextCursor(cursor);
-      const nextText = next ? textForCursor(next) : null;
-      if (nextText) {
-        kokoroRef.current.prefetch(nextText, voiceId, speed);
+      // Prefetch two sentences ahead so playback flows continuously without gaps.
+      const next1 = peekNextCursor(cursor);
+      const nextText1 = next1 ? textForCursor(next1) : null;
+      if (nextText1) {
+        kokoroRef.current.prefetch(nextText1, voiceId, speed);
+      }
+      const next2 = next1 ? peekNextCursor(next1) : null;
+      const nextText2 = next2 ? textForCursor(next2) : null;
+      if (nextText2) {
+        kokoroRef.current.prefetch(nextText2, voiceId, speed);
       }
     },
     [advance, finish, getNeuralPlayer, peekNextCursor, textForCursor]

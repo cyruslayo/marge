@@ -49,7 +49,7 @@ interface PendingJob {
   waiters: JobWaiter[];
 }
 
-const MAX_CACHE_ENTRIES = 6;
+const MAX_CACHE_ENTRIES = 8;
 const DEFAULT_SAMPLE_RATE = 24000;
 
 let kokoroWorker: Worker | null = null;

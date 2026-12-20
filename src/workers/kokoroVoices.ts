@@ -1,20 +1,19 @@
 /**
- * Curated soft-reading Kokoro-82M voices shipped from Hugging Face
- * (`onnx-community/Kokoro-82M-v1.0-ONNX`).
+ * Curated soft-reading Piper TTS (VITS ONNX) voices shipped from Hugging Face
+ * (`rhasspy/piper-voices`, ~63 MB each, 22.05 kHz, runs faster than real-time
+ * on single-threaded CPU WASM).
  *
  * Neural voices share the `marge:read-aloud-voice` localStorage key with
- * system `SpeechSynthesisVoice.voiceURI` entries using the `kokoro:` prefix.
+ * system `SpeechSynthesisVoice.voiceURI` entries using the `piper:` prefix.
  */
 
-export const KOKORO_VOICE_PREFIX = 'kokoro:';
+export const KOKORO_VOICE_PREFIX = 'piper:';
 
 export type KokoroVoiceId =
-  | 'af_heart'
-  | 'af_nicole'
-  | 'af_bella'
-  | 'bf_emma'
-  | 'am_michael'
-  | 'bm_george';
+  | 'en_US-amy-medium'
+  | 'en_US-lessac-medium'
+  | 'en_GB-alba-medium'
+  | 'en_US-ryan-medium';
 
 export interface KokoroVoice {
   id: KokoroVoiceId;
@@ -22,54 +21,45 @@ export interface KokoroVoice {
   name: string;
   subtitle: string;
   lang: 'en-us' | 'en-gb';
+  modelPath: string;
 }
 
 export const KOKORO_VOICES: readonly KokoroVoice[] = [
   {
-    id: 'af_heart',
-    uri: `${KOKORO_VOICE_PREFIX}af_heart`,
-    name: 'Heart',
+    id: 'en_US-amy-medium',
+    uri: `${KOKORO_VOICE_PREFIX}en_US-amy-medium`,
+    name: 'Amy',
     subtitle: 'Soft US',
     lang: 'en-us',
+    modelPath: 'en/en_US/amy/medium/en_US-amy-medium',
   },
   {
-    id: 'af_nicole',
-    uri: `${KOKORO_VOICE_PREFIX}af_nicole`,
-    name: 'Nicole',
-    subtitle: 'Whisper US',
-    lang: 'en-us',
-  },
-  {
-    id: 'af_bella',
-    uri: `${KOKORO_VOICE_PREFIX}af_bella`,
-    name: 'Bella',
+    id: 'en_US-lessac-medium',
+    uri: `${KOKORO_VOICE_PREFIX}en_US-lessac-medium`,
+    name: 'Lessac',
     subtitle: 'Warm US',
     lang: 'en-us',
+    modelPath: 'en/en_US/lessac/medium/en_US-lessac-medium',
   },
   {
-    id: 'bf_emma',
-    uri: `${KOKORO_VOICE_PREFIX}bf_emma`,
-    name: 'Emma',
-    subtitle: 'Calm UK',
+    id: 'en_GB-alba-medium',
+    uri: `${KOKORO_VOICE_PREFIX}en_GB-alba-medium`,
+    name: 'Alba',
+    subtitle: 'Soft UK',
     lang: 'en-gb',
+    modelPath: 'en/en_GB/alba/medium/en_GB-alba-medium',
   },
   {
-    id: 'am_michael',
-    uri: `${KOKORO_VOICE_PREFIX}am_michael`,
-    name: 'Michael',
-    subtitle: 'Warm US',
+    id: 'en_US-ryan-medium',
+    uri: `${KOKORO_VOICE_PREFIX}en_US-ryan-medium`,
+    name: 'Ryan',
+    subtitle: 'Calm US',
     lang: 'en-us',
-  },
-  {
-    id: 'bm_george',
-    uri: `${KOKORO_VOICE_PREFIX}bm_george`,
-    name: 'George',
-    subtitle: 'Calm UK',
-    lang: 'en-gb',
+    modelPath: 'en/en_US/ryan/medium/en_US-ryan-medium',
   },
 ];
 
-export const DEFAULT_KOKORO_VOICE_URI = `${KOKORO_VOICE_PREFIX}af_heart`;
+export const DEFAULT_KOKORO_VOICE_URI = `${KOKORO_VOICE_PREFIX}en_US-amy-medium`;
 
 const VOICE_MAP = new Map<KokoroVoiceId, KokoroVoice>(
   KOKORO_VOICES.map((voice) => [voice.id, voice])

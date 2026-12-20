@@ -1,9 +1,9 @@
 import { hfFetch } from './hfFetch';
 import { inspectAndSanitizePcm } from './kokoroPcm';
-import { phonemizeForKokoro } from './kokoroPhonemize';
+import { encodePiperPhonemes, phonemizeForPiper } from './kokoroPhonemize';
 import { kokoroVoiceMeta, type KokoroVoiceId } from './kokoroVoices';
 
-interface KokoroSynthesizeRequest {
+interface PiperSynthesizeRequest {
   id: string;
   type: 'synthesize';
   text: string;
@@ -11,221 +11,187 @@ interface KokoroSynthesizeRequest {
   speed: number;
 }
 
-const MODEL_ID = 'onnx-community/Kokoro-82M-v1.0-ONNX';
-const VOICE_BASE_URL =
-  'https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/main/voices';
-const VOICE_CACHE_NAME = 'marge-kokoro-voices-v1';
-const STYLE_DIM = 256;
-const SAMPLE_RATE = 24000;
-const MAX_PHONEME_TOKENS = 510;
-const MAX_INPUT_IDS = MAX_PHONEME_TOKENS + 2;
-
-type TransformersModule = typeof import('@huggingface/transformers');
-type KokoroModel = Awaited<
-  ReturnType<TransformersModule['StyleTextToSpeech2Model']['from_pretrained']>
->;
-type KokoroTokenizer = Awaited<
-  ReturnType<TransformersModule['AutoTokenizer']['from_pretrained']>
->;
-
-interface KokoroRuntime {
-  model: KokoroModel;
-  tokenizer: KokoroTokenizer;
-  Tensor: TransformersModule['Tensor'];
-  device: 'webgpu' | 'wasm';
-}
-
-interface ExecutionConfig {
-  device: 'webgpu' | 'wasm';
-  dtype: 'fp32' | 'q8';
-}
-
-let runtimePromise: Promise<KokoroRuntime> | null = null;
-let forceWasm = false;
-const voiceCache = new Map<KokoroVoiceId, Float32Array>();
-
-async function pickExecutionConfig(skipWebGpu: boolean): Promise<ExecutionConfig> {
-  if (skipWebGpu) {
-    return { device: 'wasm', dtype: 'q8' };
-  }
-  try {
-    const nav = navigator as Navigator & {
-      gpu?: {
-        requestAdapter?: () => Promise<unknown | null>;
-      };
-    };
-    const adapter = await nav.gpu?.requestAdapter?.();
-    if (adapter) {
-      // Kokoro-82M's vocoder overflows FP16 on WebGPU and produces silent NaN buffers.
-      // Always use full precision (`fp32`) when running on WebGPU.
-      return { device: 'webgpu', dtype: 'fp32' };
-    }
-  } catch {
-    // Fall back to WASM when WebGPU probing fails.
-  }
-  return { device: 'wasm', dtype: 'q8' };
+interface PiperVoiceConfig {
+  audio?: { sample_rate?: number };
+  espeak?: { voice?: string };
+  inference?: {
+    noise_scale?: number;
+    length_scale?: number;
+    noise_w?: number;
+  };
+  num_speakers?: number;
+  phoneme_id_map: Record<string, number[]>;
 }
 
 interface ProgressPayload {
-  id: string;
-  type: 'progress';
   progress: number;
   phase: 'downloading' | 'initializing';
   loadedBytes?: number;
   totalBytes?: number;
 }
 
-type ProgressReporter = (event: Omit<ProgressPayload, 'id' | 'type'>) => void;
+type ProgressReporter = (event: ProgressPayload) => void;
+type OrtModule = typeof import('onnxruntime-web');
+type OrtSession = Awaited<ReturnType<OrtModule['InferenceSession']['create']>>;
 
-async function getKokoroRuntime(onProgress: ProgressReporter): Promise<KokoroRuntime> {
-  if (!runtimePromise) {
-    runtimePromise = (async () => {
-      const { StyleTextToSpeech2Model, AutoTokenizer, Tensor, env } = await import(
-        '@huggingface/transformers'
-      );
-      env.allowLocalModels = false;
-      env.fetch = hfFetch;
-
-      const fileBytes = new Map<string, { loaded: number; total: number }>();
-      let sentInitializing = false;
-      const progress_callback = (info: unknown) => {
-        const record = info as {
-          file?: unknown;
-          status?: unknown;
-          loaded?: unknown;
-          total?: unknown;
-        } | null;
-        if (!record) return;
-        const key = typeof record.file === 'string' ? record.file : 'model';
-
-        if (typeof record.total === 'number' && record.total > 0) {
-          const prev = fileBytes.get(key);
-          const loaded =
-            record.status === 'done'
-              ? record.total
-              : typeof record.loaded === 'number'
-                ? Math.min(record.loaded, record.total)
-                : prev?.loaded ?? 0;
-          fileBytes.set(key, { loaded, total: record.total });
-        } else if (record.status === 'done') {
-          const prev = fileBytes.get(key);
-          if (prev) fileBytes.set(key, { loaded: prev.total, total: prev.total });
-          if (key.endsWith('.onnx') && !sentInitializing) {
-            sentInitializing = true;
-            onProgress({ progress: 100, phase: 'initializing' });
-          }
-          return;
-        } else {
-          return;
-        }
-
-        let totalLoaded = 0;
-        let totalBytes = 0;
-        for (const entry of fileBytes.values()) {
-          totalLoaded += entry.loaded;
-          totalBytes += entry.total;
-        }
-        if (totalBytes <= 0) return;
-
-        // Ignore tiny config/tokenizer JSON completions before the ONNX model reports bytes.
-        if (totalBytes < 5_000_000) return;
-
-        const pct = Math.min(100, Math.round((totalLoaded / totalBytes) * 100));
-        if (pct >= 100 || (key.endsWith('.onnx') && record.status === 'done')) {
-          if (!sentInitializing) {
-            sentInitializing = true;
-            onProgress({ progress: 100, phase: 'initializing', loadedBytes: totalLoaded, totalBytes });
-          }
-          return;
-        }
-        onProgress({
-          progress: pct,
-          phase: 'downloading',
-          loadedBytes: totalLoaded,
-          totalBytes,
-        });
-      };
-
-      const config = await pickExecutionConfig(forceWasm);
-      let activeDevice: 'webgpu' | 'wasm' = config.device;
-      const tokenizerPromise = AutoTokenizer.from_pretrained(MODEL_ID);
-      const modelPromise = StyleTextToSpeech2Model.from_pretrained(MODEL_ID, {
-        dtype: config.dtype,
-        device: config.device,
-        progress_callback,
-      }).catch((err) => {
-        if (config.device !== 'webgpu') throw err;
-        forceWasm = true;
-        activeDevice = 'wasm';
-        fileBytes.clear();
-        sentInitializing = false;
-        return StyleTextToSpeech2Model.from_pretrained(MODEL_ID, {
-          dtype: 'q8',
-          device: 'wasm',
-          progress_callback,
-        });
-      });
-
-      const [tokenizer, model] = await Promise.all([tokenizerPromise, modelPromise]);
-      return { model, tokenizer, Tensor, device: activeDevice };
-    })().catch((err) => {
-      runtimePromise = null;
-      throw err;
-    });
-  }
-  return runtimePromise;
+interface PiperRuntime {
+  session: OrtSession;
+  config: PiperVoiceConfig;
+  ort: OrtModule;
 }
 
-async function getVoiceEmbedding(voiceId: KokoroVoiceId): Promise<Float32Array> {
-  const inMemory = voiceCache.get(voiceId);
-  if (inMemory) return inMemory;
+const PIPER_BASE_URL = 'https://huggingface.co/rhasspy/piper-voices/resolve/main';
+const PIPER_CACHE_NAME = 'marge-piper-voices-v1';
+const DEFAULT_SAMPLE_RATE = 22050;
 
-  const url = `${VOICE_BASE_URL}/${voiceId}.bin`;
-  let response: Response | undefined;
-  let cache: Cache | null = null;
+const runtimePromises = new Map<KokoroVoiceId, Promise<PiperRuntime>>();
 
+async function openVoiceCache(): Promise<Cache | null> {
   try {
     if (typeof caches !== 'undefined') {
-      cache = await caches.open(VOICE_CACHE_NAME);
-      response = (await cache.match(url)) ?? undefined;
+      return await caches.open(PIPER_CACHE_NAME);
     }
   } catch {
-    cache = null;
+    // Private mode or restricted storage.
   }
-
-  if (!response) {
-    const fetched = await hfFetch(url);
-    if (!fetched.ok) {
-      throw new Error(`Failed to download voice "${voiceId}" (HTTP ${fetched.status})`);
-    }
-    if (cache) {
-      try {
-        await cache.put(url, fetched.clone());
-      } catch {
-        // Quota or private mode: keep the embedding in memory for this session.
-      }
-    }
-    response = fetched;
-  }
-
-  const embedding = new Float32Array(await response.arrayBuffer());
-  voiceCache.set(voiceId, embedding);
-  return embedding;
+  return null;
 }
 
-function clampInputIds(
-  inputIds: InstanceType<TransformersModule['Tensor']>,
-  TensorCtor: TransformersModule['Tensor']
-): InstanceType<TransformersModule['Tensor']> {
-  const len = inputIds.dims.at(-1) ?? 0;
-  if (len <= MAX_INPUT_IDS) return inputIds;
+async function fetchJsonCached<T>(url: string, cache: Cache | null): Promise<T> {
+  if (cache) {
+    try {
+      const hit = await cache.match(url);
+      if (hit) return (await hit.json()) as T;
+    } catch {
+      // Ignore cache read errors.
+    }
+  }
+  const response = await hfFetch(url);
+  if (!response.ok) {
+    throw new Error(`Failed to download voice config (HTTP ${response.status})`);
+  }
+  if (cache) {
+    try {
+      await cache.put(url, response.clone());
+    } catch {
+      // Ignore quota errors.
+    }
+  }
+  return (await response.json()) as T;
+}
 
-  const raw = inputIds.data as BigInt64Array;
-  const clamped = new BigInt64Array(MAX_INPUT_IDS);
-  clamped[0] = 0n;
-  clamped.set(raw.subarray(1, MAX_INPUT_IDS - 1), 1);
-  clamped[MAX_INPUT_IDS - 1] = 0n;
-  return new TensorCtor('int64', clamped, [1, MAX_INPUT_IDS]);
+async function fetchBytesWithProgress(
+  url: string,
+  cache: Cache | null,
+  onProgress: ProgressReporter
+): Promise<Uint8Array<ArrayBuffer>> {
+  if (cache) {
+    try {
+      const hit = await cache.match(url);
+      if (hit) {
+        const buf = await hit.arrayBuffer();
+        return new Uint8Array(buf);
+      }
+    } catch {
+      // Ignore cache read errors.
+    }
+  }
+
+  const response = await hfFetch(url);
+  if (!response.ok) {
+    throw new Error(`Failed to download voice model (HTTP ${response.status})`);
+  }
+
+  const totalBytes = Number(response.headers.get('content-length') ?? '0') || 0;
+  let bytes: Uint8Array<ArrayBuffer>;
+
+  if (response.body) {
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let loadedBytes = 0;
+    let lastReportedPct = -1;
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      chunks.push(value);
+      loadedBytes += value.byteLength;
+      if (totalBytes > 0) {
+        const pct = Math.min(99, Math.round((loadedBytes / totalBytes) * 100));
+        if (pct !== lastReportedPct) {
+          lastReportedPct = pct;
+          onProgress({ progress: pct, phase: 'downloading', loadedBytes, totalBytes });
+        }
+      }
+    }
+
+    const merged = new ArrayBuffer(loadedBytes);
+    bytes = new Uint8Array(merged);
+    let offset = 0;
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+  } else {
+    const buf = await response.arrayBuffer();
+    bytes = new Uint8Array(buf);
+  }
+
+  if (cache) {
+    try {
+      await cache.put(
+        url,
+        new Response(bytes, {
+          headers: { 'Content-Type': 'application/octet-stream' },
+        })
+      );
+    } catch {
+      // Quota or private mode: keep the session in memory for this tab.
+    }
+  }
+
+  return bytes;
+}
+
+function getPiperRuntime(
+  voiceId: KokoroVoiceId,
+  onProgress: ProgressReporter
+): Promise<PiperRuntime> {
+  const existing = runtimePromises.get(voiceId);
+  if (existing) return existing;
+
+  const meta = kokoroVoiceMeta(voiceId);
+  const configUrl = `${PIPER_BASE_URL}/${meta.modelPath}.onnx.json`;
+  const modelUrl = `${PIPER_BASE_URL}/${meta.modelPath}.onnx`;
+
+  const promise = (async () => {
+    const [ort, cache] = await Promise.all([
+      import('onnxruntime-web'),
+      openVoiceCache(),
+    ]);
+    // Single-threaded WASM avoids SharedArrayBuffer / COOP requirements while
+    // Piper VITS still synthesizes well faster than real-time.
+    ort.env.wasm.numThreads = 1;
+
+    const [config, modelBytes] = await Promise.all([
+      fetchJsonCached<PiperVoiceConfig>(configUrl, cache),
+      fetchBytesWithProgress(modelUrl, cache, onProgress),
+    ]);
+
+    onProgress({ progress: 100, phase: 'initializing' });
+    const session = await ort.InferenceSession.create(modelBytes, {
+      executionProviders: ['wasm'],
+    });
+
+    return { session, config, ort };
+  })().catch((err) => {
+    runtimePromises.delete(voiceId);
+    throw err;
+  });
+
+  runtimePromises.set(voiceId, promise);
+  return promise;
 }
 
 function toTransferableFloat32(data: unknown): Float32Array<ArrayBuffer> {
@@ -241,81 +207,54 @@ function toTransferableFloat32(data: unknown): Float32Array<ArrayBuffer> {
   return Float32Array.from(data as ArrayLike<number>);
 }
 
-async function runInference(
-  runtime: KokoroRuntime,
-  voiceData: Float32Array,
-  voiceId: KokoroVoiceId,
-  phonemes: string,
-  speed: number
-): Promise<Float32Array<ArrayBuffer>> {
-  const encoded = runtime.tokenizer(phonemes, { truncation: true });
-  const inputIds = clampInputIds(encoded.input_ids, runtime.Tensor);
-
-  const maxRows = Math.floor(voiceData.length / STYLE_DIM);
-  if (maxRows <= 0) {
-    throw new Error(`Voice embedding for "${voiceId}" is empty or corrupted`);
-  }
-  const rawNumTokens = Math.max((inputIds.dims.at(-1) ?? 2) - 2, 0);
-  const numTokens = Math.min(rawNumTokens, MAX_PHONEME_TOKENS - 1, maxRows - 1);
-  const styleVec = voiceData.slice(numTokens * STYLE_DIM, (numTokens + 1) * STYLE_DIM);
-  const styleTensor = new runtime.Tensor('float32', styleVec, [1, STYLE_DIM]);
-  const speedTensor = new runtime.Tensor('float32', [speed], [1]);
-
-  const output = (await runtime.model({
-    input_ids: inputIds,
-    style: styleTensor,
-    speed: speedTensor,
-  })) as Record<string, { data?: unknown } | undefined>;
-
-  const tensor =
-    output?.waveform ??
-    output?.audio ??
-    Object.values(output ?? {}).find((value) => value && value.data != null);
-
-  return toTransferableFloat32(tensor?.data ?? []);
-}
-
-addEventListener('message', async (event: MessageEvent<KokoroSynthesizeRequest>) => {
+addEventListener('message', async (event: MessageEvent<PiperSynthesizeRequest>) => {
   const req = event.data;
   if (!req || req.type !== 'synthesize' || typeof req.id !== 'string') return;
 
-  const reportProgress: ProgressReporter = (event) => {
-    postMessage({ id: req.id, type: 'progress', ...event });
+  const reportProgress: ProgressReporter = (payload) => {
+    postMessage({ id: req.id, type: 'progress', ...payload });
   };
 
   try {
-    let [runtime, voiceData] = await Promise.all([
-      getKokoroRuntime(reportProgress),
-      getVoiceEmbedding(req.voice),
-    ]);
+    const meta = kokoroVoiceMeta(req.voice);
+    const { session, config, ort } = await getPiperRuntime(req.voice, reportProgress);
+    const sampleRate = config.audio?.sample_rate ?? DEFAULT_SAMPLE_RATE;
 
-    const voiceMeta = kokoroVoiceMeta(req.voice);
-    const phonemes = await phonemizeForKokoro(req.text, voiceMeta.lang);
-    if (!phonemes) {
+    const espeakVoice = config.espeak?.voice || meta.lang;
+    const ipa = await phonemizeForPiper(req.text, espeakVoice);
+    if (!ipa) {
       postMessage({
         id: req.id,
         type: 'result',
         ok: true,
         pcm: new Float32Array(0),
-        sampleRate: SAMPLE_RATE,
+        sampleRate,
       });
       return;
     }
 
-    let pcm = await runInference(runtime, voiceData, req.voice, phonemes, req.speed);
-    let report = inspectAndSanitizePcm(pcm);
+    const inputIds = encodePiperPhonemes(ipa, config.phoneme_id_map);
+    const speed = Math.max(0.5, Math.min(2.5, req.speed || 1));
+    const noiseScale = config.inference?.noise_scale ?? 0.667;
+    const lengthScale = (config.inference?.length_scale ?? 1.0) / speed;
+    const noiseW = config.inference?.noise_w ?? 0.8;
 
-    if (!report.valid && runtime.device === 'webgpu') {
-      console.warn('[kokoro] WebGPU produced invalid audio; falling back to WASM q8', report);
-      forceWasm = true;
-      runtimePromise = null;
-      runtime = await getKokoroRuntime(reportProgress);
-      pcm = await runInference(runtime, voiceData, req.voice, phonemes, req.speed);
-      report = inspectAndSanitizePcm(pcm);
+    const feeds: Record<string, InstanceType<OrtModule['Tensor']>> = {
+      input: new ort.Tensor('int64', inputIds, [1, inputIds.length]),
+      input_lengths: new ort.Tensor('int64', BigInt64Array.from([BigInt(inputIds.length)]), [1]),
+      scales: new ort.Tensor('float32', new Float32Array([noiseScale, lengthScale, noiseW]), [3]),
+    };
+    if ((config.num_speakers ?? 1) > 1) {
+      feeds.sid = new ort.Tensor('int64', BigInt64Array.from([0n]), [1]);
     }
 
+    const results = await session.run(feeds);
+    const outputTensor = results.output ?? Object.values(results)[0];
+    const pcm = toTransferableFloat32(outputTensor?.data ?? []);
+    const report = inspectAndSanitizePcm(pcm);
+
     if (!report.valid) {
-      throw new Error('Kokoro produced silent or invalid audio');
+      throw new Error('Piper produced silent or invalid audio');
     }
 
     postMessage(
@@ -324,7 +263,7 @@ addEventListener('message', async (event: MessageEvent<KokoroSynthesizeRequest>)
         type: 'result',
         ok: true,
         pcm,
-        sampleRate: SAMPLE_RATE,
+        sampleRate,
       },
       { transfer: [pcm.buffer] }
     );
@@ -333,7 +272,7 @@ addEventListener('message', async (event: MessageEvent<KokoroSynthesizeRequest>)
       id: req.id,
       type: 'result',
       ok: false,
-      error: err instanceof Error ? err.message : 'Kokoro speech synthesis failed',
+      error: err instanceof Error ? err.message : 'Piper speech synthesis failed',
     });
   }
 });

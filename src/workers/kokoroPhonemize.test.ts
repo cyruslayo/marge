@@ -1,5 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
-import { normalizeTextForKokoro, phonemizeForKokoro } from './kokoroPhonemize';
+import {
+  encodePiperPhonemes,
+  normalizeTextForKokoro,
+  phonemizeForKokoro,
+  phonemizeForPiper,
+} from './kokoroPhonemize';
 
 describe('normalizeTextForKokoro', () => {
   it('normalizes smart quotes, dashes, ellipsis, and whitespace', () => {
@@ -38,5 +43,27 @@ describe('phonemizeForKokoro', () => {
     const fakePhonemizer = vi.fn(async () => ['ignored']);
     expect(await phonemizeForKokoro('   ', 'en-us', fakePhonemizer)).toBe('');
     expect(fakePhonemizer).not.toHaveBeenCalled();
+  });
+});
+
+describe('phonemizeForPiper & encodePiperPhonemes', () => {
+  it('preserves raw eSpeak NG IPA without Kokoro substitutions', async () => {
+    const fakePhonemizer = vi.fn(async (chunk: string) => [chunk === 'read' ? 'rˈiːd' : 'həˈloʊ']);
+    const result = await phonemizeForPiper('hello, read!', 'en-us', fakePhonemizer);
+    expect(result).toBe('həˈloʊ, rˈiːd!');
+  });
+
+  it('encodes IPA characters with BOS, PAD interleaving, NFD normalization, and EOS', () => {
+    const map: Record<string, number[]> = {
+      '^': [1],
+      _: [0],
+      $: [2],
+      a: [14],
+      '\u0303': [55],
+      b: [15],
+    };
+    // Precomposed 'ã' (U+00E3) normalizes to 'a' + '\u0303' under NFD.
+    const ids = encodePiperPhonemes('ãb?', map);
+    expect(Array.from(ids)).toEqual([1n, 0n, 14n, 0n, 55n, 0n, 15n, 0n, 2n]);
   });
 });
