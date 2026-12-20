@@ -180,7 +180,7 @@ export function ReadAloudBar({
       >
         {hasNeuralVoices ? (
           <>
-            <optgroup label="Soft neural voices (~63 MB)">
+            <optgroup label="Neural voices (~200 MB once · 10 voices)">
               {kokoroVoices.map((voice) => (
                 <option key={voice.uri} value={voice.uri}>
                   {voice.name} ({voice.subtitle})

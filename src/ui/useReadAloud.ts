@@ -179,8 +179,8 @@ export function useReadAloud({ doc, onWord, kokoro }: UseReadAloudOptions) {
   const [voiceURI, setVoiceURIState] = useState<string>(() => {
     const stored = readStored(VOICE_KEY);
     if (stored !== null) {
-      // Auto-migrate stale kokoro:* preferences from earlier builds to Piper default.
-      if (stored.startsWith('kokoro:')) {
+      // Auto-migrate stale kokoro:* or piper:* preferences to Supertonic-3 default.
+      if (stored.startsWith('kokoro:') || stored.startsWith('piper:')) {
         return DEFAULT_KOKORO_VOICE_URI;
       }
       return stored;
@@ -387,7 +387,7 @@ export function useReadAloud({ doc, onWord, kokoro }: UseReadAloudOptions) {
         },
       });
 
-      // Prefetch two sentences ahead so playback flows continuously without gaps.
+      // Prefetch three sentences ahead so playback flows continuously without gaps.
       const next1 = peekNextCursor(cursor);
       const nextText1 = next1 ? textForCursor(next1) : null;
       if (nextText1) {
@@ -397,6 +397,11 @@ export function useReadAloud({ doc, onWord, kokoro }: UseReadAloudOptions) {
       const nextText2 = next2 ? textForCursor(next2) : null;
       if (nextText2) {
         kokoroRef.current.prefetch(nextText2, voiceId, speed);
+      }
+      const next3 = next2 ? peekNextCursor(next2) : null;
+      const nextText3 = next3 ? textForCursor(next3) : null;
+      if (nextText3) {
+        kokoroRef.current.prefetch(nextText3, voiceId, speed);
       }
     },
     [advance, finish, getNeuralPlayer, peekNextCursor, textForCursor]
@@ -460,6 +465,13 @@ export function useReadAloud({ doc, onWord, kokoro }: UseReadAloudOptions) {
           if (sequence !== sequenceRef.current || !mountedRef.current) return;
           setLoadingMessage((prev) => prev ?? 'Preparing voice…');
         }, PREPARING_DELAY_MS);
+
+        // Kick off prefetch immediately when the model is already warm so the worker stays busy.
+        const upcoming = peekNextCursor(current);
+        const upcomingText = upcoming ? textForCursor(upcoming) : null;
+        if (upcomingText) {
+          kokoroRef.current.prefetch(upcomingText, voiceId, speed);
+        }
 
         void kokoroRef.current
           .synthesize(text, voiceId, speed, {

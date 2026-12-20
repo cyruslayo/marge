@@ -49,8 +49,8 @@ interface PendingJob {
   waiters: JobWaiter[];
 }
 
-const MAX_CACHE_ENTRIES = 8;
-const DEFAULT_SAMPLE_RATE = 24000;
+const MAX_CACHE_ENTRIES = 16;
+const DEFAULT_SAMPLE_RATE = 44100;
 
 let kokoroWorker: Worker | null = null;
 let modelReady = false;

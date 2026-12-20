@@ -1,65 +1,47 @@
 /**
- * Curated soft-reading Piper TTS (VITS ONNX) voices shipped from Hugging Face
- * (`rhasspy/piper-voices`, ~63 MB each, 22.05 kHz, runs faster than real-time
- * on single-threaded CPU WASM).
+ * Curated Supertonic-3 natural reading voices (`open-world-group/Supertonic-3-ONNX`,
+ * 44.1 kHz studio audio, 31 languages).
  *
- * Neural voices share the `marge:read-aloud-voice` localStorage key with
- * system `SpeechSynthesisVoice.voiceURI` entries using the `piper:` prefix.
+ * All 10 voices share ONE cached ONNX model (~200 MB once). Switching voices only
+ * downloads a tiny 52 KB style embedding — zero model redownload or re-init.
  */
 
-export const KOKORO_VOICE_PREFIX = 'piper:';
+export const KOKORO_VOICE_PREFIX = 'supertonic:';
 
 export type KokoroVoiceId =
-  | 'en_US-amy-medium'
-  | 'en_US-lessac-medium'
-  | 'en_GB-alba-medium'
-  | 'en_US-ryan-medium';
+  | 'F1'
+  | 'F2'
+  | 'F3'
+  | 'F4'
+  | 'F5'
+  | 'M1'
+  | 'M2'
+  | 'M3'
+  | 'M4'
+  | 'M5';
 
 export interface KokoroVoice {
   id: KokoroVoiceId;
   uri: string;
   name: string;
   subtitle: string;
-  lang: 'en-us' | 'en-gb';
-  modelPath: string;
+  lang: 'en';
 }
 
 export const KOKORO_VOICES: readonly KokoroVoice[] = [
-  {
-    id: 'en_US-amy-medium',
-    uri: `${KOKORO_VOICE_PREFIX}en_US-amy-medium`,
-    name: 'Amy',
-    subtitle: 'Soft US',
-    lang: 'en-us',
-    modelPath: 'en/en_US/amy/medium/en_US-amy-medium',
-  },
-  {
-    id: 'en_US-lessac-medium',
-    uri: `${KOKORO_VOICE_PREFIX}en_US-lessac-medium`,
-    name: 'Lessac',
-    subtitle: 'Warm US',
-    lang: 'en-us',
-    modelPath: 'en/en_US/lessac/medium/en_US-lessac-medium',
-  },
-  {
-    id: 'en_GB-alba-medium',
-    uri: `${KOKORO_VOICE_PREFIX}en_GB-alba-medium`,
-    name: 'Alba',
-    subtitle: 'Soft UK',
-    lang: 'en-gb',
-    modelPath: 'en/en_GB/alba/medium/en_GB-alba-medium',
-  },
-  {
-    id: 'en_US-ryan-medium',
-    uri: `${KOKORO_VOICE_PREFIX}en_US-ryan-medium`,
-    name: 'Ryan',
-    subtitle: 'Calm US',
-    lang: 'en-us',
-    modelPath: 'en/en_US/ryan/medium/en_US-ryan-medium',
-  },
+  { id: 'F1', uri: `${KOKORO_VOICE_PREFIX}F1`, name: 'Clara', subtitle: 'Soft · Warm', lang: 'en' },
+  { id: 'F2', uri: `${KOKORO_VOICE_PREFIX}F2`, name: 'Elena', subtitle: 'Calm · Clear', lang: 'en' },
+  { id: 'F3', uri: `${KOKORO_VOICE_PREFIX}F3`, name: 'Maya', subtitle: 'Gentle · Bright', lang: 'en' },
+  { id: 'F4', uri: `${KOKORO_VOICE_PREFIX}F4`, name: 'Nora', subtitle: 'Deep · Smooth', lang: 'en' },
+  { id: 'F5', uri: `${KOKORO_VOICE_PREFIX}F5`, name: 'Sofia', subtitle: 'Soft · Airy', lang: 'en' },
+  { id: 'M1', uri: `${KOKORO_VOICE_PREFIX}M1`, name: 'Arthur', subtitle: 'Warm · Calm', lang: 'en' },
+  { id: 'M2', uri: `${KOKORO_VOICE_PREFIX}M2`, name: 'Julian', subtitle: 'Deep · Steady', lang: 'en' },
+  { id: 'M3', uri: `${KOKORO_VOICE_PREFIX}M3`, name: 'Leo', subtitle: 'Natural · Clear', lang: 'en' },
+  { id: 'M4', uri: `${KOKORO_VOICE_PREFIX}M4`, name: 'Miles', subtitle: 'Soft · Grounded', lang: 'en' },
+  { id: 'M5', uri: `${KOKORO_VOICE_PREFIX}M5`, name: 'Theo', subtitle: 'Crisp · Even', lang: 'en' },
 ];
 
-export const DEFAULT_KOKORO_VOICE_URI = `${KOKORO_VOICE_PREFIX}en_US-amy-medium`;
+export const DEFAULT_KOKORO_VOICE_URI = `${KOKORO_VOICE_PREFIX}F1`;
 
 const VOICE_MAP = new Map<KokoroVoiceId, KokoroVoice>(
   KOKORO_VOICES.map((voice) => [voice.id, voice])

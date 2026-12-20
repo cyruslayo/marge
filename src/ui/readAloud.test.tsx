@@ -391,15 +391,15 @@ describe('useReadAloud (Kokoro neural TTS)', () => {
     return { result, unmount: () => act(async () => root.unmount()) };
   }
 
-  it('defaults to Piper Amy (piper:en_US-amy-medium) when neural TTS is supported', async () => {
+  it('defaults to Supertonic-3 Clara (supertonic:F1) when neural TTS is supported', async () => {
     const { result, unmount } = await mountNeuralHook();
     expect(result.current!.neuralSupported).toBe(true);
-    expect(result.current!.voiceURI).toBe('piper:en_US-amy-medium');
-    expect(result.current!.kokoroVoices.length).toBeGreaterThanOrEqual(4);
+    expect(result.current!.voiceURI).toBe('supertonic:F1');
+    expect(result.current!.kokoroVoices.length).toBe(10);
     await unmount();
   });
 
-  it('synthesizes sentence by sentence, advances across blocks, and prefetches two sentences ahead', async () => {
+  it('synthesizes sentence by sentence, advances across blocks, and prefetches ahead', async () => {
     const { result, unmount } = await mountNeuralHook();
     await act(async () => {
       result.current!.start(0, 0);
@@ -407,21 +407,21 @@ describe('useReadAloud (Kokoro neural TTS)', () => {
     });
     expect(synthesize).toHaveBeenCalledWith(
       'First one.',
-      'en_US-amy-medium',
+      'F1',
       1,
       expect.objectContaining({ signal: expect.any(AbortSignal) })
     );
     expect(player.unlock).toHaveBeenCalled();
     expect(player.play).toHaveBeenCalledTimes(1);
-    expect(prefetch).toHaveBeenCalledWith('Second one.', 'en_US-amy-medium', 1);
-    expect(prefetch).toHaveBeenCalledWith('Third one.', 'en_US-amy-medium', 1);
+    expect(prefetch).toHaveBeenCalledWith('Second one.', 'F1', 1);
+    expect(prefetch).toHaveBeenCalledWith('Third one.', 'F1', 1);
 
     await act(async () => {
       activeCallbacks!.onEnded();
       await Promise.resolve();
     });
-    expect(synthesize).toHaveBeenCalledWith('Second one.', 'en_US-amy-medium', 1, expect.any(Object));
-    expect(prefetch).toHaveBeenCalledWith('Third one.', 'en_US-amy-medium', 1);
+    expect(synthesize).toHaveBeenCalledWith('Second one.', 'F1', 1, expect.any(Object));
+    expect(prefetch).toHaveBeenCalledWith('Third one.', 'F1', 1);
 
     await act(async () => {
       activeCallbacks!.onEnded();
@@ -517,17 +517,17 @@ describe('useReadAloud (Kokoro neural TTS)', () => {
     await unmount();
   });
 
-  it('switches between Piper and device voices mid-playback', async () => {
+  it('switches between Supertonic-3 and device voices mid-playback', async () => {
     const { result, unmount } = await mountNeuralHook();
     await act(async () => {
       result.current!.start(0, 0);
       await Promise.resolve();
     });
     await act(async () => {
-      result.current!.setVoice('piper:en_GB-alba-medium');
+      result.current!.setVoice('supertonic:M1');
       await Promise.resolve();
     });
-    expect(synthesize).toHaveBeenLastCalledWith('First one.', 'en_GB-alba-medium', 1, expect.any(Object));
+    expect(synthesize).toHaveBeenLastCalledWith('First one.', 'M1', 1, expect.any(Object));
 
     await act(async () => result.current!.setVoice(''));
     expect(spoken.at(-1)!.text).toBe('First one.');
@@ -544,7 +544,7 @@ describe('useReadAloud (Kokoro neural TTS)', () => {
       result.current!.setRate(1.25);
       await Promise.resolve();
     });
-    expect(synthesize).toHaveBeenLastCalledWith('First one.', 'en_US-amy-medium', 1.25, expect.any(Object));
+    expect(synthesize).toHaveBeenLastCalledWith('First one.', 'F1', 1.25, expect.any(Object));
     await unmount();
   });
 
