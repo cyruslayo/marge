@@ -2,9 +2,11 @@
  * Bump CACHE_NAME when the shell layout changes so activate() drops the
  * previous release's cached HTML and assets.
  */
-const CACHE_NAME = 'marge-shell-v5';
+const CACHE_NAME = 'marge-shell-v6';
 const APP_SHELL = ['/index.html', '/manifest.webmanifest'];
 const SHELL_FALLBACK = '/index.html';
+/** The cache-first-shell release that returning browsers may still be running. */
+const STALE_V4_CACHE = 'marge-shell-v4';
 
 /** Shared files wait here between the OS share sheet and the library screen. */
 const SHARE_CACHE = 'marge-share-v1';
@@ -112,12 +114,22 @@ function staleWhileRevalidate(request) {
 }
 
 self.addEventListener('install', (event) => {
-  event.waitUntil(
-    caches
-      .open(CACHE_NAME)
-      .then((cache) => cache.addAll(APP_SHELL))
-      .catch(() => {})
-  );
+  const installShell = caches
+    .open(CACHE_NAME)
+    .then((cache) => cache.addAll(APP_SHELL))
+    .catch(() => {});
+  // One-time recovery for browsers still controlled by v4: it serves cached
+  // HTML first, so a waiting worker would leave returning readers on a shell
+  // whose hashed assets are gone. Take over now; the page's controllerchange
+  // listener then reloads onto the fresh build. Later upgrades still wait for
+  // the reader to choose Reload.
+  const recoverStaleV4 = caches
+    .has(STALE_V4_CACHE)
+    .then((hasStaleV4) => {
+      if (hasStaleV4) void self.skipWaiting();
+    })
+    .catch(() => {});
+  event.waitUntil(Promise.all([installShell, recoverStaleV4]));
 });
 
 /** Shows a spoiler-safe notification sent by the Marge server. */
@@ -187,16 +199,29 @@ self.addEventListener('message', (event) => {
 
 self.addEventListener('activate', (event) => {
   event.waitUntil(
-    caches
-      .keys()
-      .then((keys) =>
-        Promise.all(
-          keys
-            .filter((k) => k !== CACHE_NAME && k !== SHARE_CACHE)
-            .map((k) => caches.delete(k))
-        )
-      )
-      .then(() => self.clients.claim())
+    (async () => {
+      const hadStaleV4 = await caches.has(STALE_V4_CACHE).catch(() => false);
+      const keys = await caches.keys();
+      await Promise.all(
+        keys
+          .filter((k) => k !== CACHE_NAME && k !== SHARE_CACHE)
+          .map((k) => caches.delete(k))
+      );
+      await self.clients.claim();
+      if (!hadStaleV4) return;
+      // v4 pages were rendered from cached HTML. Replace them now so the reader
+      // lands on the fresh shell instead of a page whose hashed chunks are gone.
+      const clients = await self.clients.matchAll({
+        type: 'window',
+        includeUncontrolled: true,
+      });
+      for (const client of clients) {
+        if (typeof client.navigate === 'function') {
+          // Do not await navigate here: the new page waits on this activation.
+          void client.navigate(client.url).catch(() => {});
+        }
+      }
+    })()
   );
 });
 

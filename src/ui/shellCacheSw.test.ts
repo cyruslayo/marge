@@ -8,7 +8,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 const SW_SOURCE = readFileSync(join(process.cwd(), 'public/sw.js'), 'utf8');
 const ORIGIN = 'http://localhost:3000';
-const SHELL_CACHE = 'marge-shell-v5';
+const SHELL_CACHE = 'marge-shell-v6';
 
 interface RequestLike {
   method: string;
@@ -44,12 +44,24 @@ class MemoryCache {
   async put(request: string | RequestLike, response: Response): Promise<void> {
     this.store.set(this.key(request), response);
   }
+
+  async addAll(requests: string[]): Promise<void> {
+    for (const request of requests) {
+      this.store.set(this.key(request), new Response('shell'));
+    }
+  }
+}
+
+interface WindowClientLike {
+  url: string;
+  navigate: (url: string) => Promise<unknown>;
 }
 
 function createSw(
   options: {
     network?: (request: RequestLike) => Promise<Response>;
     caches?: Map<string, MemoryCache>;
+    clients?: WindowClientLike[];
   } = {}
 ) {
   const cacheMap = options.caches ?? new Map<string, MemoryCache>();
@@ -71,6 +83,9 @@ function createSw(
     async delete(name: string) {
       return cacheMap.delete(name);
     },
+    async has(name: string) {
+      return cacheMap.has(name);
+    },
     async match(request: string | RequestLike) {
       for (const cache of cacheMap.values()) {
         const hit = await cache.match(request);
@@ -83,21 +98,24 @@ function createSw(
     options.network ?? (async (_request: RequestLike) => new Response('ok'));
   const fetchMock = vi.fn((request: RequestLike) => network(request));
   const claim = vi.fn(async () => undefined);
+  const skipWaiting = vi.fn(async () => undefined);
   const fetchListeners: FetchListener[] = [];
+  const installListeners: LifecycleListener[] = [];
   const activateListeners: LifecycleListener[] = [];
   const self = {
     location: { origin: ORIGIN },
     addEventListener(type: string, listener: unknown) {
       if (type === 'fetch') fetchListeners.push(listener as FetchListener);
+      if (type === 'install') installListeners.push(listener as LifecycleListener);
       if (type === 'activate') activateListeners.push(listener as LifecycleListener);
     },
     clients: {
       claim,
-      matchAll: async () => [],
+      matchAll: async () => options.clients ?? [],
       openWindow: async () => undefined,
     },
     registration: { showNotification: async () => undefined },
-    skipWaiting: async () => undefined,
+    skipWaiting,
   };
   const factory = new Function(
     'self',
@@ -127,6 +145,14 @@ function createSw(
     return responded;
   }
 
+  async function install(): Promise<void> {
+    const listener = installListeners[0];
+    if (!listener) throw new Error('Missing install listener');
+    const waits: Promise<unknown>[] = [];
+    listener({ waitUntil: (promise) => waits.push(promise) });
+    await Promise.all(waits);
+  }
+
   async function activate(): Promise<void> {
     const listener = activateListeners[0];
     if (!listener) throw new Error('Missing activate listener');
@@ -135,10 +161,32 @@ function createSw(
     await Promise.all(waits);
   }
 
-  return { cacheMap, fetchMock, claim, openCache, dispatchFetch, activate };
+  return { cacheMap, fetchMock, claim, skipWaiting, openCache, dispatchFetch, install, activate };
 }
 
 describe('shell cache service worker', () => {
+  it('takes over immediately when the browser still has the stale v4 shell', async () => {
+    const sw = createSw({
+      caches: new Map([['marge-shell-v4', new MemoryCache()]]),
+    });
+
+    await sw.install();
+
+    expect(sw.skipWaiting).toHaveBeenCalledTimes(1);
+    expect(sw.cacheMap.has(SHELL_CACHE)).toBe(true);
+  });
+
+  it('waits for the reader on normal upgrades without the stale v4 shell', async () => {
+    const sw = createSw({
+      caches: new Map([['marge-shell-v5', new MemoryCache()]]),
+    });
+
+    await sw.install();
+
+    expect(sw.skipWaiting).not.toHaveBeenCalled();
+    expect(sw.cacheMap.has(SHELL_CACHE)).toBe(true);
+  });
+
   it('returns fresh HTML for navigations and refreshes the offline copy', async () => {
     const sw = createSw({
       network: async () => new Response('<html>new deploy</html>'),
@@ -191,6 +239,37 @@ describe('shell cache service worker', () => {
 
     expect([...sw.cacheMap.keys()]).toEqual(['marge-share-v1']);
     expect(sw.claim).toHaveBeenCalledTimes(1);
+  });
+
+  it('navigates windows stuck on the stale v4 shell once v6 activates', async () => {
+    const client: WindowClientLike = {
+      url: ORIGIN + '/',
+      navigate: vi.fn(async () => undefined),
+    };
+    const sw = createSw({
+      caches: new Map([['marge-shell-v4', new MemoryCache()]]),
+      clients: [client],
+    });
+
+    await sw.activate();
+
+    expect(client.navigate).toHaveBeenCalledWith(ORIGIN + '/');
+    expect(sw.cacheMap.has('marge-shell-v4')).toBe(false);
+  });
+
+  it('does not navigate clients on a normal v6 activation', async () => {
+    const client: WindowClientLike = {
+      url: ORIGIN + '/',
+      navigate: vi.fn(async () => undefined),
+    };
+    const sw = createSw({
+      caches: new Map([['marge-shell-v5', new MemoryCache()]]),
+      clients: [client],
+    });
+
+    await sw.activate();
+
+    expect(client.navigate).not.toHaveBeenCalled();
   });
 
   it('keeps serving cached hashed assets without hitting the network', async () => {
