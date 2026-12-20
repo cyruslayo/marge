@@ -1565,24 +1565,21 @@ export function ReaderView({
         raised={chromeVisible || activeSheet !== 'none'}
         status={readAloud.status}
         rate={readAloud.rate}
+        pitch={readAloud.pitch}
         voices={readAloud.voices}
-        kokoroVoices={readAloud.kokoroVoices}
         voiceURI={readAloud.voiceURI}
         activeBlockIndex={readAloud.activeBlockIndex}
-        loadingProgress={readAloud.loadingProgress}
-        loadingMessage={readAloud.loadingMessage}
-        engineError={readAloud.engineError}
-        downloadPrompt={readAloud.downloadPromptOpen}
+        previewing={readAloud.previewing}
         onTogglePlay={
           readAloud.status === 'playing' ? readAloud.pause : readAloud.resume
         }
         onPrev={readAloud.prevBlock}
         onNext={readAloud.nextBlock}
         onCycleSpeed={readAloud.cycleRate}
+        onSelectRate={readAloud.setRate}
+        onPitchChange={readAloud.setPitch}
+        onPreviewVoice={readAloud.previewVoice}
         onSelectVoice={readAloud.setVoice}
-        onConfirmDownload={readAloud.confirmDownload}
-        onDeclineDownload={readAloud.declineDownload}
-        onClearCache={readAloud.clearVoiceCache}
         onClose={readAloud.stop}
       />
 

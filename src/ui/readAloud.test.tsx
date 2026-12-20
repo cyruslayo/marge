@@ -6,11 +6,12 @@ import type { CanonicalBlock, CanonicalDocument } from '../core/types';
 import { computeOffsetInBlock, domPositionAtOffset, rangeForOffsets } from './domOffsets';
 import { findReadAloudStart, firstVisibleOffset, pageForLeft } from './readAloudFollow';
 import { sentenceIndexAt, splitSentences, wordSpanAt, wordStartAt } from './readAloudText';
-import type { NeuralAudioCallbacks } from './neuralAudioPlayer';
 import {
+  READ_ALOUD_RATES,
+  clampReadAloudPitch,
+  isPreferredSystemVoice,
+  sortSystemVoices,
   useReadAloud,
-  type KokoroEngineAdapter,
-  type NeuralPlayerLike,
 } from './useReadAloud';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -177,17 +178,41 @@ describe('useReadAloud', () => {
   interface FakeUtterance {
     text: string;
     rate: number;
+    pitch: number;
+    volume: number;
+    voice: SpeechSynthesisVoice | null;
+    lang: string;
     onend: (() => void) | null;
     onerror: ((e: unknown) => void) | null;
     onboundary: ((e: { name: string; charIndex: number }) => void) | null;
   }
   let spoken: FakeUtterance[];
+  let voiceList: SpeechSynthesisVoice[];
+
+  function fakeVoice(
+    voiceURI: string,
+    name: string,
+    localService: boolean,
+    isDefault = false
+  ): SpeechSynthesisVoice {
+    return {
+      voiceURI,
+      name,
+      localService,
+      default: isDefault,
+      lang: 'en-US',
+    } as unknown as SpeechSynthesisVoice;
+  }
 
   beforeEach(() => {
     spoken = [];
+    voiceList = [];
+    window.localStorage.clear();
     class Utterance {
       text: string;
       rate = 1;
+      pitch = 1;
+      volume = 1;
       onend = null;
       onerror = null;
       onboundary = null;
@@ -203,13 +228,14 @@ describe('useReadAloud', () => {
       cancel: vi.fn(),
       pause: vi.fn(),
       resume: vi.fn(),
-      getVoices: () => [],
+      getVoices: () => voiceList,
       addEventListener: vi.fn(),
       removeEventListener: vi.fn(),
     });
   });
 
   afterEach(() => {
+    window.localStorage.clear();
     vi.unstubAllGlobals();
     document.body.innerHTML = '';
   });
@@ -295,496 +321,69 @@ describe('useReadAloud', () => {
     expect(spoken.at(-1)!.text).toBe('First one.');
     await unmount();
   });
-});
 
-describe('useReadAloud (Kokoro neural TTS)', () => {
-  interface FakeUtterance {
-    text: string;
-    rate: number;
-    onend: (() => void) | null;
-    onerror: ((e: unknown) => void) | null;
-    onboundary: ((e: { name: string; charIndex: number }) => void) | null;
-  }
-
-  let spoken: FakeUtterance[];
-  let activeCallbacks: NeuralAudioCallbacks | null;
-  let player: NeuralPlayerLike;
-  let synthesize: ReturnType<typeof vi.fn<KokoroEngineAdapter['synthesize']>>;
-  let prefetch: ReturnType<typeof vi.fn<KokoroEngineAdapter['prefetch']>>;
-  let adapter: KokoroEngineAdapter;
-
-  function block(index: number, text: string, kind = 'p'): CanonicalBlock {
-    return { block_index: index, chapter_index: 0, kind, text } as unknown as CanonicalBlock;
-  }
-
-  const doc = {
-    cts_hash: 'neural-book',
-    blocks: [
-      block(0, 'First one. Second one.'),
-      block(1, '', 'image'),
-      block(2, 'Third one.'),
-    ],
-  } as unknown as CanonicalDocument;
-
-  beforeEach(() => {
-    window.localStorage.clear();
-    window.localStorage.setItem('marge:read-aloud-download-consent', '1');
-    spoken = [];
-    activeCallbacks = null;
-    class Utterance {
-      text: string;
-      rate = 1;
-      onend = null;
-      onerror = null;
-      onboundary = null;
-      voice = null;
-      lang = '';
-      constructor(text: string) {
-        this.text = text;
-      }
-    }
-    vi.stubGlobal('SpeechSynthesisUtterance', Utterance);
-    vi.stubGlobal('speechSynthesis', {
-      speak: (u: FakeUtterance) => spoken.push(u),
-      cancel: vi.fn(),
-      pause: vi.fn(),
-      resume: vi.fn(),
-      getVoices: () => [],
-      addEventListener: vi.fn(),
-      removeEventListener: vi.fn(),
-    });
-
-    player = {
-      unlock: vi.fn(),
-      play: vi.fn((_pcm, _rate, cbs) => {
-        activeCallbacks = cbs;
-      }),
-      pause: vi.fn(),
-      resume: vi.fn(),
-      stop: vi.fn(),
-      dispose: vi.fn(),
-    };
-    synthesize = vi.fn(async () => ({ pcm: new Float32Array([0.1, 0.2]), sampleRate: 24000 }));
-    prefetch = vi.fn();
-    adapter = {
-      isSupported: () => true,
-      synthesize,
-      prefetch,
-      createPlayer: () => player,
-    };
-  });
-
-  afterEach(() => {
-    window.localStorage.clear();
-    vi.unstubAllGlobals();
-    document.body.innerHTML = '';
-  });
-
-  async function mountNeuralHook(onWord?: (b: number, c: number) => void) {
-    const result: { current: ReturnType<typeof useReadAloud> | null } = { current: null };
-    function Probe() {
-      result.current = useReadAloud({ doc, onWord, kokoro: adapter });
-      return null;
-    }
-    const host = document.body.appendChild(document.createElement('div'));
-    const root = createRoot(host);
-    await act(async () => root.render(createElement(Probe)));
-    return { result, unmount: () => act(async () => root.unmount()) };
-  }
-
-  it('defaults to Supertonic-3 Clara (supertonic:F1) when neural TTS is supported', async () => {
-    const { result, unmount } = await mountNeuralHook();
-    expect(result.current!.neuralSupported).toBe(true);
-    expect(result.current!.voiceURI).toBe('supertonic:F1');
-    expect(result.current!.kokoroVoices.length).toBe(10);
-    await unmount();
-  });
-
-  it('synthesizes sentence by sentence, advances across blocks, and prefetches after settle delay', async () => {
-    vi.useFakeTimers();
-    try {
-      const { result, unmount } = await mountNeuralHook();
-      await act(async () => {
-        result.current!.start(0, 0);
-        await Promise.resolve();
-      });
-      expect(synthesize).toHaveBeenCalledWith(
-        'First one.',
-        'F1',
-        1,
-        expect.objectContaining({ signal: expect.any(AbortSignal) })
-      );
-      expect(player.unlock).toHaveBeenCalled();
-      expect(player.play).toHaveBeenCalledTimes(1);
-      // Lookahead starts immediately so the buffer is built while the first clip plays.
-      expect(prefetch).toHaveBeenCalledWith('Second one.', 'F1', 1);
-      expect(prefetch).toHaveBeenCalledWith('Third one.', 'F1', 1);
-
-      await act(async () => {
-        activeCallbacks!.onEnded();
-        await Promise.resolve();
-      });
-      expect(synthesize).toHaveBeenCalledWith('Second one.', 'F1', 1, expect.any(Object));
-      expect(prefetch).toHaveBeenLastCalledWith('Third one.', 'F1', 1);
-
-      await act(async () => {
-        activeCallbacks!.onEnded();
-        await Promise.resolve();
-      });
-      expect(result.current!.activeBlockIndex).toBe(2);
-
-      await act(async () => {
-        activeCallbacks!.onEnded();
-      });
-      expect(result.current!.status).toBe('idle');
-      await unmount();
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it('plays cached clips synchronously without calling synthesize or showing loading', async () => {
-    const cachedClip = { pcm: new Float32Array([0.2, -0.2]), sampleRate: 44100 };
-    adapter.getCached = vi.fn(() => cachedClip);
-    const { result, unmount } = await mountNeuralHook();
-    await act(async () => {
-      result.current!.start(0, 0);
-    });
-    expect(adapter.getCached).toHaveBeenCalledWith('First one.', 'F1', 1);
-    expect(synthesize).not.toHaveBeenCalled();
-    expect(player.play).toHaveBeenCalledWith(cachedClip.pcm, 44100, expect.any(Object));
-    expect(result.current!.loadingMessage).toBeNull();
-    await unmount();
-  });
-
-  it('prefetches with the new voice after switching mid-playback', async () => {
-    const { result, unmount } = await mountNeuralHook();
-    await act(async () => {
-      result.current!.start(0, 0);
-      await Promise.resolve();
-    });
-    await act(async () => {
-      result.current!.setVoice('supertonic:M1');
-      await Promise.resolve();
-    });
-    expect(synthesize).toHaveBeenLastCalledWith('First one.', 'M1', 1, expect.any(Object));
-    expect(prefetch).toHaveBeenCalledWith('Second one.', 'M1', 1);
-    expect(prefetch).toHaveBeenCalledWith('Third one.', 'M1', 1);
-    await unmount();
-  });
-
-  it('reports download progress with MB and phase and clears it once playback starts', async () => {
-    let resolveSynth!: (clip: { pcm: Float32Array; sampleRate: number }) => void;
-    let emitProgress!: (event: {
-      progress: number;
-      phase: 'downloading' | 'initializing';
-      loadedBytes?: number;
-      totalBytes?: number;
-      device?: 'webgpu' | 'wasm';
-    }) => void;
-    synthesize.mockImplementation(
-      (_text, _voice, _speed, opts) =>
-        new Promise((resolve) => {
-          resolveSynth = resolve;
-          emitProgress = opts?.onProgress ?? (() => {});
-        })
-    );
-
-    const { result, unmount } = await mountNeuralHook();
+  it('applies pitch and finer speed steps to system utterances', async () => {
+    const { result, unmount } = await mountHook();
+    await act(async () => result.current!.setPitch(0.94));
     await act(async () => result.current!.start(0, 0));
-    await act(async () =>
-      emitProgress({
-        progress: 42,
-        phase: 'downloading',
-        loadedBytes: 137 * 1024 * 1024,
-        totalBytes: 326 * 1024 * 1024,
-      })
-    );
-    expect(result.current!.loadingProgress).toBe(42);
-    expect(result.current!.loadingMessage).toBe('Downloading voice · 137/326 MB (42%)');
-
-    await act(async () =>
-      emitProgress({
-        progress: 100,
-        phase: 'initializing',
-        loadedBytes: 326 * 1024 * 1024,
-        totalBytes: 326 * 1024 * 1024,
-        device: 'webgpu',
-      })
-    );
-    expect(result.current!.loadingMessage).toBe('Initializing voice (GPU)…');
-
-    await act(async () =>
-      emitProgress({
-        progress: 100,
-        phase: 'initializing',
-        device: 'wasm',
-      })
-    );
-    expect(result.current!.loadingMessage).toBe('Initializing voice (CPU)…');
-
-    await act(async () => {
-      resolveSynth({ pcm: new Float32Array([0.1]), sampleRate: 24000 });
-      await Promise.resolve();
-    });
-    expect(result.current!.loadingProgress).toBeNull();
-    expect(result.current!.loadingMessage).toBeNull();
-    expect(player.play).toHaveBeenCalledTimes(1);
+    expect(spoken.at(-1)!.pitch).toBe(0.94);
+    expect(spoken.at(-1)!.rate).toBe(1);
+    await act(async () => result.current!.setRate(1.1));
+    expect(spoken.at(-1)!.rate).toBe(1.1);
+    expect(spoken.at(-1)!.pitch).toBe(0.94);
+    expect(window.localStorage.getItem('marge:read-aloud-pitch')).toBe('0.94');
+    expect(READ_ALOUD_RATES).toContain(1.1);
     await unmount();
   });
 
-  it('reports advancing word offsets during neural playback progress ticks', async () => {
-    const onWord = vi.fn();
-    const { result, unmount } = await mountNeuralHook(onWord);
-    await act(async () => {
-      result.current!.start(0, 0);
-      await Promise.resolve();
-    });
-    activeCallbacks!.onProgress?.(0);
-    activeCallbacks!.onProgress?.(0.5);
-    activeCallbacks!.onProgress?.(0.9);
-    expect(onWord).toHaveBeenNthCalledWith(1, 0, 0);
-    expect(onWord).toHaveBeenNthCalledWith(2, 0, 5);
-    expect(onWord).toHaveBeenNthCalledWith(3, 0, 9);
+  it('clamps pitch and restores per-voice tuning when switching voices', async () => {
+    voiceList = [
+      fakeVoice('local-1', 'Legacy Device Voice', true, true),
+      fakeVoice('natural-1', 'Microsoft Aria Online (Natural)', false),
+    ];
+    const { result, unmount } = await mountHook();
+    await act(async () => result.current!.start(0, 0));
+    await act(async () => result.current!.setVoice('local-1'));
+    await act(async () => result.current!.setPitch(9));
+    expect(result.current!.pitch).toBe(1.2);
+    await act(async () => result.current!.setPitch(0.92));
+    await act(async () => result.current!.setRate(1.25));
+    await act(async () => result.current!.setVoice('natural-1'));
+    await act(async () => result.current!.setPitch(1.05));
+    await act(async () => result.current!.setVoice('local-1'));
+    expect(result.current!.pitch).toBe(0.92);
+    expect(result.current!.rate).toBe(1.25);
+    expect(spoken.at(-1)!.voice?.voiceURI).toBe('local-1');
+    expect(spoken.at(-1)!.pitch).toBe(0.92);
+    expect(spoken.at(-1)!.rate).toBe(1.25);
     await unmount();
   });
 
-  it('pauses and resumes neural playback', async () => {
-    const { result, unmount } = await mountNeuralHook();
+  it('previews the tuned voice and then resumes the current sentence', async () => {
+    const { result, unmount } = await mountHook();
+    await act(async () => result.current!.start(0, 0));
+    await act(async () => result.current!.setPitch(0.96));
     await act(async () => {
-      result.current!.start(0, 0);
-      await Promise.resolve();
+      result.current!.previewVoice();
     });
-    await act(async () => result.current!.pause());
-    expect(result.current!.status).toBe('paused');
-    expect(player.pause).toHaveBeenCalledTimes(1);
-
-    await act(async () => result.current!.resume());
-    expect(result.current!.status).toBe('playing');
-    expect(player.resume).toHaveBeenCalledTimes(1);
-    await unmount();
-  });
-
-  it('switches between Supertonic-3 and device voices mid-playback', async () => {
-    const { result, unmount } = await mountNeuralHook();
-    await act(async () => {
-      result.current!.start(0, 0);
-      await Promise.resolve();
-    });
-    await act(async () => {
-      result.current!.setVoice('supertonic:M1');
-      await Promise.resolve();
-    });
-    expect(synthesize).toHaveBeenLastCalledWith('First one.', 'M1', 1, expect.any(Object));
-
-    await act(async () => result.current!.setVoice(''));
+    expect(result.current!.previewing).toBe(true);
+    expect(spoken.at(-1)!.text).toContain('The night was quiet');
+    expect(spoken.at(-1)!.pitch).toBe(0.96);
+    await act(async () => spoken.at(-1)!.onend!());
+    expect(result.current!.previewing).toBe(false);
     expect(spoken.at(-1)!.text).toBe('First one.');
     await unmount();
   });
 
-  it('restarts the current sentence at the new speed when rate changes', async () => {
-    const { result, unmount } = await mountNeuralHook();
-    await act(async () => {
-      result.current!.start(0, 0);
-      await Promise.resolve();
-    });
-    await act(async () => {
-      result.current!.setRate(1.25);
-      await Promise.resolve();
-    });
-    expect(synthesize).toHaveBeenLastCalledWith('First one.', 'F1', 1.25, expect.any(Object));
-    await unmount();
-  });
-
-  it('merges consecutive sentences into one lookahead utterance and tracks the active sentence', async () => {
-    vi.useFakeTimers();
-    try {
-      const cachedClip = { pcm: new Float32Array(44100 * 3), sampleRate: 44100 };
-      const shortDoc = {
-        cts_hash: 'merge-book',
-        blocks: [block(0, 'Aa. Bb. Cc. Dd.')],
-      } as unknown as CanonicalDocument;
-      adapter.getCached = vi.fn(() => cachedClip);
-      const enqueued: NeuralAudioCallbacks[] = [];
-      player.enqueue = vi.fn((_pcm, _rate, cbs) => {
-        enqueued.push(cbs);
-        return true;
-      });
-      player.hasScheduled = vi.fn(() => false);
-      const onWord = vi.fn();
-      const result: { current: ReturnType<typeof useReadAloud> | null } = { current: null };
-      function Probe() {
-        result.current = useReadAloud({ doc: shortDoc, onWord, kokoro: adapter });
-        return null;
-      }
-      const host = document.body.appendChild(document.createElement('div'));
-      const root = createRoot(host);
-      await act(async () => root.render(createElement(Probe)));
-      await act(async () => result.current!.start(0, 0));
-      await act(async () => {
-        vi.advanceTimersByTime(260);
-      });
-      // Sentences Bb, Cc and Dd are prefetched as one merged utterance.
-      expect(prefetch).toHaveBeenCalledWith('Bb. Cc. Dd.', 'F1', 1);
-      expect(enqueued).toHaveLength(1);
-      await act(async () => {
-        enqueued[0].onProgress?.(0.5);
-      });
-      // Halfway through 'Bb. Cc. Dd.' lands in sentence Cc (offset 9 in the block).
-      expect(onWord).toHaveBeenLastCalledWith(0, 9);
-      expect(result.current!.activeRange).toEqual({
-        blockIndex: 0,
-        chapterIndex: 0,
-        start: 8,
-        end: 11,
-      });
-      await act(async () => {
-        enqueued[0].onEnded();
-      });
-      expect(result.current!.status).toBe('idle');
-      await act(async () => root.unmount());
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it('falls back to Web Speech API if neural synthesis fails', async () => {
-    synthesize.mockRejectedValueOnce(new Error('network down'));
-    const { result, unmount } = await mountNeuralHook();
-    await act(async () => {
-      result.current!.start(0, 0);
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-    expect(result.current!.engineError).toBe('Neural voice unavailable · using device voice');
-    expect(spoken.at(-1)!.text).toBe('First one.');
-    expect(result.current!.status).toBe('playing');
-    await unmount();
-  });
-
-  it('asks once before downloading the ~200 MB model and starts after confirming', async () => {
-    window.localStorage.removeItem('marge:read-aloud-download-consent');
-    const { result, unmount } = await mountNeuralHook();
-    await act(async () => {
-      result.current!.start(0, 0);
-      await Promise.resolve();
-    });
-    expect(result.current!.downloadPromptOpen).toBe(true);
-    expect(synthesize).not.toHaveBeenCalled();
-    await act(async () => result.current!.confirmDownload());
-    expect(window.localStorage.getItem('marge:read-aloud-download-consent')).toBe('1');
-    expect(result.current!.downloadPromptOpen).toBe(false);
-    expect(synthesize).toHaveBeenCalledWith('First one.', 'F1', 1, expect.any(Object));
-    await unmount();
-  });
-
-  it('falls back to the system voice when the download prompt is declined', async () => {
-    window.localStorage.removeItem('marge:read-aloud-download-consent');
-    const { result, unmount } = await mountNeuralHook();
-    await act(async () => {
-      result.current!.start(0, 0);
-      await Promise.resolve();
-    });
-    expect(result.current!.downloadPromptOpen).toBe(true);
-    await act(async () => result.current!.declineDownload());
-    expect(result.current!.downloadPromptOpen).toBe(false);
-    expect(result.current!.voiceURI).toBe('');
-    expect(synthesize).not.toHaveBeenCalled();
-    expect(spoken.at(-1)!.text).toBe('First one.');
-    await unmount();
-  });
-
-  it('clears the voice cache through the adapter and stops playback', async () => {
-    const clearCache = vi.fn(async () => {});
-    adapter.clearCache = clearCache;
-    const { result, unmount } = await mountNeuralHook();
-    await act(async () => {
-      result.current!.start(0, 0);
-      await Promise.resolve();
-    });
-    await act(async () => result.current!.clearVoiceCache());
-    expect(clearCache).toHaveBeenCalledTimes(1);
-    expect(result.current!.status).toBe('idle');
-    expect(player.stop).toHaveBeenCalled();
-    await unmount();
-  });
-
-  it('pre-rolls a short first clip until the next chunk is cached before starting playback', async () => {
-    vi.useFakeTimers();
-    try {
-      const longClip = { pcm: new Float32Array(24000 * 3), sampleRate: 24000 };
-      let nextReady = false;
-      adapter.getCached = vi.fn((text: string) =>
-        text.startsWith('Second one.') && nextReady ? longClip : null
-      );
-      const enqueued: NeuralAudioCallbacks[] = [];
-      player.enqueue = vi.fn((_pcm, _rate, cbs) => {
-        enqueued.push(cbs);
-        return true;
-      });
-      player.hasScheduled = vi.fn(() => false);
-      const { result, unmount } = await mountNeuralHook();
-      await act(async () => {
-        result.current!.start(0, 0);
-        await Promise.resolve();
-      });
-      expect(player.play).not.toHaveBeenCalled();
-      expect(prefetch).toHaveBeenCalledWith('Second one.', 'F1', 1);
-      nextReady = true;
-      await act(async () => {
-        vi.advanceTimersByTime(60);
-      });
-      expect(player.play).toHaveBeenCalledTimes(1);
-      expect(enqueued).toHaveLength(1);
-      await unmount();
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it('pre-schedules prefetched sentences gaplessly instead of restarting audio at boundaries', async () => {
-    vi.useFakeTimers();
-    try {
-      const cachedClip = { pcm: new Float32Array(44100 * 3), sampleRate: 44100 };
-      adapter.getCached = vi.fn(() => cachedClip);
-      const enqueued: Array<{ callbacks: NeuralAudioCallbacks }> = [];
-      player.enqueue = vi.fn((_pcm, _rate, callbacks) => {
-        enqueued.push({ callbacks });
-        return true;
-      });
-      let hasScheduled = true;
-      player.hasScheduled = vi.fn(() => hasScheduled);
-      const { result, unmount } = await mountNeuralHook();
-      await act(async () => {
-        result.current!.start(0, 0);
-      });
-      await act(async () => {
-        vi.advanceTimersByTime(260);
-      });
-      // Both following sentences are already cached, so the whole chain is scheduled on the timeline.
-      expect(player.enqueue).toHaveBeenCalledTimes(2);
-      expect(synthesize).not.toHaveBeenCalled();
-      // Ending the first clip must not restart playback while the next clip is scheduled.
-      await act(async () => {
-        activeCallbacks!.onEnded();
-        await Promise.resolve();
-      });
-      expect(synthesize).not.toHaveBeenCalled();
-      await act(async () => {
-        enqueued[0].callbacks.onStart?.();
-        enqueued[0].callbacks.onEnded();
-        await Promise.resolve();
-      });
-      expect(synthesize).not.toHaveBeenCalled();
-      hasScheduled = false;
-      await act(async () => {
-        enqueued[1].callbacks.onEnded();
-        await Promise.resolve();
-      });
-      expect(result.current!.status).toBe('idle');
-      await unmount();
-    } finally {
-      vi.useRealTimers();
-    }
+  it('ranks natural and online voices ahead of legacy local voices', () => {
+    const legacy = fakeVoice('legacy', 'Microsoft George', true);
+    const natural = fakeVoice('natural', 'Microsoft Aria Online (Natural)', false);
+    const enhanced = fakeVoice('enhanced', 'Samantha (Enhanced)', true);
+    expect(isPreferredSystemVoice(natural)).toBe(true);
+    expect(isPreferredSystemVoice(legacy)).toBe(false);
+    expect(sortSystemVoices([legacy, enhanced, natural])).toEqual([natural, enhanced, legacy]);
+    expect(clampReadAloudPitch(0.5)).toBe(0.8);
+    expect(clampReadAloudPitch(2)).toBe(1.2);
   });
 });
+
