@@ -1,9 +1,10 @@
 import type { KokoroVoice } from '../workers/kokoroVoices';
-import type { ReadAloudRate, ReadAloudStatus } from './useReadAloud';
+import type { ReadAloudQuality, ReadAloudRate, ReadAloudStatus } from './useReadAloud';
 
 interface ReadAloudBarProps {
   status: ReadAloudStatus;
   rate: ReadAloudRate;
+  quality?: ReadAloudQuality;
   voices: SpeechSynthesisVoice[];
   kokoroVoices?: readonly KokoroVoice[];
   voiceURI: string;
@@ -17,6 +18,7 @@ interface ReadAloudBarProps {
   onPrev: () => void;
   onNext: () => void;
   onCycleSpeed: () => void;
+  onToggleQuality?: () => void;
   onSelectVoice: (voiceURI: string) => void;
   onClose: () => void;
 }
@@ -41,6 +43,7 @@ function rateLabel(rate: ReadAloudRate): string {
 export function ReadAloudBar({
   status,
   rate,
+  quality = 'natural',
   voices,
   kokoroVoices = [],
   voiceURI,
@@ -53,6 +56,7 @@ export function ReadAloudBar({
   onPrev,
   onNext,
   onCycleSpeed,
+  onToggleQuality,
   onSelectVoice,
   onClose,
 }: ReadAloudBarProps) {
@@ -82,7 +86,7 @@ export function ReadAloudBar({
           : `calc(${READ_ALOUD_BAR_BOTTOM} + env(safe-area-inset-bottom, 0px))`,
         transition: 'bottom 200ms ease-out',
       }}
-      className="fixed left-1/2 z-30 flex w-[calc(100%-1.5rem)] max-w-xl -translate-x-1/2 items-center gap-1.5 overflow-hidden rounded-full border px-2 py-1.5 shadow-lg backdrop-blur-md animate-fade-in"
+      className="fixed left-1/2 z-30 flex w-[calc(100%-1.5rem)] max-w-xl -translate-x-1/2 items-center gap-1 overflow-hidden rounded-full border px-1.5 py-1.5 shadow-lg backdrop-blur-md animate-fade-in sm:gap-1.5 sm:px-2"
       role="group"
       aria-label="Read aloud controls"
     >
@@ -110,7 +114,7 @@ export function ReadAloudBar({
         onClick={onPrev}
         aria-label="Previous paragraph"
         style={{ color: 'var(--reader-muted, #78716C)' }}
-        className="flex min-h-[36px] w-8 shrink-0 items-center justify-center rounded-full cursor-pointer hover:opacity-80 active:scale-95"
+        className="flex min-h-[36px] w-7 shrink-0 items-center justify-center rounded-full cursor-pointer hover:opacity-80 active:scale-95 sm:w-8"
       >
         <svg viewBox="0 0 20 20" className="h-4 w-4 stroke-current" fill="none" strokeWidth="1.8">
           <path d="M12.5 5.5L8 10l4.5 4.5" strokeLinecap="round" strokeLinejoin="round" />
@@ -121,7 +125,7 @@ export function ReadAloudBar({
         onClick={onNext}
         aria-label="Next paragraph"
         style={{ color: 'var(--reader-muted, #78716C)' }}
-        className="flex min-h-[36px] w-8 shrink-0 items-center justify-center rounded-full cursor-pointer hover:opacity-80 active:scale-95"
+        className="flex min-h-[36px] w-7 shrink-0 items-center justify-center rounded-full cursor-pointer hover:opacity-80 active:scale-95 sm:w-8"
       >
         <svg viewBox="0 0 20 20" className="h-4 w-4 stroke-current" fill="none" strokeWidth="1.8">
           <path d="M7.5 5.5L12 10l-4.5 4.5" strokeLinecap="round" strokeLinejoin="round" />
@@ -162,6 +166,23 @@ export function ReadAloudBar({
         {rateLabel(rate)}
       </button>
 
+      {hasNeuralVoices && onToggleQuality && (
+        <button
+          type="button"
+          onClick={onToggleQuality}
+          aria-label={`Voice quality ${quality === 'fast' ? 'Fast' : 'Natural'}. Change quality`}
+          title={
+            quality === 'fast'
+              ? 'Fast: fewer denoising steps — quicker, slightly rougher'
+              : 'Natural: full denoising steps — richer, slower on CPU devices'
+          }
+          style={{ borderColor: 'var(--reader-border, #E7E5E4)' }}
+          className="min-h-[34px] shrink-0 rounded-full border px-2 text-[11px] font-medium cursor-pointer hover:opacity-80 active:scale-95"
+        >
+          {quality === 'fast' ? 'Fast' : 'Natural'}
+        </button>
+      )}
+
       <label className="sr-only" htmlFor="read-aloud-voice">
         Read-aloud voice
       </label>
@@ -176,14 +197,14 @@ export function ReadAloudBar({
           borderColor: 'var(--reader-border, #E7E5E4)',
           color: 'var(--reader-text, #1C1917)',
         }}
-        className="h-[34px] max-w-[7.25rem] shrink-0 truncate whitespace-nowrap rounded-full border px-2 text-[11px] leading-[32px] sm:max-w-[9.5rem] cursor-pointer"
+        className="h-[34px] w-[5.5rem] shrink-0 truncate whitespace-nowrap rounded-full border px-2 text-[11px] leading-[32px] sm:w-[9.5rem] cursor-pointer"
       >
         {hasNeuralVoices ? (
           <>
             <optgroup label="Neural voices (~200 MB once · 10 voices)">
               {kokoroVoices.map((voice) => (
                 <option key={voice.uri} value={voice.uri}>
-                  {voice.name} ({voice.subtitle})
+                  {voice.name} · {voice.subtitle.split(' · ')[0]}
                 </option>
               ))}
             </optgroup>

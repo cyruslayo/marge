@@ -4,9 +4,11 @@ import {
   getCachedKokoroClip,
   isKokoroSupported,
   prefetchKokoro,
+  setKokoroQuality,
   synthesizeWithKokoro,
   type KokoroAudioClip,
   type KokoroProgressEvent,
+  type KokoroQuality,
   type KokoroSynthesizeOptions,
 } from '../workers/kokoroClient';
 import {
@@ -21,14 +23,18 @@ import { sentenceIndexAt, splitSentences, wordStartAt, type TextSpan } from './r
 
 export type ReadAloudRate = 0.8 | 1 | 1.25 | 1.5 | 2;
 export type ReadAloudStatus = 'idle' | 'playing' | 'paused';
+export type ReadAloudQuality = KokoroQuality;
 
 /** The speed cycle: 1.0× -> 1.25× -> 1.5× -> 2.0× -> 0.8×. */
 export const READ_ALOUD_RATES: readonly ReadAloudRate[] = [0.8, 1, 1.25, 1.5, 2];
 
 const RATE_KEY = 'marge:read-aloud-rate';
 const VOICE_KEY = 'marge:read-aloud-voice';
+const QUALITY_KEY = 'marge:read-aloud-quality';
 const PREPARING_DELAY_MS = 150;
 const PREFETCH_DELAY_MS = 250;
+/** Sentences kept synthesized ahead of the one being read. */
+const PREFETCH_LOOKAHEAD = 4;
 
 function readStored(key: string): string | null {
   try {
@@ -49,6 +55,10 @@ function writeStored(key: string, value: string): void {
 function loadRate(): ReadAloudRate {
   const raw = Number(readStored(RATE_KEY));
   return READ_ALOUD_RATES.includes(raw as ReadAloudRate) ? (raw as ReadAloudRate) : 1;
+}
+
+function loadQuality(): ReadAloudQuality {
+  return readStored(QUALITY_KEY) === 'fast' ? 'fast' : 'natural';
 }
 
 function getSynth(): SpeechSynthesis | null {
@@ -115,6 +125,9 @@ export interface ReadAloudRange {
 export interface NeuralPlayerLike {
   unlock(): void;
   play(pcm: Float32Array, sampleRate: number, callbacks: NeuralAudioCallbacks): void;
+  /** Optional gapless scheduling: queue the next clip at the current timeline's end. */
+  enqueue?(pcm: Float32Array, sampleRate: number, callbacks: NeuralAudioCallbacks): boolean;
+  hasScheduled?(): boolean;
   pause(): void;
   resume(): void;
   stop(): void;
@@ -130,7 +143,8 @@ export interface KokoroEngineAdapter {
     speed: number,
     options?: KokoroSynthesizeOptions
   ): Promise<KokoroAudioClip>;
-  prefetch(text: string, voice: KokoroVoiceId, speed: number): void;
+  prefetch(text: string, voice: KokoroVoiceId, speed: number): void | Promise<unknown>;
+  setQuality?(quality: ReadAloudQuality): void;
   createPlayer(): NeuralPlayerLike;
 }
 
@@ -139,6 +153,7 @@ const DEFAULT_KOKORO_ADAPTER: KokoroEngineAdapter = {
   getCached: getCachedKokoroClip,
   synthesize: synthesizeWithKokoro,
   prefetch: prefetchKokoro,
+  setQuality: setKokoroQuality,
   createPlayer: () => new NeuralAudioPlayer(),
 };
 
@@ -182,6 +197,7 @@ export function useReadAloud({ doc, onWord, kokoro }: UseReadAloudOptions) {
   const [status, setStatusState] = useState<ReadAloudStatus>('idle');
   const [activeRange, setActiveRange] = useState<ReadAloudRange | null>(null);
   const [rate, setRateState] = useState<ReadAloudRate>(loadRate);
+  const [quality, setQualityState] = useState<ReadAloudQuality>(loadQuality);
   const [voiceURI, setVoiceURIState] = useState<string>(() => {
     const stored = readStored(VOICE_KEY);
     if (stored !== null) {
@@ -206,6 +222,8 @@ export function useReadAloud({ doc, onWord, kokoro }: UseReadAloudOptions) {
   const cursorRef = useRef<Cursor | null>(null);
   const rateRef = useRef(rate);
   rateRef.current = rate;
+  const qualityRef = useRef(quality);
+  qualityRef.current = quality;
   const voiceURIRef = useRef(voiceURI);
   voiceURIRef.current = voiceURI;
   const voicesRef = useRef<SpeechSynthesisVoice[]>([]);
@@ -215,6 +233,9 @@ export function useReadAloud({ doc, onWord, kokoro }: UseReadAloudOptions) {
   const preparingTimerRef = useRef<number | null>(null);
   const prefetchTimerRef = useRef<number | null>(null);
   const pendingNeuralClipRef = useRef<PendingNeuralClip | null>(null);
+  // Last clip in the current gapless playback chain (playing or pre-scheduled).
+  const gaplessTailRef = useRef<PendingNeuralClip | null>(null);
+  const tryExtendGaplessRef = useRef<(sequence: number) => void>(() => {});
   // Bumped whenever speech is replaced or stopped, so stale callbacks stay silent.
   const sequenceRef = useRef(0);
   const mountedRef = useRef(true);
@@ -251,6 +272,7 @@ export function useReadAloud({ doc, onWord, kokoro }: UseReadAloudOptions) {
     clearPreparingTimer();
     clearPrefetchTimer();
     pendingNeuralClipRef.current = null;
+    gaplessTailRef.current = null;
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
       abortControllerRef.current = null;
@@ -381,14 +403,35 @@ export function useReadAloud({ doc, onWord, kokoro }: UseReadAloudOptions) {
     [advance, finish]
   );
 
-  const playNeuralClip = useCallback(
+  const announceClip = useCallback(
     (pending: PendingNeuralClip) => {
-      const { clip, cursor, blockIndex, from, text, voiceId, speed, sequence } = pending;
-      activeEngineRef.current = 'kokoro';
-      const player = getNeuralPlayer();
-      player.play(clip.pcm, clip.sampleRate, {
+      const { cursor, blockIndex, from, text } = pending;
+      const block = docRef.current?.blocks[cursor.position];
+      const span = block ? sentencesOf(block)[cursor.sentence] : undefined;
+      cursorRef.current = cursor;
+      setActiveRange({
+        blockIndex,
+        chapterIndex: block?.chapter_index ?? 0,
+        start: from,
+        end: span?.end ?? from + text.length,
+      });
+    },
+    [sentencesOf]
+  );
+
+  const clipCallbacks = useCallback(
+    (pending: PendingNeuralClip): NeuralAudioCallbacks => {
+      const { cursor, blockIndex, from, text, sequence } = pending;
+      return {
+        onStart: () => {
+          if (sequence !== sequenceRef.current || !mountedRef.current) return;
+          announceClip(pending);
+        },
         onEnded: () => {
           if (sequence !== sequenceRef.current || !mountedRef.current) return;
+          // The next sentence is already scheduled on the Web Audio timeline; do not restart
+          // playback at the boundary — let the pre-scheduled clip follow gaplessly.
+          if (neuralPlayerRef.current?.hasScheduled?.()) return;
           advance(cursor);
         },
         onProgress: (fraction) => {
@@ -400,7 +443,99 @@ export function useReadAloud({ doc, onWord, kokoro }: UseReadAloudOptions) {
           if (sequence !== sequenceRef.current || !mountedRef.current) return;
           finish();
         },
-      });
+      };
+    },
+    [advance, announceClip, finish]
+  );
+
+  const prefetchWindow = useCallback(
+    (cursor: Cursor, voiceId: KokoroVoiceId, speed: number) => {
+      let current: Cursor | null = cursor;
+      for (let i = 0; i < PREFETCH_LOOKAHEAD; i += 1) {
+        const next: Cursor | null = current ? peekNextCursor(current) : null;
+        if (!next) break;
+        const text = textForCursor(next);
+        if (!text) break;
+        kokoroRef.current.prefetch(text, voiceId, speed);
+        current = next;
+      }
+    },
+    [peekNextCursor, textForCursor]
+  );
+
+  const tryExtendGapless = useCallback(
+    (sequence: number) => {
+      if (
+        sequence !== sequenceRef.current ||
+        !mountedRef.current ||
+        statusRef.current !== 'playing'
+      ) {
+        return;
+      }
+      const player = getNeuralPlayer();
+      if (!player.enqueue) return;
+      let tail: PendingNeuralClip | null = gaplessTailRef.current;
+      if (!tail || tail.sequence !== sequence) return;
+
+      let added = 0;
+      while (added < PREFETCH_LOOKAHEAD) {
+        const next: Cursor | null = peekNextCursor(tail.cursor);
+        if (!next) break;
+        const text = textForCursor(next);
+        if (!text) break;
+        const clip = kokoroRef.current.getCached?.(text, tail.voiceId, tail.speed) ?? null;
+        if (!clip) {
+          const pending = kokoroRef.current.prefetch(text, tail.voiceId, tail.speed);
+          if (pending && typeof (pending as Promise<unknown>).then === 'function') {
+            const voiceId = tail.voiceId;
+            const speed = tail.speed;
+            void (pending as Promise<unknown>).then(
+              () => {
+                if (sequence !== sequenceRef.current) return;
+                if (kokoroRef.current.getCached?.(text, voiceId, speed)) {
+                  tryExtendGaplessRef.current(sequence);
+                }
+              },
+              () => {}
+            );
+          }
+          break;
+        }
+        const block = docRef.current?.blocks[next.position];
+        const span = block ? sentencesOf(block)[next.sentence] : undefined;
+        if (!block || !span) break;
+        const queuedPending: PendingNeuralClip = {
+          clip,
+          cursor: next,
+          blockIndex: block.block_index,
+          from: Math.max(span.start, Math.min(next.from, span.end)),
+          text,
+          voiceId: tail.voiceId,
+          speed: tail.speed,
+          sequence,
+        };
+        const queued = player.enqueue(clip.pcm, clip.sampleRate, clipCallbacks(queuedPending));
+        if (!queued) break;
+        gaplessTailRef.current = queuedPending;
+        tail = queuedPending;
+        added += 1;
+        prefetchWindow(next, tail.voiceId, tail.speed);
+      }
+    },
+    [clipCallbacks, getNeuralPlayer, peekNextCursor, prefetchWindow, sentencesOf, textForCursor]
+  );
+
+  useEffect(() => {
+    tryExtendGaplessRef.current = tryExtendGapless;
+  }, [tryExtendGapless]);
+
+  const playNeuralClip = useCallback(
+    (pending: PendingNeuralClip) => {
+      const { clip, cursor, voiceId, speed, sequence } = pending;
+      activeEngineRef.current = 'kokoro';
+      const player = getNeuralPlayer();
+      player.play(clip.pcm, clip.sampleRate, clipCallbacks(pending));
+      gaplessTailRef.current = player.enqueue ? pending : null;
 
       // Delay prefetch slightly so rapid skips or voice switches cancel before spawning dead worker jobs.
       clearPrefetchTimer();
@@ -413,24 +548,11 @@ export function useReadAloud({ doc, onWord, kokoro }: UseReadAloudOptions) {
         ) {
           return;
         }
-        const next1 = peekNextCursor(cursor);
-        const nextText1 = next1 ? textForCursor(next1) : null;
-        if (nextText1) {
-          kokoroRef.current.prefetch(nextText1, voiceId, speed);
-        }
-        const next2 = next1 ? peekNextCursor(next1) : null;
-        const nextText2 = next2 ? textForCursor(next2) : null;
-        if (nextText2) {
-          kokoroRef.current.prefetch(nextText2, voiceId, speed);
-        }
-        const next3 = next2 ? peekNextCursor(next2) : null;
-        const nextText3 = next3 ? textForCursor(next3) : null;
-        if (nextText3) {
-          kokoroRef.current.prefetch(nextText3, voiceId, speed);
-        }
+        prefetchWindow(cursor, voiceId, speed);
+        tryExtendGaplessRef.current(sequence);
       }, PREFETCH_DELAY_MS);
     },
-    [advance, clearPrefetchTimer, finish, getNeuralPlayer, peekNextCursor, textForCursor]
+    [clearPrefetchTimer, clipCallbacks, getNeuralPlayer, prefetchWindow]
   );
 
   const speakAt = useCallback(
@@ -652,6 +774,11 @@ export function useReadAloud({ doc, onWord, kokoro }: UseReadAloudOptions) {
         playNeuralClip(pending);
       } else {
         neuralPlayerRef.current?.resume();
+        const tail = gaplessTailRef.current;
+        if (tail) {
+          prefetchWindow(tail.cursor, tail.voiceId, tail.speed);
+          tryExtendGaplessRef.current(tail.sequence);
+        }
       }
       return;
     }
@@ -659,7 +786,7 @@ export function useReadAloud({ doc, onWord, kokoro }: UseReadAloudOptions) {
     if (!synth) return;
     synth.resume();
     setStatus('playing');
-  }, [getNeuralPlayer, playNeuralClip, setStatus]);
+  }, [getNeuralPlayer, playNeuralClip, prefetchWindow, setStatus]);
 
   const nextBlock = useCallback(() => {
     if (!supported) return;
@@ -708,6 +835,25 @@ export function useReadAloud({ doc, onWord, kokoro }: UseReadAloudOptions) {
     []
   );
 
+  const setQuality = useCallback((next: ReadAloudQuality) => {
+    if (next === qualityRef.current) return;
+    qualityRef.current = next;
+    setQualityState(next);
+    writeStored(QUALITY_KEY, next);
+    kokoroRef.current.setQuality?.(next);
+    if (statusRef.current === 'playing' && cursorRef.current) {
+      speakRef.current(cursorRef.current);
+    }
+  }, []);
+
+  const toggleQuality = useCallback(() => {
+    setQuality(qualityRef.current === 'natural' ? 'fast' : 'natural');
+  }, [setQuality]);
+
+  useEffect(() => {
+    kokoroRef.current.setQuality?.(quality);
+  }, [quality]);
+
   // A new book (or leaving the reader) ends the current speech.
   const bookHash = doc?.cts_hash ?? null;
   const previousHashRef = useRef(bookHash);
@@ -744,6 +890,7 @@ export function useReadAloud({ doc, onWord, kokoro }: UseReadAloudOptions) {
     activeBlockIndex: activeRange?.blockIndex ?? null,
     activeRange,
     rate,
+    quality,
     voices,
     voiceURI,
     loadingProgress,
@@ -757,6 +904,8 @@ export function useReadAloud({ doc, onWord, kokoro }: UseReadAloudOptions) {
     prevBlock,
     setRate,
     setVoice,
+    setQuality,
+    toggleQuality,
     cycleRate,
   };
 }

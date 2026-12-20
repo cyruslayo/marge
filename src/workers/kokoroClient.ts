@@ -1,5 +1,7 @@
 import type { KokoroVoiceId } from './kokoroVoices';
 
+export type KokoroQuality = 'natural' | 'fast';
+
 export interface KokoroAudioClip {
   pcm: Float32Array;
   sampleRate: number;
@@ -47,6 +49,7 @@ interface PendingJob {
   text: string;
   voice: KokoroVoiceId;
   speed: number;
+  quality: KokoroQuality;
   priority: 'foreground' | 'prefetch';
   waiters: JobWaiter[];
 }
@@ -56,6 +59,7 @@ const DEFAULT_SAMPLE_RATE = 44100;
 
 let kokoroWorker: Worker | null = null;
 let modelReady = false;
+let qualityMode: KokoroQuality = 'natural';
 let activeJob: PendingJob | null = null;
 const queue: PendingJob[] = [];
 const clipCache = new Map<string, KokoroAudioClip>();
@@ -77,7 +81,15 @@ export function isKokoroSupported(): boolean {
 }
 
 function getCacheKey(text: string, voice: KokoroVoiceId, speed: number): string {
-  return `${voice}|${speed}|${text}`;
+  return `${qualityMode}|${voice}|${speed}|${text}`;
+}
+
+/** Switch between natural (more denoising steps) and fast synthesis; cached clips are mode-scoped. */
+export function setKokoroQuality(quality: KokoroQuality): void {
+  if (quality === qualityMode) return;
+  qualityMode = quality;
+  clipCache.clear();
+  dropQueuedPrefetches();
 }
 
 function getCached(key: string): KokoroAudioClip | null {
@@ -196,6 +208,7 @@ function pumpQueue(): void {
         text: next.text,
         voice: next.voice,
         speed: next.speed,
+        quality: next.quality,
       });
     } catch (err) {
       activeJob = null;
@@ -275,8 +288,8 @@ function enqueueSynthesis(
   if (cached) return Promise.resolve(cached);
 
   // Deduplicate against an already running job (e.g. a prefetch promoted to foreground).
+  // Keep lookahead prefetches queued so a promoted clip doesn't truncate the pipeline.
   if (activeJob?.cacheKey === cacheKey) {
-    if (priority === 'foreground') dropQueuedPrefetches();
     return attachWaiter(activeJob, priority, options);
   }
 
@@ -300,6 +313,7 @@ function enqueueSynthesis(
     text: trimmed,
     voice,
     speed,
+    quality: qualityMode,
     priority,
     waiters: [],
   };
@@ -329,16 +343,21 @@ export function synthesizeWithKokoro(
 }
 
 /**
- * Low-priority background prefetch for the upcoming sentence. No-ops until the
- * model is already loaded so we never trigger an unwanted download.
+ * Low-priority background prefetch for an upcoming sentence. No-ops until the
+ * model is already loaded so we never trigger an unwanted download. Returns
+ * the clip promise when a prefetch was started (or already cached) so callers
+ * can schedule it gaplessly the moment it becomes available.
  */
-export function prefetchKokoro(text: string, voice: KokoroVoiceId, speed: number): void {
-  if (!modelReady || !isKokoroSupported()) return;
+export function prefetchKokoro(
+  text: string,
+  voice: KokoroVoiceId,
+  speed: number
+): Promise<KokoroAudioClip | null> | undefined {
+  if (!modelReady || !isKokoroSupported()) return undefined;
   const trimmed = text.trim();
-  if (!trimmed) return;
+  if (!trimmed) return undefined;
   const cacheKey = getCacheKey(trimmed, voice, speed);
-  if (clipCache.has(cacheKey)) return;
-  if (activeJob?.cacheKey === cacheKey) return;
-  if (queue.some((job) => job.cacheKey === cacheKey)) return;
-  void enqueueSynthesis(trimmed, voice, speed, 'prefetch').catch(() => {});
+  const cached = getCached(cacheKey);
+  if (cached) return Promise.resolve(cached);
+  return enqueueSynthesis(trimmed, voice, speed, 'prefetch').catch(() => null);
 }

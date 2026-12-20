@@ -3,12 +3,15 @@ import { inspectAndSanitizePcm } from './kokoroPcm';
 import { chunkTextForSupertonic, wrapSupertonicChunk } from './supertonicText';
 import { type KokoroVoiceId } from './kokoroVoices';
 
+type KokoroQuality = 'natural' | 'fast';
+
 interface SupertonicSynthesizeRequest {
   id: string;
   type: 'synthesize';
   text: string;
   voice: KokoroVoiceId;
   speed: number;
+  quality?: KokoroQuality;
 }
 
 interface ProgressPayload {
@@ -40,12 +43,27 @@ const VOICE_BASE_URL =
   'https://huggingface.co/open-world-group/Supertonic-3-ONNX/resolve/main/voices';
 const VOICE_CACHE_NAME = 'marge-supertonic-voices-v1';
 const DEFAULT_SAMPLE_RATE = 44100;
-const INFERENCE_STEPS = 5;
 const SUB_CHUNK_GAP_MS = 60;
+// Match Supertonic's own default speaking rate (slightly livelier than 1.0).
+const SPEED_SCALE = 1.05;
+
+// Backend-adaptive denoising budget: WebGPU has headroom for full 5 steps, while
+// WASM is ~1 thread and needs fewer steps to stay close to real time.
+const STEP_LIMITS: Record<'webgpu' | 'wasm', Record<KokoroQuality, number>> = {
+  webgpu: { natural: 5, fast: 3 },
+  wasm: { natural: 4, fast: 2 },
+};
+// First clip after init uses a lower step count so playback starts sooner; the
+// lookahead prefetch then catches up at the chosen quality.
+const FAST_START_STEP_CAP: Record<'webgpu' | 'wasm', number> = {
+  webgpu: 3,
+  wasm: 2,
+};
 
 // Single shared runtime across all 10 voices — switching voices never reloads the model.
 let runtimePromise: Promise<SupertonicRuntime> | null = null;
 let forceWasm = false;
+let hasSynthesized = false;
 const voiceCache = new Map<KokoroVoiceId, Float32Array>();
 
 async function pickExecutionConfig(skipWebGpu: boolean): Promise<{
@@ -267,11 +285,21 @@ function concatWaveforms(
   return out;
 }
 
+function resolveSteps(
+  runtime: SupertonicRuntime,
+  quality: KokoroQuality,
+  fastStart: boolean
+): number {
+  const steps = STEP_LIMITS[runtime.device][quality];
+  return fastStart ? Math.min(steps, FAST_START_STEP_CAP[runtime.device]) : steps;
+}
+
 async function synthesizeChunks(
   runtime: SupertonicRuntime,
   voiceData: Float32Array,
   chunks: string[],
-  speed: number
+  speed: number,
+  steps: number
 ): Promise<{ pcm: Float32Array<ArrayBuffer>; sampleRate: number }> {
   const segments: Float32Array[] = [];
   let sampleRate = DEFAULT_SAMPLE_RATE;
@@ -279,7 +307,7 @@ async function synthesizeChunks(
   for (const chunk of chunks) {
     const out = await runtime.synthesizer(wrapSupertonicChunk(chunk, 'en'), {
       speaker_embeddings: voiceData,
-      num_inference_steps: INFERENCE_STEPS,
+      num_inference_steps: steps,
       speed,
     });
     if (typeof out?.sampling_rate === 'number' && out.sampling_rate > 0) {
@@ -319,8 +347,11 @@ addEventListener('message', async (event: MessageEvent<SupertonicSynthesizeReque
       getVoiceEmbedding(req.voice),
     ]);
 
-    const speed = Math.max(0.75, Math.min(2.0, req.speed || 1.0));
-    let result = await synthesizeChunks(runtime, voiceData, chunks, speed);
+    const speed = Math.max(0.75, Math.min(2.0, (req.speed || 1.0) * SPEED_SCALE));
+    const quality: KokoroQuality = req.quality === 'fast' ? 'fast' : 'natural';
+    const fastStart = !hasSynthesized;
+    let steps = resolveSteps(runtime, quality, fastStart);
+    let result = await synthesizeChunks(runtime, voiceData, chunks, speed, steps);
     let report = inspectAndSanitizePcm(result.pcm);
 
     if (!report.valid && runtime.device === 'webgpu') {
@@ -328,7 +359,8 @@ addEventListener('message', async (event: MessageEvent<SupertonicSynthesizeReque
       forceWasm = true;
       runtimePromise = null;
       runtime = await getSupertonicRuntime(reportProgress);
-      result = await synthesizeChunks(runtime, voiceData, chunks, speed);
+      steps = resolveSteps(runtime, quality, fastStart);
+      result = await synthesizeChunks(runtime, voiceData, chunks, speed, steps);
       report = inspectAndSanitizePcm(result.pcm);
     }
 
@@ -336,6 +368,7 @@ addEventListener('message', async (event: MessageEvent<SupertonicSynthesizeReque
       throw new Error('Supertonic produced silent or invalid audio');
     }
 
+    hasSynthesized = true;
     postMessage(
       {
         id: req.id,

@@ -1,16 +1,33 @@
 /**
- * Minimal Web Audio playback controller for synthesized PCM clips from the
- * Kokoro worker. Supports synchronous user-gesture unlock, pause/resume with
- * accurate offset tracking, and periodic progress reporting.
+ * Web Audio playback controller for synthesized PCM clips from the neural
+ * TTS worker. Supports synchronous user-gesture unlock, pause/resume with
+ * accurate offset tracking, sample-accurate gapless scheduling of queued
+ * clips, and periodic progress reporting.
  */
 
 export interface NeuralAudioCallbacks {
+  /** Fired once when this clip actually becomes the audible one. */
+  onStart?: () => void;
   onEnded: () => void;
   onProgress?: (fraction: number) => void;
   onError?: (err: Error) => void;
 }
 
 const PROGRESS_INTERVAL_MS = 80;
+
+interface TimelineEntry {
+  buffer: AudioBuffer;
+  callbacks: NeuralAudioCallbacks;
+  /** Offset into the buffer where scheduled playback starts (seconds). */
+  offset: number;
+  /** Remaining duration from `offset` to the end of the buffer (seconds). */
+  duration: number;
+  /** AudioContext time when this entry begins; 0 while unscheduled (paused). */
+  startAt: number;
+  endAt: number;
+  source: AudioBufferSourceNode | null;
+  startNotified: boolean;
+}
 
 function getAudioContextCtor(): typeof AudioContext | null {
   if (typeof window === 'undefined') return null;
@@ -23,14 +40,12 @@ function getAudioContextCtor(): typeof AudioContext | null {
 
 export class NeuralAudioPlayer {
   private ctx: AudioContext | null = null;
-  private source: AudioBufferSourceNode | null = null;
-  private buffer: AudioBuffer | null = null;
-  private callbacks: NeuralAudioCallbacks | null = null;
+  private entries: TimelineEntry[] = [];
+  private timelineEnd = 0;
   private generation = 0;
-  private startedAt = 0;
-  private pausedOffset = 0;
   private isPaused = false;
   private progressTimer: number | null = null;
+  private endedWhilePausedCallbacks: NeuralAudioCallbacks | null = null;
 
   private ensureContext(): AudioContext {
     if (!this.ctx) {
@@ -63,6 +78,32 @@ export class NeuralAudioPlayer {
     }
   }
 
+  private createBuffer(ctx: AudioContext, pcm: Float32Array, sampleRate: number): AudioBuffer {
+    const buffer = ctx.createBuffer(1, pcm.length, sampleRate);
+    // Copy via a Float32Array view backed by a regular ArrayBuffer for TS lib compatibility.
+    const samples = new Float32Array(pcm.length);
+    samples.set(pcm);
+    buffer.copyToChannel(samples, 0);
+    return buffer;
+  }
+
+  private createEntry(
+    buffer: AudioBuffer,
+    callbacks: NeuralAudioCallbacks,
+    offset: number
+  ): TimelineEntry {
+    return {
+      buffer,
+      callbacks,
+      offset,
+      duration: Math.max(0, buffer.duration - offset),
+      startAt: 0,
+      endAt: 0,
+      source: null,
+      startNotified: false,
+    };
+  }
+
   play(pcm: Float32Array, sampleRate: number, callbacks: NeuralAudioCallbacks): void {
     this.stop();
     let ctx: AudioContext;
@@ -78,122 +119,182 @@ export class NeuralAudioPlayer {
       return;
     }
 
-    const buffer = ctx.createBuffer(1, pcm.length, sampleRate);
-    // Copy via a Float32Array view backed by a regular ArrayBuffer for TS lib compatibility.
-    const samples = new Float32Array(pcm.length);
-    samples.set(pcm);
-    buffer.copyToChannel(samples, 0);
-
-    this.buffer = buffer;
-    this.callbacks = callbacks;
-    this.pausedOffset = 0;
-    this.isPaused = false;
+    const buffer = this.createBuffer(ctx, pcm, sampleRate);
+    const entry = this.createEntry(buffer, callbacks, 0);
+    this.entries = [entry];
 
     if (ctx.state === 'suspended') {
       const gen = this.generation;
       void ctx
         .resume()
         .then(() => {
-          if (gen !== this.generation || this.isPaused || this.buffer !== buffer) return;
-          this.startFrom(0);
+          if (gen !== this.generation || this.isPaused || !this.entries.includes(entry)) return;
+          this.scheduleEntry(ctx, entry, ctx.currentTime);
+          this.ensureProgressTimer();
         })
         .catch((err) => {
-          if (gen !== this.generation || this.isPaused || this.buffer !== buffer) return;
+          if (gen !== this.generation || this.isPaused || !this.entries.includes(entry)) return;
+          this.removeEntry(entry);
           callbacks.onError?.(err instanceof Error ? err : new Error('AudioContext resume failed'));
         });
       return;
     }
 
-    this.startFrom(0);
+    this.scheduleEntry(ctx, entry, ctx.currentTime);
+    this.ensureProgressTimer();
   }
 
-  private startFrom(offset: number): void {
+  /**
+   * Queue a clip to begin exactly when the currently scheduled timeline ends,
+   * so consecutive sentences butt together with no audible gap. Returns false
+   * when nothing is playing and the caller should use play() instead.
+   */
+  enqueue(pcm: Float32Array, sampleRate: number, callbacks: NeuralAudioCallbacks): boolean {
     const ctx = this.ctx;
-    const buffer = this.buffer;
-    const callbacks = this.callbacks;
-    if (!ctx || !buffer || !callbacks) return;
+    if (!ctx || pcm.length === 0) return false;
+    if (this.isPaused) {
+      if (this.entries.length === 0) return false;
+      const buffer = this.createBuffer(ctx, pcm, sampleRate);
+      this.entries.push(this.createEntry(buffer, callbacks, 0));
+      return true;
+    }
+    if (this.entries.length === 0) return false;
+    const buffer = this.createBuffer(ctx, pcm, sampleRate);
+    const entry = this.createEntry(buffer, callbacks, 0);
+    this.entries.push(entry);
+    const when = Math.max(this.timelineEnd, ctx.currentTime);
+    this.scheduleEntry(ctx, entry, when);
+    this.ensureProgressTimer();
+    return true;
+  }
 
-    const gen = this.generation + 1;
-    this.generation = gen;
-    this.clearProgressTimer();
+  /** True while any clip is playing or scheduled (including one about to start). */
+  hasScheduled(): boolean {
+    return this.entries.length > 0;
+  }
 
-    const safeOffset = Math.max(0, Math.min(offset, Math.max(0, buffer.duration - 0.001)));
+  private scheduleEntry(ctx: AudioContext, entry: TimelineEntry, when: number): void {
+    entry.startAt = when;
+    entry.endAt = when + entry.duration;
+    this.timelineEnd = Math.max(this.timelineEnd, entry.endAt);
+
     const source = ctx.createBufferSource();
-    source.buffer = buffer;
+    source.buffer = entry.buffer;
     source.connect(ctx.destination);
+    const gen = this.generation;
     source.onended = () => {
-      if (gen !== this.generation || this.isPaused) return;
-      this.clearProgressTimer();
-      this.source = null;
-      this.buffer = null;
-      const done = this.callbacks;
-      this.callbacks = null;
-      done?.onEnded();
+      if (gen !== this.generation) return;
+      if (entry.source !== source) return;
+      entry.source = null;
+      this.removeEntry(entry);
+      entry.callbacks.onEnded();
     };
+    entry.source = source;
+    source.start(when, entry.offset);
+  }
 
-    this.source = source;
-    this.startedAt = ctx.currentTime - safeOffset;
-    source.start(0, safeOffset);
-
-    if (callbacks.onProgress && buffer.duration > 0) {
-      callbacks.onProgress(Math.min(1, safeOffset / buffer.duration));
-      this.progressTimer = window.setInterval(() => {
-        if (gen !== this.generation || this.isPaused || !this.ctx || !this.buffer) return;
-        const elapsed = Math.max(0, this.ctx.currentTime - this.startedAt);
-        const fraction = Math.min(1, elapsed / this.buffer.duration);
-        callbacks.onProgress?.(fraction);
-      }, PROGRESS_INTERVAL_MS);
+  private removeEntry(entry: TimelineEntry): void {
+    const index = this.entries.indexOf(entry);
+    if (index >= 0) this.entries.splice(index, 1);
+    if (this.entries.length === 0) {
+      this.timelineEnd = 0;
+      this.clearProgressTimer();
     }
   }
 
   pause(): void {
-    if (this.isPaused || !this.source || !this.ctx || !this.buffer) return;
+    if (this.isPaused || !this.ctx || this.entries.length === 0) return;
     this.isPaused = true;
     this.generation += 1;
     this.clearProgressTimer();
-    this.pausedOffset = Math.max(
-      0,
-      Math.min(this.buffer.duration, this.ctx.currentTime - this.startedAt)
-    );
-    try {
-      this.source.stop();
-    } catch {
-      // Source may already have ended.
+
+    const now = this.ctx.currentTime;
+    const remaining: TimelineEntry[] = [];
+    let lastCallbacks: NeuralAudioCallbacks | null = null;
+    for (const entry of this.entries) {
+      if (entry.source) {
+        entry.source.onended = null;
+        try {
+          entry.source.stop();
+        } catch {
+          // Source may already have ended.
+        }
+        entry.source.disconnect();
+        entry.source = null;
+      }
+      if (entry.startAt > 0 && now >= entry.endAt) {
+        lastCallbacks = entry.callbacks;
+        continue;
+      }
+      const consumed =
+        entry.startAt > 0 ? Math.max(0, Math.min(entry.duration, now - entry.startAt)) : 0;
+      entry.offset += consumed;
+      entry.duration = Math.max(0, entry.duration - consumed);
+      entry.startAt = 0;
+      entry.endAt = 0;
+      if (entry.duration > 0.001) {
+        remaining.push(entry);
+      } else {
+        lastCallbacks = entry.callbacks;
+      }
     }
-    this.source.disconnect();
-    this.source = null;
+    this.entries = remaining;
+    this.timelineEnd = 0;
+    if (remaining.length === 0) {
+      this.endedWhilePausedCallbacks = lastCallbacks;
+    }
   }
 
   resume(): void {
-    if (!this.isPaused || !this.buffer || !this.callbacks) return;
-    this.unlock();
+    if (!this.isPaused) return;
     this.isPaused = false;
-    if (this.pausedOffset >= this.buffer.duration) {
-      const done = this.callbacks;
-      this.stop();
+    let ctx: AudioContext;
+    try {
+      ctx = this.ensureContext();
+    } catch (err) {
+      this.endedWhilePausedCallbacks?.onError?.(
+        err instanceof Error ? err : new Error('Audio playback failed')
+      );
+      return;
+    }
+    this.unlock();
+
+    if (this.entries.length === 0) {
+      const done = this.endedWhilePausedCallbacks;
+      this.endedWhilePausedCallbacks = null;
       done?.onEnded();
       return;
     }
-    this.startFrom(this.pausedOffset);
+
+    this.endedWhilePausedCallbacks = null;
+    let cursor = ctx.currentTime + 0.02;
+    for (const entry of this.entries) {
+      this.scheduleEntry(ctx, entry, cursor);
+      cursor += entry.duration;
+    }
+    this.timelineEnd = cursor;
+    this.ensureProgressTimer();
   }
 
   stop(): void {
     this.generation += 1;
     this.isPaused = false;
     this.clearProgressTimer();
-    if (this.source) {
-      try {
-        this.source.stop();
-      } catch {
-        // Source may already have ended or not started.
+    for (const entry of this.entries) {
+      if (entry.source) {
+        entry.source.onended = null;
+        try {
+          entry.source.stop();
+        } catch {
+          // Source may already have ended or not started.
+        }
+        entry.source.disconnect();
+        entry.source = null;
       }
-      this.source.disconnect();
-      this.source = null;
     }
-    this.buffer = null;
-    this.callbacks = null;
-    this.pausedOffset = 0;
-    this.startedAt = 0;
+    this.entries = [];
+    this.timelineEnd = 0;
+    this.endedWhilePausedCallbacks = null;
   }
 
   dispose(): void {
@@ -202,6 +303,34 @@ export class NeuralAudioPlayer {
       void this.ctx.close().catch(() => {});
       this.ctx = null;
     }
+  }
+
+  private ensureProgressTimer(): void {
+    if (this.progressTimer !== null) return;
+    this.progressTimer = window.setInterval(() => this.tickProgress(), PROGRESS_INTERVAL_MS);
+  }
+
+  private tickProgress(): void {
+    const ctx = this.ctx;
+    if (!ctx || this.isPaused || this.entries.length === 0) return;
+    const now = ctx.currentTime;
+
+    for (const entry of this.entries) {
+      if (!entry.startNotified && entry.startAt <= now + 0.01) {
+        entry.startNotified = true;
+        entry.callbacks.onStart?.();
+      }
+    }
+
+    let active: TimelineEntry | null = null;
+    for (const entry of this.entries) {
+      if (entry.startAt <= now + 0.01) active = entry;
+    }
+    if (!active) active = this.entries[0] ?? null;
+    if (!active?.callbacks.onProgress || active.buffer.duration <= 0) return;
+    const elapsed = Math.max(0, Math.min(active.duration, now - active.startAt));
+    const fraction = Math.min(1, (active.offset + elapsed) / active.buffer.duration);
+    active.callbacks.onProgress(fraction);
   }
 
   private clearProgressTimer(): void {

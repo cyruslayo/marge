@@ -311,6 +311,7 @@ describe('useReadAloud (Kokoro neural TTS)', () => {
   let player: NeuralPlayerLike;
   let synthesize: ReturnType<typeof vi.fn<KokoroEngineAdapter['synthesize']>>;
   let prefetch: ReturnType<typeof vi.fn<KokoroEngineAdapter['prefetch']>>;
+  let setQuality: ReturnType<typeof vi.fn<NonNullable<KokoroEngineAdapter['setQuality']>>>;
   let adapter: KokoroEngineAdapter;
 
   function block(index: number, text: string, kind = 'p'): CanonicalBlock {
@@ -365,10 +366,12 @@ describe('useReadAloud (Kokoro neural TTS)', () => {
     };
     synthesize = vi.fn(async () => ({ pcm: new Float32Array([0.1, 0.2]), sampleRate: 24000 }));
     prefetch = vi.fn();
+    setQuality = vi.fn();
     adapter = {
       isSupported: () => true,
       synthesize,
       prefetch,
+      setQuality,
       createPlayer: () => player,
     };
   });
@@ -624,5 +627,66 @@ describe('useReadAloud (Kokoro neural TTS)', () => {
     expect(spoken.at(-1)!.text).toBe('First one.');
     expect(result.current!.status).toBe('playing');
     await unmount();
+  });
+
+  it('toggles quality mode, persists it, and restarts the current sentence', async () => {
+    const { result, unmount } = await mountNeuralHook();
+    await act(async () => {
+      result.current!.start(0, 0);
+      await Promise.resolve();
+    });
+    expect(result.current!.quality).toBe('natural');
+    await act(async () => result.current!.toggleQuality());
+    expect(result.current!.quality).toBe('fast');
+    expect(setQuality).toHaveBeenCalledWith('fast');
+    expect(window.localStorage.getItem('marge:read-aloud-quality')).toBe('fast');
+    expect(synthesize).toHaveBeenLastCalledWith('First one.', 'F1', 1, expect.any(Object));
+    await unmount();
+  });
+
+  it('pre-schedules prefetched sentences gaplessly instead of restarting audio at boundaries', async () => {
+    vi.useFakeTimers();
+    try {
+      const cachedClip = { pcm: new Float32Array([0.2, -0.2]), sampleRate: 44100 };
+      adapter.getCached = vi.fn(() => cachedClip);
+      const enqueued: Array<{ callbacks: NeuralAudioCallbacks }> = [];
+      player.enqueue = vi.fn((_pcm, _rate, callbacks) => {
+        enqueued.push({ callbacks });
+        return true;
+      });
+      let hasScheduled = true;
+      player.hasScheduled = vi.fn(() => hasScheduled);
+      const { result, unmount } = await mountNeuralHook();
+      await act(async () => {
+        result.current!.start(0, 0);
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(260);
+      });
+      // Both following sentences are already cached, so the whole chain is scheduled on the timeline.
+      expect(player.enqueue).toHaveBeenCalledTimes(2);
+      expect(synthesize).not.toHaveBeenCalled();
+      // Ending the first clip must not restart playback while the next clip is scheduled.
+      await act(async () => {
+        activeCallbacks!.onEnded();
+        await Promise.resolve();
+      });
+      expect(synthesize).not.toHaveBeenCalled();
+      await act(async () => {
+        enqueued[0].callbacks.onStart?.();
+        enqueued[0].callbacks.onEnded();
+        await Promise.resolve();
+      });
+      expect(synthesize).not.toHaveBeenCalled();
+      hasScheduled = false;
+      await act(async () => {
+        enqueued[1].callbacks.onEnded();
+        await Promise.resolve();
+      });
+      expect(result.current!.status).toBe('idle');
+      await unmount();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
