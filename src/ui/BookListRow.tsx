@@ -43,12 +43,12 @@ export function BookListRow({
         <h3 className="marge-serif truncate text-base font-semibold leading-snug text-stone-900">
           {doc.title}
         </h3>
-        {doc.author && <p className="truncate text-xs text-stone-600">{doc.author}</p>}
+        {doc.author && <p className="truncate text-[13px] text-stone-600">{doc.author}</p>}
         <div className="flex items-center gap-2">
           <div className="h-1.5 w-20 shrink-0 overflow-hidden rounded-full bg-stone-100 sm:w-32">
             <div style={{ width: `${pct}%` }} className="h-full rounded-full bg-amber-700" />
           </div>
-          <span className="truncate text-xs text-stone-500">{formatProgressLabel(doc)}</span>
+          <span className="truncate text-[13px] text-stone-600">{formatProgressLabel(doc)}</span>
         </div>
         {activity > 0 && (
           <p className="text-[11px] text-stone-400">

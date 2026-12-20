@@ -30,7 +30,7 @@ function BookmarkButton({ bookmark, onOpen }: { bookmark: Bookmark; onOpen: (b: 
     >
       <RibbonIcon />
       <span className="min-w-0 flex-1">
-        <span className="block truncate text-xs font-semibold">{where}</span>
+        <span className="block truncate text-[13px] font-semibold">{where}</span>
         {snippet && (
           <span className="marge-serif block truncate text-[13px] italic leading-snug text-stone-600">
             “{snippet}”
@@ -52,8 +52,8 @@ export function BookmarkRibbons({ bookmarks, onOpen }: BookmarkRibbonsProps) {
   const rest = bookmarks.length - 1;
 
   return (
-    <div className="rounded-2xl border border-amber-200/70 bg-amber-50/60 p-1">
-      <p className="px-2.5 pt-1.5 text-[10px] font-semibold uppercase tracking-[0.14em] text-amber-800">
+    <div className="border-t border-stone-200 pt-3">
+      <p className="px-2.5 text-[13px] font-medium text-stone-600">
         {bookmarks.length === 1 ? 'Your bookmark' : `Your bookmarks (${bookmarks.length})`}
       </p>
       <ul className="mt-0.5">
@@ -68,7 +68,7 @@ export function BookmarkRibbons({ bookmarks, onOpen }: BookmarkRibbonsProps) {
           type="button"
           aria-expanded={expanded}
           onClick={() => setExpanded((v) => !v)}
-          className="min-h-[32px] px-2.5 text-[11px] font-medium text-amber-800 underline decoration-amber-300 underline-offset-4 hover:text-amber-950 cursor-pointer"
+          className="min-h-[36px] px-2.5 text-[13px] font-medium text-amber-800 underline decoration-amber-300 underline-offset-4 hover:text-amber-950 cursor-pointer"
         >
           {expanded ? 'Show less' : `Show ${rest} more`}
         </button>

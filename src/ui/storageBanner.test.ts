@@ -101,9 +101,10 @@ async function chooseFile() {
 }
 
 async function dropFile() {
-  const zone = document.querySelector('section[role="button"]')!;
+  // The whole shelf page takes a dropped file.
+  const zone = document.querySelector('main')!;
   const drop = Object.assign(new Event('drop', { bubbles: true, cancelable: true }), {
-    dataTransfer: { files: [new File(['x'], 'book.epub')] },
+    dataTransfer: { types: ['Files'], files: [new File(['x'], 'book.epub')] },
   });
   await act(async () => void zone.dispatchEvent(drop));
   await settle();
