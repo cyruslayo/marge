@@ -311,7 +311,6 @@ describe('useReadAloud (Kokoro neural TTS)', () => {
   let player: NeuralPlayerLike;
   let synthesize: ReturnType<typeof vi.fn<KokoroEngineAdapter['synthesize']>>;
   let prefetch: ReturnType<typeof vi.fn<KokoroEngineAdapter['prefetch']>>;
-  let setQuality: ReturnType<typeof vi.fn<NonNullable<KokoroEngineAdapter['setQuality']>>>;
   let adapter: KokoroEngineAdapter;
 
   function block(index: number, text: string, kind = 'p'): CanonicalBlock {
@@ -367,12 +366,10 @@ describe('useReadAloud (Kokoro neural TTS)', () => {
     };
     synthesize = vi.fn(async () => ({ pcm: new Float32Array([0.1, 0.2]), sampleRate: 24000 }));
     prefetch = vi.fn();
-    setQuality = vi.fn();
     adapter = {
       isSupported: () => true,
       synthesize,
       prefetch,
-      setQuality,
       createPlayer: () => player,
     };
   });
@@ -616,6 +613,58 @@ describe('useReadAloud (Kokoro neural TTS)', () => {
     await unmount();
   });
 
+  it('merges consecutive sentences into one lookahead utterance and tracks the active sentence', async () => {
+    vi.useFakeTimers();
+    try {
+      const cachedClip = { pcm: new Float32Array([0.1, 0.2]), sampleRate: 44100 };
+      const shortDoc = {
+        cts_hash: 'merge-book',
+        blocks: [block(0, 'Aa. Bb. Cc. Dd.')],
+      } as unknown as CanonicalDocument;
+      adapter.getCached = vi.fn(() => cachedClip);
+      const enqueued: NeuralAudioCallbacks[] = [];
+      player.enqueue = vi.fn((_pcm, _rate, cbs) => {
+        enqueued.push(cbs);
+        return true;
+      });
+      player.hasScheduled = vi.fn(() => false);
+      const onWord = vi.fn();
+      const result: { current: ReturnType<typeof useReadAloud> | null } = { current: null };
+      function Probe() {
+        result.current = useReadAloud({ doc: shortDoc, onWord, kokoro: adapter });
+        return null;
+      }
+      const host = document.body.appendChild(document.createElement('div'));
+      const root = createRoot(host);
+      await act(async () => root.render(createElement(Probe)));
+      await act(async () => result.current!.start(0, 0));
+      await act(async () => {
+        vi.advanceTimersByTime(260);
+      });
+      // Sentences Bb, Cc and Dd are prefetched as one merged utterance.
+      expect(prefetch).toHaveBeenCalledWith('Bb. Cc. Dd.', 'F1', 1);
+      expect(enqueued).toHaveLength(1);
+      await act(async () => {
+        enqueued[0].onProgress?.(0.5);
+      });
+      // Halfway through 'Bb. Cc. Dd.' lands in sentence Cc (offset 9 in the block).
+      expect(onWord).toHaveBeenLastCalledWith(0, 9);
+      expect(result.current!.activeRange).toEqual({
+        blockIndex: 0,
+        chapterIndex: 0,
+        start: 8,
+        end: 11,
+      });
+      await act(async () => {
+        enqueued[0].onEnded();
+      });
+      expect(result.current!.status).toBe('idle');
+      await act(async () => root.unmount());
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('falls back to Web Speech API if neural synthesis fails', async () => {
     synthesize.mockRejectedValueOnce(new Error('network down'));
     const { result, unmount } = await mountNeuralHook();
@@ -674,21 +723,6 @@ describe('useReadAloud (Kokoro neural TTS)', () => {
     expect(clearCache).toHaveBeenCalledTimes(1);
     expect(result.current!.status).toBe('idle');
     expect(player.stop).toHaveBeenCalled();
-    await unmount();
-  });
-
-  it('toggles quality mode, persists it, and restarts the current sentence', async () => {
-    const { result, unmount } = await mountNeuralHook();
-    await act(async () => {
-      result.current!.start(0, 0);
-      await Promise.resolve();
-    });
-    expect(result.current!.quality).toBe('natural');
-    await act(async () => result.current!.toggleQuality());
-    expect(result.current!.quality).toBe('fast');
-    expect(setQuality).toHaveBeenCalledWith('fast');
-    expect(window.localStorage.getItem('marge:read-aloud-quality')).toBe('fast');
-    expect(synthesize).toHaveBeenLastCalledWith('First one.', 'F1', 1, expect.any(Object));
     await unmount();
   });
 

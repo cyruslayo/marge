@@ -3,15 +3,12 @@ import { inspectAndSanitizePcm } from './neuralTtsPcm';
 import { chunkTextForSupertonic, wrapSupertonicChunk } from './supertonicText';
 import { type KokoroVoiceId } from './neuralTtsVoices';
 
-type KokoroQuality = 'natural' | 'fast';
-
 interface SupertonicSynthesizeRequest {
   id: string;
   type: 'synthesize';
   text: string;
   voice: KokoroVoiceId;
   speed: number;
-  quality?: KokoroQuality;
 }
 
 interface ProgressPayload {
@@ -49,12 +46,12 @@ const SPEED_SCALE = 1.05;
 
 // Backend-adaptive denoising budget: WebGPU has headroom for full 5 steps, while
 // WASM is ~1 thread and needs fewer steps to stay close to real time.
-const STEP_LIMITS: Record<'webgpu' | 'wasm', Record<KokoroQuality, number>> = {
-  webgpu: { natural: 5, fast: 3 },
-  wasm: { natural: 4, fast: 2 },
+const STEPS_BY_DEVICE: Record<'webgpu' | 'wasm', number> = {
+  webgpu: 5,
+  wasm: 4,
 };
 // First clip after init uses a lower step count so playback starts sooner; the
-// lookahead prefetch then catches up at the chosen quality.
+// lookahead prefetch then catches up at the full natural quality.
 const FAST_START_STEP_CAP: Record<'webgpu' | 'wasm', number> = {
   webgpu: 3,
   wasm: 2,
@@ -285,12 +282,8 @@ function concatWaveforms(
   return out;
 }
 
-function resolveSteps(
-  runtime: SupertonicRuntime,
-  quality: KokoroQuality,
-  fastStart: boolean
-): number {
-  const steps = STEP_LIMITS[runtime.device][quality];
+function resolveSteps(runtime: SupertonicRuntime, fastStart: boolean): number {
+  const steps = STEPS_BY_DEVICE[runtime.device];
   return fastStart ? Math.min(steps, FAST_START_STEP_CAP[runtime.device]) : steps;
 }
 
@@ -348,9 +341,8 @@ addEventListener('message', async (event: MessageEvent<SupertonicSynthesizeReque
     ]);
 
     const speed = Math.max(0.75, Math.min(2.0, (req.speed || 1.0) * SPEED_SCALE));
-    const quality: KokoroQuality = req.quality === 'fast' ? 'fast' : 'natural';
     const fastStart = !hasSynthesized;
-    let steps = resolveSteps(runtime, quality, fastStart);
+    let steps = resolveSteps(runtime, fastStart);
     let result = await synthesizeChunks(runtime, voiceData, chunks, speed, steps);
     let report = inspectAndSanitizePcm(result.pcm);
 
@@ -359,7 +351,7 @@ addEventListener('message', async (event: MessageEvent<SupertonicSynthesizeReque
       forceWasm = true;
       runtimePromise = null;
       runtime = await getSupertonicRuntime(reportProgress);
-      steps = resolveSteps(runtime, quality, fastStart);
+      steps = resolveSteps(runtime, fastStart);
       result = await synthesizeChunks(runtime, voiceData, chunks, speed, steps);
       report = inspectAndSanitizePcm(result.pcm);
     }

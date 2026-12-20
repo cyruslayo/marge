@@ -1565,7 +1565,6 @@ export function ReaderView({
         raised={chromeVisible || activeSheet !== 'none'}
         status={readAloud.status}
         rate={readAloud.rate}
-        quality={readAloud.quality}
         voices={readAloud.voices}
         kokoroVoices={readAloud.kokoroVoices}
         voiceURI={readAloud.voiceURI}
@@ -1580,7 +1579,6 @@ export function ReaderView({
         onPrev={readAloud.prevBlock}
         onNext={readAloud.nextBlock}
         onCycleSpeed={readAloud.cycleRate}
-        onToggleQuality={readAloud.toggleQuality}
         onSelectVoice={readAloud.setVoice}
         onConfirmDownload={readAloud.confirmDownload}
         onDeclineDownload={readAloud.declineDownload}

@@ -1,7 +1,5 @@
 import type { KokoroVoiceId } from './neuralTtsVoices';
 
-export type KokoroQuality = 'natural' | 'fast';
-
 export interface KokoroAudioClip {
   pcm: Float32Array;
   sampleRate: number;
@@ -49,7 +47,6 @@ interface PendingJob {
   text: string;
   voice: KokoroVoiceId;
   speed: number;
-  quality: KokoroQuality;
   priority: 'foreground' | 'prefetch';
   waiters: JobWaiter[];
 }
@@ -61,7 +58,6 @@ const VOICE_CACHE_NAME = 'marge-supertonic-voices-v1';
 
 let kokoroWorker: Worker | null = null;
 let modelReady = false;
-let qualityMode: KokoroQuality = 'natural';
 let activeJob: PendingJob | null = null;
 const queue: PendingJob[] = [];
 const clipCache = new Map<string, KokoroAudioClip>();
@@ -83,15 +79,7 @@ export function isKokoroSupported(): boolean {
 }
 
 function getCacheKey(text: string, voice: KokoroVoiceId, speed: number): string {
-  return `${qualityMode}|${voice}|${speed}|${text}`;
-}
-
-/** Switch between natural (more denoising steps) and fast synthesis; cached clips are mode-scoped. */
-export function setKokoroQuality(quality: KokoroQuality): void {
-  if (quality === qualityMode) return;
-  qualityMode = quality;
-  clipCache.clear();
-  dropQueuedPrefetches();
+  return `${voice}|${speed}|${text}`;
 }
 
 function getCached(key: string): KokoroAudioClip | null {
@@ -210,7 +198,6 @@ function pumpQueue(): void {
         text: next.text,
         voice: next.voice,
         speed: next.speed,
-        quality: next.quality,
       });
     } catch (err) {
       activeJob = null;
@@ -315,7 +302,6 @@ function enqueueSynthesis(
     text: trimmed,
     voice,
     speed,
-    quality: qualityMode,
     priority,
     waiters: [],
   };
