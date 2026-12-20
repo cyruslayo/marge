@@ -75,7 +75,7 @@ function moveMenuFocus(
 function MenuGroup({ label, children }: { label: string; children: ReactNode }) {
   return (
     <div role="group" aria-label={label}>
-      <p aria-hidden="true" className="px-3 pb-1 pt-2 text-[11px] font-semibold uppercase tracking-wider text-stone-500">
+      <p aria-hidden="true" className="px-3 pb-1 pt-2 text-[13px] font-medium text-stone-600">
         {label}
       </p>
       {children}
@@ -93,13 +93,15 @@ interface ViewMenuProps {
   view: LibraryView;
   onViewChange: (view: LibraryView) => void;
   onManageShelves: () => void;
+  selecting: boolean;
+  onToggleSelecting: () => void;
 }
 
 /**
- * The one control for how the shelf is arranged: sort, filter, layout, and shelf management.
+ * The one control for how the shelf is arranged: sort, filter, layout, shelves and selection.
  * Each choice closes the menu, as the sort picker always has.
  */
-function ViewMenu({
+export function ViewMenu({
   sort,
   onSortChange,
   filter,
@@ -108,6 +110,8 @@ function ViewMenu({
   view,
   onViewChange,
   onManageShelves,
+  selecting,
+  onToggleSelecting,
 }: ViewMenuProps) {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -145,12 +149,13 @@ function ViewMenu({
         </span>
       </button>
       {open && (
+        // On phones the panel docks above the tab bar instead of running under it.
         <div
           ref={menuRef}
           role="menu"
           aria-label="View options"
           onKeyDown={(event) => moveMenuFocus(event, menuRef.current)}
-          className="absolute left-0 sm:left-auto sm:right-0 z-30 mt-1 min-w-[13rem] rounded-xl border border-stone-200 bg-white p-1 shadow-lg"
+          className="fixed inset-x-3 bottom-[calc(4.75rem+env(safe-area-inset-bottom))] z-40 grid max-h-[70dvh] grid-cols-2 gap-x-2 overflow-y-auto rounded-2xl border border-stone-200 bg-white p-2 shadow-lg sm:absolute sm:inset-x-auto sm:bottom-auto sm:right-0 sm:mt-1 sm:w-[36rem] sm:grid-cols-3"
         >
           <MenuGroup label="Sort">
             {SORT_OPTIONS.map((option) => {
@@ -211,46 +216,61 @@ function ViewMenu({
             })}
           </MenuGroup>
 
-          <MenuGroup label="Layout">
-            {VIEW_OPTIONS.map((option) => {
-              const checked = option.value === view;
-              return (
-                <button
-                  key={option.value}
-                  type="button"
-                  role="menuitemradio"
-                  aria-checked={checked}
-                  onClick={() => {
-                    onViewChange(option.value);
-                    finish();
-                  }}
-                  className={`flex min-h-[40px] w-full items-center justify-between rounded-lg px-3 text-left text-sm cursor-pointer hover:bg-stone-100 ${FOCUS_RING} ${
-                    checked ? 'font-semibold text-amber-900' : 'text-stone-800'
-                  }`}
-                >
-                  <span>{option.label}</span>
-                  {checked && (
-                    <span aria-hidden="true" className="text-xs">
-                      ✓
-                    </span>
-                  )}
-                </button>
-              );
-            })}
-          </MenuGroup>
+          <div className="col-span-2 sm:col-span-1">
+            <MenuGroup label="Layout">
+              <div className="grid grid-cols-2">
+                {VIEW_OPTIONS.map((option) => {
+                  const checked = option.value === view;
+                  return (
+                    <button
+                      key={option.value}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={checked}
+                      onClick={() => {
+                        onViewChange(option.value);
+                        finish();
+                      }}
+                      className={`flex min-h-[40px] w-full items-center justify-between rounded-lg px-3 text-left text-sm cursor-pointer hover:bg-stone-100 ${FOCUS_RING} ${
+                        checked ? 'font-semibold text-amber-900' : 'text-stone-800'
+                      }`}
+                    >
+                      <span>{option.label}</span>
+                      {checked && (
+                        <span aria-hidden="true" className="text-xs">
+                          ✓
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </MenuGroup>
 
-          <div role="separator" className="my-1 h-px bg-stone-200" />
-          <button
-            type="button"
-            role="menuitem"
-            onClick={() => {
-              setOpen(false);
-              onManageShelves();
-            }}
-            className={`flex min-h-[40px] w-full items-center rounded-lg px-3 text-left text-sm text-stone-800 cursor-pointer hover:bg-stone-100 ${FOCUS_RING}`}
-          >
-            Manage shelves…
-          </button>
+            <div role="separator" className="my-1 h-px bg-stone-200" />
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setOpen(false);
+                onManageShelves();
+              }}
+              className={`flex min-h-[40px] w-full items-center rounded-lg px-3 text-left text-sm text-stone-800 cursor-pointer hover:bg-stone-100 ${FOCUS_RING}`}
+            >
+              Manage shelves…
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                onToggleSelecting();
+                finish();
+              }}
+              className={`flex min-h-[40px] w-full items-center rounded-lg px-3 text-left text-sm text-stone-800 cursor-pointer hover:bg-stone-100 ${FOCUS_RING}`}
+            >
+              {selecting ? 'Stop selecting' : 'Select books…'}
+            </button>
+          </div>
         </div>
       )}
     </div>
@@ -350,116 +370,76 @@ const SearchIcon = () => (
   </svg>
 );
 
-interface LibraryToolbarProps {
+interface LibrarySearchProps {
   searchRef: RefObject<HTMLInputElement | null>;
   search: string;
   onSearchChange: (value: string) => void;
-  /** Opens the full-text search of the notes for this query. The single search on the shelf. */
-  onSearchNotes?: (query: string) => void;
-  sort: LibrarySort;
-  onSortChange: (sort: LibrarySort) => void;
-  filter: LibraryFilter;
-  onFilterChange: (filter: LibraryFilter) => void;
-  /** Book counts per filter, computed after the search. */
-  counts: Record<LibraryFilter, number>;
-  view: LibraryView;
-  onViewChange: (view: LibraryView) => void;
-  onManageShelves: () => void;
-  selecting: boolean;
-  onToggleSelecting: () => void;
+  /** Placement in the header. */
+  className?: string;
 }
 
-export function LibraryToolbar({
+/** The single search on the shelf. Filters books as you type; NotesSearchRow covers the notes. */
+export function LibrarySearch({
   searchRef,
   search,
   onSearchChange,
-  onSearchNotes,
-  sort,
-  onSortChange,
-  filter,
-  onFilterChange,
-  counts,
-  view,
-  onViewChange,
-  onManageShelves,
-  selecting,
-  onToggleSelecting,
-}: LibraryToolbarProps) {
-  const query = search.trim();
+  className = '',
+}: LibrarySearchProps) {
   return (
-    <div className="space-y-2">
-      <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-        <div className="relative min-w-0 flex-1">
-          <input
-            ref={searchRef}
-            type="search"
-            aria-label="Search library"
-            placeholder="Search books and notes"
-            value={search}
-            onChange={(e) => onSearchChange(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key !== 'Escape') return;
-              e.preventDefault();
-              onSearchChange('');
-              e.currentTarget.blur();
-            }}
-            className={`min-h-[40px] w-full rounded-xl border border-stone-200 bg-white py-2 pl-3 pr-9 text-sm text-stone-900 placeholder:text-stone-400 shadow-xs [&::-webkit-search-cancel-button]:hidden focus:border-amber-700 focus:outline-none focus:ring-2 focus:ring-amber-700/25`}
-          />
-          {search && (
-            <button
-              type="button"
-              aria-label="Clear search"
-              onClick={() => {
-                onSearchChange('');
-                searchRef.current?.focus();
-              }}
-              className={`absolute right-1 top-1/2 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-lg text-stone-500 hover:bg-stone-100 hover:text-stone-900 cursor-pointer ${FOCUS_RING}`}
-            >
-              <span aria-hidden="true">✕</span>
-            </button>
-          )}
-        </div>
-
-        <div className="flex items-center justify-between gap-2 sm:justify-end">
-          <ViewMenu
-            sort={sort}
-            onSortChange={onSortChange}
-            filter={filter}
-            onFilterChange={onFilterChange}
-            counts={counts}
-            view={view}
-            onViewChange={onViewChange}
-            onManageShelves={onManageShelves}
-          />
-
-          <button
-            type="button"
-            aria-pressed={selecting}
-            onClick={onToggleSelecting}
-            className={`min-h-[40px] shrink-0 rounded-xl border px-3 text-sm font-medium cursor-pointer ${FOCUS_RING} ${
-              selecting
-                ? 'border-amber-700 bg-amber-50 text-amber-900'
-                : 'border-stone-200 bg-white text-stone-800 hover:bg-stone-50'
-            }`}
-          >
-            Select
-          </button>
-        </div>
-      </div>
-
-      {query && onSearchNotes && (
+    <div className={`relative min-w-0 ${className}`}>
+      <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-stone-500">
+        <SearchIcon />
+      </span>
+      <input
+        ref={searchRef}
+        type="search"
+        aria-label="Search library"
+        placeholder="Search books and notes"
+        value={search}
+        onChange={(e) => onSearchChange(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key !== 'Escape') return;
+          e.preventDefault();
+          onSearchChange('');
+          e.currentTarget.blur();
+        }}
+        className={`min-h-[44px] w-full rounded-xl border border-stone-200 bg-white py-2 pl-9 pr-9 text-base text-stone-900 placeholder:text-stone-500 sm:text-sm [&::-webkit-search-cancel-button]:hidden focus:border-amber-700 focus:outline-none focus:ring-2 focus:ring-amber-700/25`}
+      />
+      {search && (
         <button
           type="button"
-          onClick={() => onSearchNotes(query)}
-          className={`flex min-h-[40px] w-full items-center gap-2 rounded-xl border border-stone-200 bg-white px-3 text-left text-sm text-stone-800 hover:bg-stone-50 cursor-pointer ${FOCUS_RING}`}
+          aria-label="Clear search"
+          onClick={() => {
+            onSearchChange('');
+            searchRef.current?.focus();
+          }}
+          className={`absolute right-1 top-1/2 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-lg text-stone-500 hover:bg-stone-100 hover:text-stone-900 cursor-pointer ${FOCUS_RING}`}
         >
-          <SearchIcon />
-          <span className="min-w-0 truncate">
-            Search your notes for “{query}”
-          </span>
+          <span aria-hidden="true">✕</span>
         </button>
       )}
     </div>
+  );
+}
+
+interface NotesSearchRowProps {
+  query: string;
+  onSearchNotes: (query: string) => void;
+}
+
+/** Carries the shelf search over to the full text of the notes. */
+export function NotesSearchRow({ query, onSearchNotes }: NotesSearchRowProps) {
+  return (
+    <button
+      type="button"
+      onClick={() => onSearchNotes(query)}
+      className={`flex min-h-[40px] w-full items-center gap-2 rounded-xl border border-stone-200 bg-white px-3 text-left text-sm text-stone-800 hover:bg-stone-50 cursor-pointer ${FOCUS_RING}`}
+    >
+      <SearchIcon />
+      <span className="min-w-0 truncate">
+        Search your notes for “{query}”
+      </span>
+    </button>
   );
 }
 
@@ -477,7 +457,7 @@ export function SelectionBar({ count, onRemove, onCancel }: SelectionBarProps) {
       aria-label="Selection actions"
       className="fixed inset-x-0 bottom-[calc(4.25rem+env(safe-area-inset-bottom))] z-30 px-4 sm:bottom-4"
     >
-      <div className="mx-auto flex max-w-3xl items-center justify-between gap-3 rounded-2xl border border-stone-200 bg-white px-4 py-2.5 shadow-lg">
+      <div className="mx-auto flex max-w-4xl items-center justify-between gap-3 rounded-2xl border border-stone-200 bg-white px-4 py-2.5 shadow-lg">
         <span aria-live="polite" className="text-sm font-medium text-stone-800">
           {count} selected
         </span>

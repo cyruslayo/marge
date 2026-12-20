@@ -55,7 +55,14 @@ import {
   type QueryContext,
 } from './libraryQuery';
 import { scrollBehavior } from './motion';
-import { FILTER_OPTIONS, ImportMenu, LibraryToolbar, SelectionBar } from './LibraryToolbar';
+import {
+  FILTER_OPTIONS,
+  ImportMenu,
+  LibrarySearch,
+  NotesSearchRow,
+  SelectionBar,
+  ViewMenu,
+} from './LibraryToolbar';
 import { loadSampleBook } from './sampleBook';
 import { CircleIndicator } from './CircleIndicator';
 import { useLibraryCircles } from './useLibraryCircles';
@@ -143,8 +150,7 @@ interface LibraryShelfProps {
 }
 
 function accountPlanLabel(me?: MeResponse | null): string {
-  if (!me?.user) return 'Sign in';
-  return me.entitlements.tier === 'book_club_pro' ? 'Book Club Pro' : 'Free plan';
+  return me?.entitlements.tier === 'book_club_pro' ? 'Book Club Pro' : 'Free plan';
 }
 
 /** Compact total reading time: `45s`, `12m`, `3.5h`. */
@@ -155,6 +161,18 @@ function formatReadingTotal(seconds: number): string {
   if (minutes < 60) return `${minutes}m`;
   const hours = seconds / 3600;
   return `${hours >= 10 ? Math.round(hours) : Math.round(hours * 10) / 10}h`;
+}
+
+/** "3-day streak · 2 finished · 4.5h of reading". Leaves out anything still at zero. */
+function formatReadingSummary(stats: ReadingStats | null): string {
+  if (!stats) return '';
+  return [
+    stats.currentStreak > 0 && `${stats.currentStreak}-day streak`,
+    stats.booksFinished > 0 && `${stats.booksFinished} finished`,
+    stats.totalSeconds >= 60 && `${formatReadingTotal(stats.totalSeconds)} of reading`,
+  ]
+    .filter(Boolean)
+    .join(' · ');
 }
 
 export function LibraryShelf({
@@ -380,6 +398,9 @@ export function LibraryShelf({
   const [selected, setSelected] = useState<ReadonlySet<string>>(() => new Set());
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const searchRef = useRef<HTMLInputElement | null>(null);
+  const dragFromPage = useRef(false);
+  const dragEndTimer = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(dragEndTimer.current), []);
   const { removeBooks, pendingHidden, toast, undo, dismiss } = useBookDelete({
     onChanged: onDocumentsChanged,
   });
@@ -489,6 +510,12 @@ export function LibraryShelf({
   const showHero = defaultMode && !selecting;
   const heroDoc = showHero ? (visible[0] ?? null) : null;
   const listDocs = showHero ? visible.slice(1) : visible;
+  const heroProgress = heroDoc ? progressOf(heroDoc) : 0;
+  const readingSummary = formatReadingSummary(readingStats);
+  const libraryCount = documents.length + companionRecords.length;
+  // Arranging one or two books is noise, but a saved sort, filter or shelf must stay reachable.
+  const showViewMenu = libraryCount >= 3 || shelves.length > 0 || !defaultMode || selecting;
+  const listedCount = listDocs.length + visibleCompanions.length;
   // Books and notes-only companions share one grid or list.
   const shownCount = visible.length + visibleCompanions.length;
   const selectedDocs = visible.filter((doc) => selected.has(doc.cts_hash));
@@ -779,13 +806,38 @@ export function LibraryShelf({
     await ingestAndOpen(bytes, file.name);
   }
 
-  function handleDrop(e: React.DragEvent<HTMLDivElement>) {
+  // The whole page takes a dropped file. Sheets keep their own drop areas, and dragging a
+  // cover image that is already on the page is not an import.
+  const isPageFileDrag = (e: React.DragEvent<HTMLDivElement>) =>
+    !dragFromPage.current &&
+    Array.from(e.dataTransfer.types).includes('Files') &&
+    !(e.target as Element).closest('[role="dialog"]');
+
+  function handleDragOver(e: React.DragEvent<HTMLDivElement>) {
+    if (!isPageFileDrag(e)) return;
     e.preventDefault();
+    window.clearTimeout(dragEndTimer.current);
+    setDragActive(true);
+  }
+
+  function handleDragLeave(e: React.DragEvent<HTMLDivElement>) {
+    // Moving between children also fires dragleave, and Safari does not say where the drag
+    // went. While it is still over the page, the next dragover cancels this.
+    if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+    window.clearTimeout(dragEndTimer.current);
+    dragEndTimer.current = window.setTimeout(() => setDragActive(false), 200);
+  }
+
+  function handleDrop(e: React.DragEvent<HTMLDivElement>) {
+    window.clearTimeout(dragEndTimer.current);
     setDragActive(false);
+    if (!isPageFileDrag(e)) return;
+    e.preventDefault();
     const file = e.dataTransfer.files?.[0];
-    if (file) {
-      void handleFile(file);
-    }
+    if (!file) return;
+    // Import errors show at the top of the page.
+    window.scrollTo({ top: 0, behavior: scrollBehavior() });
+    void handleFile(file);
   }
 
   // "Share to Marge": the service worker parks the shared file (or text/link)
@@ -939,7 +991,32 @@ export function LibraryShelf({
   }
 
   return (
-    <div className="min-h-dvh bg-[#FAF8F4] text-stone-900">
+    <div
+      className="min-h-dvh bg-[#FAF8F4] text-stone-900"
+      onDragStart={() => {
+        dragFromPage.current = true;
+      }}
+      onDragEnd={() => {
+        dragFromPage.current = false;
+      }}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+    >
+      {dragActive && (
+        <div className="pointer-events-none fixed inset-0 z-40 bg-[#FAF8F4]/90 p-4">
+          <div className="flex h-full w-full flex-col items-center justify-center rounded-3xl border-2 border-dashed border-amber-700 px-6 text-center">
+            <p className="marge-serif text-3xl font-semibold text-stone-900">
+              {canImport ? 'Drop it here to add it to your shelf' : 'Importing is off right now'}
+            </p>
+            <p className="mt-2 text-sm text-stone-600">
+              {canImport
+                ? 'EPUB, PDF, DOCX, Markdown or text. It stays on this device.'
+                : 'This browser cannot save books. See the notice at the top of the page.'}
+            </p>
+          </div>
+        </div>
+      )}
       <input
         ref={fileInputRef}
         type="file"
@@ -958,7 +1035,7 @@ export function LibraryShelf({
         {temporary && (
           <StorageBanner reason={storageReason} retrying={retrying} onRetry={onRetryStorage} />
         )}
-        <div className="mx-auto flex h-14 max-w-3xl items-center justify-between gap-3 px-4 sm:px-6">
+        <div className="mx-auto flex max-w-4xl flex-wrap items-center gap-x-3 px-4 py-1.5 sm:px-6">
           <div className="flex items-center gap-2.5">
             {onOpenLanding ? (
               <button
@@ -976,7 +1053,34 @@ export function LibraryShelf({
             )}
           </div>
 
-          <div className="flex items-center gap-1.5">
+          {onOpenNotes && (
+            <nav aria-label="Library sections" className="hidden items-center text-sm sm:flex">
+              <span
+                aria-current="page"
+                className="flex min-h-[44px] items-center px-2.5 font-semibold text-stone-900 underline decoration-amber-700 decoration-2 underline-offset-8"
+              >
+                Shelf
+              </span>
+              <button
+                type="button"
+                onClick={() => onOpenNotes(null)}
+                className="flex min-h-[44px] items-center rounded-xl px-2.5 font-medium text-stone-600 transition-colors hover:text-stone-900 cursor-pointer"
+              >
+                All notes
+              </button>
+            </nav>
+          )}
+
+          {!loading && libraryCount > 0 && (
+            <LibrarySearch
+              searchRef={searchRef}
+              search={search}
+              onSearchChange={setSearch}
+              className="order-last mb-1 basis-full md:order-none md:mb-0 md:flex-1 md:basis-0"
+            />
+          )}
+
+          <div className="ml-auto flex items-center gap-1">
             <button
               type="button"
               onClick={() => setNotificationsOpen(true)}
@@ -1000,19 +1104,21 @@ export function LibraryShelf({
                 </span>
               )}
             </button>
-            <ImportMenu
-              placement="below"
-              disabled={importDisabled}
-              buttonClassName="flex min-h-[44px] items-center gap-1.5 rounded-xl bg-stone-900 px-3.5 text-sm font-medium text-white shadow-xs transition-transform duration-100 ease-out hover:bg-stone-800 active:scale-[0.97] disabled:opacity-50 cursor-pointer"
-              label={
-                <>
-                  <span>+</span>
-                  <span>{ingesting ? 'Importing...' : 'Import'}</span>
-                </>
-              }
-              onBookFile={openPicker}
-              onReadingHistory={() => setReadingImportOpen(true)}
-            />
+            <div className="hidden sm:block">
+              <ImportMenu
+                placement="below"
+                disabled={importDisabled}
+                buttonClassName="flex min-h-[44px] items-center gap-1.5 rounded-xl bg-stone-900 px-3.5 text-sm font-medium text-white shadow-xs transition-transform duration-100 ease-out hover:bg-stone-800 active:scale-[0.97] disabled:opacity-50 cursor-pointer"
+                label={
+                  <>
+                    <span>+</span>
+                    <span>{ingesting ? 'Importing...' : 'Import'}</span>
+                  </>
+                }
+                onBookFile={openPicker}
+                onReadingHistory={() => setReadingImportOpen(true)}
+              />
+            </div>
             <button
               type="button"
               onClick={() => onOpenAccount?.()}
@@ -1033,20 +1139,13 @@ export function LibraryShelf({
                   </svg>
                 )}
               </span>
-              <span className="hidden flex-col items-start leading-tight sm:flex">
-                <span className="max-w-[10rem] truncate text-xs font-medium text-stone-800">
-                  {me?.user ? me.user.email : 'Sign in'}
-                </span>
-                <span className="text-[10px] font-medium uppercase tracking-wide text-amber-800">
-                  {accountPlanLabel(me)}
-                </span>
-              </span>
+              {!me?.user && <span className="hidden text-sm font-medium sm:inline">Sign in</span>}
             </button>
             <button
               type="button"
               onClick={() => setInfoOpen(true)}
               aria-label="Library info and settings"
-              className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl text-stone-600 transition-transform duration-100 ease-out hover:bg-stone-200/50 hover:text-stone-900 active:scale-95 active:bg-stone-200/70 cursor-pointer"
+              className="hidden sm:flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl text-stone-600 transition-transform duration-100 ease-out hover:bg-stone-200/50 hover:text-stone-900 active:scale-95 active:bg-stone-200/70 cursor-pointer"
             >
               <svg viewBox="0 0 20 20" className="h-5 w-5 stroke-current" fill="none" strokeWidth="1.7">
                 <circle cx="10" cy="10" r="7.5" />
@@ -1058,155 +1157,11 @@ export function LibraryShelf({
       </header>
 
       <main
-        className={`mx-auto max-w-3xl space-y-6 px-4 pt-5 sm:px-6 ${
+        className={`mx-auto max-w-4xl space-y-7 px-4 pt-5 sm:px-6 sm:pt-8 ${
           // The selection bar sits above the tab bar and needs room to scroll past.
           selecting ? 'pb-40 sm:pb-28' : 'pb-24 sm:pb-12'
         }`}
       >
-        {(documents.length > 0 || onOpenNotes) && (
-          <nav
-            aria-label="Library sections"
-            className="flex flex-wrap items-center gap-1.5 rounded-2xl border border-stone-200/80 bg-white/75 p-1"
-          >
-            <span className="flex min-h-[36px] items-center rounded-xl bg-stone-900 px-3 text-xs font-medium text-white">
-              Shelf
-            </span>
-            {onOpenNotes && (
-              <button
-                type="button"
-                onClick={() => onOpenNotes(null)}
-                className="flex min-h-[36px] items-center rounded-xl px-3 text-xs font-medium text-stone-700 hover:bg-stone-100 cursor-pointer"
-              >
-                All notes
-              </button>
-            )}
-            {FEATURES.captureAnywhere && (
-              <button
-                type="button"
-                disabled={!canImport}
-                onClick={() => {
-                  setSharedCapture(null);
-                  setCaptureOpen(true);
-                }}
-                className="flex min-h-[36px] items-center rounded-xl px-3 text-xs font-medium text-amber-900 hover:bg-amber-100/70 disabled:opacity-50 cursor-pointer"
-              >
-                Capture
-              </button>
-            )}
-            {DISCOVER_ENABLED && (
-              <button
-                type="button"
-                onClick={() => setDiscoverOpen(true)}
-                className="flex min-h-[36px] items-center rounded-xl px-3 text-xs font-medium text-stone-700 hover:bg-stone-100 cursor-pointer"
-              >
-                Discover
-              </button>
-            )}
-            {documents.length > 0 && (
-              <button
-                type="button"
-                onClick={() => setCommonplaceOpen(true)}
-                className="flex min-h-[36px] items-center rounded-xl px-3 text-xs font-medium text-stone-700 hover:bg-stone-100 cursor-pointer"
-              >
-                Graph
-              </button>
-            )}
-          </nav>
-        )}
-
-        {!loading && (FEATURES.smartSearch || FEATURES.resurfacing) && (
-          <section
-            aria-label="Recall and resurface"
-            className="flex flex-col gap-3 rounded-2xl border border-stone-200 bg-white/85 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between"
-          >
-            <div className="min-w-0">
-              <p className="text-sm font-medium text-stone-800">Search your reading</p>
-              <p className="mt-0.5 text-xs leading-relaxed text-stone-600">
-                Find any highlight, note, quote or capture — searching happens on this device.
-                Revisit a saved passage whenever you like with From your margins.
-              </p>
-            </div>
-            <div className="flex shrink-0 flex-wrap gap-1.5">
-              {FEATURES.smartSearch && (
-                <button
-                  type="button"
-                  onClick={() => setRecallOpen(true)}
-                  className="min-h-[40px] rounded-xl bg-stone-900 px-4 text-sm font-medium text-white transition-transform duration-100 ease-out hover:bg-stone-800 active:scale-[0.97] cursor-pointer"
-                >
-                  Recall search
-                </button>
-              )}
-              {FEATURES.resurfacing && (
-                <button
-                  type="button"
-                  onClick={() => setMarginsOpen(true)}
-                  className="min-h-[40px] rounded-xl border border-stone-300 bg-white px-4 text-sm font-medium text-stone-800 transition-transform duration-100 ease-out hover:bg-stone-50 active:scale-[0.97] cursor-pointer"
-                >
-                  From your margins
-                </button>
-              )}
-            </div>
-          </section>
-        )}
-
-        {!loading && readingStats && shelfDocs.length > 0 && (
-          <div className="flex flex-wrap items-center justify-center gap-x-1.5 gap-y-0.5 text-[11px] font-medium text-stone-500">
-            <span aria-hidden="true">🔥</span>
-            <span>{readingStats.currentStreak}-day streak</span>
-            <span aria-hidden="true" className="text-stone-300">
-              ·
-            </span>
-            <span>{readingStats.booksFinished} finished</span>
-            <span aria-hidden="true" className="text-stone-300">
-              ·
-            </span>
-            <span>{formatReadingTotal(readingStats.totalSeconds)} read</span>
-          </div>
-        )}
-
-        {(canInstall || isIosHint) && (
-          <section
-            aria-label="Install Marge"
-            className="flex flex-col gap-3 rounded-2xl border border-stone-200 bg-white/85 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between"
-          >
-            <div className="flex min-w-0 items-start gap-3">
-              <img
-                src="/icons/icon-192.png"
-                alt=""
-                aria-hidden="true"
-                className="h-9 w-9 shrink-0 rounded-lg"
-              />
-              <div className="min-w-0">
-                <p className="text-sm font-medium text-stone-800">Install Marge</p>
-                <p className="mt-0.5 text-xs leading-relaxed text-stone-600">
-                  {isIosHint
-                    ? 'Tap Share, then “Add to Home Screen” to read offline and share books straight to Marge.'
-                    : 'Add Marge to your home screen for offline reading and one-tap Share to Marge.'}
-                </p>
-              </div>
-            </div>
-            <div className="flex shrink-0 items-center gap-1.5 self-end sm:self-auto">
-              {canInstall && (
-                <button
-                  type="button"
-                  onClick={() => void install()}
-                  className="min-h-[36px] rounded-xl bg-stone-900 px-3.5 text-xs font-semibold text-white transition-transform duration-100 ease-out hover:bg-stone-800 active:scale-[0.97] cursor-pointer"
-                >
-                  Install
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={dismissInstall}
-                aria-label="Dismiss install prompt"
-                className="flex min-h-[36px] min-w-[36px] items-center justify-center rounded-xl text-stone-400 hover:bg-stone-100 hover:text-stone-700 cursor-pointer"
-              >
-                ✕
-              </button>
-            </div>
-          </section>
-        )}
-
         {blockedJoinRequest && (
           <section className="flex flex-col gap-3 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3.5 text-sm text-amber-950 sm:flex-row sm:items-center sm:justify-between">
             <p className="leading-relaxed">
@@ -1231,118 +1186,6 @@ export function LibraryShelf({
           </section>
         )}
 
-        {!loading && (shelfDocs.length > 0 || visibleCompanions.length > 0) && (
-          <div className="space-y-3">
-            <LibraryToolbar
-              searchRef={searchRef}
-              search={search}
-              onSearchChange={setSearch}
-              onSearchNotes={(query) => {
-                setNotesSearchQuery(query);
-                setFtsSearchOpen(true);
-              }}
-              onManageShelves={() => {
-                setShelfError(null);
-                setShelfManagerOpen(true);
-              }}
-              sort={sort}
-              onSortChange={(next) => setPrefs((p) => ({ ...p, sort: next }))}
-              filter={filter}
-              onFilterChange={(next) => setPrefs((p) => ({ ...p, filter: next }))}
-              counts={counts}
-              view={view}
-              onViewChange={(next) => setPrefs((p) => ({ ...p, view: next }))}
-              selecting={selecting}
-              onToggleSelecting={() => (selecting ? exitSelecting() : setSelecting(true))}
-            />
-          </div>
-        )}
-
-        {!loading && shelves.length > 0 && (
-          <div
-            role="group"
-            aria-label="Custom shelves"
-            className="-mx-4 flex items-center gap-2 overflow-x-auto px-4 pb-1 sm:mx-0 sm:px-0"
-          >
-            <button
-              type="button"
-              aria-pressed={activeShelf === null}
-              onClick={() => setActiveShelf(null)}
-              className={`flex min-h-[34px] shrink-0 items-center gap-1.5 rounded-full border px-3 text-xs font-medium cursor-pointer ${
-                activeShelf === null
-                  ? 'border-stone-900 bg-stone-900 text-white'
-                  : 'border-stone-200 bg-white text-stone-700 hover:bg-stone-100'
-              }`}
-            >
-              All
-              <span className={`tabular-nums text-[11px] ${activeShelf === null ? 'text-stone-300' : 'text-stone-500'}`}>
-                {documents.length}
-              </span>
-            </button>
-            {shelves.map((shelf) => {
-              const pressed = activeShelf === shelf.id;
-              return (
-                <button
-                  key={shelf.id}
-                  type="button"
-                  aria-pressed={pressed}
-                  onClick={() => setActiveShelf(pressed ? null : shelf.id)}
-                  className={`flex min-h-[34px] shrink-0 items-center gap-1.5 rounded-full border px-3 text-xs font-medium cursor-pointer ${
-                    pressed
-                      ? 'border-amber-700 bg-amber-50 text-amber-900'
-                      : 'border-stone-200 bg-white text-stone-700 hover:bg-stone-100'
-                  }`}
-                >
-                  <span className="max-w-[10rem] truncate">{shelf.name}</span>
-                  <span className="tabular-nums text-[11px] text-stone-500">{shelfCount(shelf.id)}</span>
-                </button>
-              );
-            })}
-          </div>
-        )}
-
-        {/* Desktop-only drag-and-drop zone */}
-        <section
-          onDragOver={(e) => {
-            e.preventDefault();
-            setDragActive(true);
-          }}
-          onDragLeave={() => setDragActive(false)}
-          onDrop={handleDrop}
-          onClick={openPicker}
-          role="button"
-          aria-disabled={!canImport}
-          tabIndex={0}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' || e.key === ' ') {
-              e.preventDefault();
-              openPicker();
-            }
-          }}
-          className={`hidden sm:block rounded-2xl border-2 border-dashed p-6 text-center transition-colors ${
-            temporary ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'
-          } ${
-            dragActive && canImport
-              ? 'border-amber-600 bg-amber-50/70'
-              : 'border-stone-300 bg-white/70 hover:border-stone-400 hover:bg-white'
-          }`}
-        >
-          <p className="text-sm font-medium text-stone-800">
-            {temporary ? (
-              'Importing is off while books cannot be saved'
-            ) : (
-              <>
-                Drop an EPUB, PDF, DOCX, or Markdown file here, or click to browse
-              </>
-            )}
-          </p>
-          <p className="mt-1 text-xs text-stone-500">
-            {temporary
-              ? 'See the notice at the top of the page.'
-              : 'Stored privately on this device, with margin notes your circle sees when they reach the page.'}
-          </p>
-        </section>
-
         {bannerMessage && (
           <div className="flex items-center justify-between gap-2 rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900">
             <span>{bannerMessage}</span>
@@ -1360,8 +1203,181 @@ export function LibraryShelf({
         )}
 
         {error && (
-          <div className="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">
+          <div
+            role="alert"
+            className="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800"
+          >
             {error}
+          </div>
+        )}
+
+        {!loading && libraryCount > 0 && search.trim() && (
+          <NotesSearchRow
+            query={search.trim()}
+            onSearchNotes={(query) => {
+              setNotesSearchQuery(query);
+              setFtsSearchOpen(true);
+            }}
+          />
+        )}
+
+        {heroDoc && (
+          <section className="space-y-3">
+            <h2 className="marge-serif text-xl font-semibold text-stone-900">Continue reading</h2>
+            <div className="group rounded-3xl border border-stone-200 bg-white p-5 shadow-xs sm:p-7">
+              <div className="grid grid-cols-[auto_minmax(0,1fr)] gap-5 sm:gap-x-8">
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  aria-hidden="true"
+                  onClick={() => onOpenBook(heroDoc)}
+                  className="self-start cursor-pointer sm:row-span-2"
+                >
+                  <BookCover
+                    ctsHash={heroDoc.cts_hash}
+                    title={heroDoc.title}
+                    author={heroDoc.author}
+                    coverAssetId={heroDoc.cover_asset_id}
+                    className="w-24 sm:w-40"
+                  />
+                </button>
+
+                <div className="min-w-0 sm:self-end">
+                  <button
+                    type="button"
+                    onClick={() => onOpenBook(heroDoc)}
+                    className="block w-full space-y-1 text-left cursor-pointer"
+                  >
+                    <h3 className="marge-serif line-clamp-4 text-2xl font-semibold leading-tight tracking-tight text-stone-900 transition-colors [overflow-wrap:anywhere] group-hover:text-amber-900 sm:text-3xl">
+                      {heroDoc.title}
+                    </h3>
+                    {heroDoc.author && (
+                      <p className="truncate text-sm text-stone-600">{heroDoc.author}</p>
+                    )}
+                  </button>
+                  <div className="mt-4 h-1.5 w-full overflow-hidden rounded-full bg-stone-100">
+                    <div
+                      style={{ width: `${heroProgress}%` }}
+                      className="h-full rounded-full bg-amber-700"
+                    />
+                  </div>
+                  <p className="mt-2 text-sm text-stone-600">{progressAndRecency(heroDoc)}</p>
+                  {readingSummary && <p className="text-sm text-stone-600">{readingSummary}</p>}
+                </div>
+
+                <div className="col-span-2 flex flex-wrap items-center gap-2 sm:col-span-1 sm:col-start-2 sm:self-start">
+                  <button
+                    type="button"
+                    onClick={() => onOpenBook(heroDoc)}
+                    className="min-h-[44px] flex-1 rounded-xl bg-amber-800 px-6 text-sm font-semibold text-white transition-transform duration-100 ease-out hover:bg-amber-900 active:scale-[0.97] sm:flex-none cursor-pointer"
+                  >
+                    {heroProgress > 0 ? 'Resume' : 'Start reading'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onShareBook(heroDoc)}
+                    className="min-h-[44px] rounded-xl px-3 text-sm font-medium text-stone-700 hover:bg-stone-100 active:scale-95 cursor-pointer"
+                  >
+                    Circle
+                  </button>
+                  <CircleIndicator circle={circles.get(heroDoc.cts_hash)} />
+                  <BookMenu
+                    title={heroDoc.title}
+                    onRemove={() => void removeBooks([heroDoc])}
+                    onNotes={() => onOpenNotes?.(heroDoc.cts_hash)}
+                    onEditDetails={() => setMetaDoc(heroDoc)}
+                    onAddToShelf={() => setShelfPickerDoc(heroDoc)}
+                  />
+                </div>
+              </div>
+
+              {(bookmarksByDoc[heroDoc.cts_hash]?.length ?? 0) > 0 && (
+                <div className="mt-5">
+                  <BookmarkRibbons
+                    bookmarks={bookmarksByDoc[heroDoc.cts_hash]}
+                    onOpen={(b) => openBookmark(heroDoc, b)}
+                  />
+                </div>
+              )}
+            </div>
+          </section>
+        )}
+
+        {!loading && libraryCount > 0 && (listedCount > 0 || showViewMenu) && (
+          <div className="space-y-3">
+            <div className="flex min-h-[40px] items-center justify-between gap-3">
+              <h2 className="marge-serif min-w-0 truncate text-xl font-semibold text-stone-900">
+                {search.trim() ? (
+                  `${shownCount} ${shownCount === 1 ? 'result' : 'results'}`
+                ) : (
+                  <>
+                    {activeShelfName ?? (showHero ? 'Your shelf' : filterHeading)}{' '}
+                    <span className="font-sans text-sm font-normal tabular-nums text-stone-600">
+                      {showHero ? listedCount : shownCount}
+                    </span>
+                  </>
+                )}
+              </h2>
+              {showViewMenu && (
+                <ViewMenu
+                  sort={sort}
+                  onSortChange={(next) => setPrefs((p) => ({ ...p, sort: next }))}
+                  filter={filter}
+                  onFilterChange={(next) => setPrefs((p) => ({ ...p, filter: next }))}
+                  counts={counts}
+                  view={view}
+                  onViewChange={(next) => setPrefs((p) => ({ ...p, view: next }))}
+                  onManageShelves={() => {
+                    setShelfError(null);
+                    setShelfManagerOpen(true);
+                  }}
+                  selecting={selecting}
+                  onToggleSelecting={() => (selecting ? exitSelecting() : setSelecting(true))}
+                />
+              )}
+            </div>
+            {shelves.length > 0 && (
+              <div
+                role="group"
+                aria-label="Custom shelves"
+                className="-mx-4 flex items-center gap-2 overflow-x-auto px-4 pb-1 sm:mx-0 sm:px-0"
+              >
+                <button
+                  type="button"
+                  aria-pressed={activeShelf === null}
+                  onClick={() => setActiveShelf(null)}
+                  className={`flex min-h-[40px] shrink-0 items-center gap-1.5 rounded-full border px-3 text-[13px] font-medium cursor-pointer ${
+                    activeShelf === null
+                      ? 'border-amber-700 bg-amber-50 text-amber-900'
+                      : 'border-stone-200 bg-white text-stone-700 hover:bg-stone-100'
+                  }`}
+                >
+                  All
+                  <span className="tabular-nums text-stone-600">
+                    {documents.length}
+                  </span>
+                </button>
+                {shelves.map((shelf) => {
+                  const pressed = activeShelf === shelf.id;
+                  return (
+                    <button
+                      key={shelf.id}
+                      type="button"
+                      aria-pressed={pressed}
+                      onClick={() => setActiveShelf(pressed ? null : shelf.id)}
+                      className={`flex min-h-[40px] shrink-0 items-center gap-1.5 rounded-full border px-3 text-[13px] font-medium cursor-pointer ${
+                        pressed
+                          ? 'border-amber-700 bg-amber-50 text-amber-900'
+                          : 'border-stone-200 bg-white text-stone-700 hover:bg-stone-100'
+                      }`}
+                    >
+                      <span className="max-w-[10rem] truncate">{shelf.name}</span>
+                      <span className="tabular-nums text-stone-600">{shelfCount(shelf.id)}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
         )}
 
@@ -1369,17 +1385,14 @@ export function LibraryShelf({
           <p className="py-12 text-center text-sm text-stone-500">
             Opening your local library...
           </p>
-        ) : documents.length === 0 && visibleCompanions.length === 0 ? (
+        ) : libraryCount === 0 ? (
           <section className="rounded-3xl border border-stone-200 bg-white p-6 shadow-xs sm:p-8">
-            <p className="text-[11px] font-semibold uppercase tracking-[0.18em] text-amber-800">
-              Reading Circles, on the page
-            </p>
-            <h2 className="marge-serif mt-2 text-[26px] font-semibold leading-[1.14] text-stone-900 sm:text-3xl">
+            <h2 className="marge-serif text-3xl font-semibold leading-[1.1] tracking-tight text-stone-900 sm:text-4xl">
               Your book club, inside the margins.
             </h2>
-            <p className="mt-2.5 max-w-md text-sm leading-relaxed text-stone-600">
-              Highlight lines, drop voice notes, and react with friends right on the page.
-              Spoilers stay locked until you get there — and it works offline.
+            <p className="mt-3 max-w-md text-base leading-relaxed text-stone-600">
+              Highlight a line, leave a note, and read along with friends. You only see their
+              notes once you reach the page, so nothing gets spoiled.
             </p>
             {temporary && (
               <p className="mt-2.5 rounded-xl bg-amber-50 px-3 py-2 text-xs leading-relaxed text-amber-900">
@@ -1394,16 +1407,26 @@ export function LibraryShelf({
                 onClick={() => void openSample()}
                 className="min-h-[44px] rounded-xl bg-stone-900 px-5 text-sm font-medium text-white shadow-xs transition-transform duration-100 ease-out hover:bg-stone-800 active:scale-[0.97] disabled:opacity-50 cursor-pointer"
               >
-                {ingesting ? 'Opening...' : 'Try Sample Circle'}
+                {ingesting ? 'Opening...' : 'Try the sample circle'}
               </button>
-              <ImportMenu
-                placement="below"
+              <button
+                type="button"
                 disabled={importDisabled}
-                buttonClassName="min-h-[44px] rounded-xl border border-stone-300 bg-white px-5 text-sm font-medium text-stone-800 transition-transform duration-100 ease-out hover:bg-stone-50 active:scale-[0.97] disabled:opacity-50 cursor-pointer"
-                label="Import Book"
-                onBookFile={openPicker}
-                onReadingHistory={() => setReadingImportOpen(true)}
-              />
+                onClick={openPicker}
+                className="min-h-[44px] rounded-xl border border-stone-300 bg-white px-5 text-sm font-medium text-stone-800 transition-transform duration-100 ease-out hover:bg-stone-50 active:scale-[0.97] disabled:opacity-50 cursor-pointer"
+              >
+                Import a book
+              </button>
+            </div>
+            <div className="mt-3 flex flex-wrap items-center gap-x-5 gap-y-1 text-sm font-medium">
+              <button
+                type="button"
+                disabled={importDisabled}
+                onClick={() => setReadingImportOpen(true)}
+                className="min-h-[44px] text-left text-stone-700 underline decoration-stone-300 underline-offset-4 hover:text-stone-900 disabled:opacity-50 cursor-pointer"
+              >
+                Bring your Kindle or Readwise highlights
+              </button>
               {FEATURES.captureAnywhere && (
                 <button
                   type="button"
@@ -1412,13 +1435,11 @@ export function LibraryShelf({
                     setSharedCapture(null);
                     setCaptureOpen(true);
                   }}
-                  className="min-h-[44px] rounded-xl border border-amber-300 bg-amber-50 px-5 text-sm font-medium text-amber-900 transition-transform duration-100 ease-out hover:bg-amber-100 active:scale-[0.97] disabled:opacity-50 cursor-pointer"
+                  className="min-h-[44px] text-left text-stone-700 underline decoration-stone-300 underline-offset-4 hover:text-stone-900 disabled:opacity-50 cursor-pointer"
                 >
                   Capture a quote
                 </button>
               )}
-            </div>
-            <div className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs font-medium">
               {DISCOVER_ENABLED && (
                 <button
                   type="button"
@@ -1428,18 +1449,9 @@ export function LibraryShelf({
                   Explore Open Clubs
                 </button>
               )}
-              {!me?.user && onOpenAccount && (
-                <button
-                  type="button"
-                  onClick={() => onOpenAccount()}
-                  className="min-h-[32px] text-stone-600 underline decoration-stone-300 underline-offset-4 hover:text-stone-900 cursor-pointer"
-                >
-                  Sign in
-                </button>
-              )}
             </div>
           </section>
-        ) : shelfDocs.length === 0 && visibleCompanions.length === 0 ? (
+        ) : documents.length > 0 && shelfDocs.length === 0 && visibleCompanions.length === 0 ? (
           <section className="rounded-2xl border border-stone-200 bg-white p-6 text-center space-y-3">
             <h2 className="marge-serif text-xl font-semibold text-stone-900">
               No books on this shelf
@@ -1458,100 +1470,8 @@ export function LibraryShelf({
           </section>
         ) : (
           <>
-            {heroDoc && (
-              <section className="space-y-2.5">
-                <h2 className="text-xs font-semibold uppercase tracking-wider text-stone-500">
-                  Continue Reading
-                </h2>
-                <div className="group flex w-full flex-col justify-between rounded-2xl border border-stone-200 bg-white p-5 text-left shadow-xs transition-all duration-100 ease-out hover:border-stone-300 hover:shadow-md">
-                  <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-                    <div className="flex min-w-0 flex-1 items-start gap-4">
-                      <BookCover
-                        ctsHash={heroDoc.cts_hash}
-                        title={heroDoc.title}
-                        author={heroDoc.author}
-                        coverAssetId={heroDoc.cover_asset_id}
-                        className="w-20 sm:w-24"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => onOpenBook(heroDoc)}
-                        className="min-w-0 flex-1 space-y-1 text-left cursor-pointer"
-                      >
-                        <h3 className="marge-serif text-xl font-semibold leading-snug text-stone-900 group-hover:text-amber-900">
-                          {heroDoc.title}
-                        </h3>
-                        {heroDoc.author && (
-                          <p className="truncate text-sm text-stone-600">{heroDoc.author}</p>
-                        )}
-                        <p className="text-xs text-stone-500">
-                          {progressAndRecency(heroDoc)}
-                        </p>
-                      </button>
-                    </div>
-                    <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5 sm:justify-start">
-                      <CircleIndicator circle={circles.get(heroDoc.cts_hash)} />
-                      <button
-                        type="button"
-                        onClick={() => onShareBook(heroDoc)}
-                        className="min-h-[36px] rounded-full border border-stone-200 bg-stone-50 px-3 py-1 text-xs font-medium text-stone-700 hover:bg-stone-100 active:scale-95 cursor-pointer"
-                      >
-                        Circle
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onOpenBook(heroDoc)}
-                        className="min-h-[36px] rounded-full bg-amber-100 px-3 py-1 text-xs font-semibold text-amber-900 active:scale-95 cursor-pointer"
-                      >
-                        Resume
-                      </button>
-                      <BookMenu
-                        title={heroDoc.title}
-                        onRemove={() => void removeBooks([heroDoc])}
-                        onNotes={() => onOpenNotes?.(heroDoc.cts_hash)}
-                        onEditDetails={() => setMetaDoc(heroDoc)}
-                        onAddToShelf={() => setShelfPickerDoc(heroDoc)}
-                      />
-                    </div>
-                  </div>
-
-                  <div className="mt-5 space-y-1.5">
-                    <div className="h-2 w-full overflow-hidden rounded-full bg-stone-100">
-                      <div
-                        style={{ width: `${progressOf(heroDoc)}%` }}
-                        className="h-full rounded-full bg-amber-700 transition-all"
-                      />
-                    </div>
-                  </div>
-
-                  {(bookmarksByDoc[heroDoc.cts_hash]?.length ?? 0) > 0 && (
-                    <div className="mt-4">
-                      <BookmarkRibbons
-                        bookmarks={bookmarksByDoc[heroDoc.cts_hash]}
-                        onOpen={(b) => openBookmark(heroDoc, b)}
-                      />
-                    </div>
-                  )}
-                </div>
-              </section>
-            )}
-
             <section className="space-y-2.5">
-              {showHero ? (
-                listDocs.length > 0 && (
-                  <h2 className="text-xs font-semibold uppercase tracking-wider text-stone-500">
-                    {activeShelfName ?? 'Your Shelf'} ({listDocs.length})
-                  </h2>
-                )
-              ) : (
-                <h2 className="text-xs font-semibold uppercase tracking-wider text-stone-500">
-                  {search.trim()
-                    ? `${shownCount} ${shownCount === 1 ? 'result' : 'results'}`
-                    : `${activeShelfName ?? filterHeading} (${shownCount})`}
-                </h2>
-              )}
-
-              {documents.length > 0 && listDocs.length === 0 && visibleCompanions.length === 0 && !showHero ? (
+              {listDocs.length === 0 && visibleCompanions.length === 0 && !showHero ? (
                 <div className="rounded-2xl border border-stone-200 bg-white p-6 text-center space-y-3">
                   <p className="text-sm text-stone-700">
                     {search.trim() ? (
@@ -1635,6 +1555,77 @@ export function LibraryShelf({
           </>
         )}
 
+        {!loading && libraryCount === 1 && heroDoc && canImport && (
+          <p className="hidden text-center text-sm text-stone-600 sm:block">
+            Have another book? Drop the file anywhere on this page.
+          </p>
+        )}
+
+        {!loading && (FEATURES.smartSearch || FEATURES.resurfacing) && (
+          <section
+            aria-label="Recall and resurface"
+            className="flex flex-col gap-3 rounded-2xl border border-stone-200 bg-white/85 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between"
+          >
+            <div className="min-w-0">
+              <p className="text-sm font-medium text-stone-800">Search your reading</p>
+              <p className="mt-0.5 text-xs leading-relaxed text-stone-600">
+                Find any highlight, note, quote or capture — searching happens on this device.
+                Revisit a saved passage whenever you like with From your margins.
+              </p>
+            </div>
+            <div className="flex shrink-0 flex-wrap gap-1.5">
+              {FEATURES.smartSearch && (
+                <button
+                  type="button"
+                  onClick={() => setRecallOpen(true)}
+                  className="min-h-[40px] rounded-xl bg-stone-900 px-4 text-sm font-medium text-white transition-transform duration-100 ease-out hover:bg-stone-800 active:scale-[0.97] cursor-pointer"
+                >
+                  Recall search
+                </button>
+              )}
+              {FEATURES.resurfacing && (
+                <button
+                  type="button"
+                  onClick={() => setMarginsOpen(true)}
+                  className="min-h-[40px] rounded-xl border border-stone-300 bg-white px-4 text-sm font-medium text-stone-800 transition-transform duration-100 ease-out hover:bg-stone-50 active:scale-[0.97] cursor-pointer"
+                >
+                  From your margins
+                </button>
+              )}
+            </div>
+          </section>
+        )}
+
+        {!loading && (canInstall || isIosHint) && (
+          <section
+            aria-label="Install Marge"
+            className="flex items-center gap-3 border-t border-stone-200 pt-5"
+          >
+            <p className="min-w-0 flex-1 text-sm leading-relaxed text-stone-600">
+              <span className="font-medium text-stone-900">Install Marge</span>{' '}
+              {isIosHint
+                ? 'to read offline: tap Share, then “Add to Home Screen”.'
+                : 'to read offline and share books straight to it.'}
+            </p>
+            {canInstall && (
+              <button
+                type="button"
+                onClick={() => void install()}
+                className="min-h-[44px] shrink-0 rounded-xl border border-stone-300 bg-white px-4 text-sm font-medium text-stone-800 hover:bg-stone-50 active:scale-[0.97] cursor-pointer"
+              >
+                Install
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={dismissInstall}
+              aria-label="Dismiss install prompt"
+              className="flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-xl text-stone-500 hover:bg-stone-100 hover:text-stone-900 cursor-pointer"
+            >
+              ✕
+            </button>
+          </section>
+        )}
       </main>
 
       {/* Mobile Bottom Tab Bar */}
@@ -1733,15 +1724,17 @@ export function LibraryShelf({
                 {me?.user?.email ?? 'Email or Google, no password'}
               </span>
             </span>
-            <span
-              className={`shrink-0 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${
-                me?.entitlements.tier === 'book_club_pro'
-                  ? 'border-amber-200 bg-amber-50 text-amber-900'
-                  : 'border-stone-200 bg-stone-50 text-stone-700'
-              }`}
-            >
-              {accountPlanLabel(me)}
-            </span>
+            {me?.user && (
+              <span
+                className={`shrink-0 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${
+                  me?.entitlements.tier === 'book_club_pro'
+                    ? 'border-amber-200 bg-amber-50 text-amber-900'
+                    : 'border-stone-200 bg-stone-50 text-stone-700'
+                }`}
+              >
+                {accountPlanLabel(me)}
+              </span>
+            )}
           </button>
 
           <button
@@ -1896,6 +1889,34 @@ export function LibraryShelf({
               </p>
             )}
           </div>
+
+          {FEATURES.captureAnywhere && (
+            <button
+              type="button"
+              disabled={!canImport}
+              onClick={() => {
+                setInfoOpen(false);
+                setSharedCapture(null);
+                setCaptureOpen(true);
+              }}
+              className="flex min-h-[44px] w-full items-center justify-center rounded-xl border border-stone-300 bg-white px-4 text-sm font-medium text-stone-800 hover:bg-stone-50 disabled:opacity-50 cursor-pointer"
+            >
+              Capture a quote
+            </button>
+          )}
+
+          {DISCOVER_ENABLED && (
+            <button
+              type="button"
+              onClick={() => {
+                setInfoOpen(false);
+                setDiscoverOpen(true);
+              }}
+              className="flex min-h-[44px] w-full items-center justify-center rounded-xl border border-stone-300 bg-white px-4 text-sm font-medium text-stone-800 hover:bg-stone-50 disabled:opacity-50 cursor-pointer"
+            >
+              Explore open clubs
+            </button>
+          )}
 
           {FEATURES.editionsMarketplace && (
             <button

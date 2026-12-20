@@ -117,6 +117,15 @@ async function chooseView(label: string) {
   await click(item ?? null);
 }
 
+/** Picks a plain action (not a sort, filter or layout choice) from the View menu. */
+async function chooseViewAction(label: string) {
+  await click(viewButton());
+  const item = Array.from(document.querySelectorAll<HTMLElement>('[role="menuitem"]')).find(
+    (b) => b.textContent === label
+  );
+  await click(item ?? null);
+}
+
 const searchInput = () =>
   document.querySelector<HTMLInputElement>('input[type="search"]');
 
@@ -184,8 +193,8 @@ describe('library toolbar', () => {
   it('shows the Continue Reading hero and the rest of the shelf on the default screen', async () => {
     await mount();
     expect(titles()).toEqual(['Gamma Notes', 'Beta Tales', 'Alpha Quest']);
-    expect(document.body.textContent).toContain('Continue Reading');
-    expect(document.body.textContent).toContain('Your Shelf (2)');
+    expect(document.body.textContent).toContain('Continue reading');
+    expect(document.body.textContent).toContain('Your shelf 2');
   });
 
   it('narrows the visible titles as you search, matching title and author', async () => {
@@ -197,7 +206,7 @@ describe('library toolbar', () => {
     expect(titles()).toEqual(['Alpha Quest']);
     expect(document.body.textContent).toContain('1 result');
     // The hero is hidden while searching.
-    expect(document.body.textContent).not.toContain('Continue Reading');
+    expect(document.body.textContent).not.toContain('Continue reading');
   });
 
   it('shows only finished books when Finished is chosen in the View menu', async () => {
@@ -205,6 +214,42 @@ describe('library toolbar', () => {
     await chooseView('Finished');
     expect(titles()).toEqual(['Alpha Quest']);
     expect(viewButton()!.getAttribute('aria-label')).toBe('View: Recently read, Finished, grid layout');
+  });
+
+  it('hides the View menu for a tiny library but keeps search', async () => {
+    await mount([GAMMA]);
+    expect(viewButton()).toBeNull();
+    expect(searchInput()).not.toBeNull();
+    expect(titles()).toEqual(['Gamma Notes']);
+  });
+
+  it('keeps the View menu in a tiny library while a saved filter is active', async () => {
+    window.localStorage.setItem(
+      'marge:library-prefs',
+      JSON.stringify({ sort: 'recent', filter: 'finished', view: 'grid' })
+    );
+    await mount([GAMMA]);
+    expect(titles()).toEqual([]);
+    expect(viewButton()).not.toBeNull();
+  });
+
+  it('shows the drop overlay for files dragged over the page, but not for its own covers', async () => {
+    await mount();
+    const page = document.querySelector('main')!;
+    const drag = (type: string) =>
+      act(async () => {
+        const event = new Event(type, { bubbles: true, cancelable: true });
+        Object.defineProperty(event, 'dataTransfer', { value: { types: ['Files'], files: [] } });
+        page.dispatchEvent(event);
+      });
+    await drag('dragover');
+    expect(document.body.textContent).toContain('Drop it here to add it to your shelf');
+    await drag('drop');
+    expect(document.body.textContent).not.toContain('Drop it here');
+
+    await drag('dragstart');
+    await drag('dragover');
+    expect(document.body.textContent).not.toContain('Drop it here');
   });
 
   it('keeps one search box and no separate full-text search button', async () => {
@@ -336,7 +381,7 @@ describe('library toolbar', () => {
 
   it('removes the selected books in select mode and leaves selection mode', async () => {
     await mount();
-    await click(buttonWithText('Select'));
+    await chooseViewAction('Select books…');
     const boxes = () => Array.from(document.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'));
     expect(boxes()).toHaveLength(3);
 
@@ -352,12 +397,12 @@ describe('library toolbar', () => {
     expect(backend.calls).toContain('delete:b');
     expect(backend.calls).not.toContain('delete:c');
     expect(document.querySelector('input[type="checkbox"]')).toBeNull();
-    expect(buttonWithText('Select')!.getAttribute('aria-pressed')).toBe('false');
+    expect(document.querySelector('[aria-label="Selection actions"]')).toBeNull();
   });
 
   it('leaves selection mode on Escape', async () => {
     await mount();
-    await click(buttonWithText('Select'));
+    await chooseViewAction('Select books…');
     expect(document.querySelectorAll('input[type="checkbox"]')).toHaveLength(3);
     await pressKey(document.body, 'Escape');
     expect(document.querySelector('input[type="checkbox"]')).toBeNull();

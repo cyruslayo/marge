@@ -632,7 +632,7 @@ async function bootstrapApp(page, baseUrl, { readingMode } = {}) {
 async function ensureSampleBookLoaded(page) {
   const openBtn = page
     .getByRole('button', {
-      name: /Try Chapter I Live|Try Sample Circle|Open Sample Book|Try the sample book|The Glass Archipelago/i,
+      name: /Try Chapter I Live|Try the sample circle|Open Sample Book|Try the sample book|The Glass Archipelago/i,
     })
     .first();
   if (await openBtn.isVisible().catch(() => false)) {

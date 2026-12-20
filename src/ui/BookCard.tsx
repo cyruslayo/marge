@@ -90,8 +90,8 @@ export function BookCard({
           <h3 className="marge-serif text-lg font-semibold leading-snug text-stone-900">
             {doc.title}
           </h3>
-          {doc.author && <p className="truncate text-xs text-stone-600">{doc.author}</p>}
-          <p className="text-xs text-stone-500">{formatProgressLabel(doc)}</p>
+          {doc.author && <p className="truncate text-[13px] text-stone-600">{doc.author}</p>}
+          <p className="text-[13px] text-stone-600">{formatProgressLabel(doc)}</p>
           <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-stone-100">
             <div style={{ width: `${pct}%` }} className="h-full rounded-full bg-amber-700" />
           </div>
@@ -118,7 +118,7 @@ export function BookCard({
           <h3 className="marge-serif text-lg font-semibold leading-snug text-stone-900 group-hover:text-amber-900">
             {doc.title}
           </h3>
-          {doc.author && <p className="truncate text-xs text-stone-600">{doc.author}</p>}
+          {doc.author && <p className="truncate text-[13px] text-stone-600">{doc.author}</p>}
         </button>
       </div>
 
@@ -127,7 +127,7 @@ export function BookCard({
       </div>
 
       <div className="mt-2 flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
-        <p className="min-w-0 text-xs text-stone-500">{progressAndRecency(doc)}</p>
+        <p className="min-w-0 text-[13px] text-stone-600">{progressAndRecency(doc)}</p>
         <div className="flex shrink-0 items-center gap-1.5">
           {noteCount > 0 &&
             (onNotes ? (
