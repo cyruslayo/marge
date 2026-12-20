@@ -1,11 +1,16 @@
+import type { KokoroVoice } from '../workers/kokoroVoices';
 import type { ReadAloudRate, ReadAloudStatus } from './useReadAloud';
 
 interface ReadAloudBarProps {
   status: ReadAloudStatus;
   rate: ReadAloudRate;
   voices: SpeechSynthesisVoice[];
+  kokoroVoices?: readonly KokoroVoice[];
   voiceURI: string;
   activeBlockIndex: number | null;
+  loadingProgress?: number | null;
+  loadingMessage?: string | null;
+  engineError?: string | null;
   /** The reader's toolbar is showing: sit above it rather than in the band kept for the bar. */
   raised?: boolean;
   onTogglePlay: () => void;
@@ -37,8 +42,12 @@ export function ReadAloudBar({
   status,
   rate,
   voices,
+  kokoroVoices = [],
   voiceURI,
   activeBlockIndex,
+  loadingProgress = null,
+  loadingMessage = null,
+  engineError = null,
   raised = false,
   onTogglePlay,
   onPrev,
@@ -51,6 +60,15 @@ export function ReadAloudBar({
 
   const playing = status === 'playing';
   const shownVoices = voices.slice(0, 60);
+  const hasNeuralVoices = kokoroVoices.length > 0;
+  const statusText = loadingMessage
+    ? loadingMessage
+    : engineError
+      ? engineError
+      : activeBlockIndex != null
+        ? `Reading · paragraph ${activeBlockIndex + 1}`
+        : 'Listening';
+  const showProgressInline = Boolean(loadingMessage || engineError);
 
   return (
     <div
@@ -64,7 +82,7 @@ export function ReadAloudBar({
           : `calc(${READ_ALOUD_BAR_BOTTOM} + env(safe-area-inset-bottom, 0px))`,
         transition: 'bottom 200ms ease-out',
       }}
-      className="fixed left-1/2 z-30 flex w-[calc(100%-1.5rem)] max-w-xl -translate-x-1/2 items-center gap-1.5 rounded-full border px-2 py-1.5 shadow-lg backdrop-blur-md animate-fade-in"
+      className="fixed left-1/2 z-30 flex w-[calc(100%-1.5rem)] max-w-xl -translate-x-1/2 items-center gap-1.5 overflow-hidden rounded-full border px-2 py-1.5 shadow-lg backdrop-blur-md animate-fade-in"
       role="group"
       aria-label="Read aloud controls"
     >
@@ -111,11 +129,23 @@ export function ReadAloudBar({
       </button>
 
       <span
-        style={{ color: 'var(--reader-muted, #78716C)' }}
-        className="hidden min-w-0 flex-1 truncate text-center text-[11px] font-medium sm:block"
+        style={{ color: engineError ? 'var(--reader-accent, #B45309)' : 'var(--reader-muted, #78716C)' }}
+        className={`${showProgressInline ? 'flex items-center justify-center gap-1.5' : 'hidden sm:block'} min-w-0 flex-1 truncate text-center text-[11px] font-medium`}
         aria-live="polite"
       >
-        {activeBlockIndex != null ? `Reading · paragraph ${activeBlockIndex + 1}` : 'Listening'}
+        {loadingMessage && (
+          <span
+            aria-hidden="true"
+            style={{ backgroundColor: 'var(--reader-accent, #B45309)' }}
+            className="h-1.5 w-1.5 shrink-0 rounded-full animate-pulse"
+          />
+        )}
+        <span className="truncate">
+          {statusText}
+        </span>
+        {loadingProgress !== null && loadingProgress < 100 && (
+          <span className="sr-only">{`${loadingProgress}% complete`}</span>
+        )}
       </span>
 
       <span className="sr-only" aria-live="polite">
@@ -146,15 +176,38 @@ export function ReadAloudBar({
           borderColor: 'var(--reader-border, #E7E5E4)',
           color: 'var(--reader-text, #1C1917)',
         }}
-        className="max-w-[6.5rem] shrink-0 rounded-full border px-1.5 py-1.5 text-[11px] sm:max-w-[9.5rem] sm:px-2 cursor-pointer"
+        className="h-[34px] max-w-[7.25rem] shrink-0 truncate whitespace-nowrap rounded-full border px-2 text-[11px] leading-[32px] sm:max-w-[9.5rem] cursor-pointer"
       >
-        <option value="">System voice</option>
-        {shownVoices.map((voice) => (
-          <option key={voice.voiceURI} value={voice.voiceURI}>
-            {voice.name}
-            {voice.localService ? '' : ' · online'}
-          </option>
-        ))}
+        {hasNeuralVoices ? (
+          <>
+            <optgroup label="Soft neural voices">
+              {kokoroVoices.map((voice) => (
+                <option key={voice.uri} value={voice.uri}>
+                  {voice.name} ({voice.subtitle})
+                </option>
+              ))}
+            </optgroup>
+            <optgroup label="Device voices">
+              <option value="">System voice</option>
+              {shownVoices.map((voice) => (
+                <option key={voice.voiceURI} value={voice.voiceURI}>
+                  {voice.name}
+                  {voice.localService ? '' : ' · online'}
+                </option>
+              ))}
+            </optgroup>
+          </>
+        ) : (
+          <>
+            <option value="">System voice</option>
+            {shownVoices.map((voice) => (
+              <option key={voice.voiceURI} value={voice.voiceURI}>
+                {voice.name}
+                {voice.localService ? '' : ' · online'}
+              </option>
+            ))}
+          </>
+        )}
       </select>
 
       <button
@@ -166,6 +219,21 @@ export function ReadAloudBar({
       >
         ✕
       </button>
+
+      {loadingProgress !== null && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-x-0 bottom-0 h-[2.5px] bg-black/5"
+        >
+          <div
+            style={{
+              width: `${Math.max(2, Math.min(100, loadingProgress))}%`,
+              backgroundColor: 'var(--reader-accent, #B45309)',
+            }}
+            className="h-full transition-[width] duration-200 ease-out"
+          />
+        </div>
+      )}
     </div>
   );
 }

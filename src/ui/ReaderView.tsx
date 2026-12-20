@@ -45,11 +45,14 @@ import {
   canHighlightSentences,
   charRect,
   clearReadAloudHighlight,
+  clearReadAloudWordHighlight,
   findReadAloudStart,
   firstRangeRect,
   setReadAloudHighlight,
+  setReadAloudWordHighlight,
   type ReadAloudStartPoint,
 } from './readAloudFollow';
+import { wordSpanAt } from './readAloudText';
 import { rangeForOffsets } from './domOffsets';
 import { PAGE_GAP_PX } from './usePaginatedNavigation';
 
@@ -789,11 +792,18 @@ export function ReaderView({
     }
   }, []);
 
-  // A sentence that runs onto the next page turns it at the word that crosses over, when the
-  // voice reports word boundaries; otherwise the next sentence turns it.
+  // A sentence that runs onto the next page turns it at the word that crosses over, and
+  // the active word highlight glides across the sentence as audio plays.
   readAloudWordRef.current = (blockIndex, charIndex) => {
     const el = canvasEl?.querySelector(`[data-block-index="${blockIndex}"]`);
-    const rect = el ? charRect(el, charIndex) : null;
+    if (!el) return;
+    const block = doc?.blocks.find((candidate) => candidate.block_index === blockIndex);
+    const wordSpan = block ? wordSpanAt(block.text, charIndex) : null;
+    if (wordSpan) {
+      const wordRange = rangeForOffsets(el, wordSpan.start, wordSpan.end);
+      if (wordRange) setReadAloudWordHighlight(wordRange);
+    }
+    const rect = charRect(el, charIndex);
     if (rect) bringReadAloudIntoView(rect);
   };
 
@@ -826,6 +836,7 @@ export function ReaderView({
       const range = el ? rangeForOffsets(el, active.start, active.end) : null;
       if (!range) return;
       lastFollowRef.current = key;
+      clearReadAloudWordHighlight();
       setReadAloudHighlight(range);
       const rect = firstRangeRect(range);
       if (rect) bringReadAloudIntoView(rect);
@@ -1555,8 +1566,12 @@ export function ReaderView({
         status={readAloud.status}
         rate={readAloud.rate}
         voices={readAloud.voices}
+        kokoroVoices={readAloud.kokoroVoices}
         voiceURI={readAloud.voiceURI}
         activeBlockIndex={readAloud.activeBlockIndex}
+        loadingProgress={readAloud.loadingProgress}
+        loadingMessage={readAloud.loadingMessage}
+        engineError={readAloud.engineError}
         onTogglePlay={
           readAloud.status === 'playing' ? readAloud.pause : readAloud.resume
         }

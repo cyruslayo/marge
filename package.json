@@ -28,6 +28,7 @@
     "lucide-react": "^1.90.0",
     "mammoth": "^1.13.1",
     "pdfjs-dist": "^6.5.438",
+    "phonemizer": "^1.2.1",
     "qrcode": "^1.5.4",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",

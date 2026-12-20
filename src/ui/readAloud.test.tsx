@@ -5,8 +5,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CanonicalBlock, CanonicalDocument } from '../core/types';
 import { computeOffsetInBlock, domPositionAtOffset, rangeForOffsets } from './domOffsets';
 import { findReadAloudStart, firstVisibleOffset, pageForLeft } from './readAloudFollow';
-import { sentenceIndexAt, splitSentences, wordStartAt } from './readAloudText';
-import { useReadAloud } from './useReadAloud';
+import { sentenceIndexAt, splitSentences, wordSpanAt, wordStartAt } from './readAloudText';
+import type { NeuralAudioCallbacks } from './neuralAudioPlayer';
+import {
+  useReadAloud,
+  type KokoroEngineAdapter,
+  type NeuralPlayerLike,
+} from './useReadAloud';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -38,6 +43,17 @@ describe('splitSentences', () => {
     expect(wordStartAt(text, 6)).toBe(6);
     expect(wordStartAt(text, 8)).toBe(6);
     expect(wordStartAt(text, 16)).toBe(11);
+  });
+
+  it('returns the full word span around an offset, skipping whitespace gaps', () => {
+    const text = 'alpha   beta, gamma.';
+    expect(wordSpanAt(text, 0)).toEqual({ start: 0, end: 5 });
+    expect(wordSpanAt(text, 2)).toEqual({ start: 0, end: 5 });
+    expect(wordSpanAt(text, 6)).toEqual({ start: 8, end: 13 }); // gap advances to next word
+    expect(wordSpanAt(text, 12)).toEqual({ start: 8, end: 13 }); // punctuation stays attached
+    expect(wordSpanAt(text, text.length)).toEqual({ start: 14, end: 20 });
+    expect(wordSpanAt('   ', 1)).toBeNull();
+    expect(wordSpanAt('', 0)).toBeNull();
   });
 });
 
@@ -277,6 +293,271 @@ describe('useReadAloud', () => {
     expect(spoken.at(-1)!.text).toBe('Third one.');
     await act(async () => result.current!.prevBlock());
     expect(spoken.at(-1)!.text).toBe('First one.');
+    await unmount();
+  });
+});
+
+describe('useReadAloud (Kokoro neural TTS)', () => {
+  interface FakeUtterance {
+    text: string;
+    rate: number;
+    onend: (() => void) | null;
+    onerror: ((e: unknown) => void) | null;
+    onboundary: ((e: { name: string; charIndex: number }) => void) | null;
+  }
+
+  let spoken: FakeUtterance[];
+  let activeCallbacks: NeuralAudioCallbacks | null;
+  let player: NeuralPlayerLike;
+  let synthesize: ReturnType<typeof vi.fn<KokoroEngineAdapter['synthesize']>>;
+  let prefetch: ReturnType<typeof vi.fn<KokoroEngineAdapter['prefetch']>>;
+  let adapter: KokoroEngineAdapter;
+
+  function block(index: number, text: string, kind = 'p'): CanonicalBlock {
+    return { block_index: index, chapter_index: 0, kind, text } as unknown as CanonicalBlock;
+  }
+
+  const doc = {
+    cts_hash: 'neural-book',
+    blocks: [
+      block(0, 'First one. Second one.'),
+      block(1, '', 'image'),
+      block(2, 'Third one.'),
+    ],
+  } as unknown as CanonicalDocument;
+
+  beforeEach(() => {
+    window.localStorage.clear();
+    spoken = [];
+    activeCallbacks = null;
+    class Utterance {
+      text: string;
+      rate = 1;
+      onend = null;
+      onerror = null;
+      onboundary = null;
+      voice = null;
+      lang = '';
+      constructor(text: string) {
+        this.text = text;
+      }
+    }
+    vi.stubGlobal('SpeechSynthesisUtterance', Utterance);
+    vi.stubGlobal('speechSynthesis', {
+      speak: (u: FakeUtterance) => spoken.push(u),
+      cancel: vi.fn(),
+      pause: vi.fn(),
+      resume: vi.fn(),
+      getVoices: () => [],
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    });
+
+    player = {
+      unlock: vi.fn(),
+      play: vi.fn((_pcm, _rate, cbs) => {
+        activeCallbacks = cbs;
+      }),
+      pause: vi.fn(),
+      resume: vi.fn(),
+      stop: vi.fn(),
+      dispose: vi.fn(),
+    };
+    synthesize = vi.fn(async () => ({ pcm: new Float32Array([0.1, 0.2]), sampleRate: 24000 }));
+    prefetch = vi.fn();
+    adapter = {
+      isSupported: () => true,
+      synthesize,
+      prefetch,
+      createPlayer: () => player,
+    };
+  });
+
+  afterEach(() => {
+    window.localStorage.clear();
+    vi.unstubAllGlobals();
+    document.body.innerHTML = '';
+  });
+
+  async function mountNeuralHook(onWord?: (b: number, c: number) => void) {
+    const result: { current: ReturnType<typeof useReadAloud> | null } = { current: null };
+    function Probe() {
+      result.current = useReadAloud({ doc, onWord, kokoro: adapter });
+      return null;
+    }
+    const host = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(host);
+    await act(async () => root.render(createElement(Probe)));
+    return { result, unmount: () => act(async () => root.unmount()) };
+  }
+
+  it('defaults to kokoro:af_heart when neural TTS is supported', async () => {
+    const { result, unmount } = await mountNeuralHook();
+    expect(result.current!.neuralSupported).toBe(true);
+    expect(result.current!.voiceURI).toBe('kokoro:af_heart');
+    expect(result.current!.kokoroVoices.length).toBeGreaterThanOrEqual(6);
+    await unmount();
+  });
+
+  it('synthesizes sentence by sentence, advances across blocks, and prefetches ahead', async () => {
+    const { result, unmount } = await mountNeuralHook();
+    await act(async () => {
+      result.current!.start(0, 0);
+      await Promise.resolve();
+    });
+    expect(synthesize).toHaveBeenCalledWith(
+      'First one.',
+      'af_heart',
+      1,
+      expect.objectContaining({ signal: expect.any(AbortSignal) })
+    );
+    expect(player.unlock).toHaveBeenCalled();
+    expect(player.play).toHaveBeenCalledTimes(1);
+    expect(prefetch).toHaveBeenCalledWith('Second one.', 'af_heart', 1);
+
+    await act(async () => {
+      activeCallbacks!.onEnded();
+      await Promise.resolve();
+    });
+    expect(synthesize).toHaveBeenCalledWith('Second one.', 'af_heart', 1, expect.any(Object));
+    expect(prefetch).toHaveBeenCalledWith('Third one.', 'af_heart', 1);
+
+    await act(async () => {
+      activeCallbacks!.onEnded();
+      await Promise.resolve();
+    });
+    expect(result.current!.activeBlockIndex).toBe(2);
+
+    await act(async () => {
+      activeCallbacks!.onEnded();
+    });
+    expect(result.current!.status).toBe('idle');
+    await unmount();
+  });
+
+  it('reports download progress with MB and phase and clears it once playback starts', async () => {
+    let resolveSynth!: (clip: { pcm: Float32Array; sampleRate: number }) => void;
+    let emitProgress!: (event: {
+      progress: number;
+      phase: 'downloading' | 'initializing';
+      loadedBytes?: number;
+      totalBytes?: number;
+    }) => void;
+    synthesize.mockImplementation(
+      (_text, _voice, _speed, opts) =>
+        new Promise((resolve) => {
+          resolveSynth = resolve;
+          emitProgress = opts?.onProgress ?? (() => {});
+        })
+    );
+
+    const { result, unmount } = await mountNeuralHook();
+    await act(async () => result.current!.start(0, 0));
+    await act(async () =>
+      emitProgress({
+        progress: 42,
+        phase: 'downloading',
+        loadedBytes: 137 * 1024 * 1024,
+        totalBytes: 326 * 1024 * 1024,
+      })
+    );
+    expect(result.current!.loadingProgress).toBe(42);
+    expect(result.current!.loadingMessage).toBe('Downloading voice · 137/326 MB (42%)');
+
+    await act(async () =>
+      emitProgress({
+        progress: 100,
+        phase: 'initializing',
+        loadedBytes: 326 * 1024 * 1024,
+        totalBytes: 326 * 1024 * 1024,
+      })
+    );
+    expect(result.current!.loadingMessage).toBe('Initializing voice…');
+
+    await act(async () => {
+      resolveSynth({ pcm: new Float32Array([0.1]), sampleRate: 24000 });
+      await Promise.resolve();
+    });
+    expect(result.current!.loadingProgress).toBeNull();
+    expect(result.current!.loadingMessage).toBeNull();
+    expect(player.play).toHaveBeenCalledTimes(1);
+    await unmount();
+  });
+
+  it('reports advancing word offsets during neural playback progress ticks', async () => {
+    const onWord = vi.fn();
+    const { result, unmount } = await mountNeuralHook(onWord);
+    await act(async () => {
+      result.current!.start(0, 0);
+      await Promise.resolve();
+    });
+    activeCallbacks!.onProgress?.(0);
+    activeCallbacks!.onProgress?.(0.5);
+    activeCallbacks!.onProgress?.(0.9);
+    expect(onWord).toHaveBeenNthCalledWith(1, 0, 0);
+    expect(onWord).toHaveBeenNthCalledWith(2, 0, 5);
+    expect(onWord).toHaveBeenNthCalledWith(3, 0, 9);
+    await unmount();
+  });
+
+  it('pauses and resumes neural playback', async () => {
+    const { result, unmount } = await mountNeuralHook();
+    await act(async () => {
+      result.current!.start(0, 0);
+      await Promise.resolve();
+    });
+    await act(async () => result.current!.pause());
+    expect(result.current!.status).toBe('paused');
+    expect(player.pause).toHaveBeenCalledTimes(1);
+
+    await act(async () => result.current!.resume());
+    expect(result.current!.status).toBe('playing');
+    expect(player.resume).toHaveBeenCalledTimes(1);
+    await unmount();
+  });
+
+  it('switches between Kokoro and device voices mid-playback', async () => {
+    const { result, unmount } = await mountNeuralHook();
+    await act(async () => {
+      result.current!.start(0, 0);
+      await Promise.resolve();
+    });
+    await act(async () => {
+      result.current!.setVoice('kokoro:bf_emma');
+      await Promise.resolve();
+    });
+    expect(synthesize).toHaveBeenLastCalledWith('First one.', 'bf_emma', 1, expect.any(Object));
+
+    await act(async () => result.current!.setVoice(''));
+    expect(spoken.at(-1)!.text).toBe('First one.');
+    await unmount();
+  });
+
+  it('restarts the current sentence at the new speed when rate changes', async () => {
+    const { result, unmount } = await mountNeuralHook();
+    await act(async () => {
+      result.current!.start(0, 0);
+      await Promise.resolve();
+    });
+    await act(async () => {
+      result.current!.setRate(1.25);
+      await Promise.resolve();
+    });
+    expect(synthesize).toHaveBeenLastCalledWith('First one.', 'af_heart', 1.25, expect.any(Object));
+    await unmount();
+  });
+
+  it('falls back to Web Speech API if neural synthesis fails', async () => {
+    synthesize.mockRejectedValueOnce(new Error('network down'));
+    const { result, unmount } = await mountNeuralHook();
+    await act(async () => {
+      result.current!.start(0, 0);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(result.current!.engineError).toBe('Neural voice unavailable · using device voice');
+    expect(spoken.at(-1)!.text).toBe('First one.');
+    expect(result.current!.status).toBe('playing');
     await unmount();
   });
 });

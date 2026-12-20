@@ -401,6 +401,11 @@
   color: inherit;
 }
 
+::highlight(read-aloud-word) {
+  background-color: var(--reader-highlight, rgba(217, 119, 6, 0.36));
+  color: inherit;
+}
+
 ::highlight(active-swipe) {
   background-color: var(--reader-highlight, rgba(217, 119, 6, 0.28));
   color: inherit;

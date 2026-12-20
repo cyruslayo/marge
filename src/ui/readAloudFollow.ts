@@ -104,6 +104,7 @@ interface CssWithHighlights {
 }
 
 const HIGHLIGHT_NAME = 'read-aloud';
+const WORD_HIGHLIGHT_NAME = 'read-aloud-word';
 
 /** True when the browser can paint a sentence highlight without touching the DOM. */
 export function canHighlightSentences(): boolean {
@@ -119,7 +120,20 @@ export function setReadAloudHighlight(range: Range): void {
   cssObj.highlights.set(HIGHLIGHT_NAME, new ctor(range));
 }
 
+export function setReadAloudWordHighlight(range: Range): void {
+  const cssObj = (globalThis as unknown as { CSS?: CssWithHighlights }).CSS;
+  const ctor = (globalThis as unknown as { Highlight?: HighlightConstructorLike }).Highlight;
+  if (!cssObj?.highlights || typeof ctor !== 'function') return;
+  cssObj.highlights.set(WORD_HIGHLIGHT_NAME, new ctor(range));
+}
+
+export function clearReadAloudWordHighlight(): void {
+  const cssObj = (globalThis as unknown as { CSS?: CssWithHighlights }).CSS;
+  cssObj?.highlights?.delete(WORD_HIGHLIGHT_NAME);
+}
+
 export function clearReadAloudHighlight(): void {
   const cssObj = (globalThis as unknown as { CSS?: CssWithHighlights }).CSS;
   cssObj?.highlights?.delete(HIGHLIGHT_NAME);
+  cssObj?.highlights?.delete(WORD_HIGHLIGHT_NAME);
 }

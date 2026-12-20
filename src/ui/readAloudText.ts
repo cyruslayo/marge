@@ -88,3 +88,29 @@ export function wordStartAt(text: string, offset: number): number {
   while (at > 0 && !/\s/.test(text[at - 1])) at -= 1;
   return at;
 }
+
+/**
+ * Return the full word span surrounding `offset`, advancing past whitespace when `offset`
+ * sits between words (or stepping back to the last word at end-of-string).
+ */
+export function wordSpanAt(text: string, offset: number): TextSpan | null {
+  if (!text.length) return null;
+  let at = Math.max(0, Math.min(text.length - 1, offset));
+  if (/\s/.test(text[at])) {
+    let forward = at;
+    while (forward < text.length && /\s/.test(text[forward])) forward += 1;
+    if (forward < text.length) {
+      at = forward;
+    } else {
+      let backward = at;
+      while (backward >= 0 && /\s/.test(text[backward])) backward -= 1;
+      if (backward < 0) return null;
+      at = backward;
+    }
+  }
+  let start = at;
+  while (start > 0 && !/\s/.test(text[start - 1])) start -= 1;
+  let end = at + 1;
+  while (end < text.length && !/\s/.test(text[end])) end += 1;
+  return end > start ? { start, end } : null;
+}

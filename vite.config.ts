@@ -47,7 +47,7 @@ const deepPbt = pbtRuns >= 5000 || pbtHeavyRuns >= 300;
 export default defineConfig({
   plugins: [react(), tailwindcss(), cloudflareAssetLimit()],
   optimizeDeps: {
-    exclude: ['@sqlite.org/sqlite-wasm', '@huggingface/transformers'],
+    exclude: ['@sqlite.org/sqlite-wasm', '@huggingface/transformers', 'phonemizer'],
   },
   worker: {
     format: 'es',

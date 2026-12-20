@@ -1,5 +1,21 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { CanonicalBlock, CanonicalDocument } from '../core/types';
+import {
+  isKokoroSupported,
+  prefetchKokoro,
+  synthesizeWithKokoro,
+  type KokoroAudioClip,
+  type KokoroProgressEvent,
+  type KokoroSynthesizeOptions,
+} from '../workers/kokoroClient';
+import {
+  DEFAULT_KOKORO_VOICE_URI,
+  KOKORO_VOICES,
+  isKokoroVoiceURI,
+  kokoroVoiceIdFromURI,
+  type KokoroVoiceId,
+} from '../workers/kokoroVoices';
+import { NeuralAudioPlayer, type NeuralAudioCallbacks } from './neuralAudioPlayer';
 import { sentenceIndexAt, splitSentences, wordStartAt, type TextSpan } from './readAloudText';
 
 export type ReadAloudRate = 0.8 | 1 | 1.25 | 1.5 | 2;
@@ -10,6 +26,7 @@ export const READ_ALOUD_RATES: readonly ReadAloudRate[] = [0.8, 1, 1.25, 1.5, 2]
 
 const RATE_KEY = 'marge:read-aloud-rate';
 const VOICE_KEY = 'marge:read-aloud-voice';
+const PREPARING_DELAY_MS = 150;
 
 function readStored(key: string): string | null {
   try {
@@ -45,6 +62,27 @@ function speechSupported(): boolean {
   );
 }
 
+function formatProgressMessage(event: KokoroProgressEvent): string {
+  if (event.phase === 'initializing') {
+    return 'Initializing voice…';
+  }
+  if (event.totalBytes && event.totalBytes > 1_000_000 && typeof event.loadedBytes === 'number') {
+    const loadedMb = Math.round(event.loadedBytes / (1024 * 1024));
+    const totalMb = Math.round(event.totalBytes / (1024 * 1024));
+    return `Downloading voice · ${loadedMb}/${totalMb} MB (${event.progress}%)`;
+  }
+  return `Downloading voice · ${event.progress}%`;
+}
+
+function isAbortError(err: unknown): boolean {
+  return Boolean(
+    err &&
+      typeof err === 'object' &&
+      'name' in err &&
+      (err as { name?: unknown }).name === 'AbortError'
+  );
+}
+
 /** Only prose-like blocks are spoken; images, dividers, tables and code are skipped. */
 export function isReadableBlock(block: CanonicalBlock): boolean {
   if (!block.text || !block.text.trim()) return false;
@@ -70,10 +108,40 @@ export interface ReadAloudRange {
   end: number;
 }
 
+export interface NeuralPlayerLike {
+  unlock(): void;
+  play(pcm: Float32Array, sampleRate: number, callbacks: NeuralAudioCallbacks): void;
+  pause(): void;
+  resume(): void;
+  stop(): void;
+  dispose(): void;
+}
+
+export interface KokoroEngineAdapter {
+  isSupported(): boolean;
+  synthesize(
+    text: string,
+    voice: KokoroVoiceId,
+    speed: number,
+    options?: KokoroSynthesizeOptions
+  ): Promise<KokoroAudioClip>;
+  prefetch(text: string, voice: KokoroVoiceId, speed: number): void;
+  createPlayer(): NeuralPlayerLike;
+}
+
+const DEFAULT_KOKORO_ADAPTER: KokoroEngineAdapter = {
+  isSupported: isKokoroSupported,
+  synthesize: synthesizeWithKokoro,
+  prefetch: prefetchKokoro,
+  createPlayer: () => new NeuralAudioPlayer(),
+};
+
 interface UseReadAloudOptions {
   doc: CanonicalDocument | null;
   /** Called as the voice reaches each word, when the voice reports word boundaries. */
   onWord?: (blockIndex: number, charIndex: number) => void;
+  /** Optional adapter override used by unit tests. */
+  kokoro?: KokoroEngineAdapter;
 }
 
 /** Where speech is: a block (by position in `doc.blocks`), a sentence, and where in it. */
@@ -83,20 +151,40 @@ interface Cursor {
   from: number;
 }
 
+interface PendingNeuralClip {
+  clip: KokoroAudioClip;
+  cursor: Cursor;
+  blockIndex: number;
+  from: number;
+  text: string;
+  voiceId: KokoroVoiceId;
+  speed: number;
+  sequence: number;
+}
+
 /**
- * Offline read-aloud built on the browser's own speech synthesis. Speaks one sentence at a
- * time, advancing through readable text, and stops cleanly when the book closes or the
- * component unmounts. Sentence-sized utterances let the reader follow exactly what is being
- * said (and avoid engines that drop long utterances). The chosen speed and voice are
- * remembered on this device.
+ * Offline read-aloud powered by local Kokoro-82M neural TTS (running in a Web Worker with
+ * automatic lookahead prefetching) and gracefully falling back to the browser's built-in
+ * speech synthesis when a device voice is chosen or neural synthesis is unavailable.
  */
-export function useReadAloud({ doc, onWord }: UseReadAloudOptions) {
-  const [supported] = useState(speechSupported);
+export function useReadAloud({ doc, onWord, kokoro }: UseReadAloudOptions) {
+  const kokoroRef = useRef<KokoroEngineAdapter>(kokoro ?? DEFAULT_KOKORO_ADAPTER);
+  kokoroRef.current = kokoro ?? DEFAULT_KOKORO_ADAPTER;
+
+  const [neuralSupported] = useState(() => (kokoro ?? DEFAULT_KOKORO_ADAPTER).isSupported());
+  const [supported] = useState(() => speechSupported() || (kokoro ?? DEFAULT_KOKORO_ADAPTER).isSupported());
   const [status, setStatusState] = useState<ReadAloudStatus>('idle');
   const [activeRange, setActiveRange] = useState<ReadAloudRange | null>(null);
   const [rate, setRateState] = useState<ReadAloudRate>(loadRate);
-  const [voiceURI, setVoiceURIState] = useState<string>(() => readStored(VOICE_KEY) ?? '');
+  const [voiceURI, setVoiceURIState] = useState<string>(() => {
+    const stored = readStored(VOICE_KEY);
+    if (stored !== null) return stored;
+    return (kokoro ?? DEFAULT_KOKORO_ADAPTER).isSupported() ? DEFAULT_KOKORO_VOICE_URI : '';
+  });
   const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
+  const [loadingProgress, setLoadingProgress] = useState<number | null>(null);
+  const [loadingMessage, setLoadingMessage] = useState<string | null>(null);
+  const [engineError, setEngineError] = useState<string | null>(null);
 
   const docRef = useRef(doc);
   docRef.current = doc;
@@ -109,10 +197,46 @@ export function useReadAloud({ doc, onWord }: UseReadAloudOptions) {
   const voiceURIRef = useRef(voiceURI);
   voiceURIRef.current = voiceURI;
   const voicesRef = useRef<SpeechSynthesisVoice[]>([]);
+  const activeEngineRef = useRef<'kokoro' | 'speech' | null>(null);
+  const neuralPlayerRef = useRef<NeuralPlayerLike | null>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const preparingTimerRef = useRef<number | null>(null);
+  const pendingNeuralClipRef = useRef<PendingNeuralClip | null>(null);
   // Bumped whenever speech is replaced or stopped, so stale callbacks stay silent.
   const sequenceRef = useRef(0);
   const mountedRef = useRef(true);
   const sentenceCacheRef = useRef(new Map<CanonicalBlock, TextSpan[]>());
+
+  const getNeuralPlayer = useCallback((): NeuralPlayerLike => {
+    if (!neuralPlayerRef.current) {
+      neuralPlayerRef.current = kokoroRef.current.createPlayer();
+    }
+    return neuralPlayerRef.current;
+  }, []);
+
+  const clearPreparingTimer = useCallback(() => {
+    if (preparingTimerRef.current !== null) {
+      window.clearTimeout(preparingTimerRef.current);
+      preparingTimerRef.current = null;
+    }
+  }, []);
+
+  const clearLoadingState = useCallback(() => {
+    clearPreparingTimer();
+    setLoadingProgress(null);
+    setLoadingMessage(null);
+  }, [clearPreparingTimer]);
+
+  const cancelInFlight = useCallback(() => {
+    clearPreparingTimer();
+    pendingNeuralClipRef.current = null;
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
+    neuralPlayerRef.current?.stop();
+    getSynth()?.cancel();
+  }, [clearPreparingTimer]);
 
   const sentencesOf = useCallback((block: CanonicalBlock): TextSpan[] => {
     const cache = sentenceCacheRef.current;
@@ -131,9 +255,12 @@ export function useReadAloud({ doc, onWord }: UseReadAloudOptions) {
 
   const finish = useCallback(() => {
     cursorRef.current = null;
+    activeEngineRef.current = null;
+    pendingNeuralClipRef.current = null;
+    clearLoadingState();
     setActiveRange(null);
     setStatus('idle');
-  }, [setStatus]);
+  }, [clearLoadingState, setStatus]);
 
   // The utterance callback needs to call back into speak; a ref keeps the cycle stable.
   const speakRef = useRef<(cursor: Cursor) => void>(() => {});
@@ -152,66 +279,61 @@ export function useReadAloud({ doc, onWord }: UseReadAloudOptions) {
     [sentencesOf]
   );
 
-  const advance = useCallback(
-    (cursor: Cursor) => {
+  const peekNextCursor = useCallback(
+    (cursor: Cursor): Cursor | null => {
       const blocks = docRef.current?.blocks ?? [];
       const block = blocks[cursor.position];
       const spans = block ? sentencesOf(block) : [];
-      const following =
-        cursor.sentence + 1 < spans.length
-          ? { position: cursor.position, sentence: cursor.sentence + 1, from: spans[cursor.sentence + 1].start }
-          : nextBlockCursor(cursor.position);
+      return cursor.sentence + 1 < spans.length
+        ? { position: cursor.position, sentence: cursor.sentence + 1, from: spans[cursor.sentence + 1].start }
+        : nextBlockCursor(cursor.position);
+    },
+    [nextBlockCursor, sentencesOf]
+  );
+
+  const advance = useCallback(
+    (cursor: Cursor) => {
+      const following = peekNextCursor(cursor);
       if (following) speakRef.current(following);
       else finish();
     },
-    [finish, nextBlockCursor, sentencesOf]
+    [finish, peekNextCursor]
   );
 
-  const speakAt = useCallback(
-    (cursor: Cursor) => {
-      const synth = getSynth();
+  const textForCursor = useCallback(
+    (cursor: Cursor): string | null => {
       const blocks = docRef.current?.blocks ?? [];
       const block = blocks[cursor.position];
-      if (!synth || !block) {
+      if (!block || !isReadableBlock(block)) return null;
+      const span = sentencesOf(block)[cursor.sentence];
+      if (!span) return null;
+      const from = Math.max(span.start, Math.min(cursor.from, span.end));
+      const text = block.text.slice(from, span.end);
+      return text.trim() ? text : null;
+    },
+    [sentencesOf]
+  );
+
+  const speakWithWebSpeech = useCallback(
+    (
+      current: Cursor,
+      block: CanonicalBlock,
+      from: number,
+      text: string,
+      sequence: number
+    ) => {
+      const synth = getSynth();
+      if (!synth || typeof window.SpeechSynthesisUtterance !== 'function') {
         finish();
         return;
       }
-      const spans = isReadableBlock(block) ? sentencesOf(block) : [];
-      const span = spans[cursor.sentence];
-      if (!span) {
-        const next = nextBlockCursor(cursor.position);
-        if (next) speakRef.current(next);
-        else finish();
-        return;
-      }
-      const from = Math.max(span.start, Math.min(cursor.from, span.end));
-      const text = block.text.slice(from, span.end);
-      if (!text.trim()) {
-        advance(cursor);
-        return;
-      }
-
-      const sequence = sequenceRef.current + 1;
-      sequenceRef.current = sequence;
-      // Replacing the previous utterance fires its own end/error callback; the sequence
-      // guard above keeps that callback from advancing the new one.
-      synth.cancel();
-
-      const current = { ...cursor, from };
-      cursorRef.current = current;
-      setActiveRange({
-        blockIndex: block.block_index,
-        chapterIndex: block.chapter_index,
-        start: from,
-        end: span.end,
-      });
-      setStatus('playing');
-
+      activeEngineRef.current = 'speech';
       const utterance = new SpeechSynthesisUtterance(text);
       utterance.rate = rateRef.current;
-      const chosen = voiceURIRef.current
-        ? voicesRef.current.find((voice) => voice.voiceURI === voiceURIRef.current) ?? null
-        : null;
+      const chosen =
+        voiceURIRef.current && !isKokoroVoiceURI(voiceURIRef.current)
+          ? voicesRef.current.find((voice) => voice.voiceURI === voiceURIRef.current) ?? null
+          : null;
       if (chosen) {
         utterance.voice = chosen;
         utterance.lang = chosen.lang;
@@ -235,7 +357,165 @@ export function useReadAloud({ doc, onWord }: UseReadAloudOptions) {
 
       synth.speak(utterance);
     },
-    [advance, finish, nextBlockCursor, sentencesOf, setStatus]
+    [advance, finish]
+  );
+
+  const playNeuralClip = useCallback(
+    (pending: PendingNeuralClip) => {
+      const { clip, cursor, blockIndex, from, text, voiceId, speed, sequence } = pending;
+      activeEngineRef.current = 'kokoro';
+      const player = getNeuralPlayer();
+      player.play(clip.pcm, clip.sampleRate, {
+        onEnded: () => {
+          if (sequence !== sequenceRef.current || !mountedRef.current) return;
+          advance(cursor);
+        },
+        onProgress: (fraction) => {
+          if (sequence !== sequenceRef.current || !mountedRef.current) return;
+          const charIndex = Math.min(Math.max(0, text.length - 1), Math.floor(fraction * text.length));
+          onWordRef.current?.(blockIndex, from + charIndex);
+        },
+        onError: () => {
+          if (sequence !== sequenceRef.current || !mountedRef.current) return;
+          finish();
+        },
+      });
+
+      const next = peekNextCursor(cursor);
+      const nextText = next ? textForCursor(next) : null;
+      if (nextText) {
+        kokoroRef.current.prefetch(nextText, voiceId, speed);
+      }
+    },
+    [advance, finish, getNeuralPlayer, peekNextCursor, textForCursor]
+  );
+
+  const speakAt = useCallback(
+    (cursor: Cursor) => {
+      const blocks = docRef.current?.blocks ?? [];
+      const block = blocks[cursor.position];
+      if (!block) {
+        finish();
+        return;
+      }
+      const spans = isReadableBlock(block) ? sentencesOf(block) : [];
+      const span = spans[cursor.sentence];
+      if (!span) {
+        const next = nextBlockCursor(cursor.position);
+        if (next) speakRef.current(next);
+        else finish();
+        return;
+      }
+      const from = Math.max(span.start, Math.min(cursor.from, span.end));
+      const text = block.text.slice(from, span.end);
+      if (!text.trim()) {
+        advance(cursor);
+        return;
+      }
+
+      const sequence = sequenceRef.current + 1;
+      sequenceRef.current = sequence;
+      // Replacing the previous utterance fires its own end/error callback; the sequence
+      // guard above keeps that callback from advancing the new one.
+      cancelInFlight();
+
+      const current = { ...cursor, from };
+      cursorRef.current = current;
+      setEngineError(null);
+      setActiveRange({
+        blockIndex: block.block_index,
+        chapterIndex: block.chapter_index,
+        start: from,
+        end: span.end,
+      });
+      setStatus('playing');
+
+      const voiceId = neuralSupported ? kokoroVoiceIdFromURI(voiceURIRef.current) : null;
+      if (voiceId) {
+        activeEngineRef.current = 'kokoro';
+        const player = getNeuralPlayer();
+        player.unlock();
+
+        const controller = new AbortController();
+        abortControllerRef.current = controller;
+        const speed = rateRef.current;
+
+        clearPreparingTimer();
+        setLoadingProgress(null);
+        setLoadingMessage(null);
+        preparingTimerRef.current = window.setTimeout(() => {
+          preparingTimerRef.current = null;
+          if (sequence !== sequenceRef.current || !mountedRef.current) return;
+          setLoadingMessage((prev) => prev ?? 'Preparing voice…');
+        }, PREPARING_DELAY_MS);
+
+        void kokoroRef.current
+          .synthesize(text, voiceId, speed, {
+            signal: controller.signal,
+            onProgress: (event) => {
+              if (sequence !== sequenceRef.current || !mountedRef.current) return;
+              clearPreparingTimer();
+              setLoadingProgress(event.progress);
+              setLoadingMessage(formatProgressMessage(event));
+            },
+          })
+          .then((clip) => {
+            if (sequence !== sequenceRef.current || !mountedRef.current || statusRef.current === 'idle') {
+              return;
+            }
+            abortControllerRef.current = null;
+            clearLoadingState();
+            const pending: PendingNeuralClip = {
+              clip,
+              cursor: current,
+              blockIndex: block.block_index,
+              from,
+              text,
+              voiceId,
+              speed,
+              sequence,
+            };
+            if (statusRef.current === 'paused') {
+              pendingNeuralClipRef.current = pending;
+              return;
+            }
+            playNeuralClip(pending);
+          })
+          .catch((err) => {
+            if (isAbortError(err)) return;
+            if (sequence !== sequenceRef.current || !mountedRef.current || statusRef.current === 'idle') {
+              return;
+            }
+            abortControllerRef.current = null;
+            clearLoadingState();
+            if (speechSupported()) {
+              setEngineError('Neural voice unavailable · using device voice');
+              speakWithWebSpeech(current, block, from, text, sequence);
+            } else {
+              setEngineError('Voice failed to load');
+              finish();
+            }
+          });
+        return;
+      }
+
+      clearLoadingState();
+      speakWithWebSpeech(current, block, from, text, sequence);
+    },
+    [
+      advance,
+      cancelInFlight,
+      clearLoadingState,
+      clearPreparingTimer,
+      finish,
+      getNeuralPlayer,
+      neuralSupported,
+      nextBlockCursor,
+      playNeuralClip,
+      sentencesOf,
+      setStatus,
+      speakWithWebSpeech,
+    ]
   );
 
   useEffect(() => {
@@ -244,7 +524,6 @@ export function useReadAloud({ doc, onWord }: UseReadAloudOptions) {
 
   // Voices load asynchronously in most browsers; the event fills the selector.
   useEffect(() => {
-    if (!supported) return;
     const synth = getSynth();
     if (!synth) return;
     const load = () => {
@@ -255,12 +534,8 @@ export function useReadAloud({ doc, onWord }: UseReadAloudOptions) {
     load();
     synth.addEventListener('voiceschanged', load);
     return () => synth.removeEventListener('voiceschanged', load);
-  }, [supported]);
+  }, []);
 
-  /**
-   * Start reading at a block, optionally part-way in (`charOffset` into `block.text`, such as
-   * the first word visible on the page). A non-readable block starts at the next readable one.
-   */
   /**
    * Start reading at a block, optionally part-way in (`charOffset` into `block.text`, such as
    * the first word visible on the page). A non-readable block starts at the next readable one.
@@ -290,23 +565,40 @@ export function useReadAloud({ doc, onWord }: UseReadAloudOptions) {
 
   const stop = useCallback(() => {
     sequenceRef.current += 1;
-    getSynth()?.cancel();
+    cancelInFlight();
+    setEngineError(null);
     finish();
-  }, [finish]);
+  }, [cancelInFlight, finish]);
 
   const pause = useCallback(() => {
     if (statusRef.current !== 'playing') return;
-    getSynth()?.pause();
+    if (activeEngineRef.current === 'kokoro') {
+      neuralPlayerRef.current?.pause();
+    } else {
+      getSynth()?.pause();
+    }
     setStatus('paused');
   }, [setStatus]);
 
   const resume = useCallback(() => {
     if (statusRef.current !== 'paused') return;
+    if (activeEngineRef.current === 'kokoro') {
+      getNeuralPlayer().unlock();
+      setStatus('playing');
+      const pending = pendingNeuralClipRef.current;
+      if (pending) {
+        pendingNeuralClipRef.current = null;
+        playNeuralClip(pending);
+      } else {
+        neuralPlayerRef.current?.resume();
+      }
+      return;
+    }
     const synth = getSynth();
     if (!synth) return;
     synth.resume();
     setStatus('playing');
-  }, [setStatus]);
+  }, [getNeuralPlayer, playNeuralClip, setStatus]);
 
   const nextBlock = useCallback(() => {
     if (!supported) return;
@@ -370,18 +662,31 @@ export function useReadAloud({ doc, onWord }: UseReadAloudOptions) {
     return () => {
       mountedRef.current = false;
       sequenceRef.current += 1;
+      clearPreparingTimer();
+      pendingNeuralClipRef.current = null;
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+        abortControllerRef.current = null;
+      }
+      neuralPlayerRef.current?.dispose();
+      neuralPlayerRef.current = null;
       getSynth()?.cancel();
     };
-  }, []);
+  }, [clearPreparingTimer]);
 
   return {
     supported,
+    neuralSupported,
+    kokoroVoices: neuralSupported ? KOKORO_VOICES : [],
     status,
     activeBlockIndex: activeRange?.blockIndex ?? null,
     activeRange,
     rate,
     voices,
     voiceURI,
+    loadingProgress,
+    loadingMessage,
+    engineError,
     start,
     pause,
     resume,

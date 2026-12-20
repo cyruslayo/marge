@@ -1,0 +1,331 @@
+import type { KokoroVoiceId } from './kokoroVoices';
+
+export interface KokoroAudioClip {
+  pcm: Float32Array;
+  sampleRate: number;
+}
+
+export interface KokoroProgressEvent {
+  progress: number;
+  phase: 'downloading' | 'initializing';
+  loadedBytes?: number;
+  totalBytes?: number;
+}
+
+export interface KokoroSynthesizeOptions {
+  signal?: AbortSignal;
+  onProgress?: (event: KokoroProgressEvent) => void;
+}
+
+interface WorkerMessage {
+  id?: string;
+  type?: 'progress' | 'result';
+  progress?: number;
+  phase?: 'downloading' | 'initializing';
+  loadedBytes?: number;
+  totalBytes?: number;
+  ok?: boolean;
+  pcm?: Float32Array;
+  sampleRate?: number;
+  error?: string;
+}
+
+interface JobWaiter {
+  aborted: boolean;
+  signal?: AbortSignal;
+  onProgress?: (event: KokoroProgressEvent) => void;
+  resolve: (clip: KokoroAudioClip) => void;
+  reject: (err: unknown) => void;
+  cleanupAbort: () => void;
+}
+
+interface PendingJob {
+  id: string;
+  cacheKey: string;
+  text: string;
+  voice: KokoroVoiceId;
+  speed: number;
+  priority: 'foreground' | 'prefetch';
+  waiters: JobWaiter[];
+}
+
+const MAX_CACHE_ENTRIES = 6;
+const DEFAULT_SAMPLE_RATE = 24000;
+
+let kokoroWorker: Worker | null = null;
+let modelReady = false;
+let activeJob: PendingJob | null = null;
+const queue: PendingJob[] = [];
+const clipCache = new Map<string, KokoroAudioClip>();
+
+function createAbortError(): Error {
+  const err = new Error('Synthesis aborted');
+  err.name = 'AbortError';
+  return err;
+}
+
+export function isKokoroSupported(): boolean {
+  if (typeof window === 'undefined') return false;
+  if (typeof Worker !== 'function') return false;
+  return (
+    typeof window.AudioContext === 'function' ||
+    typeof (window as unknown as { webkitAudioContext?: typeof AudioContext })
+      .webkitAudioContext === 'function'
+  );
+}
+
+function getCacheKey(text: string, voice: KokoroVoiceId, speed: number): string {
+  return `${voice}|${speed}|${text}`;
+}
+
+function getCached(key: string): KokoroAudioClip | null {
+  const hit = clipCache.get(key);
+  if (!hit) return null;
+  // Refresh LRU order.
+  clipCache.delete(key);
+  clipCache.set(key, hit);
+  return hit;
+}
+
+function setCached(key: string, clip: KokoroAudioClip): void {
+  if (clipCache.has(key)) clipCache.delete(key);
+  clipCache.set(key, clip);
+  while (clipCache.size > MAX_CACHE_ENTRIES) {
+    const oldest = clipCache.keys().next().value;
+    if (oldest === undefined) break;
+    clipCache.delete(oldest);
+  }
+}
+
+function rejectJobWaiters(job: PendingJob, err: unknown): void {
+  for (const waiter of job.waiters) {
+    if (waiter.aborted) continue;
+    waiter.aborted = true;
+    waiter.cleanupAbort();
+    waiter.reject(err);
+  }
+}
+
+function resolveJobWaiters(job: PendingJob, clip: KokoroAudioClip): void {
+  for (const waiter of job.waiters) {
+    if (waiter.aborted) continue;
+    waiter.aborted = true;
+    waiter.cleanupAbort();
+    waiter.resolve(clip);
+  }
+}
+
+function getKokoroWorker(): Worker {
+  if (!kokoroWorker) {
+    kokoroWorker = new Worker(new URL('./kokoro.worker.ts', import.meta.url), {
+      type: 'module',
+    });
+    kokoroWorker.addEventListener('message', handleWorkerMessage);
+    kokoroWorker.addEventListener('error', (event) => {
+      const err = new Error(event.message || 'Kokoro worker crashed');
+      const current = activeJob;
+      activeJob = null;
+      if (current) rejectJobWaiters(current, err);
+      while (queue.length > 0) {
+        rejectJobWaiters(queue.shift()!, err);
+      }
+    });
+  }
+  return kokoroWorker;
+}
+
+function handleWorkerMessage(event: MessageEvent<WorkerMessage>): void {
+  const msg = event.data;
+  if (!msg || !activeJob || msg.id !== activeJob.id) return;
+
+  if (msg.type === 'progress' && typeof msg.progress === 'number') {
+    const payload: KokoroProgressEvent = {
+      progress: msg.progress,
+      phase: msg.phase === 'initializing' ? 'initializing' : 'downloading',
+      loadedBytes: typeof msg.loadedBytes === 'number' ? msg.loadedBytes : undefined,
+      totalBytes: typeof msg.totalBytes === 'number' ? msg.totalBytes : undefined,
+    };
+    for (const waiter of activeJob.waiters) {
+      if (!waiter.aborted) waiter.onProgress?.(payload);
+    }
+    return;
+  }
+
+  if (msg.type === 'result') {
+    const finished = activeJob;
+    activeJob = null;
+
+    if (msg.ok && msg.pcm instanceof Float32Array) {
+      modelReady = true;
+      const clip: KokoroAudioClip = {
+        pcm: msg.pcm,
+        sampleRate: typeof msg.sampleRate === 'number' ? msg.sampleRate : DEFAULT_SAMPLE_RATE,
+      };
+      setCached(finished.cacheKey, clip);
+      resolveJobWaiters(finished, clip);
+    } else {
+      rejectJobWaiters(finished, new Error(msg.error || 'Kokoro speech synthesis failed'));
+    }
+
+    pumpQueue();
+  }
+}
+
+function pumpQueue(): void {
+  if (activeJob) return;
+  while (queue.length > 0) {
+    const next = queue.shift()!;
+    const hasLiveWaiter = next.waiters.some((waiter) => !waiter.aborted);
+    if (!hasLiveWaiter) continue;
+
+    const cached = getCached(next.cacheKey);
+    if (cached) {
+      resolveJobWaiters(next, cached);
+      continue;
+    }
+
+    activeJob = next;
+    try {
+      const worker = getKokoroWorker();
+      worker.postMessage({
+        id: next.id,
+        type: 'synthesize',
+        text: next.text,
+        voice: next.voice,
+        speed: next.speed,
+      });
+    } catch (err) {
+      activeJob = null;
+      rejectJobWaiters(next, err);
+      continue;
+    }
+    return;
+  }
+}
+
+function dropQueuedPrefetches(): void {
+  for (let i = queue.length - 1; i >= 0; i -= 1) {
+    if (queue[i].priority === 'prefetch') {
+      const [dropped] = queue.splice(i, 1);
+      rejectJobWaiters(dropped, createAbortError());
+    }
+  }
+}
+
+function attachWaiter(
+  job: PendingJob,
+  priority: 'foreground' | 'prefetch',
+  options?: KokoroSynthesizeOptions
+): Promise<KokoroAudioClip> {
+  if (priority === 'foreground') {
+    job.priority = 'foreground';
+  }
+  return new Promise<KokoroAudioClip>((resolve, reject) => {
+    const signal = options?.signal;
+    const waiter: JobWaiter = {
+      aborted: false,
+      signal,
+      onProgress: options?.onProgress,
+      resolve,
+      reject,
+      cleanupAbort: () => {
+        if (signal) signal.removeEventListener('abort', onAbort);
+      },
+    };
+    const onAbort = () => {
+      if (waiter.aborted) return;
+      waiter.aborted = true;
+      waiter.onProgress = undefined;
+      waiter.cleanupAbort();
+      waiter.reject(createAbortError());
+
+      if (activeJob !== job && job.waiters.every((w) => w.aborted)) {
+        const idx = queue.indexOf(job);
+        if (idx >= 0) queue.splice(idx, 1);
+      }
+    };
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    job.waiters.push(waiter);
+  });
+}
+
+function enqueueSynthesis(
+  text: string,
+  voice: KokoroVoiceId,
+  speed: number,
+  priority: 'foreground' | 'prefetch',
+  options?: KokoroSynthesizeOptions
+): Promise<KokoroAudioClip> {
+  const signal = options?.signal;
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError());
+  }
+  const trimmed = text.trim();
+  if (!trimmed) {
+    return Promise.resolve({ pcm: new Float32Array(0), sampleRate: DEFAULT_SAMPLE_RATE });
+  }
+
+  const cacheKey = getCacheKey(trimmed, voice, speed);
+  const cached = getCached(cacheKey);
+  if (cached) return Promise.resolve(cached);
+
+  // Deduplicate against an already running job (e.g. a prefetch promoted to foreground).
+  if (activeJob?.cacheKey === cacheKey) {
+    if (priority === 'foreground') dropQueuedPrefetches();
+    return attachWaiter(activeJob, priority, options);
+  }
+
+  const queuedMatch = queue.find((job) => job.cacheKey === cacheKey);
+  if (queuedMatch) {
+    if (priority === 'foreground') {
+      // Promote before dropping other prefetches so this job survives.
+      queuedMatch.priority = 'foreground';
+      dropQueuedPrefetches();
+    }
+    return attachWaiter(queuedMatch, priority, options);
+  }
+
+  if (priority === 'foreground') {
+    dropQueuedPrefetches();
+  }
+
+  const job: PendingJob = {
+    id: globalThis.crypto.randomUUID(),
+    cacheKey,
+    text: trimmed,
+    voice,
+    speed,
+    priority,
+    waiters: [],
+  };
+  const promise = attachWaiter(job, priority, options);
+  queue.push(job);
+  pumpQueue();
+  return promise;
+}
+
+export function synthesizeWithKokoro(
+  text: string,
+  voice: KokoroVoiceId,
+  speed: number,
+  options?: KokoroSynthesizeOptions
+): Promise<KokoroAudioClip> {
+  return enqueueSynthesis(text, voice, speed, 'foreground', options);
+}
+
+/**
+ * Low-priority background prefetch for the upcoming sentence. No-ops until the
+ * model is already loaded so we never trigger an unwanted download.
+ */
+export function prefetchKokoro(text: string, voice: KokoroVoiceId, speed: number): void {
+  if (!modelReady || !isKokoroSupported()) return;
+  const trimmed = text.trim();
+  if (!trimmed) return;
+  const cacheKey = getCacheKey(trimmed, voice, speed);
+  if (clipCache.has(cacheKey)) return;
+  if (activeJob?.cacheKey === cacheKey) return;
+  if (queue.some((job) => job.cacheKey === cacheKey)) return;
+  void enqueueSynthesis(trimmed, voice, speed, 'prefetch').catch(() => {});
+}
