@@ -1,7 +1,7 @@
 import { hfFetch } from './hfFetch';
-import { inspectAndSanitizePcm } from './kokoroPcm';
+import { inspectAndSanitizePcm } from './neuralTtsPcm';
 import { chunkTextForSupertonic, wrapSupertonicChunk } from './supertonicText';
-import { type KokoroVoiceId } from './kokoroVoices';
+import { type KokoroVoiceId } from './neuralTtsVoices';
 
 type KokoroQuality = 'natural' | 'fast';
 

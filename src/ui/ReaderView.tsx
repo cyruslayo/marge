@@ -1573,6 +1573,7 @@ export function ReaderView({
         loadingProgress={readAloud.loadingProgress}
         loadingMessage={readAloud.loadingMessage}
         engineError={readAloud.engineError}
+        downloadPrompt={readAloud.downloadPromptOpen}
         onTogglePlay={
           readAloud.status === 'playing' ? readAloud.pause : readAloud.resume
         }
@@ -1581,6 +1582,9 @@ export function ReaderView({
         onCycleSpeed={readAloud.cycleRate}
         onToggleQuality={readAloud.toggleQuality}
         onSelectVoice={readAloud.setVoice}
+        onConfirmDownload={readAloud.confirmDownload}
+        onDeclineDownload={readAloud.declineDownload}
+        onClearCache={readAloud.clearVoiceCache}
         onClose={readAloud.stop}
       />
 

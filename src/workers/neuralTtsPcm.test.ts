@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { inspectAndSanitizePcm } from './kokoroPcm';
+import { inspectAndSanitizePcm } from './neuralTtsPcm';
 
 describe('inspectAndSanitizePcm', () => {
   it('accepts valid finite speech-like PCM and preserves amplitudes in range', () => {

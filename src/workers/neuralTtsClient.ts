@@ -1,4 +1,4 @@
-import type { KokoroVoiceId } from './kokoroVoices';
+import type { KokoroVoiceId } from './neuralTtsVoices';
 
 export type KokoroQuality = 'natural' | 'fast';
 
@@ -56,6 +56,8 @@ interface PendingJob {
 
 const MAX_CACHE_ENTRIES = 16;
 const DEFAULT_SAMPLE_RATE = 44100;
+const MODEL_CACHE_NAME = 'transformers-cache';
+const VOICE_CACHE_NAME = 'marge-supertonic-voices-v1';
 
 let kokoroWorker: Worker | null = null;
 let modelReady = false;
@@ -131,7 +133,7 @@ function resolveJobWaiters(job: PendingJob, clip: KokoroAudioClip): void {
 
 function getKokoroWorker(): Worker {
   if (!kokoroWorker) {
-    kokoroWorker = new Worker(new URL('./kokoro.worker.ts', import.meta.url), {
+    kokoroWorker = new Worker(new URL('./neuralTts.worker.ts', import.meta.url), {
       type: 'module',
     });
     kokoroWorker.addEventListener('message', handleWorkerMessage);
@@ -360,4 +362,59 @@ export function prefetchKokoro(
   const cached = getCached(cacheKey);
   if (cached) return Promise.resolve(cached);
   return enqueueSynthesis(trimmed, voice, speed, 'prefetch').catch(() => null);
+}
+
+/** True once the shared ~200 MB Supertonic ONNX files are stored in Cache Storage. */
+export async function isKokoroModelCached(): Promise<boolean> {
+  try {
+    if (typeof caches === 'undefined') return false;
+    if (!(await caches.has(MODEL_CACHE_NAME))) return false;
+    const cache = await caches.open(MODEL_CACHE_NAME);
+    const requests = await cache.keys();
+    return requests.some(
+      (request) =>
+        request.url.includes('Supertonic-3-ONNX') && request.url.includes('.onnx')
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Drop the in-memory model/clip caches and the browser Cache Storage entries so
+ * the next neural synthesis starts fresh (~200 MB redownload).
+ */
+export async function clearKokoroCache(): Promise<void> {
+  const err = createAbortError();
+  if (activeJob) {
+    const job = activeJob;
+    activeJob = null;
+    rejectJobWaiters(job, err);
+  }
+  while (queue.length > 0) {
+    rejectJobWaiters(queue.shift()!, err);
+  }
+  if (kokoroWorker) {
+    kokoroWorker.terminate();
+    kokoroWorker = null;
+  }
+  modelReady = false;
+  clipCache.clear();
+  try {
+    if (typeof caches !== 'undefined') {
+      const names = await caches.keys();
+      await Promise.all(
+        names
+          .filter(
+            (name) =>
+              name === MODEL_CACHE_NAME ||
+              name === VOICE_CACHE_NAME ||
+              /transformers|supertonic/i.test(name)
+          )
+          .map((name) => caches.delete(name))
+      );
+    }
+  } catch {
+    // Quota or private mode: in-memory caches are already cleared.
+  }
 }

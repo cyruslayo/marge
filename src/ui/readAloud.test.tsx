@@ -329,6 +329,7 @@ describe('useReadAloud (Kokoro neural TTS)', () => {
 
   beforeEach(() => {
     window.localStorage.clear();
+    window.localStorage.setItem('marge:read-aloud-download-consent', '1');
     spoken = [];
     activeCallbacks = null;
     class Utterance {
@@ -626,6 +627,53 @@ describe('useReadAloud (Kokoro neural TTS)', () => {
     expect(result.current!.engineError).toBe('Neural voice unavailable · using device voice');
     expect(spoken.at(-1)!.text).toBe('First one.');
     expect(result.current!.status).toBe('playing');
+    await unmount();
+  });
+
+  it('asks once before downloading the ~200 MB model and starts after confirming', async () => {
+    window.localStorage.removeItem('marge:read-aloud-download-consent');
+    const { result, unmount } = await mountNeuralHook();
+    await act(async () => {
+      result.current!.start(0, 0);
+      await Promise.resolve();
+    });
+    expect(result.current!.downloadPromptOpen).toBe(true);
+    expect(synthesize).not.toHaveBeenCalled();
+    await act(async () => result.current!.confirmDownload());
+    expect(window.localStorage.getItem('marge:read-aloud-download-consent')).toBe('1');
+    expect(result.current!.downloadPromptOpen).toBe(false);
+    expect(synthesize).toHaveBeenCalledWith('First one.', 'F1', 1, expect.any(Object));
+    await unmount();
+  });
+
+  it('falls back to the system voice when the download prompt is declined', async () => {
+    window.localStorage.removeItem('marge:read-aloud-download-consent');
+    const { result, unmount } = await mountNeuralHook();
+    await act(async () => {
+      result.current!.start(0, 0);
+      await Promise.resolve();
+    });
+    expect(result.current!.downloadPromptOpen).toBe(true);
+    await act(async () => result.current!.declineDownload());
+    expect(result.current!.downloadPromptOpen).toBe(false);
+    expect(result.current!.voiceURI).toBe('');
+    expect(synthesize).not.toHaveBeenCalled();
+    expect(spoken.at(-1)!.text).toBe('First one.');
+    await unmount();
+  });
+
+  it('clears the voice cache through the adapter and stops playback', async () => {
+    const clearCache = vi.fn(async () => {});
+    adapter.clearCache = clearCache;
+    const { result, unmount } = await mountNeuralHook();
+    await act(async () => {
+      result.current!.start(0, 0);
+      await Promise.resolve();
+    });
+    await act(async () => result.current!.clearVoiceCache());
+    expect(clearCache).toHaveBeenCalledTimes(1);
+    expect(result.current!.status).toBe('idle');
+    expect(player.stop).toHaveBeenCalled();
     await unmount();
   });
 

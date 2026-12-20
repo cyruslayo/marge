@@ -1,4 +1,4 @@
-import type { KokoroVoice } from '../workers/kokoroVoices';
+import type { KokoroVoice } from '../workers/neuralTtsVoices';
 import type { ReadAloudQuality, ReadAloudRate, ReadAloudStatus } from './useReadAloud';
 
 interface ReadAloudBarProps {
@@ -12,6 +12,8 @@ interface ReadAloudBarProps {
   loadingProgress?: number | null;
   loadingMessage?: string | null;
   engineError?: string | null;
+  /** First neural use: ask before downloading the ~200 MB on-device model. */
+  downloadPrompt?: boolean;
   /** The reader's toolbar is showing: sit above it rather than in the band kept for the bar. */
   raised?: boolean;
   onTogglePlay: () => void;
@@ -20,6 +22,9 @@ interface ReadAloudBarProps {
   onCycleSpeed: () => void;
   onToggleQuality?: () => void;
   onSelectVoice: (voiceURI: string) => void;
+  onConfirmDownload?: () => void;
+  onDeclineDownload?: () => void;
+  onClearCache?: () => void;
   onClose: () => void;
 }
 
@@ -51,6 +56,7 @@ export function ReadAloudBar({
   loadingProgress = null,
   loadingMessage = null,
   engineError = null,
+  downloadPrompt = false,
   raised = false,
   onTogglePlay,
   onPrev,
@@ -58,8 +64,62 @@ export function ReadAloudBar({
   onCycleSpeed,
   onToggleQuality,
   onSelectVoice,
+  onConfirmDownload,
+  onDeclineDownload,
+  onClearCache,
   onClose,
 }: ReadAloudBarProps) {
+  const bottom = raised
+    ? 'calc(6.75rem + env(safe-area-inset-bottom, 0px))'
+    : `calc(${READ_ALOUD_BAR_BOTTOM} + env(safe-area-inset-bottom, 0px))`;
+
+  if (downloadPrompt) {
+    return (
+      <div
+        data-interactive="true"
+        style={{
+          backgroundColor: 'var(--reader-surface, #FFFFFF)',
+          borderColor: 'var(--reader-border, #E7E5E4)',
+          color: 'var(--reader-text, #1C1917)',
+          bottom,
+          transition: 'bottom 200ms ease-out',
+        }}
+        className="fixed left-1/2 z-30 flex w-[calc(100%-1.5rem)] max-w-xl -translate-x-1/2 flex-wrap items-center gap-2 rounded-2xl border px-3 py-2 shadow-lg backdrop-blur-md animate-fade-in sm:rounded-full"
+        role="dialog"
+        aria-label="Confirm neural voice download"
+      >
+        <span className="min-w-0 flex-1 basis-48 text-xs font-medium">
+          Download neural voice model? ~200 MB once, saved on this device.
+        </span>
+        <button
+          type="button"
+          onClick={onConfirmDownload}
+          style={{ backgroundColor: 'var(--reader-accent, #B45309)', color: '#FFFFFF' }}
+          className="min-h-[34px] shrink-0 rounded-full px-3 text-[11px] font-medium cursor-pointer active:scale-95"
+        >
+          Download ~200 MB
+        </button>
+        <button
+          type="button"
+          onClick={onDeclineDownload}
+          style={{ borderColor: 'var(--reader-border, #E7E5E4)' }}
+          className="min-h-[34px] shrink-0 rounded-full border px-3 text-[11px] font-medium cursor-pointer hover:opacity-80 active:scale-95"
+        >
+          Use system voice
+        </button>
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label="Cancel download"
+          style={{ color: 'var(--reader-muted, #78716C)' }}
+          className="min-h-[34px] min-w-[34px] shrink-0 rounded-full text-xs cursor-pointer hover:opacity-80 active:scale-95"
+        >
+          ✕
+        </button>
+      </div>
+    );
+  }
+
   if (status === 'idle') return null;
 
   const playing = status === 'playing';
@@ -81,9 +141,7 @@ export function ReadAloudBar({
         backgroundColor: 'var(--reader-surface, #FFFFFF)',
         borderColor: 'var(--reader-border, #E7E5E4)',
         color: 'var(--reader-text, #1C1917)',
-        bottom: raised
-          ? 'calc(6.75rem + env(safe-area-inset-bottom, 0px))'
-          : `calc(${READ_ALOUD_BAR_BOTTOM} + env(safe-area-inset-bottom, 0px))`,
+        bottom,
         transition: 'bottom 200ms ease-out',
       }}
       className="fixed left-1/2 z-30 flex w-[calc(100%-1.5rem)] max-w-xl -translate-x-1/2 items-center gap-1 overflow-hidden rounded-full border px-1.5 py-1.5 shadow-lg backdrop-blur-md animate-fade-in sm:gap-1.5 sm:px-2"
@@ -114,7 +172,7 @@ export function ReadAloudBar({
         onClick={onPrev}
         aria-label="Previous paragraph"
         style={{ color: 'var(--reader-muted, #78716C)' }}
-        className="flex min-h-[36px] w-7 shrink-0 items-center justify-center rounded-full cursor-pointer hover:opacity-80 active:scale-95 sm:w-8"
+        className="hidden min-h-[36px] w-7 shrink-0 items-center justify-center rounded-full cursor-pointer hover:opacity-80 active:scale-95 min-[420px]:flex sm:w-8"
       >
         <svg viewBox="0 0 20 20" className="h-4 w-4 stroke-current" fill="none" strokeWidth="1.8">
           <path d="M12.5 5.5L8 10l4.5 4.5" strokeLinecap="round" strokeLinejoin="round" />
@@ -125,7 +183,7 @@ export function ReadAloudBar({
         onClick={onNext}
         aria-label="Next paragraph"
         style={{ color: 'var(--reader-muted, #78716C)' }}
-        className="flex min-h-[36px] w-7 shrink-0 items-center justify-center rounded-full cursor-pointer hover:opacity-80 active:scale-95 sm:w-8"
+        className="hidden min-h-[36px] w-7 shrink-0 items-center justify-center rounded-full cursor-pointer hover:opacity-80 active:scale-95 min-[420px]:flex sm:w-8"
       >
         <svg viewBox="0 0 20 20" className="h-4 w-4 stroke-current" fill="none" strokeWidth="1.8">
           <path d="M7.5 5.5L12 10l-4.5 4.5" strokeLinecap="round" strokeLinejoin="round" />
@@ -197,7 +255,7 @@ export function ReadAloudBar({
           borderColor: 'var(--reader-border, #E7E5E4)',
           color: 'var(--reader-text, #1C1917)',
         }}
-        className="h-[34px] w-[5.5rem] shrink-0 truncate whitespace-nowrap rounded-full border px-2 text-[11px] leading-[32px] sm:w-[9.5rem] cursor-pointer"
+        className="h-[34px] w-[6.25rem] min-w-0 shrink-0 truncate whitespace-nowrap rounded-full border px-2 text-[11px] leading-[32px] sm:w-[9.5rem] cursor-pointer"
       >
         {hasNeuralVoices ? (
           <>
@@ -230,6 +288,21 @@ export function ReadAloudBar({
           </>
         )}
       </select>
+
+      {onClearCache && (
+        <button
+          type="button"
+          onClick={onClearCache}
+          aria-label="Clear voice cache"
+          title="Clear voice cache (removes the ~200 MB model stored on this device)"
+          style={{ color: 'var(--reader-muted, #78716C)' }}
+          className="flex min-h-[34px] min-w-[30px] shrink-0 items-center justify-center rounded-full cursor-pointer hover:opacity-80 active:scale-95"
+        >
+          <svg viewBox="0 0 20 20" className="h-3.5 w-3.5 stroke-current" fill="none" strokeWidth="1.6" aria-hidden="true">
+            <path d="M4.5 6h11M8 6V4.5h4V6M6.3 6l.6 9.5h6.2L13.7 6M8.6 9v4M11.4 9v4" strokeLinecap="round" strokeLinejoin="round" />
+          </svg>
+        </button>
+      )}
 
       <button
         type="button"

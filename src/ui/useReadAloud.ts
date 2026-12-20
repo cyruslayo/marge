@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { CanonicalBlock, CanonicalDocument } from '../core/types';
 import {
+  clearKokoroCache,
   getCachedKokoroClip,
+  isKokoroModelCached,
   isKokoroSupported,
   prefetchKokoro,
   setKokoroQuality,
@@ -10,14 +12,14 @@ import {
   type KokoroProgressEvent,
   type KokoroQuality,
   type KokoroSynthesizeOptions,
-} from '../workers/kokoroClient';
+} from '../workers/neuralTtsClient';
 import {
   DEFAULT_KOKORO_VOICE_URI,
   KOKORO_VOICES,
   isKokoroVoiceURI,
   kokoroVoiceIdFromURI,
   type KokoroVoiceId,
-} from '../workers/kokoroVoices';
+} from '../workers/neuralTtsVoices';
 import { NeuralAudioPlayer, type NeuralAudioCallbacks } from './neuralAudioPlayer';
 import { sentenceIndexAt, splitSentences, wordStartAt, type TextSpan } from './readAloudText';
 
@@ -31,6 +33,7 @@ export const READ_ALOUD_RATES: readonly ReadAloudRate[] = [0.8, 1, 1.25, 1.5, 2]
 const RATE_KEY = 'marge:read-aloud-rate';
 const VOICE_KEY = 'marge:read-aloud-voice';
 const QUALITY_KEY = 'marge:read-aloud-quality';
+const DOWNLOAD_CONSENT_KEY = 'marge:read-aloud-download-consent';
 const PREPARING_DELAY_MS = 150;
 const PREFETCH_DELAY_MS = 250;
 /** Sentences kept synthesized ahead of the one being read. */
@@ -145,6 +148,8 @@ export interface KokoroEngineAdapter {
   ): Promise<KokoroAudioClip>;
   prefetch(text: string, voice: KokoroVoiceId, speed: number): void | Promise<unknown>;
   setQuality?(quality: ReadAloudQuality): void;
+  isModelCached?(): Promise<boolean>;
+  clearCache?(): Promise<void>;
   createPlayer(): NeuralPlayerLike;
 }
 
@@ -154,6 +159,8 @@ const DEFAULT_KOKORO_ADAPTER: KokoroEngineAdapter = {
   synthesize: synthesizeWithKokoro,
   prefetch: prefetchKokoro,
   setQuality: setKokoroQuality,
+  isModelCached: isKokoroModelCached,
+  clearCache: clearKokoroCache,
   createPlayer: () => new NeuralAudioPlayer(),
 };
 
@@ -213,6 +220,7 @@ export function useReadAloud({ doc, onWord, kokoro }: UseReadAloudOptions) {
   const [loadingProgress, setLoadingProgress] = useState<number | null>(null);
   const [loadingMessage, setLoadingMessage] = useState<string | null>(null);
   const [engineError, setEngineError] = useState<string | null>(null);
+  const [downloadPromptOpen, setDownloadPromptOpen] = useState(false);
 
   const docRef = useRef(doc);
   docRef.current = doc;
@@ -233,6 +241,9 @@ export function useReadAloud({ doc, onWord, kokoro }: UseReadAloudOptions) {
   const preparingTimerRef = useRef<number | null>(null);
   const prefetchTimerRef = useRef<number | null>(null);
   const pendingNeuralClipRef = useRef<PendingNeuralClip | null>(null);
+  const downloadConsentRef = useRef(readStored(DOWNLOAD_CONSENT_KEY) === '1');
+  const modelCachedRef = useRef(false);
+  const pendingConsentRef = useRef<{ cursor: Cursor } | null>(null);
   // Last clip in the current gapless playback chain (playing or pre-scheduled).
   const gaplessTailRef = useRef<PendingNeuralClip | null>(null);
   const tryExtendGaplessRef = useRef<(sequence: number) => void>(() => {});
@@ -267,6 +278,20 @@ export function useReadAloud({ doc, onWord, kokoro }: UseReadAloudOptions) {
     setLoadingProgress(null);
     setLoadingMessage(null);
   }, [clearPreparingTimer]);
+
+  useEffect(() => {
+    const check = kokoroRef.current.isModelCached;
+    if (!check) return;
+    let cancelled = false;
+    void check()
+      .then((cached) => {
+        if (!cancelled && cached) modelCachedRef.current = true;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const cancelInFlight = useCallback(() => {
     clearPreparingTimer();
@@ -620,6 +645,14 @@ export function useReadAloud({ doc, onWord, kokoro }: UseReadAloudOptions) {
           return;
         }
 
+        if (!downloadConsentRef.current && !modelCachedRef.current) {
+          pendingConsentRef.current = { cursor: current };
+          clearLoadingState();
+          setStatus('paused');
+          setDownloadPromptOpen(true);
+          return;
+        }
+
         const controller = new AbortController();
         abortControllerRef.current = controller;
 
@@ -749,9 +782,40 @@ export function useReadAloud({ doc, onWord, kokoro }: UseReadAloudOptions) {
   const stop = useCallback(() => {
     sequenceRef.current += 1;
     cancelInFlight();
+    pendingConsentRef.current = null;
+    setDownloadPromptOpen(false);
     setEngineError(null);
     finish();
   }, [cancelInFlight, finish]);
+
+  const confirmDownload = useCallback(() => {
+    try {
+      window.localStorage.setItem(DOWNLOAD_CONSENT_KEY, '1');
+    } catch {
+      // Private mode: consent lasts for this session.
+    }
+    downloadConsentRef.current = true;
+    setDownloadPromptOpen(false);
+    const pending = pendingConsentRef.current;
+    pendingConsentRef.current = null;
+    if (pending) speakRef.current(pending.cursor);
+  }, []);
+
+  const declineDownload = useCallback(() => {
+    setDownloadPromptOpen(false);
+    const pending = pendingConsentRef.current;
+    pendingConsentRef.current = null;
+    voiceURIRef.current = '';
+    setVoiceURIState('');
+    writeStored(VOICE_KEY, '');
+    if (pending) speakRef.current(pending.cursor);
+  }, []);
+
+  const clearVoiceCache = useCallback(() => {
+    stop();
+    modelCachedRef.current = false;
+    void kokoroRef.current.clearCache?.().catch(() => {});
+  }, [stop]);
 
   const pause = useCallback(() => {
     if (statusRef.current !== 'playing') return;
@@ -896,6 +960,7 @@ export function useReadAloud({ doc, onWord, kokoro }: UseReadAloudOptions) {
     loadingProgress,
     loadingMessage,
     engineError,
+    downloadPromptOpen,
     start,
     pause,
     resume,
@@ -907,5 +972,8 @@ export function useReadAloud({ doc, onWord, kokoro }: UseReadAloudOptions) {
     setQuality,
     toggleQuality,
     cycleRate,
+    confirmDownload,
+    declineDownload,
+    clearVoiceCache,
   };
 }
