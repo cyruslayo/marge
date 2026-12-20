@@ -1,23 +1,32 @@
 import { useEffect, useRef } from 'react';
 import { createAnimatable, createScope, onScroll, waapi, type AnimatableObject } from 'animejs';
-import { ArrowRight, BookOpen, ChevronDown, Shield } from 'lucide-react';
 import heroDesktopImg from '../assets/screens-v2/marge-hero-desktop.png';
 import heroMobileImg from '../assets/screens-v2/marge-hero-mobile.png';
 import { computePointerTilt, SCROLL_SYNC_DAMP } from './landingParallax';
+import { LandingCtaButtons, type LandingActionProps } from './landingCtas';
 import { ResponsiveAppScreen } from './ResponsiveAppScreen';
 
-interface ParallaxHeroProps {
-  bookCount: number;
-  loadingSample: boolean;
+interface ParallaxHeroProps extends LandingActionProps {
   sampleError: string | null;
-  onOpenLibrary: () => void;
-  onTrySampleBook: () => void;
-  onScrollToStory: () => void;
 }
 
 interface TiltRig {
   p0: AnimatableObject;
   p2a: AnimatableObject;
+}
+
+function SampleMarginNote() {
+  return (
+    <>
+      <div className="flex items-center justify-between gap-2 text-xs text-[#6B645F]">
+        <span className="font-medium text-[#1C1917]">Tomi</span>
+        <span className="marge-tabular text-[#B45309]">Unlocked · Ch. 1</span>
+      </div>
+      <p className="mt-2 text-[13px] leading-[1.55] text-[#3B3530]">
+        That opening line about the sea-stacks—unreal. I had to reread it twice.
+      </p>
+    </>
+  );
 }
 
 export function ParallaxHero({
@@ -26,7 +35,6 @@ export function ParallaxHero({
   sampleError,
   onOpenLibrary,
   onTrySampleBook,
-  onScrollToStory,
 }: ParallaxHeroProps) {
   const heroRef = useRef<HTMLElement | null>(null);
   const heroBoundsRef = useRef<{ left: number; top: number; width: number; height: number } | null>(
@@ -156,6 +164,7 @@ export function ParallaxHero({
   return (
     <section
       id="top"
+      aria-labelledby="hero-heading"
       ref={heroRef}
       data-testid="parallax-hero"
       onPointerEnter={handlePointerEnter}
@@ -164,46 +173,36 @@ export function ParallaxHero({
       className="relative overflow-x-clip border-b border-[#E5DFD5] bg-[#FAF8F5]"
     >
       <div className="relative mx-auto max-w-[1200px] px-4 pt-10 pb-16 sm:px-6 sm:pt-14 sm:pb-20 lg:px-8 lg:pt-16 lg:pb-24">
-        <div className="mx-auto max-w-[740px] text-center space-y-5">
-          <p className="text-xs font-medium tracking-wide text-[#6B645F]">
-            Local-First EPUB Reader <span aria-hidden="true">·</span> Shared Margins{' '}
-            <span aria-hidden="true">·</span> Spoiler-safe
+        <div className="mx-auto max-w-[780px] text-center space-y-5">
+          <p className="mx-auto max-w-[54ch] text-xs font-medium leading-relaxed tracking-wide text-[#6B645F]">
+            For the group chat that keeps saying "we should start a book club."
           </p>
 
           <h1
+            id="hero-heading"
             className="marge-font-source-serif font-semibold tracking-tight text-[#1C1917] leading-[1.06]"
             style={{
               fontSize: 'clamp(2.35rem, 4.1vw, 3.65rem)',
               textWrap: 'balance',
             }}
           >
-            Read the same book with friends—without a single spoiler.
+            You both stopped at the same sentence.
           </h1>
 
-          <p className="mx-auto max-w-[54ch] text-[15px] sm:text-[16px] leading-[1.65] text-[#4E4843]">
-            Marge keeps your books privately on your device. Friends in your circle leave highlights
-            and margin notes, and you see each one when you reach the page where it was written.
+          <p className="mx-auto max-w-[56ch] text-[15px] sm:text-[16px] leading-[1.65] text-[#4E4843]">
+            Read a book with your friends, each at your own pace. Reach the line that got you, and
+            find out it got them too: their highlight, their note, right there in the margin.
           </p>
 
-          <div className="flex flex-wrap items-center justify-center gap-3.5 pt-1">
-            <button
-              type="button"
-              onClick={onOpenLibrary}
-              className="inline-flex min-h-[44px] items-center gap-2 rounded-lg bg-[#1C1917] px-5 py-2.5 text-sm font-medium text-[#FAF8F5] transition-colors duration-150 hover:bg-[#332E2A] active:scale-[0.98] whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <span>{bookCount > 0 ? 'Open Your Library' : 'Open Your Shelf'}</span>
-              <ArrowRight className="h-4 w-4" aria-hidden="true" />
-            </button>
-
-            <button
-              type="button"
-              disabled={loadingSample}
-              onClick={onTrySampleBook}
-              className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-[#D8CFC2] bg-[#FAF8F5] px-4 py-2.5 text-sm font-medium text-[#1C1917] transition-colors duration-150 hover:border-[#B45309]/50 hover:bg-[#F3EFEA] disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <BookOpen className="h-4 w-4 text-[#B45309]" aria-hidden="true" />
-              <span>{loadingSample ? 'Opening Chapter I...' : 'Try Chapter I Live'}</span>
-            </button>
+          <div className="pt-1">
+            <LandingCtaButtons
+              bookCount={bookCount}
+              loadingSample={loadingSample}
+              onOpenLibrary={onOpenLibrary}
+              onTrySampleBook={onTrySampleBook}
+              prefix="hero"
+              align="center"
+            />
           </div>
 
           {sampleError && (
@@ -213,15 +212,11 @@ export function ParallaxHero({
           )}
 
           <p className="text-xs text-[#6B645F]">
-            Private on your device <span aria-hidden="true">·</span> Works offline{' '}
-            <span aria-hidden="true">·</span>{' '}
-            {bookCount > 0
-              ? `${bookCount} ${bookCount === 1 ? 'book' : 'books'} on your shelf`
-              : 'No account needed'}
+            Free for you and two friends <span aria-hidden="true">·</span> No account to try
           </p>
         </div>
 
-        {/* Responsive Real Marge Reader Showcase (Desktop / Tablet / Mobile native captures) */}
+        {/* Responsive real Marge Reader showcase (desktop / tablet / mobile native captures) */}
         <div
           data-testid="parallax-stage"
           className="relative mx-auto mt-9 sm:mt-11 max-w-[1040px] lg:px-6"
@@ -234,22 +229,16 @@ export function ParallaxHero({
                 mobileSrc="/previews/v2/marge-hero-mobile.mp4"
                 desktopReducedSrc={heroDesktopImg}
                 mobileReducedSrc={heroMobileImg}
-                alt="Looping demo of Marge Reader: a friend's margin thread opens beside the page, the reader reacts, highlights a line, leaves a margin note, and opens a second friend's note"
+                alt="Sample Marge Reader demo: a friend's margin note opens beside the page, the reader highlights a line, leaves a note, and plays a voice reaction"
                 windowTitle="Marge Reader · The Glass Archipelago"
                 priority
-                metaRight={
-                  <span className="inline-flex items-center gap-1.5 text-[#B45309]">
-                    <Shield className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Spoiler-safe</span>
-                  </span>
-                }
                 fallbackTitle="The Glass Archipelago — Marge Reader"
-                fallbackDetail="Distraction-free pages with spoiler-safe shared margins."
+                fallbackDetail="Pages with your friends' notes in the margin."
               />
             </div>
           </div>
 
-          {/* Left-top quiet floating margin card (desktop only so it never obscures the book text) */}
+          {/* Quiet floating sample note on desktop; in-flow note below the demo on phones. */}
           <div
             ref={plane2AScrollRef}
             data-parallax-plane="2a"
@@ -260,26 +249,20 @@ export function ParallaxHero({
               aria-label="Sample margin annotation"
               className="marge-gpu-isolated rounded-xl border border-[#DFD7CA] bg-[#F7F3EC] p-4 shadow-[0_18px_36px_-22px_rgba(28,25,23,0.3)]"
             >
-              <div className="flex items-center justify-between text-xs text-[#6B645F]">
-                <span className="font-medium text-[#1C1917]">Tomi</span>
-                <span className="marge-tabular text-[#B45309]">Unlocked · Ch. 1</span>
-              </div>
-              <p className="mt-2 text-[13px] leading-[1.55] text-[#3B3530]">
-                That opening line about the sea-stacks—unreal. I had to reread it twice.
-              </p>
+              <SampleMarginNote />
             </aside>
           </div>
-        </div>
 
-        <div className="mt-10 flex justify-center lg:mt-12">
-          <button
-            type="button"
-            onClick={onScrollToStory}
-            className="inline-flex min-h-[40px] items-center gap-2 text-xs font-medium tracking-wide text-[#6B645F] transition-colors hover:text-[#1C1917] cursor-pointer"
+          <p className="mt-4 text-center text-xs text-[#6B645F]">
+            Sample circle <span aria-hidden="true">·</span> The Glass Archipelago.
+          </p>
+
+          <aside
+            aria-label="Sample margin annotation"
+            className="mx-auto mt-4 w-full max-w-[348px] rounded-xl border border-[#DFD7CA] bg-[#F7F3EC] p-4 shadow-[0_18px_36px_-22px_rgba(28,25,23,0.3)] lg:hidden"
           >
-            <span>Explore inside Marge</span>
-            <ChevronDown className="h-4 w-4" aria-hidden="true" />
-          </button>
+            <SampleMarginNote />
+          </aside>
         </div>
       </div>
     </section>

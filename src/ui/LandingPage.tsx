@@ -1,10 +1,12 @@
 import { useCallback, useState } from 'react';
-import { GettingStartedFooter } from './GettingStartedFooter';
-import { InsideMargeSection } from './InsideMargeSection';
-import { InteractiveSolutionsSection } from './InteractiveSolutionsSection';
+import { FriendNoteSection } from './FriendNoteSection';
+import { HowItStartsSection } from './HowItStartsSection';
 import { LandingNav } from './LandingNav';
 import { scrollBehavior } from './motion';
 import { ParallaxHero } from './ParallaxHero';
+import { PrivacyClosingSection } from './PrivacyClosingSection';
+import { ShareCardsSection } from './ShareCardsSection';
+import './landing.css';
 
 interface LandingPageProps {
   bookCount: number;
@@ -41,33 +43,29 @@ export function LandingPage({
     }
   }, [loadingSample, onTrySampleBook]);
 
+  const handleSampleClick = useCallback(() => {
+    void handleTrySample();
+  }, [handleTrySample]);
+
+  const landingActions = {
+    bookCount,
+    loadingSample,
+    onOpenLibrary,
+    onTrySampleBook: handleSampleClick,
+  };
+
   return (
-    <div className="marge-theme-paper marge-font-atkinson min-h-dvh bg-[#FAF8F5] text-[#1C1917]">
+    <div className="marge-theme-paper marge-font-atkinson marge-landing-root min-h-dvh overflow-x-clip bg-[#FAF8F5] text-[#1C1917]">
       <LandingNav
-        onOpenLibrary={onOpenLibrary}
+        {...landingActions}
         onNavigateSection={handleNavigateSection}
       />
       <main>
-        <ParallaxHero
-          bookCount={bookCount}
-          loadingSample={loadingSample}
-          sampleError={sampleError}
-          onOpenLibrary={onOpenLibrary}
-          onTrySampleBook={() => void handleTrySample()}
-          onScrollToStory={() => handleNavigateSection('inside-marge')}
-        />
-        <InsideMargeSection
-          loadingSample={loadingSample}
-          onOpenLibrary={onOpenLibrary}
-          onTrySampleBook={() => void handleTrySample()}
-        />
-        <InteractiveSolutionsSection />
-        <GettingStartedFooter
-          loadingSample={loadingSample}
-          onOpenLibrary={onOpenLibrary}
-          onTrySampleBook={() => void handleTrySample()}
-          onNavigateSection={handleNavigateSection}
-        />
+        <ParallaxHero {...landingActions} sampleError={sampleError} />
+        <FriendNoteSection />
+        <ShareCardsSection />
+        <HowItStartsSection {...landingActions} />
+        <PrivacyClosingSection {...landingActions} />
       </main>
     </div>
   );

@@ -2,25 +2,37 @@ import { useEffect, useRef, useState } from 'react';
 import { Menu, X } from 'lucide-react';
 import { runCompositorWaapi } from './animeMotion';
 import { ANIME_PAPER_EASE, ANIME_PAPER_EXIT_EASE, ANIME_TIMING_MS } from './landingParallax';
+import { getNavCta, type LandingActionProps } from './landingCtas';
 import { useDeviceMotionProfile } from './useParallaxSection';
 
-interface LandingNavProps {
-  onOpenLibrary: () => void;
+interface LandingNavProps extends LandingActionProps {
   onNavigateSection: (sectionId: string) => void;
 }
 
 const NAV_LINKS = [
-  { id: 'inside-marge', label: 'Inside Marge' },
-  { id: 'spoiler-safe', label: 'Spoiler-safe' },
-  { id: 'voice-memos', label: 'Voice Notes' },
-  { id: 'start', label: 'How It Starts' },
+  { id: 'margin', label: "A friend's note" },
+  { id: 'cards', label: 'Share cards' },
+  { id: 'start', label: 'How it starts' },
+  { id: 'privacy', label: 'Privacy' },
 ] as const;
 
-export function LandingNav({ onOpenLibrary, onNavigateSection }: LandingNavProps) {
+export function LandingNav({
+  bookCount,
+  loadingSample,
+  onOpenLibrary,
+  onTrySampleBook,
+  onNavigateSection,
+}: LandingNavProps) {
   const [mobileOpen, setMobileOpen] = useState(false);
   const { reducedMotion } = useDeviceMotionProfile();
   const drawerRef = useRef<HTMLElement | null>(null);
   const hasMountedRef = useRef(false);
+  const navCta = getNavCta({
+    bookCount,
+    loadingSample,
+    onOpenLibrary,
+    onTrySampleBook,
+  });
 
   useEffect(() => {
     const drawer = drawerRef.current;
@@ -66,7 +78,7 @@ export function LandingNav({ onOpenLibrary, onNavigateSection }: LandingNavProps
 
   return (
     <header className="sticky top-0 z-30 safe-top border-b border-[#E5DFD5] bg-[#FAF8F5]">
-      <div className="mx-auto flex h-14 max-w-[1200px] items-center justify-between gap-8 px-4 sm:px-6 lg:px-8">
+      <div className="mx-auto flex h-14 max-w-[1200px] items-center justify-between gap-4 px-4 sm:gap-6 sm:px-6 lg:px-8">
         <a
           href="#top"
           onClick={(e) => {
@@ -80,7 +92,7 @@ export function LandingNav({ onOpenLibrary, onNavigateSection }: LandingNavProps
 
         <nav
           aria-label="Landing page sections"
-          className="hidden md:flex items-center gap-8 text-sm font-medium text-[#6B645F]"
+          className="hidden md:flex items-center gap-5 lg:gap-7 text-sm font-medium text-[#6B645F]"
         >
           {NAV_LINKS.map((link) => (
             <a
@@ -100,10 +112,13 @@ export function LandingNav({ onOpenLibrary, onNavigateSection }: LandingNavProps
         <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
-            onClick={onOpenLibrary}
-            className="min-h-[40px] rounded-lg bg-[#1C1917] px-4 py-2 text-sm font-medium text-[#FAF8F5] transition-colors duration-150 hover:bg-[#332E2A] active:scale-[0.98] whitespace-nowrap shrink-0 cursor-pointer"
+            data-testid="nav-cta"
+            onClick={navCta.onClick}
+            disabled={navCta.disabled}
+            aria-busy={navCta.busy || undefined}
+            className="min-h-[44px] rounded-lg bg-[#1C1917] px-4 py-2 text-sm font-medium text-[#FAF8F5] transition-colors duration-150 hover:bg-[#332E2A] active:scale-[0.98] disabled:opacity-60 disabled:active:scale-100 whitespace-nowrap shrink-0 cursor-pointer"
           >
-            Open Library
+            {navCta.label}
           </button>
           <button
             type="button"

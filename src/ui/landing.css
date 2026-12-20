@@ -1,0 +1,11 @@
+/* Landing-page-only styles. Prefix every rule with marge-landing so app screens are untouched. */
+
+.marge-landing-display {
+  font-family: "Source Serif 4", Georgia, Cambria, serif;
+  font-weight: 600;
+  font-size: clamp(2.5rem, 7.5vw, 4.5rem);
+  line-height: 1.05;
+  letter-spacing: -0.02em;
+  text-wrap: balance;
+  color: #1C1917;
+}
