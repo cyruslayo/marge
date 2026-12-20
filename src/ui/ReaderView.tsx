@@ -1115,6 +1115,9 @@ export function ReaderView({
         hasActiveGroup={isSyncedGroup}
         isBookmarked={isCurrentBookmarked}
         onToggleBookmark={() => void toggleCurrentBookmark()}
+        listening={readAloud.status !== 'idle'}
+        readAloudSupported={readAloud.supported}
+        onToggleListen={toggleReadAloud}
         remainingChapterWords={remainingWords.chapter}
         remainingBookWords={remainingWords.book}
         onBack={() => {
@@ -1223,9 +1226,6 @@ export function ReaderView({
         prefs={prefs}
         onClose={() => setActiveSheet('none')}
         onUpdatePrefs={updatePrefs}
-        listening={readAloud.status !== 'idle'}
-        readAloudSupported={readAloud.supported}
-        onToggleListen={toggleReadAloud}
       />
 
       {activeSheet === 'group' && (
