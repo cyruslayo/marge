@@ -39,6 +39,12 @@ const ASPECT_OPTIONS: Array<{ value: CardAspect; label: string; hint: string }> 
   { value: 'post', label: 'Post', hint: '4:5' },
 ];
 
+/**
+ * The format and theme pickers are hidden: the card uses one default of each. The code stays,
+ * so the pickers can come back without rewriting them.
+ */
+const SHOW_CARD_PICKERS = false;
+
 export function ShareCardSheet({
   open,
   request,
@@ -235,6 +241,7 @@ export function ShareCardSheet({
           </div>
         </div>
 
+        {SHOW_CARD_PICKERS && (
         <div className="space-y-1.5">
           <span className="block text-[11px] font-semibold uppercase tracking-wider marge-muted">
             Format
@@ -269,7 +276,9 @@ export function ShareCardSheet({
             })}
           </div>
         </div>
+        )}
 
+        {SHOW_CARD_PICKERS && (
         <div className="space-y-1.5">
           <span className="block text-[11px] font-semibold uppercase tracking-wider marge-muted">
             Theme
@@ -310,6 +319,7 @@ export function ShareCardSheet({
             })}
           </div>
         </div>
+        )}
 
         {note && (
           <button

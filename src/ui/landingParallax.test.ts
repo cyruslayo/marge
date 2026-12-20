@@ -170,7 +170,7 @@ describe('landingParallax pure calculations & 60-120fps motion rules', () => {
     expect(computePointerTilt(0.5, -1, 8, false)).toEqual({ x: 0, y: 0 });
   });
 
-  it('resolves scrollytelling beats, Spoiler Shield visibility, and voice memo clock', () => {
+  it('resolves scrollytelling beats, spoiler-safe visibility, and voice memo clock', () => {
     expect(resolveActiveBeat(0, 4)).toBe(0);
     expect(resolveActiveBeat(0.55, 4)).toBe(2);
     expect(resolveActiveBeat(1, 4)).toBe(3);

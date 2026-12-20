@@ -106,7 +106,16 @@ const buttonWithText = (text: string) =>
 const labelled = (label: string) =>
   document.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`);
 
-const chip = (label: string, count: number) => buttonWithText(`${label} ${count}`);
+const viewButton = () => document.querySelector<HTMLButtonElement>('button[aria-label^="View:"]');
+
+/** Opens the View menu and picks one sort, filter or layout option by its label. */
+async function chooseView(label: string) {
+  await click(viewButton());
+  const item = Array.from(document.querySelectorAll<HTMLElement>('[role="menuitemradio"]')).find(
+    (b) => (b.textContent ?? '').startsWith(label)
+  );
+  await click(item ?? null);
+}
 
 const searchInput = () =>
   document.querySelector<HTMLInputElement>('input[type="search"]');
@@ -140,6 +149,7 @@ beforeEach(() => {
     listDocumentsMissingMeta: async () => [],
     listDocuments: async () => [],
     listDeletedDocuments: async () => [],
+    searchLibrary: async () => [],
     upsertDocumentMeta: async () => ({ ok: true }),
     deleteDocument: async (hash: string) => {
       backend.calls.push(`delete:${hash}`);
@@ -190,35 +200,82 @@ describe('library toolbar', () => {
     expect(document.body.textContent).not.toContain('Continue Reading');
   });
 
-  it('shows only finished books when the Finished chip is pressed', async () => {
+  it('shows only finished books when Finished is chosen in the View menu', async () => {
     await mount();
-    await click(chip('Finished', 1));
+    await chooseView('Finished');
     expect(titles()).toEqual(['Alpha Quest']);
-    expect(chip('Finished', 1)!.getAttribute('aria-pressed')).toBe('true');
-    expect(chip('All', 3)!.getAttribute('aria-pressed')).toBe('false');
+    expect(viewButton()!.getAttribute('aria-label')).toBe('View: Recently read, Finished, grid layout');
+  });
+
+  it('keeps one search box and no separate full-text search button', async () => {
+    await mount();
+    expect(document.querySelectorAll('input[type="search"]')).toHaveLength(1);
+    expect(labelled('Full-text search')).toBeNull();
+    expect(buttonWithText('Find')).toBeNull();
+  });
+
+  it('offers one row to search the notes for the current query', async () => {
+    await mount();
+    expect(document.body.textContent).not.toContain('Search your notes for');
+    await type('gam');
+    expect(buttonWithText('Search your notes for “gam”')).not.toBeNull();
+    expect(
+      Array.from(document.querySelectorAll('button')).filter((b) =>
+        (b.textContent ?? '').startsWith('Search your notes for')
+      )
+    ).toHaveLength(1);
+  });
+
+  it('opens the full-text notes search prefilled with the query from the notes row', async () => {
+    await mount();
+    await type('gam');
+    await click(buttonWithText('Search your notes for “gam”'));
+    let input: HTMLInputElement | null = null;
+    for (let i = 0; i < 200 && !input; i++) {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      });
+      input = document.querySelector<HTMLInputElement>('input[aria-label="Search query"]');
+    }
+    expect(input).not.toBeNull();
+    expect(input!.value).toBe('gam');
+  });
+
+  it('opens the Import menu with a book file item and a Kindle or Readwise item', async () => {
+    await mount();
+    const importButton = Array.from(
+      document.querySelectorAll<HTMLButtonElement>('button[aria-haspopup="menu"]')
+    ).find((b) => (b.textContent ?? '').includes('Import'));
+    await click(importButton ?? null);
+    const menu = document.querySelector('[role="menu"][aria-label="Import"]');
+    expect(menu).not.toBeNull();
+    expect(
+      Array.from(menu!.querySelectorAll('[role="menuitem"]')).map((item) => item.textContent)
+    ).toEqual(['Book file (EPUB, PDF, DOCX, Markdown)', 'Highlights from Kindle or Readwise']);
+  });
+
+  it('opens the shelf manager from Manage shelves in the View menu', async () => {
+    await mount();
+    await click(viewButton());
+    const manage = Array.from(document.querySelectorAll<HTMLElement>('[role="menuitem"]')).find(
+      (b) => b.textContent === 'Manage shelves…'
+    );
+    await click(manage ?? null);
+    expect(document.body.textContent).toContain('Group books your way');
   });
 
   it('reorders the books when the sort is changed to Title', async () => {
     await mount();
-    await click(document.querySelector('button[aria-haspopup="menu"]'));
-    const titleItem = Array.from(document.querySelectorAll('[role="menuitemradio"]')).find(
-      (b) => b.textContent === 'Title'
-    );
-    await click(titleItem ?? null);
+    await chooseView('Title');
     expect(titles()).toEqual(['Alpha Quest', 'Beta Tales', 'Gamma Notes']);
-    expect(document.querySelector('button[aria-haspopup="menu"]')!.textContent).toContain('Title');
+    expect(viewButton()!.getAttribute('aria-label')).toBe('View: Title, All, grid layout');
   });
 
   it('saves sort, filter and view to localStorage, but not the search text', async () => {
     await mount();
-    await click(document.querySelector('button[aria-haspopup="menu"]'));
-    await click(
-      Array.from(document.querySelectorAll('[role="menuitemradio"]')).find(
-        (b) => b.textContent === 'Progress'
-      ) ?? null
-    );
-    await click(chip('In a circle', 0));
-    await click(labelled('List view'));
+    await chooseView('Progress');
+    await chooseView('In a circle');
+    await chooseView('List');
     await type('gam');
 
     const saved = JSON.parse(window.localStorage.getItem('marge:library-prefs') ?? '{}');
@@ -232,8 +289,7 @@ describe('library toolbar', () => {
       JSON.stringify({ sort: 'title', filter: 'finished', view: 'list' })
     );
     await mount();
-    expect(chip('Finished', 1)!.getAttribute('aria-pressed')).toBe('true');
-    expect(labelled('List view')!.getAttribute('aria-pressed')).toBe('true');
+    expect(viewButton()!.getAttribute('aria-label')).toBe('View: Title, Finished, list layout');
     expect(titles()).toEqual(['Alpha Quest']);
   });
 
@@ -271,11 +327,11 @@ describe('library toolbar', () => {
 
   it('resets the filter when the empty state button is pressed', async () => {
     await mount();
-    await click(chip('Finished', 1));
+    await chooseView('Finished');
     await type('gamma');
     expect(titles()).toEqual([]);
     await click(buttonWithText('Clear search & filters'));
-    expect(chip('All', 3)!.getAttribute('aria-pressed')).toBe('true');
+    expect(viewButton()!.getAttribute('aria-label')).toBe('View: Recently read, All, grid layout');
   });
 
   it('removes the selected books in select mode and leaves selection mode', async () => {

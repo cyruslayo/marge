@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { FEATURES } from '../config/features';
 import {
   initializePaystack,
   redeemPromoCode,
@@ -30,22 +31,31 @@ interface UpgradeSheetProps {
 
 const CHANNELS = 'Bank Transfer · OPay · PalmPay · USSD · Cards';
 
+// Parked features (Simplicity audit 4.x) are only advertised while their flag is on.
 const PRO_BENEFITS = [
   'Unlimited Reading Circles',
   'Up to 50 readers in every Circle',
   'Unlimited voice memos',
-  'Live Stage: Laser + Live Voice',
+  ...(FEATURES.liveStage ? ['Live Stage: Laser + Live Voice'] : []),
   'Club Archive publishing',
 ];
 
 const AUTHOR_BENEFITS = [
-  'Author-hosted manuscript for up to 50 beta readers',
-  'Unlimited voice memos and Live Stage',
-  'Editorial Beta Studio: progress, friction analytics & dossier',
-  'Structured chapter + final feedback forms',
-  'Draft revision migration across editions',
-  '90-day beta cohort',
+  ...(FEATURES.authorBeta ? ['Author-hosted manuscript for up to 50 beta readers'] : []),
+  FEATURES.liveStage ? 'Unlimited voice memos and Live Stage' : 'Unlimited voice memos',
+  ...(FEATURES.authorBeta
+    ? [
+        'Editorial Beta Studio: progress, friction analytics & dossier',
+        'Structured chapter + final feedback forms',
+        'Draft revision migration across editions',
+        '90-day beta cohort',
+      ]
+    : []),
 ];
+
+const SPONSOR_PERKS = FEATURES.liveStage
+  ? 'unlimited voice memos and Live Stage'
+  : 'unlimited voice memos';
 
 interface PlanCard {
   sku: Exclude<BillingSku, 'edition_purchase'>;
@@ -117,6 +127,10 @@ export function UpgradeSheet({
   onNeedSignIn,
   onUpgraded,
 }: UpgradeSheetProps) {
+  // Author Beta Pass is parked (Simplicity audit): fall back to Book Club Pro.
+  const effectiveTier: PaidTier =
+    tier === 'author_pass' && !FEATURES.authorBeta ? 'book_club_pro' : tier;
+  const visiblePlans = PLANS.filter((plan) => plan.sku !== 'author_pass' || FEATURES.authorBeta);
   const [busySku, setBusySku] = useState<BillingSku | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -245,8 +259,7 @@ export function UpgradeSheet({
             <p className="marge-serif text-base font-semibold">Sponsor this Circle</p>
             <p className="mt-1 text-xs">
               Pay ₦2,000 and the host gets 30 more days of Book Club Pro — up to 50 seats,
-              unlimited voice memos and Live Stage. The host keeps their own plan; you get the
-              receipt.
+              {SPONSOR_PERKS}. The host keeps their own plan; you get the receipt.
             </p>
           </div>
         )}
@@ -278,10 +291,10 @@ export function UpgradeSheet({
               <span>{CHANNELS}</span>
             </div>
 
-            {PLANS.map((plan) => {
+            {visiblePlans.map((plan) => {
               const highlighted =
-                (tier === 'author_pass' && plan.sku === 'author_pass') ||
-                (tier === 'book_club_pro' && plan.sku === 'book_club_pro_monthly');
+                (effectiveTier === 'author_pass' && plan.sku === 'author_pass') ||
+                (effectiveTier === 'book_club_pro' && plan.sku === 'book_club_pro_monthly');
               const disabled =
                 Boolean(busySku) || (plan.sku === 'author_pass' && !groupId);
               return (

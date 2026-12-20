@@ -6,6 +6,8 @@ interface ReadAloudBarProps {
   voices: SpeechSynthesisVoice[];
   voiceURI: string;
   activeBlockIndex: number | null;
+  /** The reader's toolbar is showing: sit above it rather than in the band kept for the bar. */
+  raised?: boolean;
   onTogglePlay: () => void;
   onPrev: () => void;
   onNext: () => void;
@@ -14,17 +16,30 @@ interface ReadAloudBarProps {
   onClose: () => void;
 }
 
+/** Gap between the bottom of the screen and the bar: room for the running footer below it. */
+const READ_ALOUD_BAR_BOTTOM = '2rem';
+
+/**
+ * Space the page keeps free at its bottom while the bar is open: the bar's height plus a gap,
+ * on top of the footer room the page already leaves.
+ */
+export const READ_ALOUD_BAR_RESERVE = '4.25rem';
+
 function rateLabel(rate: ReadAloudRate): string {
   return rate === 1 || rate === 2 ? `${rate.toFixed(1)}×` : `${rate}×`;
 }
 
-/** A compact floating pill above the reader footer while read-aloud is active. */
+/**
+ * A compact pill while read-aloud is active. It sits in a band kept free of text at the
+ * bottom of the page, just above the running footer, and lifts over the toolbar while it shows.
+ */
 export function ReadAloudBar({
   status,
   rate,
   voices,
   voiceURI,
   activeBlockIndex,
+  raised = false,
   onTogglePlay,
   onPrev,
   onNext,
@@ -44,7 +59,10 @@ export function ReadAloudBar({
         backgroundColor: 'var(--reader-surface, #FFFFFF)',
         borderColor: 'var(--reader-border, #E7E5E4)',
         color: 'var(--reader-text, #1C1917)',
-        bottom: 'calc(6.75rem + env(safe-area-inset-bottom, 0px))',
+        bottom: raised
+          ? 'calc(6.75rem + env(safe-area-inset-bottom, 0px))'
+          : `calc(${READ_ALOUD_BAR_BOTTOM} + env(safe-area-inset-bottom, 0px))`,
+        transition: 'bottom 200ms ease-out',
       }}
       className="fixed left-1/2 z-30 flex w-[calc(100%-1.5rem)] max-w-xl -translate-x-1/2 items-center gap-1.5 rounded-full border px-2 py-1.5 shadow-lg backdrop-blur-md animate-fade-in"
       role="group"

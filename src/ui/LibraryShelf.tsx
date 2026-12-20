@@ -55,7 +55,7 @@ import {
   type QueryContext,
 } from './libraryQuery';
 import { scrollBehavior } from './motion';
-import { FILTER_OPTIONS, LibraryToolbar, SelectionBar } from './LibraryToolbar';
+import { FILTER_OPTIONS, ImportMenu, LibraryToolbar, SelectionBar } from './LibraryToolbar';
 import { loadSampleBook } from './sampleBook';
 import { CircleIndicator } from './CircleIndicator';
 import { useLibraryCircles } from './useLibraryCircles';
@@ -96,6 +96,11 @@ const FromYourMarginsSheet = lazy(() =>
 );
 import { useBookDelete, useFinishPendingBookDeletions } from './useBookDelete';
 import { useMetaBackfill } from './useMetaBackfill';
+import { FEATURES } from '../config/features';
+import { countVisibleUnread } from './notificationVisibility';
+
+/** Discover (clubs and commentary tracks) is parked unless one of its parts is on. */
+const DISCOVER_ENABLED = FEATURES.discoverClubs || FEATURES.editionsMarketplace;
 
 /** The toast reads reader theme variables, which only the reader defines. */
 const TOAST_THEME = {
@@ -180,6 +185,7 @@ export function LibraryShelf({
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [unreadNotifications, setUnreadNotifications] = useState(0);
   const [ftsSearchOpen, setFtsSearchOpen] = useState(false);
+  const [notesSearchQuery, setNotesSearchQuery] = useState('');
   const [recallOpen, setRecallOpen] = useState(false);
   const [marginsOpen, setMarginsOpen] = useState(false);
   const recallViewerIds = useMemo(
@@ -193,7 +199,9 @@ export function LibraryShelf({
     if (typeof window === 'undefined') return null;
     return new URLSearchParams(window.location.search).get('edition');
   });
-  const [discoverOpen, setDiscoverOpen] = useState(() => Boolean(initialEditionId));
+  const [discoverOpen, setDiscoverOpen] = useState(
+    () => DISCOVER_ENABLED && Boolean(initialEditionId)
+  );
   const [commonplaceOpen, setCommonplaceOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [readerId] = useState(() => getClientUserId());
@@ -352,7 +360,8 @@ export function LibraryShelf({
     const refresh = () => {
       void getNotifications()
         .then((list) => {
-          if (!cancelled) setUnreadNotifications(list.unread_count);
+          // Count only what the inbox shows, so hidden kinds never inflate the bell.
+          if (!cancelled) setUnreadNotifications(countVisibleUnread(list.notifications));
         })
         .catch(() => {
           // Offline: keep the last badge count.
@@ -480,6 +489,8 @@ export function LibraryShelf({
   const showHero = defaultMode && !selecting;
   const heroDoc = showHero ? (visible[0] ?? null) : null;
   const listDocs = showHero ? visible.slice(1) : visible;
+  // Books and notes-only companions share one grid or list.
+  const shownCount = visible.length + visibleCompanions.length;
   const selectedDocs = visible.filter((doc) => selected.has(doc.cts_hash));
   const filterHeading =
     filter === 'all'
@@ -820,6 +831,13 @@ export function LibraryShelf({
         // Validate the parked payload before consuming the slot: invalid or
         // oversized shares stay parked and surface an error instead of being
         // silently dropped. Only an unreadable payload is discarded.
+        // Capture Anywhere is parked: with the flag off, a text/URL share is
+        // dropped rather than opening the capture sheet.
+        if (textCached && !cached && !FEATURES.captureAnywhere) {
+          await cache.delete(sharedTextUrl).catch(() => false);
+          return;
+        }
+
         if (textCached && !cached) {
           let payload: { title?: unknown; text?: unknown; url?: unknown } | null = null;
           try {
@@ -959,20 +977,6 @@ export function LibraryShelf({
           </div>
 
           <div className="flex items-center gap-1.5">
-            {documents.length > 0 && (
-              <button
-                type="button"
-                onClick={() => setFtsSearchOpen(true)}
-                aria-label="Full-text search"
-                className="flex min-h-[44px] items-center gap-1.5 rounded-xl px-3 text-sm font-medium text-stone-700 hover:bg-stone-200/50 cursor-pointer"
-              >
-                <svg viewBox="0 0 20 20" className="h-4 w-4 stroke-current" fill="none" strokeWidth="1.8">
-                  <circle cx="9" cy="9" r="5.5" />
-                  <path d="M13.2 13.2L17 17" strokeLinecap="round" />
-                </svg>
-                <span className="hidden sm:inline">Find</span>
-              </button>
-            )}
             <button
               type="button"
               onClick={() => setNotificationsOpen(true)}
@@ -996,15 +1000,19 @@ export function LibraryShelf({
                 </span>
               )}
             </button>
-            <button
-              type="button"
+            <ImportMenu
+              placement="below"
               disabled={importDisabled}
-              onClick={openPicker}
-              className="flex min-h-[44px] items-center gap-1.5 rounded-xl bg-stone-900 px-3.5 text-sm font-medium text-white shadow-xs transition-transform duration-100 ease-out hover:bg-stone-800 active:scale-[0.97] disabled:opacity-50 cursor-pointer"
-            >
-              <span>+</span>
-              <span>{ingesting ? 'Importing...' : 'Import'}</span>
-            </button>
+              buttonClassName="flex min-h-[44px] items-center gap-1.5 rounded-xl bg-stone-900 px-3.5 text-sm font-medium text-white shadow-xs transition-transform duration-100 ease-out hover:bg-stone-800 active:scale-[0.97] disabled:opacity-50 cursor-pointer"
+              label={
+                <>
+                  <span>+</span>
+                  <span>{ingesting ? 'Importing...' : 'Import'}</span>
+                </>
+              }
+              onBookFile={openPicker}
+              onReadingHistory={() => setReadingImportOpen(true)}
+            />
             <button
               type="button"
               onClick={() => onOpenAccount?.()}
@@ -1072,24 +1080,28 @@ export function LibraryShelf({
                 All notes
               </button>
             )}
-            <button
-              type="button"
-              disabled={!canImport}
-              onClick={() => {
-                setSharedCapture(null);
-                setCaptureOpen(true);
-              }}
-              className="flex min-h-[36px] items-center rounded-xl px-3 text-xs font-medium text-amber-900 hover:bg-amber-100/70 disabled:opacity-50 cursor-pointer"
-            >
-              Capture
-            </button>
-            <button
-              type="button"
-              onClick={() => setDiscoverOpen(true)}
-              className="flex min-h-[36px] items-center rounded-xl px-3 text-xs font-medium text-stone-700 hover:bg-stone-100 cursor-pointer"
-            >
-              Discover
-            </button>
+            {FEATURES.captureAnywhere && (
+              <button
+                type="button"
+                disabled={!canImport}
+                onClick={() => {
+                  setSharedCapture(null);
+                  setCaptureOpen(true);
+                }}
+                className="flex min-h-[36px] items-center rounded-xl px-3 text-xs font-medium text-amber-900 hover:bg-amber-100/70 disabled:opacity-50 cursor-pointer"
+              >
+                Capture
+              </button>
+            )}
+            {DISCOVER_ENABLED && (
+              <button
+                type="button"
+                onClick={() => setDiscoverOpen(true)}
+                className="flex min-h-[36px] items-center rounded-xl px-3 text-xs font-medium text-stone-700 hover:bg-stone-100 cursor-pointer"
+              >
+                Discover
+              </button>
+            )}
             {documents.length > 0 && (
               <button
                 type="button"
@@ -1102,30 +1114,7 @@ export function LibraryShelf({
           </nav>
         )}
 
-        {!loading && (
-          <section
-            aria-label="Import reading history"
-            className="flex flex-col gap-3 rounded-2xl border border-stone-200 bg-white/85 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between"
-          >
-            <div className="min-w-0">
-              <p className="text-sm font-medium text-stone-800">Already read on Kindle?</p>
-              <p className="mt-0.5 text-xs leading-relaxed text-stone-600">
-                Bring your Kindle or Readwise highlights and notes into Marge. Files are parsed on
-                this device — nothing is uploaded.
-              </p>
-            </div>
-            <button
-              type="button"
-              disabled={!canImport}
-              onClick={() => setReadingImportOpen(true)}
-              className="min-h-[40px] shrink-0 rounded-xl border border-stone-300 bg-white px-4 text-sm font-medium text-stone-800 transition-transform duration-100 ease-out hover:bg-stone-50 active:scale-[0.97] disabled:opacity-50 cursor-pointer"
-            >
-              Import reading history
-            </button>
-          </section>
-        )}
-
-        {!loading && (
+        {!loading && (FEATURES.smartSearch || FEATURES.resurfacing) && (
           <section
             aria-label="Recall and resurface"
             className="flex flex-col gap-3 rounded-2xl border border-stone-200 bg-white/85 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between"
@@ -1138,20 +1127,24 @@ export function LibraryShelf({
               </p>
             </div>
             <div className="flex shrink-0 flex-wrap gap-1.5">
-              <button
-                type="button"
-                onClick={() => setRecallOpen(true)}
-                className="min-h-[40px] rounded-xl bg-stone-900 px-4 text-sm font-medium text-white transition-transform duration-100 ease-out hover:bg-stone-800 active:scale-[0.97] cursor-pointer"
-              >
-                Recall search
-              </button>
-              <button
-                type="button"
-                onClick={() => setMarginsOpen(true)}
-                className="min-h-[40px] rounded-xl border border-stone-300 bg-white px-4 text-sm font-medium text-stone-800 transition-transform duration-100 ease-out hover:bg-stone-50 active:scale-[0.97] cursor-pointer"
-              >
-                From your margins
-              </button>
+              {FEATURES.smartSearch && (
+                <button
+                  type="button"
+                  onClick={() => setRecallOpen(true)}
+                  className="min-h-[40px] rounded-xl bg-stone-900 px-4 text-sm font-medium text-white transition-transform duration-100 ease-out hover:bg-stone-800 active:scale-[0.97] cursor-pointer"
+                >
+                  Recall search
+                </button>
+              )}
+              {FEATURES.resurfacing && (
+                <button
+                  type="button"
+                  onClick={() => setMarginsOpen(true)}
+                  className="min-h-[40px] rounded-xl border border-stone-300 bg-white px-4 text-sm font-medium text-stone-800 transition-transform duration-100 ease-out hover:bg-stone-50 active:scale-[0.97] cursor-pointer"
+                >
+                  From your margins
+                </button>
+              )}
             </div>
           </section>
         )}
@@ -1238,12 +1231,20 @@ export function LibraryShelf({
           </section>
         )}
 
-        {!loading && shelfDocs.length > 0 && (
+        {!loading && (shelfDocs.length > 0 || visibleCompanions.length > 0) && (
           <div className="space-y-3">
             <LibraryToolbar
               searchRef={searchRef}
               search={search}
               onSearchChange={setSearch}
+              onSearchNotes={(query) => {
+                setNotesSearchQuery(query);
+                setFtsSearchOpen(true);
+              }}
+              onManageShelves={() => {
+                setShelfError(null);
+                setShelfManagerOpen(true);
+              }}
               sort={sort}
               onSortChange={(next) => setPrefs((p) => ({ ...p, sort: next }))}
               filter={filter}
@@ -1257,7 +1258,7 @@ export function LibraryShelf({
           </div>
         )}
 
-        {!loading && documents.length > 0 && (
+        {!loading && shelves.length > 0 && (
           <div
             role="group"
             aria-label="Custom shelves"
@@ -1297,16 +1298,6 @@ export function LibraryShelf({
                 </button>
               );
             })}
-            <button
-              type="button"
-              onClick={() => {
-                setShelfError(null);
-                setShelfManagerOpen(true);
-              }}
-              className="flex min-h-[34px] shrink-0 items-center rounded-full border border-dashed border-stone-300 bg-white px-3 text-xs font-medium text-stone-600 hover:border-stone-400 hover:text-stone-900 cursor-pointer"
-            >
-              + New shelf
-            </button>
           </div>
         )}
 
@@ -1348,7 +1339,7 @@ export function LibraryShelf({
           <p className="mt-1 text-xs text-stone-500">
             {temporary
               ? 'See the notice at the top of the page.'
-              : 'Stored privately on this device with spoiler-shielded margin notes & voice memos.'}
+              : 'Stored privately on this device, with margin notes your circle sees when they reach the page.'}
           </p>
         </section>
 
@@ -1405,42 +1396,38 @@ export function LibraryShelf({
               >
                 {ingesting ? 'Opening...' : 'Try Sample Circle'}
               </button>
-              <button
-                type="button"
+              <ImportMenu
+                placement="below"
                 disabled={importDisabled}
-                onClick={openPicker}
-                className="min-h-[44px] rounded-xl border border-stone-300 bg-white px-5 text-sm font-medium text-stone-800 transition-transform duration-100 ease-out hover:bg-stone-50 active:scale-[0.97] disabled:opacity-50 cursor-pointer"
-              >
-                Import Book
-              </button>
-              <button
-                type="button"
-                disabled={importDisabled}
-                onClick={() => setReadingImportOpen(true)}
-                className="min-h-[44px] rounded-xl border border-stone-300 bg-white px-5 text-sm font-medium text-stone-800 transition-transform duration-100 ease-out hover:bg-amber-50 active:scale-[0.97] disabled:opacity-50 cursor-pointer"
-              >
-                Import reading history
-              </button>
-              <button
-                type="button"
-                disabled={!canImport}
-                onClick={() => {
-                  setSharedCapture(null);
-                  setCaptureOpen(true);
-                }}
-                className="min-h-[44px] rounded-xl border border-amber-300 bg-amber-50 px-5 text-sm font-medium text-amber-900 transition-transform duration-100 ease-out hover:bg-amber-100 active:scale-[0.97] disabled:opacity-50 cursor-pointer"
-              >
-                Capture a quote
-              </button>
+                buttonClassName="min-h-[44px] rounded-xl border border-stone-300 bg-white px-5 text-sm font-medium text-stone-800 transition-transform duration-100 ease-out hover:bg-stone-50 active:scale-[0.97] disabled:opacity-50 cursor-pointer"
+                label="Import Book"
+                onBookFile={openPicker}
+                onReadingHistory={() => setReadingImportOpen(true)}
+              />
+              {FEATURES.captureAnywhere && (
+                <button
+                  type="button"
+                  disabled={!canImport}
+                  onClick={() => {
+                    setSharedCapture(null);
+                    setCaptureOpen(true);
+                  }}
+                  className="min-h-[44px] rounded-xl border border-amber-300 bg-amber-50 px-5 text-sm font-medium text-amber-900 transition-transform duration-100 ease-out hover:bg-amber-100 active:scale-[0.97] disabled:opacity-50 cursor-pointer"
+                >
+                  Capture a quote
+                </button>
+              )}
             </div>
             <div className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs font-medium">
-              <button
-                type="button"
-                onClick={() => setDiscoverOpen(true)}
-                className="min-h-[32px] text-amber-800 underline decoration-amber-300 underline-offset-4 hover:text-amber-900 cursor-pointer"
-              >
-                Explore Open Clubs
-              </button>
+              {DISCOVER_ENABLED && (
+                <button
+                  type="button"
+                  onClick={() => setDiscoverOpen(true)}
+                  className="min-h-[32px] text-amber-800 underline decoration-amber-300 underline-offset-4 hover:text-amber-900 cursor-pointer"
+                >
+                  Explore Open Clubs
+                </button>
+              )}
               {!me?.user && onOpenAccount && (
                 <button
                   type="button"
@@ -1559,12 +1546,12 @@ export function LibraryShelf({
               ) : (
                 <h2 className="text-xs font-semibold uppercase tracking-wider text-stone-500">
                   {search.trim()
-                    ? `${visible.length} ${visible.length === 1 ? 'result' : 'results'}`
-                    : `${activeShelfName ?? filterHeading} (${visible.length})`}
+                    ? `${shownCount} ${shownCount === 1 ? 'result' : 'results'}`
+                    : `${activeShelfName ?? filterHeading} (${shownCount})`}
                 </h2>
               )}
 
-              {documents.length > 0 && listDocs.length === 0 && !showHero ? (
+              {documents.length > 0 && listDocs.length === 0 && visibleCompanions.length === 0 && !showHero ? (
                 <div className="rounded-2xl border border-stone-200 bg-white p-6 text-center space-y-3">
                   <p className="text-sm text-stone-700">
                     {search.trim() ? (
@@ -1605,6 +1592,14 @@ export function LibraryShelf({
                       onOpenBookmark={openBookmark}
                     />
                   ))}
+                  {visibleCompanions.map((record) => (
+                    <CompanionBookCard
+                      key={`companion-${record.id}`}
+                      record={record}
+                      view="list"
+                      onOpen={openCompanionRecord}
+                    />
+                  ))}
                 </div>
               ) : (
                 <div className="grid gap-3 sm:grid-cols-2">
@@ -1627,43 +1622,19 @@ export function LibraryShelf({
                       onOpenBookmark={openBookmark}
                     />
                   ))}
+                  {visibleCompanions.map((record) => (
+                    <CompanionBookCard
+                      key={`companion-${record.id}`}
+                      record={record}
+                      onOpen={openCompanionRecord}
+                    />
+                  ))}
                 </div>
               )}
             </section>
           </>
         )}
 
-        {visibleCompanions.length > 0 && (
-          <section aria-label="Companion books" className="space-y-2.5">
-            <div className="space-y-0.5">
-              <h2 className="text-xs font-semibold uppercase tracking-wider text-stone-500">
-                Imported companions ({visibleCompanions.length})
-              </h2>
-              <p className="text-xs text-stone-500">
-                Highlights brought in without an EPUB in Marge yet — open one to read its notebook
-                or link the book.
-              </p>
-            </div>
-            {view === 'list' ? (
-              <div className="space-y-2.5">
-                {visibleCompanions.map((record) => (
-                  <CompanionBookCard
-                    key={record.id}
-                    record={record}
-                    view="list"
-                    onOpen={openCompanionRecord}
-                  />
-                ))}
-              </div>
-            ) : (
-              <div className="grid gap-3 sm:grid-cols-2">
-                {visibleCompanions.map((record) => (
-                  <CompanionBookCard key={record.id} record={record} onOpen={openCompanionRecord} />
-                ))}
-              </div>
-            )}
-          </section>
-        )}
       </main>
 
       {/* Mobile Bottom Tab Bar */}
@@ -1683,17 +1654,21 @@ export function LibraryShelf({
             <span>Shelf</span>
           </button>
 
-          <button
-            type="button"
+          <ImportMenu
+            placement="above"
             disabled={importDisabled}
-            onClick={openPicker}
-            className="flex min-h-[52px] flex-col items-center justify-center gap-0.5 rounded-xl text-[11px] font-medium text-stone-700 active:scale-[0.97] active:bg-stone-200/60 disabled:opacity-50 cursor-pointer"
-          >
-            <svg viewBox="0 0 20 20" className="h-5 w-5 stroke-current" fill="none" strokeWidth="1.8">
-              <path d="M10 4v12M4 10h12" strokeLinecap="round" />
-            </svg>
-            <span>{ingesting ? 'Importing...' : 'Import'}</span>
-          </button>
+            buttonClassName="flex w-full min-h-[52px] flex-col items-center justify-center gap-0.5 rounded-xl text-[11px] font-medium text-stone-700 active:scale-[0.97] active:bg-stone-200/60 disabled:opacity-50 cursor-pointer"
+            label={
+              <>
+                <svg viewBox="0 0 20 20" className="h-5 w-5 stroke-current" fill="none" strokeWidth="1.8">
+                  <path d="M10 4v12M4 10h12" strokeLinecap="round" />
+                </svg>
+                <span>{ingesting ? 'Importing...' : 'Import'}</span>
+              </>
+            }
+            onBookFile={openPicker}
+            onReadingHistory={() => setReadingImportOpen(true)}
+          />
 
           {onOpenNotes && (
             <button
@@ -1922,16 +1897,18 @@ export function LibraryShelf({
             )}
           </div>
 
-          <button
-            type="button"
-            onClick={() => {
-              setInfoOpen(false);
-              setEditionsOpen(true);
-            }}
-            className="flex min-h-[44px] w-full items-center justify-center rounded-xl border border-stone-300 bg-white px-4 text-sm font-medium text-stone-800 hover:bg-stone-50 cursor-pointer"
-          >
-            Commentary Tracks (Living Editions)
-          </button>
+          {FEATURES.editionsMarketplace && (
+            <button
+              type="button"
+              onClick={() => {
+                setInfoOpen(false);
+                setEditionsOpen(true);
+              }}
+              className="flex min-h-[44px] w-full items-center justify-center rounded-xl border border-stone-300 bg-white px-4 text-sm font-medium text-stone-800 hover:bg-stone-50 cursor-pointer"
+            >
+              Commentary Tracks (Living Editions)
+            </button>
+          )}
 
           <button
             type="button"
@@ -1970,6 +1947,7 @@ export function LibraryShelf({
         <Suspense fallback={null}>
           <SearchSheet
             open
+            initialQuery={notesSearchQuery}
             onClose={() => setFtsSearchOpen(false)}
             onJumpToBlock={(ctsHash, blockIndex) => {
               const target = documents.find((d) => d.cts_hash === ctsHash);
@@ -1981,7 +1959,7 @@ export function LibraryShelf({
         </Suspense>
       )}
 
-      {recallOpen && (
+      {recallOpen && FEATURES.smartSearch && (
         <Suspense fallback={null}>
           <RecallSearchSheet
             open
@@ -2015,7 +1993,7 @@ export function LibraryShelf({
         </Suspense>
       )}
 
-      {marginsOpen && (
+      {marginsOpen && FEATURES.resurfacing && (
         <Suspense fallback={null}>
           <FromYourMarginsSheet
             open
@@ -2061,7 +2039,7 @@ export function LibraryShelf({
         </Suspense>
       )}
 
-      {discoverOpen && (
+      {discoverOpen && DISCOVER_ENABLED && (
         <Suspense fallback={null}>
           <DiscoverSheet
             open
@@ -2080,7 +2058,7 @@ export function LibraryShelf({
         </Suspense>
       )}
 
-      {editionsOpen && (
+      {editionsOpen && FEATURES.editionsMarketplace && (
         <Suspense fallback={null}>
           <EditionsSheet
             open
@@ -2234,7 +2212,7 @@ export function LibraryShelf({
         </div>
       </BottomSheet>
 
-      {captureOpen && (
+      {captureOpen && FEATURES.captureAnywhere && (
         <CaptureSheet
           open
           onClose={() => {

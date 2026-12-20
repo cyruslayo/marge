@@ -258,7 +258,7 @@ export function CompanionBookCard({ record, onOpen, view = 'grid' }: CompanionBo
           <p className="truncate text-xs text-stone-500">{companionMetaLine(record)}</p>
         </button>
         <span className="shrink-0 rounded-full border border-stone-200 bg-stone-50 px-2.5 py-1 text-[11px] font-medium text-stone-700">
-          {sourceBadge(record)}
+          Notes only
         </span>
       </div>
     );
@@ -280,7 +280,7 @@ export function CompanionBookCard({ record, onOpen, view = 'grid' }: CompanionBo
         </button>
         <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
           <span className="rounded-full border border-stone-200 bg-stone-50 px-2.5 py-0.5 text-[11px] font-medium text-stone-700">
-            {sourceBadge(record)} companion
+            Notes only
           </span>
           {record.placed_highlight_count > 0 && (
             <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-900">

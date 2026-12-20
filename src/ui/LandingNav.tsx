@@ -11,7 +11,7 @@ interface LandingNavProps {
 
 const NAV_LINKS = [
   { id: 'inside-marge', label: 'Inside Marge' },
-  { id: 'spoiler-shield', label: 'Spoiler Shield' },
+  { id: 'spoiler-safe', label: 'Spoiler-safe' },
   { id: 'voice-memos', label: 'Voice Notes' },
   { id: 'start', label: 'How It Starts' },
 ] as const;

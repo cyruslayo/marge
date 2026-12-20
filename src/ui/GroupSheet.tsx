@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { FEATURES } from '../config/features';
 import { DISCOVER_CATEGORIES } from '../core/discover';
 import { extractKeyFromHash, generateGroupKey, stripKeyFromHash } from '../core/e2ee';
 import { generateSigningKeyPair, signPayload } from '../core/signing';
@@ -26,8 +27,15 @@ import {
   uploadBlob,
 } from '../workers/syncClient';
 import { mediaClient, storageClient } from '../workers/workerClient';
+import {
+  circleRhythmClient,
+  formatFinishByLabel,
+  localTodayCivilDate,
+  planWithFinishBy,
+} from './circleRhythmClient';
 import { setTelemetryConsent } from './useReadingTelemetry';
 import { BottomSheet } from './BottomSheet';
+import { indexDocumentText } from './documentIndex';
 import { ProfileEditor } from './ProfileEditor';
 
 interface GroupSheetProps {
@@ -105,6 +113,8 @@ export function GroupSheet({
   const [listInDiscover, setListInDiscover] = useState(false);
   const [discoverCategory, setDiscoverCategory] = useState<string>(DISCOVER_CATEGORIES[0]);
   const [discoverDescription, setDiscoverDescription] = useState('');
+  // Discover listing is parked (Simplicity audit 4.9): never list a new circle publicly while off.
+  const discoverOn = FEATURES.discoverClubs && listInDiscover;
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [profile, setProfileState] = useState<ReaderProfile | null>(() => getProfile());
@@ -114,6 +124,9 @@ export function GroupSheet({
   const [kickTarget, setKickTarget] = useState<string | null>(null);
   const [confirmArchive, setConfirmArchive] = useState(false);
   const [circleBusy, setCircleBusy] = useState<string | null>(null);
+  // "Finish by" is the reading plan's target date (saved through the plan API).
+  const [finishBy, setFinishBy] = useState<string | null>(null);
+  const [finishByDraft, setFinishByDraft] = useState('');
 
   // Join-mode state
   const [joinMeta, setJoinMeta] = useState<GroupMeta | null>(null);
@@ -210,6 +223,11 @@ export function GroupSheet({
       language: ingested.language ?? null,
       cover_asset_id: ingested.cover_asset_id ?? null,
     });
+    // Index the new book's text so search finds it without a reload (see sampleBook.ts).
+    await mediaClient
+      .readCanonicalDocument(ingested.opfs_cts_path)
+      .then((canon) => indexDocumentText(storageClient, ingested.cts_hash, canon))
+      .catch(() => {});
     const updated = onDocumentsChanged ? await onDocumentsChanged() : await storageClient.listDocuments();
     const doc =
       updated.find((d) => d.cts_hash === ingested.cts_hash) ?? {
@@ -299,9 +317,9 @@ export function GroupSheet({
         host_user_id: userId,
         author_epub_key: authorEpubKey,
         host_public_jwk: hostPublicJwk,
-        is_public: listInDiscover,
-        category: listInDiscover ? discoverCategory : null,
-        description: listInDiscover ? discoverDescription.trim() || null : null,
+        is_public: discoverOn,
+        category: discoverOn ? discoverCategory : null,
+        description: discoverOn ? discoverDescription.trim() || null : null,
       });
       if (useE2ee) {
         const { keyB64 } = await generateGroupKey();
@@ -524,6 +542,29 @@ export function GroupSheet({
     };
   }, [open, sharedCircleId, createdGroup?.archived_at]);
 
+  // Any member can read the finish-by date; only the host edits it.
+  useEffect(() => {
+    if (!open || !sharedCircleId) {
+      setFinishBy(null);
+      setFinishByDraft('');
+      return;
+    }
+    let active = true;
+    circleRhythmClient
+      .getReadingPlan(sharedCircleId)
+      .then((res) => {
+        if (!active) return;
+        setFinishBy(res.plan?.targetDate ?? null);
+        setFinishByDraft(res.plan?.targetDate ?? '');
+      })
+      .catch(() => {
+        // No plan, or not readable from here: the finish-by line is simply not shown.
+      });
+    return () => {
+      active = false;
+    };
+  }, [open, sharedCircleId]);
+
   const accountUserId = me?.user?.id ?? null;
   const isCircleHost = Boolean(
     circleMeta &&
@@ -586,6 +627,28 @@ export function GroupSheet({
       `Join ${createdGroup?.title ?? 'my reading circle'} on Marge: ${inviteUrl}`
     );
     window.open(`https://wa.me/?text=${text}`, '_blank', 'noopener,noreferrer');
+  }
+
+  /** Sets (or clears, with null) the finish-by date by re-saving the reading plan. */
+  async function handleSaveFinishBy(nextDate: string | null) {
+    if (!sharedCircleId || !createdGroup) return;
+    setCircleBusy('finish-by');
+    setError(null);
+    try {
+      const current = await circleRhythmClient.getReadingPlan(sharedCircleId);
+      const plan = planWithFinishBy(current.plan, nextDate, {
+        title: createdGroup.title || 'Whole book',
+        weight: 1,
+        startDate: localTodayCivilDate(),
+      });
+      const saved = await circleRhythmClient.putReadingPlan(sharedCircleId, plan);
+      setFinishBy(saved.plan?.targetDate ?? null);
+      setFinishByDraft(saved.plan?.targetDate ?? '');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not save the finish date');
+    } finally {
+      setCircleBusy(null);
+    }
   }
 
   async function handleRotateInviteLink() {
@@ -840,19 +903,21 @@ export function GroupSheet({
                     readers, not a lock.
                   </span>
                 </label>
-                <label className="flex items-start gap-2.5 text-xs leading-relaxed text-stone-700 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={betaTelemetryConsent}
-                    onChange={(e) => setBetaTelemetryConsent(e.target.checked)}
-                    className="mt-0.5 h-4 w-4 shrink-0 accent-amber-700"
-                  />
-                  <span>
-                    Share reading time (optional): counts time per passage and re-reads,
-                    aggregated across readers, to show the author where people stumble.
-                    Change anytime in Chapter Pulse.
-                  </span>
-                </label>
+                {FEATURES.pulseAnalytics && (
+                  <label className="flex items-start gap-2.5 text-xs leading-relaxed text-stone-700 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={betaTelemetryConsent}
+                      onChange={(e) => setBetaTelemetryConsent(e.target.checked)}
+                      className="mt-0.5 h-4 w-4 shrink-0 accent-amber-700"
+                    />
+                    <span>
+                      Share reading time (optional): counts time per passage and re-reads,
+                      aggregated across readers, to show the author where people stumble.
+                      Change anytime in Chapter Pulse.
+                    </span>
+                  </label>
+                )}
                 <button
                   type="button"
                   disabled={joining || !profile || !betaAck}
@@ -1131,6 +1196,54 @@ export function GroupSheet({
               )}
             </section>
 
+            {!circleArchived && (isCircleHost || finishBy) && (
+              <section className="space-y-2.5 rounded-2xl border border-stone-200 bg-white/80 p-3.5 text-stone-900">
+                <h3 className="text-[11px] font-semibold uppercase tracking-wider text-stone-500">
+                  Finish by
+                </h3>
+                {isCircleHost ? (
+                  <>
+                    <div className="flex flex-wrap gap-2">
+                      <input
+                        type="date"
+                        aria-label="Finish by date"
+                        value={finishByDraft}
+                        min={localTodayCivilDate()}
+                        disabled={circleBusy !== null}
+                        onChange={(e) => setFinishByDraft(e.target.value)}
+                        className="min-h-[40px] flex-1 rounded-xl border border-stone-300 bg-white px-3 text-xs text-stone-900"
+                      />
+                      <button
+                        type="button"
+                        disabled={
+                          circleBusy !== null || !finishByDraft || finishByDraft === (finishBy ?? '')
+                        }
+                        onClick={() => void handleSaveFinishBy(finishByDraft)}
+                        className="min-h-[40px] rounded-xl bg-stone-900 px-3 text-xs font-medium text-white disabled:opacity-50 cursor-pointer"
+                      >
+                        {circleBusy === 'finish-by' ? 'Saving...' : 'Save'}
+                      </button>
+                      {finishBy && (
+                        <button
+                          type="button"
+                          disabled={circleBusy !== null}
+                          onClick={() => void handleSaveFinishBy(null)}
+                          className="min-h-[40px] rounded-xl border border-stone-300 bg-white px-3 text-xs font-medium text-stone-800 disabled:opacity-50 cursor-pointer"
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
+                    <p className="text-[11px] leading-relaxed text-stone-500">
+                      Optional. Readers see the date on their Circle sheet.
+                    </p>
+                  </>
+                ) : (
+                  <p className="text-xs text-stone-700">{formatFinishByLabel(finishBy)}</p>
+                )}
+              </section>
+            )}
+
             {!circleArchived && isCircleHost && (
               <section className="space-y-2.5 rounded-2xl border border-stone-200 bg-white/80 p-3.5 text-stone-900">
                 <h3 className="text-[11px] font-semibold uppercase tracking-wider text-stone-500">
@@ -1211,6 +1324,10 @@ export function GroupSheet({
           </div>
         ) : (
           <div className="space-y-4">
+            {/* Mode picker: Author Beta Circle is parked (audit 4.x). With the flag off, the
+                picker is hidden and every new circle uses Book Club mode. Existing
+                author_beta circles still join through the join flow. */}
+            {FEATURES.authorBeta && (
             <div className="grid grid-cols-2 gap-2">
               <button
                 type="button"
@@ -1241,6 +1358,7 @@ export function GroupSheet({
                 <div className="mt-0.5 text-[11px] opacity-75">Host shares the manuscript with the circle</div>
               </button>
             </div>
+            )}
 
             {mode === 'byo_epub' ? (
               <p className="text-xs leading-relaxed opacity-80">
@@ -1297,17 +1415,19 @@ export function GroupSheet({
               </span>
             </label>
 
-            <label className="flex items-start gap-2.5 text-xs text-stone-700 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={listInDiscover}
-                onChange={(e) => setListInDiscover(e.target.checked)}
-                className="mt-0.5 h-4 w-4 accent-amber-700"
-              />
-              <span>List in Discover (Open Book Club)</span>
-            </label>
+            {FEATURES.discoverClubs && (
+              <label className="flex items-start gap-2.5 text-xs text-stone-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={listInDiscover}
+                  onChange={(e) => setListInDiscover(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 accent-amber-700"
+                />
+                <span>List in Discover (Open Book Club)</span>
+              </label>
+            )}
 
-            {listInDiscover && (
+            {discoverOn && (
               <div className="space-y-2.5 rounded-2xl border border-stone-200 bg-white/80 p-3.5 text-stone-900">
                 <label className="block space-y-1">
                   <span className="block text-[11px] font-semibold uppercase tracking-wide text-stone-500">

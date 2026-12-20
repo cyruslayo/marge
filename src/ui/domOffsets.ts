@@ -66,6 +66,63 @@ export function computeOffsetInBlock(
   return total;
 }
 
+/**
+ * The DOM position of a `block.text` offset inside `blockEl`: the inverse of
+ * `computeOffsetInBlock`. With bias 'start' an offset on a node boundary lands at the start of
+ * the following text node; with 'end', at the end of the preceding one.
+ */
+export function domPositionAtOffset(
+  blockEl: Element,
+  offset: number,
+  bias: 'start' | 'end' = 'start'
+): { node: Node; offset: number } | null {
+  const walker = walk(blockEl);
+  let total = 0;
+  let last: Text | null = null;
+  // The end of a text node exactly at `offset`, for when no text node starts there (a <br>).
+  let endingHere: { node: Node; offset: number } | null = null;
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    if (isSkipped(node)) continue;
+    if (node.nodeType === ELEMENT_NODE) {
+      const cellStart = (node as Element).getAttribute('data-cts-start');
+      if (cellStart !== null) total = Number(cellStart);
+      if ((node as Element).tagName === 'BR') total += 1;
+      continue;
+    }
+    if (node.nodeType !== TEXT_NODE) continue;
+    const text = node as Text;
+    const length = text.length;
+    const inside = bias === 'start' ? offset < total + length : offset <= total + length;
+    if (offset >= total && inside) return { node: text, offset: offset - total };
+    // A BR or a cell jump can skip past the offset: snap to the next text.
+    if (offset < total) return endingHere ?? { node: text, offset: 0 };
+    endingHere = offset === total + length ? { node: text, offset: length } : null;
+    total += length;
+    last = text;
+  }
+  return last ? { node: last, offset: last.length } : null;
+}
+
+/** A Range over `[start, end)` of `block.text` inside `blockEl`, or null when it has no text. */
+export function rangeForOffsets(blockEl: Element, start: number, end: number): Range | null {
+  const from = domPositionAtOffset(blockEl, start, 'start');
+  const to = domPositionAtOffset(blockEl, Math.max(start, end), 'end');
+  if (!from || !to) return null;
+  const range = blockEl.ownerDocument.createRange();
+  try {
+    range.setStart(from.node, from.offset);
+    range.setEnd(to.node, to.offset);
+  } catch {
+    return null;
+  }
+  return range;
+}
+
+/** Length of the book text inside `blockEl`, counted as `block.text` counts it. */
+export function blockTextLength(blockEl: Element): number {
+  return computeOffsetInBlock(blockEl, blockEl, blockEl.childNodes.length);
+}
+
 /** The part of an inline tree covering `[from, to)` of its flattened text. */
 export function sliceInlines(nodes: InlineNode[], from: number, to: number): InlineNode[] {
   const out: InlineNode[] = [];

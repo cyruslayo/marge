@@ -1,4 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import { FEATURES } from '../config/features';
 import { extractVaultFromUrl } from '../core/qrSvg';
 import { normalizeText } from '../core/textNormalize';
 import { isUnsortedRecord } from './captureFlow';
@@ -283,7 +284,8 @@ export default function App() {
     ) => {
       setUpgradeReason(reason ?? null);
       setUpgradeGroupId(groupId ?? null);
-      setUpgradeTier(tier);
+      // Author Beta Pass is parked: fall back to Book Club Pro while its flag is off.
+      setUpgradeTier(tier === 'author_pass' && !FEATURES.authorBeta ? 'book_club_pro' : tier);
       setUpgradeSponsorGroupId(sponsorGroupId ?? null);
       setUpgradeOpen(true);
     },

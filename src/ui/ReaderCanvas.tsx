@@ -6,6 +6,7 @@ import type { CanonicalBlock, InlineNode, TextSpan } from '../core/types';
 import type { VisibleAnnotation } from '../workers/rpcTypes';
 import { type BlockNode, groupBlocks } from './blockGroups';
 import { prefersReducedMotion } from './motion';
+import { READ_ALOUD_BAR_RESERVE } from './ReadAloudBar';
 import { sliceInlines } from './domOffsets';
 import { InlineThread, RosterContext } from './InlineThread';
 import {
@@ -99,6 +100,8 @@ interface ReaderCanvasProps {
   pulsedBlockIndex?: number | null;
   /** The paragraph read aloud right now, given a quiet editorial tint. */
   activeReadBlockIndex?: number | null;
+  /** Read-aloud's bar is open: keep the bottom of the page free of text for it. */
+  reserveReadAloudBar?: boolean;
 }
 
 function isTocLinkOnlyBlock(block: CanonicalBlock): boolean {
@@ -157,6 +160,7 @@ export function ReaderCanvas({
   onSelectBlock,
   pulsedBlockIndex = null,
   activeReadBlockIndex = null,
+  reserveReadAloudBar = false,
 }: ReaderCanvasProps) {
   const isPaginated = prefs.readingMode === 'paginated';
   const roster = useContext(RosterContext);
@@ -1329,7 +1333,10 @@ export function ReaderCanvas({
         className="flex h-dvh w-full flex-col overflow-hidden"
         style={{
           paddingTop: 'calc(env(safe-area-inset-top, 0px) + 34px)',
-          paddingBottom: 'calc(env(safe-area-inset-bottom, 0px) + 34px)',
+          // Pages reflow above read-aloud's bar while it is open, so no line sits under it.
+          paddingBottom: reserveReadAloudBar
+            ? `calc(env(safe-area-inset-bottom, 0px) + 34px + ${READ_ALOUD_BAR_RESERVE})`
+            : 'calc(env(safe-area-inset-bottom, 0px) + 34px)',
         }}
       >
         {loading && (

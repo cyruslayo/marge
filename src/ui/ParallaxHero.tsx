@@ -167,7 +167,7 @@ export function ParallaxHero({
         <div className="mx-auto max-w-[740px] text-center space-y-5">
           <p className="text-xs font-medium tracking-wide text-[#6B645F]">
             Local-First EPUB Reader <span aria-hidden="true">·</span> Shared Margins{' '}
-            <span aria-hidden="true">·</span> Spoiler Shield
+            <span aria-hidden="true">·</span> Spoiler-safe
           </p>
 
           <h1
@@ -181,8 +181,8 @@ export function ParallaxHero({
           </h1>
 
           <p className="mx-auto max-w-[54ch] text-[15px] sm:text-[16px] leading-[1.65] text-[#4E4843]">
-            Marge keeps your EPUBs privately on your device while letting friends leave highlights,
-            margin threads, and voice reactions that stay hidden until you reach that page.
+            Marge keeps your books privately on your device. Friends in your circle leave highlights
+            and margin notes, and you see each one when you reach the page where it was written.
           </p>
 
           <div className="flex flex-wrap items-center justify-center gap-3.5 pt-1">
@@ -240,11 +240,11 @@ export function ParallaxHero({
                 metaRight={
                   <span className="inline-flex items-center gap-1.5 text-[#B45309]">
                     <Shield className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Spoiler Shield On</span>
+                    <span>Spoiler-safe</span>
                   </span>
                 }
                 fallbackTitle="The Glass Archipelago — Marge Reader"
-                fallbackDetail="Distraction-free pages with spoiler-shielded shared margins."
+                fallbackDetail="Distraction-free pages with spoiler-safe shared margins."
               />
             </div>
           </div>

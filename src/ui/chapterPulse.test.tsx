@@ -15,6 +15,15 @@ const backend = vi.hoisted(() => ({
   progress: vi.fn(),
 }));
 
+// Lounge and Circle Rhythm are parked; these tests exercise them, so turn them on.
+vi.mock('../config/features', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../config/features')>();
+  return {
+    ...actual,
+    FEATURES: { ...actual.FEATURES, chapterLounge: true, circleRhythmSchedule: true },
+  };
+});
+
 vi.mock('../workers/workerClient', () => ({
   storageClient: backend.storage,
 }));

@@ -349,7 +349,7 @@ describe('Companion shelf + notebook', () => {
     });
     await flush();
     expect(document.body.textContent).toContain('Dune');
-    expect(document.body.textContent).toContain('Readwise companion');
+    expect(document.body.textContent).toContain('Notes only');
     expect(document.body.textContent).toContain('62%');
     const titleButton = [...document.querySelectorAll('button')].find((b) =>
       b.textContent?.includes('Dune')
@@ -617,8 +617,11 @@ describe('Companion on the shelf + all notes', () => {
       );
     });
     await flush();
-    expect(document.body.textContent).toContain('Imported companions (1)');
-    expect(document.body.textContent).toContain('Readwise companion');
+    // Companions sit in the normal shelf grid, marked Notes only, with no separate section.
+    expect(document.body.textContent).not.toContain('Imported companions');
+    expect(document.querySelector('[aria-label="Companion books"]')).toBeNull();
+    expect(document.body.textContent).toContain('Notes only');
+    expect(document.body.textContent).toContain('Dune');
     const openButton = [...document.querySelectorAll('button')].find((b) =>
       b.textContent?.includes('Dune')
     )!;

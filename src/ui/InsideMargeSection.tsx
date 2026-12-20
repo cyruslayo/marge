@@ -7,10 +7,6 @@ import circleDesktopImg from '../assets/screens-v2/marge-circles-desktop.png';
 import circleMobileImg from '../assets/screens-v2/marge-circles-mobile.png';
 import notebookDesktopImg from '../assets/screens-v2/marge-notebook-desktop.png';
 import notebookMobileImg from '../assets/screens-v2/marge-notebook-mobile.png';
-import discoverDesktopImg from '../assets/screens-v2/marge-discover-desktop.png';
-import discoverMobileImg from '../assets/screens-v2/marge-discover-mobile.png';
-import liveStageDesktopImg from '../assets/screens-v2/marge-live-stage-desktop.png';
-import liveStageMobileImg from '../assets/screens-v2/marge-live-stage-mobile.png';
 import { ResponsiveAppScreen } from './ResponsiveAppScreen';
 
 interface InsideMargeSectionProps {
@@ -41,8 +37,8 @@ const APP_SUBSECTIONS: readonly AppScreenSubsection[] = [
     label: 'Reader & Shared Margins',
     headline: 'Distraction-free pages with shared margins built right in.',
     detail:
-      'Swipe across any sentence to highlight, leave a margin comment, or record a voice reaction. Chapters, Display settings, Spoiler Shield, and Chapter Pulse stay tucked quietly at the bottom until you tap.',
-    windowTitle: 'The Glass Archipelago · Chapter I · Shield On',
+      'Swipe across any sentence to highlight, leave a margin comment, or record a voice reaction. Chapters, Display settings, and Circle stay tucked quietly at the bottom until you tap.',
+    windowTitle: 'The Glass Archipelago · Chapter I',
     desktopSrc: '/previews/v2/marge-reader-desktop.mp4',
     mobileSrc: '/previews/v2/marge-reader-mobile.mp4',
     desktopReducedSrc: readerDesktopImg,
@@ -56,7 +52,7 @@ const APP_SUBSECTIONS: readonly AppScreenSubsection[] = [
     label: 'Private Bookshelf',
     headline: 'Your entire library stays privately on your device.',
     detail:
-      'Drop any DRM-free EPUB into your shelf. Marge stores your books locally for offline reading, tracks progress automatically, and shows who is reading alongside you in each circle.',
+      'Import EPUB, PDF, DOCX, or Markdown files, or bring in Kindle and Readwise highlights. Marge stores your books locally for offline reading, tracks progress automatically, and shows who is reading alongside you in each circle.',
     windowTitle: 'Marge · Local Bookshelf · Offline Ready',
     desktopSrc: '/previews/v2/marge-shelf-desktop.mp4',
     mobileSrc: '/previews/v2/marge-shelf-mobile.mp4',
@@ -71,13 +67,13 @@ const APP_SUBSECTIONS: readonly AppScreenSubsection[] = [
     label: 'Private Reading Circles',
     headline: 'One invite link. Everyone brings their own copy.',
     detail:
-      'Create a BYO-EPUB Club or an Author Beta Circle in seconds. Only a cryptographic text fingerprint syncs to the relay—so margin notes align to the exact sentence across different editions.',
-    windowTitle: 'Reading Circle & Share · BYO-EPUB',
+      'Start a reading circle in seconds and share one invite link. Friends bring their own copy of the book. Only a cryptographic text fingerprint syncs to the relay—so margin notes align to the exact sentence across different editions.',
+    windowTitle: 'Reading Circle & Share',
     desktopSrc: '/previews/v2/marge-circles-desktop.mp4',
     mobileSrc: '/previews/v2/marge-circles-mobile.mp4',
     desktopReducedSrc: circleDesktopImg,
     mobileReducedSrc: circleMobileImg,
-    alt: 'Looping demo of Marge Reading Circle setup creating a reader profile, switching between Author Beta Circle and BYO-EPUB Club, and generating a live invite link',
+    alt: 'Looping demo of Marge reading circle setup creating a reader profile and generating a live invite link',
     ctaKind: 'sample',
   },
   {
@@ -86,43 +82,13 @@ const APP_SUBSECTIONS: readonly AppScreenSubsection[] = [
     label: 'Keepsake Notebook',
     headline: 'Every quote, reply, and voice memo kept in one archive.',
     detail:
-      'Search across every book, filter by friend or note type, keep ahead-of-page circle notes shielded until you catch up, jump back to any passage, or export your notebook to Markdown.',
-    windowTitle: 'All Notes · Spoiler-Shielded Archive',
+      'Search across every book, filter by friend or note type, keep circle notes from later pages hidden until you catch up, jump back to any passage, or export your notebook to Markdown.',
+    windowTitle: 'All Notes · Spoiler-safe Archive',
     desktopSrc: '/previews/v2/marge-notebook-desktop.mp4',
     mobileSrc: '/previews/v2/marge-notebook-mobile.mp4',
     desktopReducedSrc: notebookDesktopImg,
     mobileReducedSrc: notebookMobileImg,
-    alt: 'Looping demo of Marge Keepsake Notebook revealing spoiler-shielded notes ahead of your page, filtering by note type and friend, searching quotes, and jumping straight back to the passage',
-    ctaKind: 'library',
-  },
-  {
-    id: 'screen-discover',
-    index: '05.',
-    label: 'Discover & Director’s Commentary',
-    headline: 'Join open book clubs or read along with author commentary.',
-    detail:
-      'Browse open reading circles by interest, add a living commentary track to your copy, and step through notes right beside the chapter.',
-    windowTitle: 'Discover · Open Circles · Commentary Tracks',
-    desktopSrc: '/previews/v2/marge-discover-desktop.mp4',
-    mobileSrc: '/previews/v2/marge-discover-mobile.mp4',
-    desktopReducedSrc: discoverDesktopImg,
-    mobileReducedSrc: discoverMobileImg,
-    alt: 'Looping demo of Marge Discover browsing open reading circles by category, switching to Commentary Tracks, and stepping through Director’s Commentary inside the reader',
-    ctaKind: 'library',
-  },
-  {
-    id: 'screen-live-stage',
-    index: '06.',
-    label: 'Live Stage Read-Together',
-    headline: 'Host book club night right inside the chapter.',
-    detail:
-      'Start live voice with your circle, raise a hand to jump in, and sync everyone onto the exact same page together.',
-    windowTitle: 'Chapter Lounge · Live Stage · Synced Page',
-    desktopSrc: '/previews/v2/marge-live-stage-desktop.mp4',
-    mobileSrc: '/previews/v2/marge-live-stage-mobile.mp4',
-    desktopReducedSrc: liveStageDesktopImg,
-    mobileReducedSrc: liveStageMobileImg,
-    alt: 'Looping demo of Marge Live Stage starting live voice in a chapter, toggling Raise Hand, and triggering Sync Page so everyone lands on the same line',
+    alt: 'Looping demo of Marge Keepsake Notebook showing notes from later pages only once you reach them, filtering by note type and friend, searching quotes, and jumping straight back to the passage',
     ctaKind: 'library',
   },
 ] as const;
@@ -150,11 +116,11 @@ export function InsideMargeSection({
               textWrap: 'balance',
             }}
           >
-            Six quiet spaces built around the page itself.
+            Four quiet spaces built around the page itself.
           </h2>
           <p className="max-w-[54ch] text-[15px] sm:text-base leading-[1.68] text-[#5C554F]">
-            From your offline bookshelf to live book-club night inside the chapter, every screen
-            adapts cleanly to desktop, tablet, and phone.
+            From your offline bookshelf to reading circles beside each chapter, every screen adapts
+            cleanly to desktop, tablet, and phone.
           </p>
         </div>
 

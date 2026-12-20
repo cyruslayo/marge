@@ -169,12 +169,10 @@ describe('Margins and front matter', () => {
           progressPct: 1,
           chapterNumber: 1,
           chapterFraction: 0,
-          debriefMode: false,
           hasChapters: true,
           onBack: noop,
           onOpenToc: noop,
           onOpenTypography: noop,
-          onToggleSpoilerShield: noop,
           onScrubPage: noop,
         })
       );

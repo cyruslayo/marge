@@ -343,9 +343,11 @@ export function ActionDock({
     if (res) setReview(res);
   }
 
+  /** Leaves the recorder and returns to the note composer, which keeps any typed text. */
   function discardVoice() {
     cancelRecording();
-    onCancel();
+    setReview(null);
+    setMode('comment');
   }
 
   function openCommentComposer() {
@@ -356,7 +358,8 @@ export function ActionDock({
     setMode('comment');
   }
 
-  function openVoiceRecorder() {
+  /** The mic in the note composer: a voice memo is recorded from inside the note. */
+  function openVoiceNote() {
     if (isGuest) {
       onRequireAuth?.('Sign in free to record voice memos.');
       return;
@@ -493,10 +496,7 @@ export function ActionDock({
             </button>
           )}
           <button type="button" onClick={openCommentComposer} className={menuButton}>
-            Comment
-          </button>
-          <button type="button" onClick={openVoiceRecorder} className={menuButton}>
-            Voice
+            Note
           </button>
           {!onRemoveHighlight && isDictionaryCandidate(selection.anchor.exact) && (
             <button type="button" onClick={openDictionary} className={menuButton}>
@@ -535,7 +535,7 @@ export function ActionDock({
                         }}
                         className="flex min-h-[40px] w-full items-center rounded-lg px-2.5 text-left text-xs font-medium marge-hover cursor-pointer"
                       >
-                        Share Card
+                        Share image
                       </button>
                     )}
                     <button
@@ -606,7 +606,7 @@ export function ActionDock({
         {mode === 'comment' && (
           <div className="space-y-3">
             <span className="block text-xs font-semibold uppercase tracking-wider marge-muted">
-              Add margin note
+              Add note
             </span>
             <p
               style={{ borderColor: `var(--hl-${highlightColor}-solid, #D97706)` }}
@@ -624,18 +624,39 @@ export function ActionDock({
               placeholder="Write a thought for your reading circle..."
               className="w-full resize-none rounded-xl border marge-field p-3 text-base"
             />
-            <div className="flex justify-end gap-2">
-              <button type="button" onClick={onCancel} className={quiet}>
-                Cancel
-              </button>
+            <div className="flex items-center justify-between gap-2">
               <button
                 type="button"
-                disabled={saving || !commentText.trim()}
-                onClick={saveComment}
-                className={primary}
+                disabled={saving}
+                onClick={openVoiceNote}
+                aria-label="Record a voice note"
+                title="Record a voice note"
+                className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl marge-muted marge-hover transition-transform duration-100 ease-out active:scale-95 disabled:opacity-40 cursor-pointer"
               >
-                {saving ? 'Saving...' : 'Save'}
+                <svg
+                  viewBox="0 0 20 20"
+                  aria-hidden="true"
+                  className="h-5 w-5 stroke-current"
+                  fill="none"
+                  strokeWidth="1.7"
+                >
+                  <rect x="7.5" y="2.5" width="5" height="9" rx="2.5" />
+                  <path d="M4.5 9.5a5.5 5.5 0 0 0 11 0M10 15v2.5" strokeLinecap="round" />
+                </svg>
               </button>
+              <div className="flex gap-2">
+                <button type="button" onClick={onCancel} className={quiet}>
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={saving || !commentText.trim()}
+                  onClick={saveComment}
+                  className={primary}
+                >
+                  {saving ? 'Saving...' : 'Save'}
+                </button>
+              </div>
             </div>
           </div>
         )}
@@ -712,7 +733,7 @@ export function ActionDock({
         {mode === 'voice' && (
           <div className="space-y-3">
             <span className="block text-xs font-semibold uppercase tracking-wider marge-muted">
-              Offline voice memo
+              Voice note
             </span>
 
             <div className="space-y-2 rounded-2xl border marge-field p-3.5">
@@ -767,7 +788,7 @@ export function ActionDock({
               ) : (
                 <>
                   <button type="button" onClick={discardVoice} className={quiet}>
-                    {recStatus === 'recording' ? 'Discard' : 'Cancel'}
+                    {recStatus === 'recording' ? 'Discard' : 'Back to note'}
                   </button>
                   {recStatus === 'recording' ? (
                     <button
@@ -787,7 +808,7 @@ export function ActionDock({
                       Start Mic
                     </button>
                   )}
-                  {micError && (
+                  {micError && import.meta.env.DEV && (
                     <button
                       type="button"
                       disabled={recStatus === 'recording'}
