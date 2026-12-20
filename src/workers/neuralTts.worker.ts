@@ -11,6 +11,12 @@ interface SupertonicSynthesizeRequest {
   speed: number;
 }
 
+interface SupertonicWarmupRequest {
+  id: string;
+  type: 'warmup';
+  voice: KokoroVoiceId;
+}
+
 interface ProgressPayload {
   progress: number;
   phase: 'downloading' | 'initializing';
@@ -314,13 +320,28 @@ async function synthesizeChunks(
   return { pcm: concatWaveforms(segments, sampleRate), sampleRate };
 }
 
-addEventListener('message', async (event: MessageEvent<SupertonicSynthesizeRequest>) => {
+addEventListener(
+  'message',
+  async (event: MessageEvent<SupertonicSynthesizeRequest | SupertonicWarmupRequest>) => {
   const req = event.data;
-  if (!req || req.type !== 'synthesize' || typeof req.id !== 'string') return;
+  if (!req || typeof req.id !== 'string') return;
 
   const reportProgress: ProgressReporter = (payload) => {
     postMessage({ id: req.id, type: 'progress', ...payload });
   };
+
+  if (req.type === 'warmup') {
+    try {
+      // Pay runtime/model initialization cost while the reader is idle so the
+      // first Listen click only has to synthesize, not load the model.
+      await Promise.all([getSupertonicRuntime(reportProgress), getVoiceEmbedding(req.voice)]);
+    } catch {
+      // A later synthesize request will retry and surface the error to the UI.
+    }
+    return;
+  }
+
+  if (req.type !== 'synthesize') return;
 
   try {
     const chunks = chunkTextForSupertonic(req.text, 260);
@@ -379,4 +400,5 @@ addEventListener('message', async (event: MessageEvent<SupertonicSynthesizeReque
       error: err instanceof Error ? err.message : 'Supertonic speech synthesis failed',
     });
   }
-});
+  }
+);

@@ -330,6 +330,20 @@ export function synthesizeWithKokoro(
   return enqueueSynthesis(text, voice, speed, 'foreground', options);
 }
 
+/** Start loading/warming the model and voice embedding before the user hits Listen. */
+export function warmupKokoro(voice: KokoroVoiceId): void {
+  if (!isKokoroSupported()) return;
+  try {
+    getKokoroWorker().postMessage({
+      id: globalThis.crypto.randomUUID(),
+      type: 'warmup',
+      voice,
+    });
+  } catch {
+    // The next synthesize request will create the worker and report any error.
+  }
+}
+
 /**
  * Low-priority background prefetch for an upcoming sentence. No-ops until the
  * model is already loaded so we never trigger an unwanted download. Returns

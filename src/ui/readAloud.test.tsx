@@ -416,12 +416,7 @@ describe('useReadAloud (Kokoro neural TTS)', () => {
       );
       expect(player.unlock).toHaveBeenCalled();
       expect(player.play).toHaveBeenCalledTimes(1);
-      // Prefetch waits for the 250ms settle window so rapid skips/voice switches don't lock the worker.
-      expect(prefetch).not.toHaveBeenCalled();
-
-      await act(async () => {
-        vi.advanceTimersByTime(260);
-      });
+      // Lookahead starts immediately so the buffer is built while the first clip plays.
       expect(prefetch).toHaveBeenCalledWith('Second one.', 'F1', 1);
       expect(prefetch).toHaveBeenCalledWith('Third one.', 'F1', 1);
 
@@ -430,10 +425,6 @@ describe('useReadAloud (Kokoro neural TTS)', () => {
         await Promise.resolve();
       });
       expect(synthesize).toHaveBeenCalledWith('Second one.', 'F1', 1, expect.any(Object));
-
-      await act(async () => {
-        vi.advanceTimersByTime(260);
-      });
       expect(prefetch).toHaveBeenLastCalledWith('Third one.', 'F1', 1);
 
       await act(async () => {
@@ -466,28 +457,20 @@ describe('useReadAloud (Kokoro neural TTS)', () => {
     await unmount();
   });
 
-  it('cancels stale prefetch when switching voices inside the settle window', async () => {
-    vi.useFakeTimers();
-    try {
-      const { result, unmount } = await mountNeuralHook();
-      await act(async () => {
-        result.current!.start(0, 0);
-        await Promise.resolve();
-      });
-      await act(async () => {
-        vi.advanceTimersByTime(100);
-        result.current!.setVoice('supertonic:M1');
-        await Promise.resolve();
-      });
-      await act(async () => {
-        vi.advanceTimersByTime(300);
-      });
-      expect(prefetch).not.toHaveBeenCalledWith(expect.any(String), 'F1', 1);
-      expect(prefetch).toHaveBeenCalledWith('Second one.', 'M1', 1);
-      await unmount();
-    } finally {
-      vi.useRealTimers();
-    }
+  it('prefetches with the new voice after switching mid-playback', async () => {
+    const { result, unmount } = await mountNeuralHook();
+    await act(async () => {
+      result.current!.start(0, 0);
+      await Promise.resolve();
+    });
+    await act(async () => {
+      result.current!.setVoice('supertonic:M1');
+      await Promise.resolve();
+    });
+    expect(synthesize).toHaveBeenLastCalledWith('First one.', 'M1', 1, expect.any(Object));
+    expect(prefetch).toHaveBeenCalledWith('Second one.', 'M1', 1);
+    expect(prefetch).toHaveBeenCalledWith('Third one.', 'M1', 1);
+    await unmount();
   });
 
   it('reports download progress with MB and phase and clears it once playback starts', async () => {
@@ -616,7 +599,7 @@ describe('useReadAloud (Kokoro neural TTS)', () => {
   it('merges consecutive sentences into one lookahead utterance and tracks the active sentence', async () => {
     vi.useFakeTimers();
     try {
-      const cachedClip = { pcm: new Float32Array([0.1, 0.2]), sampleRate: 44100 };
+      const cachedClip = { pcm: new Float32Array(44100 * 3), sampleRate: 44100 };
       const shortDoc = {
         cts_hash: 'merge-book',
         blocks: [block(0, 'Aa. Bb. Cc. Dd.')],
@@ -726,10 +709,43 @@ describe('useReadAloud (Kokoro neural TTS)', () => {
     await unmount();
   });
 
+  it('pre-rolls a short first clip until the next chunk is cached before starting playback', async () => {
+    vi.useFakeTimers();
+    try {
+      const longClip = { pcm: new Float32Array(24000 * 3), sampleRate: 24000 };
+      let nextReady = false;
+      adapter.getCached = vi.fn((text: string) =>
+        text.startsWith('Second one.') && nextReady ? longClip : null
+      );
+      const enqueued: NeuralAudioCallbacks[] = [];
+      player.enqueue = vi.fn((_pcm, _rate, cbs) => {
+        enqueued.push(cbs);
+        return true;
+      });
+      player.hasScheduled = vi.fn(() => false);
+      const { result, unmount } = await mountNeuralHook();
+      await act(async () => {
+        result.current!.start(0, 0);
+        await Promise.resolve();
+      });
+      expect(player.play).not.toHaveBeenCalled();
+      expect(prefetch).toHaveBeenCalledWith('Second one.', 'F1', 1);
+      nextReady = true;
+      await act(async () => {
+        vi.advanceTimersByTime(60);
+      });
+      expect(player.play).toHaveBeenCalledTimes(1);
+      expect(enqueued).toHaveLength(1);
+      await unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('pre-schedules prefetched sentences gaplessly instead of restarting audio at boundaries', async () => {
     vi.useFakeTimers();
     try {
-      const cachedClip = { pcm: new Float32Array([0.2, -0.2]), sampleRate: 44100 };
+      const cachedClip = { pcm: new Float32Array(44100 * 3), sampleRate: 44100 };
       adapter.getCached = vi.fn(() => cachedClip);
       const enqueued: Array<{ callbacks: NeuralAudioCallbacks }> = [];
       player.enqueue = vi.fn((_pcm, _rate, callbacks) => {
