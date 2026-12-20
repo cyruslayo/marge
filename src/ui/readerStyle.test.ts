@@ -180,4 +180,38 @@ describe('Margins and front matter', () => {
     expect(quietBands(chrome(false))).toContain('One must make an effort');
     expect(quietBands(chrome(true))).not.toContain('One must make an effort');
   });
+
+  it('keeps read aloud one tap away in the top bar, and says so when it is unsupported', () => {
+    const listenButton = (props: { listening?: boolean; readAloudSupported?: boolean }) => {
+      const html = renderToStaticMarkup(
+        createElement(ReaderChrome, {
+          visible: true,
+          selectionActive: false,
+          readingMode: 'paginated',
+          bookTitle: 'The Book',
+          currentPage: 0,
+          totalPages: 1,
+          progressPct: 1,
+          chapterNumber: 1,
+          chapterFraction: 0,
+          hasChapters: true,
+          onBack: noop,
+          onOpenToc: noop,
+          onOpenTypography: noop,
+          onScrubPage: noop,
+          onToggleListen: noop,
+          ...props,
+        })
+      );
+      const header = html.slice(html.indexOf('<header'), html.indexOf('</header>'));
+      return header.match(/<button[^>]*aria-label="[^"]*(?:Listen|alou)[^"]*"[^>]*>/i)?.[0] ?? '';
+    };
+    expect(listenButton({})).toContain('aria-label="Listen to this book"');
+    expect(listenButton({})).not.toContain('disabled=""');
+    expect(listenButton({ listening: true })).toContain('aria-label="Stop reading aloud"');
+    expect(listenButton({ listening: true })).toContain('aria-pressed="true"');
+    const unsupported = listenButton({ readAloudSupported: false });
+    expect(unsupported).toContain('aria-label="Read aloud is not supported in this browser"');
+    expect(unsupported).toContain('disabled=""');
+  });
 });

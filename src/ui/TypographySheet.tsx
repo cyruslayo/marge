@@ -15,10 +15,6 @@ interface TypographySheetProps {
   prefs: ReaderPrefs;
   onClose: () => void;
   onUpdatePrefs: (patch: Partial<ReaderPrefs>) => void;
-  /** Read aloud lives here rather than in the top bar. The row shows only when supported. */
-  listening?: boolean;
-  readAloudSupported?: boolean;
-  onToggleListen?: () => void;
 }
 
 export function TypographySheet({
@@ -26,9 +22,6 @@ export function TypographySheet({
   prefs,
   onClose,
   onUpdatePrefs,
-  listening = false,
-  readAloudSupported = false,
-  onToggleListen,
 }: TypographySheetProps) {
   const fontSizeIdx = READER_FONT_SIZES.indexOf(
     prefs.fontSize as (typeof READER_FONT_SIZES)[number]
@@ -296,26 +289,6 @@ export function TypographySheet({
             </div>
           </div>
         </div>
-
-        {/* Read Aloud */}
-        {readAloudSupported && onToggleListen && (
-          <button
-            type="button"
-            onClick={() => {
-              onToggleListen();
-              onClose();
-            }}
-            aria-pressed={listening}
-            style={{
-              backgroundColor: listening ? 'var(--reader-highlight)' : 'var(--reader-surface)',
-              borderColor: 'var(--reader-border)',
-              color: listening ? 'var(--reader-accent)' : 'var(--reader-text)',
-            }}
-            className="flex min-h-[48px] w-full items-center justify-center rounded-xl border px-3.5 text-xs font-semibold transition-transform duration-100 active:scale-[0.99] cursor-pointer"
-          >
-            {listening ? 'Stop reading aloud' : 'Read aloud'}
-          </button>
-        )}
 
         {/* Book Indents Toggle */}
         <button

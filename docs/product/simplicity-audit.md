@@ -40,7 +40,7 @@ Recommendations: **Keep**, **Simplify** (keep the idea, cut the mechanics or the
 |---|---|---|---|---|
 | 3.1 | **Circle Rhythm** (reading plans, target dates, calendar feed, scheduled live sessions) | Organised book clubs | Hide. A single optional "Finish by…" date in circle settings covers most of it. Park the calendar feed and sessions. | |
 | 3.2 | **Link passage** (link one passage to another, even across books) | Power users of non-fiction | Hide under "More". Low cost, but rarely used. | |
-| 3.3 | **Read aloud** (speaker icon in the top bar) | Accessibility | Keep, but move it into the Display sheet so the top bar is lighter. | |
+| 3.3 | **Read aloud** (speaker icon in the top bar) | Accessibility | Keep, but move it into the Display sheet so the top bar is lighter. | Reversed: back in the top bar, because readers could not find it in Display. |
 | 3.4 | **Custom shelves, sort/filter/grid/list** | Big libraries | Keep, and collapse into one "View" menu. | |
 
 ## 4. Park or cut: separate products or extra mechanics
