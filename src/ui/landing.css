@@ -9,3 +9,282 @@
   text-wrap: balance;
   color: #1C1917;
 }
+
+/* ------------------------------------------------------------------ */
+/* Hero demo: scripted HTML replica of the reader (no video).          */
+/* Animated properties are transform and opacity; layout is CSS.       */
+/* ------------------------------------------------------------------ */
+
+.marge-demo-stage {
+  background:
+    radial-gradient(60% 55% at 12% 0%, rgba(217, 119, 6, 0.14), transparent 70%),
+    radial-gradient(55% 60% at 94% 100%, rgba(3, 105, 161, 0.09), transparent 70%),
+    radial-gradient(45% 50% at 84% 78%, rgba(101, 130, 112, 0.12), transparent 75%),
+    #EFE7DB;
+}
+
+.marge-demo-scene {
+  padding: 20px 20px 48px;
+  color: #1C1917;
+  user-select: text;
+}
+
+@media (min-width: 640px) {
+  .marge-demo-scene {
+    padding: 26px 34px 50px;
+  }
+}
+
+@media (min-width: 1024px) {
+  .marge-demo-scene {
+    padding: 30px 42px 54px;
+  }
+}
+
+.marge-demo-header {
+  font-size: 12px;
+  line-height: 1.4;
+  color: #6B645F;
+  letter-spacing: 0.01em;
+  padding-bottom: 14px;
+  margin-bottom: 22px;
+  border-bottom: 1px solid #E5DFD5;
+}
+
+.marge-demo-page {
+  position: static;
+}
+
+@media (min-width: 640px) {
+  .marge-demo-page {
+    width: 62%;
+  }
+}
+
+.marge-demo-p {
+  font-size: 17px;
+  line-height: 1.65;
+  margin: 0 0 1em;
+  text-wrap: pretty;
+}
+
+@media (min-width: 640px) {
+  .marge-demo-p {
+    font-size: 18px;
+  }
+}
+
+@media (min-width: 1024px) {
+  .marge-demo-p {
+    font-size: 19px;
+  }
+}
+
+/* Phrase marks: one inline span per phrase, so each mark wraps across lines as one continuous stroke. */
+.marge-demo-mark-hl {
+  background-image: linear-gradient(rgba(217, 119, 6, 0.28), rgba(217, 119, 6, 0.28));
+  background-repeat: no-repeat;
+  background-size: 0% 100%;
+  background-position: 0 0;
+  box-decoration-break: slice;
+  -webkit-box-decoration-break: slice;
+  border-radius: 3px;
+}
+
+/* The rose alpha is a registered custom property, so the phrase text keeps full opacity while the mark fades in. */
+@property --rose-a {
+  syntax: '<number>';
+  inherits: false;
+  initial-value: 0;
+}
+
+.marge-demo-mark-rose {
+  background-image:
+    linear-gradient(rgb(184 59 103 / var(--rose-a)), rgb(184 59 103 / var(--rose-a))),
+    linear-gradient(rgb(184 59 103 / calc(var(--rose-a) * 0.18)), rgb(184 59 103 / calc(var(--rose-a) * 0.18)));
+  background-repeat: no-repeat;
+  background-size: 100% 2px, 100% 100%;
+  background-position: 0 100%, 0 0;
+  box-decoration-break: slice;
+  -webkit-box-decoration-break: slice;
+}
+
+/* Marcus's sky mark: same technique as the rose mark. The alpha is a registered custom property; the text never fades. */
+@property --sky-a {
+  syntax: '<number>';
+  inherits: false;
+  initial-value: 0;
+}
+
+.marge-demo-mark-sky {
+  background-image:
+    linear-gradient(rgb(3 105 161 / var(--sky-a)), rgb(3 105 161 / var(--sky-a))),
+    linear-gradient(rgb(3 105 161 / calc(var(--sky-a) * 0.14)), rgb(3 105 161 / calc(var(--sky-a) * 0.14)));
+  background-repeat: no-repeat;
+  background-size: 100% 2px, 100% 100%;
+  background-position: 0 100%, 0 0;
+  box-decoration-break: slice;
+  -webkit-box-decoration-break: slice;
+}
+
+/* Margin notes: on desktop and tablet they sit in a column beside the page; on phones they flow under their paragraph. */
+.marge-demo-slot {
+  position: absolute;
+  left: 66%;
+  width: 32%;
+}
+
+/* Phone: P2 and P4 only. One docked note at a time, in a reserved dock below the text, so it never covers the text. */
+@media (max-width: 639px) {
+  .marge-demo-p3 {
+    display: none;
+  }
+
+  .marge-demo-scene {
+    padding-bottom: 186px;
+  }
+
+  .marge-demo-slot {
+    position: absolute !important;
+    top: auto !important;
+    left: 12px;
+    right: 12px;
+    bottom: 12px;
+    width: auto;
+    max-height: 150px;
+    overflow: hidden;
+    margin: 0;
+    z-index: 2;
+    box-sizing: border-box;
+  }
+
+  .marge-demo-slot .marge-demo-note {
+    width: 100%;
+    box-sizing: border-box;
+  }
+}
+
+.marge-demo-note {
+  border: 1px solid #DFD7CA;
+  background: #F7F3EC;
+  border-radius: 14px;
+  padding: 12px 14px 13px;
+  box-shadow: 0 18px 36px -22px rgba(28, 25, 23, 0.3);
+  opacity: 0;
+  transform: translateX(18px);
+  will-change: transform, opacity;
+}
+
+.marge-demo-note-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: #6B645F;
+}
+
+.marge-demo-note-who {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.marge-demo-note-name {
+  font-weight: 600;
+  color: #1C1917;
+}
+
+.marge-demo-avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 9999px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.marge-demo-avatar-rose {
+  background: #b83b67;
+  color: #FFFFFF;
+}
+
+.marge-demo-avatar-sky {
+  background: rgba(3, 105, 161, 0.14);
+  color: #0369a1;
+}
+
+.marge-demo-note-body {
+  margin: 8px 0 0;
+  font-size: 14px;
+  line-height: 1.55;
+  color: #3B3530;
+}
+
+/* Chip: positioned from the measured end of the highlight. */
+.marge-demo-chip {
+  position: absolute;
+  top: 0;
+  left: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 9999px;
+  border: 1px solid rgba(184, 59, 103, 0.3);
+  background: rgba(250, 248, 245, 0.96);
+  color: #7A2544;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  box-shadow: 0 8px 18px -12px rgba(28, 25, 23, 0.4);
+  opacity: 0;
+  transform: translateY(4px);
+}
+
+.marge-demo-chip-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 9999px;
+  background: #b83b67;
+}
+
+/* "You" cursor: the arrow tip sits at the element origin, which animejs moves with x/y. */
+.marge-demo-cursor {
+  position: absolute;
+  left: 0;
+  top: 0;
+  z-index: 5;
+  display: flex;
+  align-items: flex-start;
+  pointer-events: none;
+  opacity: 0;
+  will-change: transform, opacity;
+}
+
+.marge-demo-cursor-arrow {
+  display: block;
+  filter: drop-shadow(0 4px 6px rgba(28, 25, 23, 0.25));
+}
+
+.marge-demo-cursor-pill {
+  margin: 14px 0 0 -4px;
+  padding: 2px 8px;
+  border-radius: 9999px;
+  background: #1C1917;
+  color: #FAF8F5;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 16px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .marge-demo-stage *,
+  .marge-demo-stage *::before,
+  .marge-demo-stage *::after {
+    transition: none !important;
+    animation: none !important;
+  }
+}

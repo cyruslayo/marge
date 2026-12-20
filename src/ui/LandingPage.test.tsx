@@ -152,7 +152,7 @@ describe('LandingPage', () => {
       'Read a book with your friends, each at your own pace. Reach the line that got you, and find out it got them too: their highlight, their note, right there in the margin.'
     );
     expect(fullText).toContain('Free for you and two friends · No account to try');
-    expect(fullText).toContain('Sample circle · The Glass Archipelago.');
+    expect(fullText).toContain('Sample notes from The Glass Archipelago.');
     expect(fullText).toContain(
       "Your books stay on your device. Your notes reach your circle through Marge's server, and stay in the circle unless someone shares one as a card. Want them encrypted end to end? Tick the box when you start the circle."
     );
