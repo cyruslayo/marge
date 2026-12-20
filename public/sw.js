@@ -1,5 +1,10 @@
-const CACHE_NAME = 'marge-shell-v4';
-const APP_SHELL = ['/', '/index.html', '/manifest.webmanifest'];
+/**
+ * Bump CACHE_NAME when the shell layout changes so activate() drops the
+ * previous release's cached HTML and assets.
+ */
+const CACHE_NAME = 'marge-shell-v5';
+const APP_SHELL = ['/index.html', '/manifest.webmanifest'];
+const SHELL_FALLBACK = '/index.html';
 
 /** Shared files wait here between the OS share sheet and the library screen. */
 const SHARE_CACHE = 'marge-share-v1';
@@ -59,6 +64,51 @@ async function handleShareTarget(request) {
     // A malformed share still lands on the shelf instead of an error page.
   }
   return Response.redirect(new URL('/', self.location.origin).href, 303);
+}
+
+/** Stores a copy of a response without letting cache failures affect the page. */
+function remember(request, response) {
+  const copy = response.clone();
+  return caches
+    .open(CACHE_NAME)
+    .then((cache) => cache.put(request, copy))
+    .catch(() => {});
+}
+
+async function cacheFirst(request) {
+  const cached = await caches.match(request);
+  if (cached) return cached;
+  const response = await fetch(request);
+  if (response.ok) void remember(request, response);
+  return response;
+}
+
+/**
+ * HTML goes to the network first. A cached shell from the previous deploy can
+ * point at hashed assets that no longer exist, so it is only an offline fallback.
+ */
+async function networkFirstNavigation(request) {
+  try {
+    const response = await fetch(request);
+    if (response.ok) await remember(SHELL_FALLBACK, response);
+    return response;
+  } catch {
+    const cached =
+      (await caches.match(SHELL_FALLBACK)) || (await caches.match(request));
+    return cached || Response.error();
+  }
+}
+
+function staleWhileRevalidate(request) {
+  return caches.match(request).then((cached) => {
+    const networkFetch = fetch(request)
+      .then((response) => {
+        if (response.ok) void remember(request, response);
+        return response;
+      })
+      .catch(() => cached || caches.match(SHELL_FALLBACK));
+    return cached || networkFetch;
+  });
 }
 
 self.addEventListener('install', (event) => {
@@ -166,39 +216,22 @@ self.addEventListener('fetch', (event) => {
   if (url.origin !== self.location.origin) return;
   if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/ws')) return;
 
-  // Cache-first for hashed Vite assets and bundled fonts
-  if (url.pathname.startsWith('/assets/') || url.pathname.startsWith('/fonts/')) {
-    event.respondWith(
-      caches.match(request).then(
-        (cached) =>
-          cached ||
-          fetch(request).then((response) => {
-            if (response.ok) {
-              const copy = response.clone();
-              void caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
-            }
-            return response;
-          })
-      )
-    );
+  // Navigations prefer fresh HTML so a deploy cannot leave returning readers
+  // on a cached shell that points at removed hashed assets. The cache is the
+  // offline fallback.
+  if (request.mode === 'navigate') {
+    event.respondWith(networkFirstNavigation(request));
     return;
   }
 
-  // Stale-while-revalidate for navigation & shell files
-  if (request.mode === 'navigate' || APP_SHELL.includes(url.pathname)) {
-    event.respondWith(
-      caches.match(request).then((cached) => {
-        const networkFetch = fetch(request)
-          .then((response) => {
-            if (response.ok) {
-              const copy = response.clone();
-              void caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
-            }
-            return response;
-          })
-          .catch(() => cached || caches.match('/index.html'));
-        return cached || networkFetch;
-      })
-    );
+  // Cache-first for hashed Vite assets and bundled fonts
+  if (url.pathname.startsWith('/assets/') || url.pathname.startsWith('/fonts/')) {
+    event.respondWith(cacheFirst(request));
+    return;
+  }
+
+  // Stale-while-revalidate for the remaining shell files (manifest, direct shell fetches)
+  if (APP_SHELL.includes(url.pathname) || url.pathname === '/') {
+    event.respondWith(staleWhileRevalidate(request));
   }
 });
