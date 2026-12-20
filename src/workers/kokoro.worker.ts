@@ -40,8 +40,7 @@ const VOICE_BASE_URL =
   'https://huggingface.co/open-world-group/Supertonic-3-ONNX/resolve/main/voices';
 const VOICE_CACHE_NAME = 'marge-supertonic-voices-v1';
 const DEFAULT_SAMPLE_RATE = 44100;
-const WEBGPU_INFERENCE_STEPS = 3;
-const WASM_INFERENCE_STEPS = 2;
+const INFERENCE_STEPS = 5;
 const SUB_CHUNK_GAP_MS = 60;
 
 // Single shared runtime across all 10 voices — switching voices never reloads the model.
@@ -277,12 +276,10 @@ async function synthesizeChunks(
   const segments: Float32Array[] = [];
   let sampleRate = DEFAULT_SAMPLE_RATE;
 
-  const steps = runtime.device === 'webgpu' ? WEBGPU_INFERENCE_STEPS : WASM_INFERENCE_STEPS;
-
   for (const chunk of chunks) {
     const out = await runtime.synthesizer(wrapSupertonicChunk(chunk, 'en'), {
       speaker_embeddings: voiceData,
-      num_inference_steps: steps,
+      num_inference_steps: INFERENCE_STEPS,
       speed,
     });
     if (typeof out?.sampling_rate === 'number' && out.sampling_rate > 0) {

@@ -423,6 +423,11 @@ export function useReadAloud({ doc, onWord, kokoro }: UseReadAloudOptions) {
         if (nextText2) {
           kokoroRef.current.prefetch(nextText2, voiceId, speed);
         }
+        const next3 = next2 ? peekNextCursor(next2) : null;
+        const nextText3 = next3 ? textForCursor(next3) : null;
+        if (nextText3) {
+          kokoroRef.current.prefetch(nextText3, voiceId, speed);
+        }
       }, PREFETCH_DELAY_MS);
     },
     [advance, clearPrefetchTimer, finish, getNeuralPlayer, peekNextCursor, textForCursor]
