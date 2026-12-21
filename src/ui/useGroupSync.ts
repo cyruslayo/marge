@@ -7,7 +7,11 @@ import {
   importGroupKey,
   isEncryptedEnvelope,
 } from '../core/e2ee';
-import { resolveEditionAnchor } from '../core/editionMatcher';
+import {
+  annotationSigningPayload,
+  continuationSigningPayload,
+} from '../core/annotationSignature';
+import { localPassageFields, passageFields, resolvePassage } from '../core/passage';
 import { hlcStrictlyAfter, nextLocalHlcAbove, observeLocalHlc } from '../core/hlc';
 import { generateSigningKeyPair, signPayload } from '../core/signing';
 import type { Annotation, CanonicalDocument } from '../core/types';
@@ -133,9 +137,41 @@ function toWaveformUint8(peaks: number[] | Uint8Array | undefined): Uint8Array |
 }
 
 export function toWireAnnotation(ann: Annotation): SyncedAnnotationWire {
+  const { continuation, continuation_signature, local_continuation, ...rest } =
+    ann as Annotation & { local_continuation?: unknown };
   return {
-    ...ann,
+    ...rest,
     waveform_peaks: ann.waveform_peaks ? Array.from(ann.waveform_peaks) : undefined,
+    ...passageFields({ continuation, continuation_signature }),
+  };
+}
+
+/**
+ * What the server sees of an annotation in an encrypted circle. An explicit field list: quoted
+ * text, including any continuation, exists only inside the envelope.
+ */
+export async function encryptAnnotationWire(
+  key: CryptoKey,
+  wire: SyncedAnnotationWire
+): Promise<SyncedAnnotationWire> {
+  const envelope = await encryptJson(key, wire);
+  return {
+    id: wire.id,
+    doc_hash: wire.doc_hash,
+    group_id: wire.group_id,
+    author_id: wire.author_id,
+    type: wire.type,
+    anchor: {
+      ...wire.anchor,
+      exact: '',
+      prefix: '',
+      suffix: '',
+    },
+    created_at: wire.created_at,
+    // The server guards LWW on the outer HLC; it cannot read the envelope.
+    ...(wire.hlc ? { hlc: wire.hlc } : {}),
+    ...(wire.deleted_at ? { deleted_at: wire.deleted_at } : {}),
+    e2ee: envelope,
   };
 }
 
@@ -211,7 +247,7 @@ export async function applyInboundAnnotation(
     await storage.deleteAnnotation(wire.id);
     return;
   }
-  const resolved = resolveEditionAnchor(wire.anchor, doc);
+  const resolved = resolvePassage(wire.anchor, wire.continuation, doc);
   await storage.saveAnnotation({
     id: wire.id,
     doc_hash: wire.doc_hash,
@@ -220,6 +256,7 @@ export async function applyInboundAnnotation(
     type: wire.type,
     highlight_color: wire.highlight_color,
     anchor: wire.anchor,
+    ...passageFields(wire),
     body_text: wire.body_text,
     audio_remote_url: wire.audio_remote_url,
     waveform_peaks: toWaveformUint8(wire.waveform_peaks),
@@ -235,10 +272,7 @@ export async function applyInboundAnnotation(
     signer_public_jwk: wire.signer_public_jwk,
     sync_status: 'synced',
     local_doc_hash: doc.cts_hash,
-    local_block_index: resolved.block_index,
-    local_start_offset: resolved.start_offset,
-    local_end_offset: resolved.end_offset,
-    resolution_status: resolved.status,
+    ...localPassageFields(resolved),
   });
   if (Array.isArray(wire.reaction_ops) && wire.reaction_ops.length > 0 && storage.mergeReactionOps) {
     await storage.mergeReactionOps({ ops: wire.reaction_ops });
@@ -646,29 +680,7 @@ export function useGroupSync({
       },
       uploadBlob,
       broadcast: (wire) => socketRef.current?.send('ANNOTATION_UPSERT', wire),
-      encryptWire: key
-        ? async (wire) => {
-            const envelope = await encryptJson(key, wire);
-            return {
-              id: wire.id,
-              doc_hash: wire.doc_hash,
-              group_id: wire.group_id,
-              author_id: wire.author_id,
-              type: wire.type,
-              anchor: {
-                ...wire.anchor,
-                exact: '',
-                prefix: '',
-                suffix: '',
-              },
-              created_at: wire.created_at,
-              // The server guards LWW on the outer HLC; it cannot read the envelope.
-              ...(wire.hlc ? { hlc: wire.hlc } : {}),
-              ...(wire.deleted_at ? { deleted_at: wire.deleted_at } : {}),
-              e2ee: envelope,
-            };
-          }
-        : undefined,
+      encryptWire: key ? (wire) => encryptAnnotationWire(key, wire) : undefined,
       encryptBlob: key ? (buf) => encryptBytes(key, buf) : undefined,
     }).catch(() => {});
   }, [groupId, isSyncedGroup, notifyAuthRequired]);
@@ -961,19 +973,14 @@ export function useGroupSync({
               };
               await storageClient.saveDeviceIdentity(identity);
             }
-            const sig = await signPayload(identity.private_jwk, {
-              id: ann.id,
-              doc_hash: ann.doc_hash,
-              author_id: ann.author_id,
-              type: ann.type,
-              anchor: ann.anchor,
-              body_text: ann.body_text ?? null,
-              created_at: ann.created_at,
-            });
             signedAnn = {
               ...ann,
-              signature: sig,
+              signature: await signPayload(identity.private_jwk, annotationSigningPayload(ann)),
               signer_public_jwk: identity.public_jwk,
+              // Only ever made alongside `signature`, so one key vouches for both.
+              continuation_signature: ann.continuation?.length
+                ? await signPayload(identity.private_jwk, continuationSigningPayload(ann))
+                : undefined,
             };
           } catch {
             // Proceed unsigned if WebCrypto unavailable

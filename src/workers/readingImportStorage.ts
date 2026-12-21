@@ -629,6 +629,7 @@ const ANNOTATION_COLUMNS = [
   'body_text', 'audio_opfs_path', 'audio_remote_url', 'waveform_peaks', 'sync_status',
   'created_at', 'parent_id', 'updated_at', 'hlc', 'reactions_json', 'transcript_text',
   'unlock_at_block', 'unlock_chapter_title', 'signature', 'signer_public_jwk',
+  'continuation_json', 'continuation_signature',
 ] as const;
 
 function restoreAnnotationRaw(
@@ -647,8 +648,9 @@ function restoreAnnotationRaw(
     runQ(
       db,
       `INSERT OR REPLACE INTO local_resolved_anchors
-         (annotation_id, local_doc_hash, local_block_index, local_start_offset, local_end_offset, resolution_status)
-       VALUES (?, ?, ?, ?, ?, ?)`,
+         (annotation_id, local_doc_hash, local_block_index, local_start_offset, local_end_offset, resolution_status,
+          local_continuation_json, local_last_block, local_last_offset)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         (beforeAnchor.annotation_id ?? null) as SqlBindValue,
         (beforeAnchor.local_doc_hash ?? null) as SqlBindValue,
@@ -656,6 +658,9 @@ function restoreAnnotationRaw(
         (beforeAnchor.local_start_offset ?? null) as SqlBindValue,
         (beforeAnchor.local_end_offset ?? null) as SqlBindValue,
         (beforeAnchor.resolution_status ?? null) as SqlBindValue,
+        (beforeAnchor.local_continuation_json ?? null) as SqlBindValue,
+        (beforeAnchor.local_last_block ?? null) as SqlBindValue,
+        (beforeAnchor.local_last_offset ?? null) as SqlBindValue,
       ]
     );
   } else {

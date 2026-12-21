@@ -1,3 +1,4 @@
+import { passageText } from '../core/passage';
 import type { HighlightColor } from '../core/types';
 import { DEFAULT_HIGHLIGHT_COLOR } from '../core/types';
 import type { VisibleAnnotation } from '../workers/rpcTypes';
@@ -78,7 +79,7 @@ export function matchesQuery(note: VisibleAnnotation, query: string): boolean {
   const tokens = normalizeSearch(query).split(' ').filter(Boolean);
   if (tokens.length === 0) return true;
   const body = note.type === 'voice' ? '' : (note.body_text ?? '');
-  const haystack = normalizeSearch(`${note.anchor.exact} ${body}`);
+  const haystack = normalizeSearch(`${passageText(note)} ${body}`);
   return tokens.every((token) => haystack.includes(token));
 }
 
@@ -209,7 +210,11 @@ export function notesToMarkdown(input: MarkdownExportInput): string {
       const author = getAuthorMeta(note.author_id, input.roster).name;
       const when = new Date(note.created_at).toISOString();
       lines.push(`### ${kindLabel(note)} by ${author} (${when})`, '');
-      lines.push(`> ${note.anchor.exact.replace(/\n+/g, ' ')}`, '');
+      // One quoted line per paragraph, with an empty quoted line between them.
+      const paragraphs = [note.anchor, ...(note.continuation ?? [])].map(
+        (piece) => `> ${piece.exact.replace(/\n+/g, ' ')}`
+      );
+      lines.push(paragraphs.join('\n>\n'), '');
       if ((note.type === 'comment' || note.type === 'highlight') && note.body_text)
         lines.push(note.body_text, '');
       if (note.type === 'voice') lines.push('_Voice memo (audio is kept in the app)._', '');

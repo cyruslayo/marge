@@ -9,6 +9,7 @@ import {
 import { observeLocalHlc, tickLocalHlc } from '../core/hlc';
 import { buildVaultPairingUrl, encodeMatrix } from '../core/qrSvg';
 import type { Annotation } from '../core/types';
+import { localPassageFields, passageFields, verbatimResolution } from '../core/passage';
 import type { PassageLink, VaultConfig } from '../workers/rpcTypes';
 import {
   getClientUserId,
@@ -106,6 +107,7 @@ export function VaultSyncSheet({
           author_id: n.author_id,
           type: n.type,
           anchor: n.anchor,
+          ...passageFields(n),
           body_text: n.body_text,
           transcript_text: n.transcript_text,
           reactions: n.reactions,
@@ -167,10 +169,7 @@ export function VaultSyncSheet({
                   waveform_peaks: note.waveform_peaks ? new Uint8Array(note.waveform_peaks) : undefined,
                   sync_status: 'synced',
                   local_doc_hash: note.doc_hash,
-                  local_block_index: note.anchor.block_index,
-                  local_start_offset: note.anchor.start_offset,
-                  local_end_offset: note.anchor.end_offset,
-                  resolution_status: 'exact',
+                  ...localPassageFields(verbatimResolution(note.anchor, note.continuation)),
                 })
                 .catch(() => {});
               notesMerged++;

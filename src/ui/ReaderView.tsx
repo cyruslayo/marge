@@ -7,6 +7,7 @@ import {
   CTS_SCHEMA_VERSION,
 } from '../core/types';
 import { migrateAnnotationsToDraft, type RevisionMigrationSummary } from '../core/revisionMigrator';
+import { localPassageFields, passageText } from '../core/passage';
 import { mediaClient, storageClient } from '../workers/workerClient';
 import type {
   Bookmark,
@@ -521,10 +522,7 @@ export function ReaderView({
         await storageClient.saveAnnotation({
           ...item.annotation,
           local_doc_hash: ingested.cts_hash,
-          local_block_index: item.resolved.block_index,
-          local_start_offset: item.resolved.start_offset,
-          local_end_offset: item.resolved.end_offset,
-          resolution_status: item.resolved.status,
+          ...localPassageFields(item.resolved),
           sync_status: 'local',
         });
       }
@@ -653,7 +651,7 @@ export function ReaderView({
       if (ann.type !== 'highlight' || !isOwnAnnotation(ann, userId, getOwnUserIds())) continue;
       if (!best || ann.created_at > best.created_at) best = ann;
     }
-    return best?.anchor.exact.trim() || null;
+    return (best && passageText(best).trim()) || null;
   }, [annotationsById, userId]);
 
   // Count each block's words once per book; page turns then only add numbers.
@@ -993,6 +991,8 @@ export function ReaderView({
         author_id: userId,
         type: 'comment',
         anchor: parent.anchor,
+        // A reply is about the same passage; it is signed for itself when sent.
+        ...(parent.continuation ? { continuation: parent.continuation } : {}),
         body_text: bodyText,
         created_at: now,
         updated_at: now,
@@ -1006,6 +1006,7 @@ export function ReaderView({
         local_block_index: parent.local_block_index,
         local_start_offset: parent.local_start_offset,
         local_end_offset: parent.local_end_offset,
+        local_continuation: parent.local_continuation,
         resolution_status: parent.resolution_status,
       });
       setActiveThread((prev) =>
@@ -1090,15 +1091,23 @@ export function ReaderView({
       anns.every((a) => a.type === 'highlight' && canDelete(a)) &&
       // The keyboard trigger covers a whole block, where several highlights need a list.
       (fromMark || anns.length === 1);
+    const note = plain ? anns[0] : undefined;
     const anchor =
-      plain && doc
+      note && doc
         ? extractCtsAnchor(
             doc,
-            anns[0].local_block_index,
-            anns[0].local_start_offset,
-            anns[0].local_end_offset
+            note.local_block_index,
+            note.local_start_offset,
+            note.local_end_offset
           )
         : null;
+    // The rest of the passage, so Copy and a new note keep the whole of it.
+    const continuation = (note?.local_continuation ?? []).flatMap(
+      (piece) =>
+        (doc &&
+          extractCtsAnchor(doc, piece.block_index, piece.start_offset, piece.end_offset)) ??
+        []
+    );
     if (!anchor || !from) {
       setActiveThread(next);
       return;
@@ -1109,6 +1118,7 @@ export function ReaderView({
     setActiveThread(null);
     setSelection({
       anchor,
+      ...(continuation.length > 0 ? { continuation } : {}),
       source: 'highlight',
       rect: { top, bottom, left, right, width, height },
       viaKeyboard: !fromMark,
@@ -1703,7 +1713,7 @@ export function ReaderView({
         >
           <div className="min-w-0 flex-1 text-xs">
             <p className="font-semibold">A held-back note is now visible</p>
-            <p className="truncate opacity-80">{unsealedToast.body_text ?? unsealedToast.anchor.exact}</p>
+            <p className="truncate opacity-80">{unsealedToast.body_text ?? passageText(unsealedToast)}</p>
           </div>
           <button
             type="button"

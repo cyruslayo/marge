@@ -6,6 +6,7 @@ import { pathToFileURL } from 'node:url';
 import * as webpush from 'web-push';
 import { WebSocket, WebSocketServer } from 'ws';
 import { matchMentionedMembers } from '../src/core/mentions';
+import { sanitizeContinuation } from '../src/core/passage';
 import { isDiscoverCategory } from '../src/core/discover';
 import {
   createServerRepository,
@@ -1065,10 +1066,15 @@ export function createMargeServer(options: MargeServerOptions = {}) {
       members.find((member) => member.user_id === authorId)?.display_name?.trim() ||
       'A reader';
     const anchor = payload.anchor as { block_index?: unknown } | undefined;
-    const noteBlock =
+    const firstBlock =
       typeof anchor?.block_index === 'number' && Number.isFinite(anchor.block_index)
         ? anchor.block_index
         : 0;
+    // "Safe" means the reader has reached the last block of the passage.
+    const noteBlock = Math.max(
+      firstBlock,
+      ...(sanitizeContinuation(payload.continuation) ?? []).map((piece) => piece.block_index)
+    );
     const noteLabel = payload.type === 'voice' ? 'a voice memo' : 'a note';
     const bookUrl = `/#notes/${encodeURIComponent(group.cts_hash)}`;
     const alreadyNotified = new Set<string>([authorId]);

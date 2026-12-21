@@ -1,5 +1,6 @@
 import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { verifyPayload } from '../core/signing';
+import { passageText } from '../core/passage';
+import { checkAnnotationSignature } from '../core/annotationSignature';
 import type { VisibleAnnotation } from '../workers/rpcTypes';
 import type { Roster } from '../workers/syncClient';
 import { scrollBehavior } from './motion';
@@ -54,20 +55,8 @@ function VerifiedBadge({ annotation }: { annotation: VisibleAnnotation }) {
       return;
     }
     let active = true;
-    void verifyPayload(
-      annotation.signer_public_jwk,
-      {
-        id: annotation.id,
-        doc_hash: annotation.doc_hash,
-        author_id: annotation.author_id,
-        type: annotation.type,
-        anchor: annotation.anchor,
-        body_text: annotation.body_text ?? null,
-        created_at: annotation.created_at,
-      },
-      annotation.signature
-    ).then((ok) => {
-      if (active) setStatus(ok ? 'valid' : 'invalid');
+    void checkAnnotationSignature(annotation).then((result) => {
+      if (active) setStatus(result);
     });
     return () => {
       active = false;
@@ -202,7 +191,7 @@ export function InlineThread({ annotations, onClose, bare = false }: InlineThrea
                         groupId: ann.group_id,
                         label: ann.body_text
                           ? `“${ann.body_text.slice(0, 90)}”`
-                          : `Note on “${ann.anchor.exact.slice(0, 60)}”`,
+                          : `Note on “${passageText(ann, ' ').slice(0, 60)}”`,
                       }),
                   },
                   {
@@ -232,9 +221,9 @@ export function InlineThread({ annotations, onClose, bare = false }: InlineThrea
               borderColor: 'var(--reader-border, #E7E5E4)',
               color: 'var(--reader-muted, #78716C)',
             }}
-            className="border-l-2 pl-2.5 text-xs italic"
+            className="whitespace-pre-line border-l-2 pl-2.5 text-xs italic"
           >
-            &ldquo;{ann.anchor.exact}&rdquo;
+            &ldquo;{passageText(ann)}&rdquo;
           </p>
         )}
 
@@ -314,7 +303,7 @@ export function InlineThread({ annotations, onClose, bare = false }: InlineThrea
                   type="button"
                   onClick={() =>
                     actions.onShareCard?.({
-                      quote: ann.anchor.exact,
+                      quote: passageText(ann),
                       note: ann.body_text,
                       authorName: author.name,
                     })

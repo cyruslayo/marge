@@ -12,6 +12,7 @@ import {
   lookupWord,
   type DictionaryResult,
 } from '../core/dictionary';
+import { passageFields, passageText } from '../core/passage';
 import { transcribeAudio } from '../workers/syncClient';
 import { mediaClient, storageClient } from '../workers/workerClient';
 import {
@@ -80,6 +81,13 @@ export function ActionDock({
   const [review, setReview] = useState<RecordedVoiceResult | null>(null);
   const [previewing, setPreviewing] = useState(false);
   const previewRef = useRef<HTMLAudioElement | null>(null);
+  const quote = passageText(selection);
+  const passageEnd = selection.continuation?.at(-1) ?? selection.anchor;
+  const shortened = selection.truncated && (
+    <p role="status" className="marge-muted px-2 py-1 text-[11px]">
+      Too long for one note, so the end was left out.
+    </p>
+  );
 
   useEffect(() => {
     if (!review) return;
@@ -149,7 +157,8 @@ export function ActionDock({
   }, [
     selection.anchor.block_index,
     selection.anchor.start_offset,
-    selection.anchor.end_offset,
+    passageEnd.block_index,
+    passageEnd.end_offset,
   ]);
 
   // A tap anywhere else dismisses the floating menu. Use pointerdown+pointerup in addition
@@ -217,16 +226,19 @@ export function ActionDock({
 
   async function copyQuote() {
     try {
-      await navigator.clipboard.writeText(selection.anchor.exact);
+      await navigator.clipboard.writeText(quote);
       setCopied(true);
     } catch {
       setError('Copying is blocked by this browser');
     }
   }
 
-  // Dismiss floating menu if user scrolls more than 60px away from the selection
+  // Dismiss floating menu if user scrolls more than 60px away from the selection. A touch
+  // selection is exempt: its menu is pinned to the foot of the screen, and scrolling is how
+  // the reader stretches it to later paragraphs.
+  const touchSelection = selection.source === 'native' && !selection.viaMouse;
   useEffect(() => {
-    if (mode !== 'menu' && mode !== 'define') return;
+    if (touchSelection || (mode !== 'menu' && mode !== 'define')) return;
     const initialScrollY = window.scrollY;
     const handleScroll = () => {
       if (Math.abs(window.scrollY - initialScrollY) > 60) {
@@ -237,7 +249,7 @@ export function ActionDock({
     return () => {
       window.removeEventListener('scroll', handleScroll);
     };
-  }, [mode, onCancel]);
+  }, [mode, onCancel, touchSelection]);
 
   const {
     status: recStatus,
@@ -282,6 +294,7 @@ export function ActionDock({
         type: 'highlight',
         highlight_color: color,
         anchor: selection.anchor,
+        ...passageFields(selection),
         created_at: now,
         hlc: tickLocalHlc(now),
       };
@@ -325,6 +338,7 @@ export function ActionDock({
         type: 'comment',
         highlight_color: highlightColor,
         anchor: selection.anchor,
+        ...passageFields(selection),
         body_text: trimmed,
         created_at: now,
         hlc: tickLocalHlc(now),
@@ -355,6 +369,7 @@ export function ActionDock({
         author_id: authorId,
         type: 'voice',
         anchor: selection.anchor,
+        ...passageFields(selection),
         audio_opfs_path,
         waveform_peaks: result.waveformPeaks,
         body_text: JSON.stringify({
@@ -441,12 +456,20 @@ export function ActionDock({
   const spaceAbove = selection.rect.top - gap - edge;
   const spaceBelow = vh - selection.rect.bottom - gap - edge;
   const placeBelow = spaceAbove < dockHeight && spaceBelow >= spaceAbove;
-  const rawTop = placeBelow ? selection.rect.bottom + gap : selection.rect.top - gap - dockHeight;
+  // A tall passage can leave no room on either side: rest at the foot of the screen over it.
+  const noRoom = Math.max(spaceAbove, spaceBelow) < dockHeight;
+  const rawTop = noRoom
+    ? vh
+    : placeBelow
+      ? selection.rect.bottom + gap
+      : selection.rect.top - gap - dockHeight;
   const top = Math.max(edge, Math.min(vh - edge - dockHeight, rawTop));
   const floatingStyle = isMobileDock
     ? { bottom: 'calc(0.75rem + env(safe-area-inset-bottom, 0px))', width: `${dockWidth}px` }
     : { left: `${left}px`, top: `${top}px`, width: `${dockWidth}px` };
   const floatingPositionClass = isMobileDock ? 'fixed left-1/2 -translate-x-1/2' : 'fixed';
+  // "More" opens upward unless the menu sits too near the top of the screen for that.
+  const moreOpensDown = !isMobileDock && top < 160;
 
   const menuButton =
     'min-h-[44px] min-w-0 flex-1 whitespace-nowrap rounded-xl px-1 text-[11px] font-medium transition-transform duration-100 ease-out marge-hover active:scale-95 sm:px-2 sm:text-xs cursor-pointer';
@@ -576,7 +599,7 @@ export function ActionDock({
           <button type="button" onClick={openCommentComposer} className={menuButton}>
             Note
           </button>
-          {!onRemoveHighlight && isDictionaryCandidate(selection.anchor.exact) && (
+          {!onRemoveHighlight && !selection.continuation && isDictionaryCandidate(quote) && (
             <button type="button" onClick={openDictionary} className={menuButton}>
               Define
             </button>
@@ -602,14 +625,18 @@ export function ActionDock({
                   ⋯
                 </button>
                 {moreOpen && (
-                  <div className="absolute right-0 bottom-full mb-1.5 w-36 rounded-xl border marge-panel p-1 shadow-xl">
+                  <div
+                    className={`absolute right-0 w-36 rounded-xl border marge-panel p-1 shadow-xl ${
+                      moreOpensDown ? 'top-full mt-1.5' : 'bottom-full mb-1.5'
+                    }`}
+                  >
                     {onShareCard && (
                       <button
                         type="button"
                         onClick={() => {
                           setMoreOpen(false);
                           onCancel();
-                          onShareCard({ quote: selection.anchor.exact });
+                          onShareCard({ quote });
                         }}
                         className="flex min-h-[44px] w-full items-center rounded-lg px-2.5 text-left text-xs font-medium marge-hover cursor-pointer"
                       >
@@ -652,6 +679,7 @@ export function ActionDock({
             ✕
           </button>
         </div>
+        {shortened}
         {error && <p className="mt-1 px-2 text-xs text-rose-600">{error}</p>}
       </div>
     );
@@ -688,10 +716,11 @@ export function ActionDock({
             </span>
             <p
               style={{ borderColor: `var(--hl-${highlightColor}-solid, #D97706)` }}
-              className="line-clamp-2 border-l-2 pl-2.5 text-xs italic marge-muted"
+              className="line-clamp-2 whitespace-pre-line border-l-2 pl-2.5 text-xs italic marge-muted"
             >
-              &ldquo;{selection.anchor.exact}&rdquo;
+              &ldquo;{quote}&rdquo;
             </p>
+            {shortened}
             {colorSwatches(pickHighlightColor)}
             <textarea
               ref={commentInputRef}
@@ -744,8 +773,8 @@ export function ActionDock({
             <span className="block text-xs font-semibold uppercase tracking-wider marge-muted">
               Link to another passage
             </span>
-            <p className="line-clamp-2 border-l-2 border-amber-400 pl-2.5 text-xs italic marge-muted">
-              &ldquo;{selection.anchor.exact}&rdquo;
+            <p className="line-clamp-2 whitespace-pre-line border-l-2 border-amber-400 pl-2.5 text-xs italic marge-muted">
+              &ldquo;{quote}&rdquo;
             </p>
             <input
               ref={linkInputRef}

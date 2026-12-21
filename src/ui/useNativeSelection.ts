@@ -1,84 +1,32 @@
 import { useEffect, useRef } from 'react';
 import type { CanonicalDocument } from '../core/types';
-import { blockTextLength, computeOffsetInBlock } from './domOffsets';
-import { extractCtsAnchor } from './readerHelpers';
+import {
+  clipRangeToPage,
+  findBlockElement,
+  passageFromRange,
+  rangesRect,
+} from './domPassage';
 import type { SelectionResult } from './useOneSwipe';
-
-/** Nearest rendered block element for a selection boundary, if it sits in book text. */
-function blockElementFor(node: Node | null): HTMLElement | null {
-  let current: Node | null = node;
-  while (current) {
-    if (current instanceof HTMLElement && current.dataset.blockIndex !== undefined) {
-      return current;
-    }
-    current = current.parentNode;
-  }
-  return null;
-}
 
 function isInsideActionDock(target: EventTarget | null): boolean {
   return target instanceof Element && Boolean(target.closest('[data-action-dock="true"]'));
 }
 
 /**
- * Turn a native DOM selection inside the reading canvas into the same anchor the swipe
- * gesture produces. An annotation anchor names a single block, so a forward cross-block
- * selection clamps cleanly to the end of its starting block.
+ * Turn a native DOM selection inside the reading canvas into the same passage the swipe
+ * gesture produces.
  */
 export function selectionResultFromRange(
   container: HTMLElement,
   doc: CanonicalDocument,
   range: Range
 ): SelectionResult | null {
-  if (range.collapsed) return null;
-  if (!container.contains(range.startContainer) || !container.contains(range.endContainer)) {
-    return null;
-  }
-  const startBlock = blockElementFor(range.startContainer);
-  if (!startBlock || !container.contains(startBlock)) return null;
-  const endBlock = blockElementFor(range.endContainer);
-
-  const startOffset = computeOffsetInBlock(startBlock, range.startContainer, range.startOffset);
-  let endOffset: number;
-  if (endBlock === startBlock) {
-    endOffset = computeOffsetInBlock(startBlock, range.endContainer, range.endOffset);
-  } else {
-    const endTarget = endBlock ?? range.endContainer;
-    const position = startBlock.compareDocumentPosition(endTarget);
-    if (position & Node.DOCUMENT_POSITION_FOLLOWING) {
-      endOffset = blockTextLength(startBlock);
-    } else {
-      return null;
-    }
-  }
-
-  const blockIndex = Number(startBlock.dataset.blockIndex);
-  if (!Number.isFinite(blockIndex)) return null;
-
-  const start = Math.min(startOffset, endOffset);
-  const end = Math.max(startOffset, endOffset);
-  if (start >= end) return null;
-
-  const anchor = extractCtsAnchor(doc, blockIndex, start, end);
-  if (!anchor) return null;
-
-  const box =
-    typeof range.getBoundingClientRect === 'function'
-      ? range.getBoundingClientRect()
-      : ({ width: 0, height: 0, top: 0, bottom: 0, left: 0, right: 0 } as DOMRect);
-  const blockBox = startBlock.getBoundingClientRect();
-  const rect = box.width > 0 || box.height > 0 ? box : blockBox;
+  const passage = passageFromRange(container, doc, range);
+  if (!passage) return null;
   return {
-    anchor,
+    ...passage,
     source: 'native',
-    rect: {
-      top: rect.top,
-      bottom: rect.bottom,
-      left: rect.left,
-      right: rect.right,
-      width: rect.width,
-      height: rect.height,
-    },
+    rect: rangesRect([range], findBlockElement(range.startContainer) ?? container),
   };
 }
 
@@ -153,8 +101,11 @@ export function useNativeSelection({
         }
         return;
       }
-      const range = selection.getRangeAt(0);
-      const result = selectionResultFromRange(container, docRef.current, range);
+      let range: Range | null = selection.getRangeAt(0);
+      if (viaMouse && container.classList.contains('marge-paginated-track')) {
+        range = clipRangeToPage(container, range);
+      }
+      const result = range && selectionResultFromRange(container, docRef.current, range);
       if (!result) {
         lastKeyRef.current = '';
         if (emittedRef.current) {
@@ -163,7 +114,8 @@ export function useNativeSelection({
         }
         return;
       }
-      const key = `${result.anchor.block_index}:${result.anchor.start_offset}:${result.anchor.end_offset}`;
+      const end = result.continuation?.at(-1) ?? result.anchor;
+      const key = `${result.anchor.block_index}:${result.anchor.start_offset}:${end.block_index}:${end.end_offset}:${result.truncated ?? false}`;
       if (emittedRef.current && key === lastKeyRef.current) return;
       lastKeyRef.current = key;
       emittedRef.current = true;

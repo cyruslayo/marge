@@ -203,7 +203,7 @@ describe('reading-import schema (v8)', () => {
 
     const version = db.prepare('PRAGMA user_version').get() as { user_version: number };
     expect(version.user_version).toBe(CURRENT_SCHEMA_VERSION);
-    expect(CURRENT_SCHEMA_VERSION).toBe(8);
+    expect(CURRENT_SCHEMA_VERSION).toBe(9);
 
     const objects = db
       .prepare("SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")
@@ -236,7 +236,7 @@ describe('reading-import schema (v8)', () => {
     `);
     migrate(db);
     const version = db.prepare('PRAGMA user_version').get() as { user_version: number };
-    expect(version.user_version).toBe(8);
+    expect(version.user_version).toBe(9);
     const rows = db.prepare('SELECT title FROM documents').all() as Array<{ title: string }>;
     expect(rows).toEqual([{ title: 'Old Book' }]);
     expect(countRows(db, 'reading_records')).toBe(0);

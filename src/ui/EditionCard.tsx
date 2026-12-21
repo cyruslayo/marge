@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from 'react';
-import { resolveEditionAnchor } from '../core/editionMatcher';
+import { localPassageFields, resolvePassage } from '../core/passage';
 import { importMargeArchive } from '../core/margeArchive';
 import { jaccardSimilarity } from '../core/textNormalize';
 import type { StoredDocumentWithProgress } from '../workers/rpcTypes';
@@ -101,7 +101,7 @@ export function EditionCard({
       const canon = await mediaClient.readCanonicalDocument(targetDoc.opfs_cts_path);
       let count = 0;
       for (const raw of archive.annotations) {
-        const resolved = resolveEditionAnchor(raw.anchor, canon);
+        const resolved = resolvePassage(raw.anchor, raw.continuation, canon);
         let audioOpfsPath = raw.audio_opfs_path;
         const safeId = raw.id.replace(/[^a-zA-Z0-9_-]/g, '_');
         const audioBytes = archive.audioBlobs[raw.id] ?? archive.audioBlobs[safeId];
@@ -116,10 +116,7 @@ export function EditionCard({
           waveform_peaks: raw.waveform_peaks ? new Uint8Array(raw.waveform_peaks) : undefined,
           audio_opfs_path: audioOpfsPath,
           local_doc_hash: targetDoc.cts_hash,
-          local_block_index: resolved.block_index,
-          local_start_offset: resolved.start_offset,
-          local_end_offset: resolved.end_offset,
-          resolution_status: resolved.status,
+          ...localPassageFields(resolved),
           sync_status: 'local',
         });
         count++;

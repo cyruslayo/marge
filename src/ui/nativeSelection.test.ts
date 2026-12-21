@@ -7,21 +7,19 @@ import { selectionResultFromRange, useNativeSelection } from './useNativeSelecti
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-function makeDoc(text: string): CanonicalDocument {
+function makeDoc(...texts: string[]): CanonicalDocument {
   return {
     cts_hash: 'native-selection-test',
     title: 'Test',
     author: 'Tester',
-    total_blocks: 1,
-    blocks: [
-      {
-        block_index: 0,
-        chapter_index: 0,
-        kind: 'paragraph',
-        text,
-        normalized_text: text.toLowerCase(),
-      },
-    ],
+    total_blocks: texts.length,
+    blocks: texts.map((text, index) => ({
+      block_index: index,
+      chapter_index: 0,
+      kind: 'paragraph',
+      text,
+      normalized_text: text.toLowerCase(),
+    })),
   } as unknown as CanonicalDocument;
 }
 
@@ -61,11 +59,11 @@ describe('native touch selection', () => {
     article.remove();
   });
 
-  it('rejects collapsed and outside selections, and clamps forward cross-block selections', () => {
+  it('rejects collapsed and outside selections, and keeps a forward cross-block selection', () => {
     const text = 'First paragraph. Second paragraph.';
     const { article, p } = mountArticle(text);
     const node = p.firstChild as Text;
-    const doc = makeDoc(text);
+    const doc = makeDoc(text, 'Another block.');
 
     const collapsed = document.createRange();
     collapsed.setStart(node, 2);
@@ -86,11 +84,9 @@ describe('native touch selection', () => {
     const cross = document.createRange();
     cross.setStart(node, 0);
     cross.setEnd(second.firstChild as Text, 5);
-    expect(selectionResultFromRange(article, doc, cross)?.anchor).toMatchObject({
-      block_index: 0,
-      start_offset: 0,
-      end_offset: text.length,
-      exact: text,
+    expect(selectionResultFromRange(article, doc, cross)).toMatchObject({
+      anchor: { block_index: 0, start_offset: 0, end_offset: text.length, exact: text },
+      continuation: [{ block_index: 1, start_offset: 0, end_offset: 5, exact: 'Anoth' }],
     });
 
     outside.remove();

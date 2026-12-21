@@ -1,5 +1,5 @@
 import { type CSSProperties, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { resolveEditionAnchor } from '../core/editionMatcher';
+import { localPassageFields, passageText, resolvePassage } from '../core/passage';
 import { exportMargeArchive, importMargeArchive } from '../core/margeArchive';
 import { generateSigningKeyPair, signPayload } from '../core/signing';
 import { jaccardSimilarity } from '../core/textNormalize';
@@ -265,7 +265,7 @@ export function Notebook({
           chapter: group.title,
           type: note.type,
           color: note.highlight_color ?? null,
-          quote: note.anchor.exact,
+          quote: passageText(note, '\n\n'),
           note:
             note.type === 'comment' || note.type === 'highlight'
               ? (note.body_text ?? null)
@@ -453,7 +453,7 @@ export function Notebook({
         canon ?? (await mediaClient.readCanonicalDocument(doc.opfs_cts_path));
       let importedCount = 0;
       for (const raw of archive.annotations) {
-        const resolved = resolveEditionAnchor(raw.anchor, targetDoc);
+        const resolved = resolvePassage(raw.anchor, raw.continuation, targetDoc);
         let audioOpfsPath = raw.audio_opfs_path;
         const safeId = raw.id.replace(/[^a-zA-Z0-9_-]/g, '_');
         const audioBytes = archive.audioBlobs[raw.id] ?? archive.audioBlobs[safeId];
@@ -468,10 +468,7 @@ export function Notebook({
           waveform_peaks: raw.waveform_peaks ? new Uint8Array(raw.waveform_peaks) : undefined,
           audio_opfs_path: audioOpfsPath,
           local_doc_hash: doc.cts_hash,
-          local_block_index: resolved.block_index,
-          local_start_offset: resolved.start_offset,
-          local_end_offset: resolved.end_offset,
-          resolution_status: resolved.status,
+          ...localPassageFields(resolved),
           sync_status: 'local',
         });
         importedCount++;

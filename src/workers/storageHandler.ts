@@ -60,6 +60,7 @@ import {
   buildRestoreDocumentSql,
   buildSafeFtsQuery,
   buildSaveAnnotationSql,
+  buildStoredAnnotationSql,
   buildSaveBookmarkSql,
   buildSaveDeviceIdentitySql,
   buildSaveGroupKeySql,
@@ -97,6 +98,7 @@ import {
   mapRowToTelemetryEntry,
   mapRowToVaultConfig,
   mapRowToVisibleAnnotation,
+  mergeWithStored,
   mapRowToVoicePrefetch,
   mapRowsToBookShelfMap,
   SQL_LIST_BOOK_SHELVES,
@@ -323,13 +325,16 @@ export async function handleStorageRpc<M extends keyof StorageRpcMap>(
     case 'saveAnnotation': {
       const db = await ensureDb();
       const input = params as StorageRpcMap['saveAnnotation']['params'];
-      const saveQ = buildSaveAnnotationSql(input);
-      const anchorQ = buildUpsertResolvedAnchorSql(input);
-      const localHash = input.local_doc_hash ?? input.doc_hash;
       db.transaction(() => {
+        const storedQ = buildStoredAnnotationSql(input.id);
+        const row = queryRows(db, storedQ.sql, storedQ.params)[0];
+        const merged = mergeWithStored(input, row);
+        const saveQ = buildSaveAnnotationSql(merged);
+        const anchorQ = buildUpsertResolvedAnchorSql(merged);
         runStatement(db, saveQ.sql, saveQ.params);
         runStatement(db, anchorQ.sql, anchorQ.params);
-        syncNoteFts(db, input.id, localHash, input.body_text, input.transcript_text);
+        const localHash = merged.local_doc_hash ?? merged.doc_hash;
+        syncNoteFts(db, merged.id, localHash, merged.body_text, merged.transcript_text);
       });
       return { id: input.id };
     }
@@ -638,7 +643,8 @@ export async function handleStorageRpc<M extends keyof StorageRpcMap>(
 
       const rows = queryRows(
         db,
-        `SELECT a.*, lra.local_doc_hash, lra.local_block_index, lra.local_start_offset, lra.local_end_offset, lra.resolution_status
+        `SELECT a.*, lra.local_doc_hash, lra.local_block_index, lra.local_start_offset, lra.local_end_offset, lra.resolution_status,
+           lra.local_continuation_json
          FROM annotations a
          INNER JOIN local_resolved_anchors lra ON lra.annotation_id = a.id
          WHERE a.id = ?`,
