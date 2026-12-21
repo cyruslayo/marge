@@ -333,6 +333,113 @@ describe('Reader DOM behaviour', () => {
     window.getSelection()!.removeAllRanges();
   });
 
+  /**
+   * A paragraph laid out as a grid: 10px per character, ten characters per 20px line, from
+   * (100, 100). Points off the grid put the caret outside the block, as page margins do.
+   */
+  async function dragParagraph(
+    pointerType: 'mouse' | 'touch',
+    points: Array<[number, number]>,
+    columns = [{ left: 100, right: 200, top: 100, bottom: 160 }]
+  ) {
+    const text = 'abcdefghij'.repeat(4);
+    const doc = {
+      cts_hash: 'drag-test',
+      title: 'Test',
+      author: 'Tester',
+      total_blocks: 1,
+      blocks: [textBlock(0, text)],
+    } as unknown as CanonicalDocument;
+    const onSelect = vi.fn<(result: SelectionResult) => void>();
+    function Harness() {
+      const [container, setContainer] = useState<HTMLElement | null>(null);
+      useOneSwipe({ container, doc, enabled: true, onSelect });
+      return createElement('article', { ref: setContainer }, createElement('p', { 'data-block-index': 0 }, text));
+    }
+    const { host } = await mount(createElement(Harness));
+    const p = host.querySelector('p')!;
+    stub(p, 'getClientRects', { value: () => columns });
+    stub(p, 'getBoundingClientRect', {
+      value: () => ({ left: 100, right: columns.at(-1)!.right, top: 100, bottom: 160 }),
+    });
+    stub(document, 'caretPositionFromPoint', { value: undefined });
+    stub(document, 'caretRangeFromPoint', {
+      value: (x: number, y: number) =>
+        x < 100 || x >= 200 || y < 100 || y >= 160
+          ? { startContainer: document.body, startOffset: 0 }
+          : {
+              startContainer: p.firstChild,
+              startOffset: Math.floor((y - 100) / 20) * 10 + Math.floor((x - 100) / 10),
+            },
+    });
+    const fire = async (type: string, [x, y]: [number, number]) =>
+      act(async () => {
+        p.dispatchEvent(
+          new PointerEvent(type, {
+            bubbles: true,
+            isPrimary: true,
+            pointerId: 3,
+            pointerType,
+            clientX: x,
+            clientY: y,
+          })
+        );
+        await new Promise((resolve) => requestAnimationFrame(resolve));
+      });
+    await fire('pointerdown', points[0]!);
+    for (const point of points.slice(1)) await fire('pointermove', point);
+    await fire('pointerup', points.at(-1)!);
+    return onSelect.mock.calls.map(([result]) => [
+      result.anchor.start_offset,
+      result.anchor.end_offset,
+    ]);
+  }
+
+  it.each<[string, [number, number], [number, number], [number, number]]>([
+    ['straight down', [120, 110], [120, 150], [2, 22]],
+    ['steeply diagonal', [120, 110], [135, 150], [2, 23]],
+    ['upward', [150, 150], [130, 110], [3, 25]],
+  ])('selects across lines when the mouse drags %s', async (_name, from, to, offsets) => {
+    expect(await dragParagraph('mouse', [from, to])).toEqual([offsets]);
+  });
+
+  it('keeps extending a mouse drag while the caret is outside the block', async () => {
+    expect(
+      await dragParagraph('mouse', [
+        [120, 110],
+        [180, 110],
+        [230, 130],
+      ])
+    ).toEqual([[2, 19]]);
+  });
+
+  it('stops at the foot of the column, not on a later page of the same block', async () => {
+    const columns = [
+      { left: 100, right: 200, top: 100, bottom: 160 },
+      { left: 300, right: 400, top: 100, bottom: 120 },
+    ];
+    expect(
+      await dragParagraph(
+        'mouse',
+        [
+          [120, 110],
+          [180, 110],
+          [150, 200],
+        ],
+        columns
+      )
+    ).toEqual([[2, 29]]);
+  });
+
+  it('never starts a swipe from a vertical touch drag', async () => {
+    expect(
+      await dragParagraph('touch', [
+        [120, 110],
+        [120, 150],
+      ])
+    ).toEqual([]);
+  });
+
   it('re-measures when web fonts arrive and keeps the reader on the anchored block', async () => {
     // Page stride is 300px of column plus the 32px gap.
     let pages = 4;

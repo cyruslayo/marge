@@ -131,6 +131,8 @@ export function useNativeSelection({
 
     let dragging = false;
     let pointerInsideDock = false;
+    // A mouse drag that starts in the page margin, outside the canvas, selects natively.
+    let viaMouse = false;
 
     const clearTimer = () => {
       if (timerRef.current !== null) {
@@ -165,7 +167,7 @@ export function useNativeSelection({
       if (emittedRef.current && key === lastKeyRef.current) return;
       lastKeyRef.current = key;
       emittedRef.current = true;
-      onSelectRef.current(result);
+      onSelectRef.current(viaMouse ? { ...result, viaMouse } : result);
     };
 
     const handleSelectionChange = () => {
@@ -177,11 +179,14 @@ export function useNativeSelection({
         evaluateSelection();
         return;
       }
+      // The menu waits for the mouse button; touch handles update it as they move.
+      if (dragging && viaMouse) return;
       timerRef.current = window.setTimeout(evaluateSelection, dragging ? 160 : 60);
     };
 
     const handleDragStart = (e: Event) => {
       dragging = true;
+      viaMouse = (e as PointerEvent).pointerType === 'mouse';
       if (isInsideActionDock(e.target)) {
         pointerInsideDock = true;
       }

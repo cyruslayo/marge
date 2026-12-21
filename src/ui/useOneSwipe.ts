@@ -20,6 +20,8 @@ export interface SelectionResult {
   rect: SelectionRect;
   /** How the selection was initiated so native collapses only dismiss native docks. */
   source?: 'swipe' | 'native' | 'keyboard' | 'highlight';
+  /** A native selection drawn with a mouse, so the menu floats beside it as for a swipe. */
+  viaMouse?: boolean;
   /** Chosen with the keyboard, so the action menu should take focus. */
   viaKeyboard?: boolean;
   /** The reader's own plain highlights under a tap; the menu then offers to remove them. */
@@ -164,34 +166,56 @@ function resolveTextPointInBlock(
   return null;
 }
 
+/**
+ * The text position for the far end of a drag. In paginated mode a block can continue
+ * across columns, so work within the column piece where the drag began: its bounding box
+ * covers other pages too, and a margin point can hit text on a page that is not showing.
+ */
+function resolveDragEnd(
+  blockEl: HTMLElement,
+  startX: number,
+  endX: number,
+  endY: number
+): { node: Text; offset: number } | null {
+  const rects = Array.from(blockEl.getClientRects());
+  if (!rects.length) rects.push(blockEl.getBoundingClientRect());
+  const distance = (r: DOMRect) => Math.max(r.left - startX, startX - r.right, 0);
+  const rect = rects.reduce((best, r) => (distance(r) < distance(best) ? r : best));
+  const pointInBlock = (x: number, y: number) => {
+    const caret = getCaretPoint(x, y);
+    if (!caret || findBlockElement(caret.node) !== blockEl) return null;
+    return resolveTextPointInBlock(blockEl, caret.node, caret.offset);
+  };
+
+  // Margins left and right of the text count as the nearest end of that line.
+  // A box with no width has not been laid out, so there is nothing to clamp to.
+  const x = rect.right > rect.left
+    ? Math.max(rect.left + 1, Math.min(rect.right - 1, endX))
+    : endX;
+  const hit = pointInBlock(x, endY);
+  if (hit) return hit;
+
+  if (endY < rect.top) {
+    if (rect !== rects[0]) return pointInBlock(rect.left + 1, rect.top + 1);
+    const first = getFirstTextNode(blockEl);
+    return first && { node: first, offset: 0 };
+  }
+  if (endY > rect.bottom) {
+    if (rect !== rects[rects.length - 1]) return pointInBlock(rect.right - 1, rect.bottom - 1);
+    const last = getLastTextNode(blockEl);
+    return last && { node: last, offset: last.length };
+  }
+  return null;
+}
+
 function buildNormalizedRange(
   blockEl: HTMLElement,
   startPoint: { node: Text; offset: number },
+  startX: number,
   endX: number,
   endY: number
 ): Range | null {
-  let endPoint: { node: Text; offset: number } | null = null;
-  const caret = getCaretPoint(endX, endY);
-  if (caret) {
-    const caretBlock = findBlockElement(caret.node);
-    if (caretBlock === blockEl) {
-      endPoint = resolveTextPointInBlock(blockEl, caret.node, caret.offset);
-    }
-  }
-
-  if (!endPoint) {
-    const rect = blockEl.getBoundingClientRect();
-    if (endY < rect.top) {
-      const first = getFirstTextNode(blockEl);
-      if (first) endPoint = { node: first, offset: 0 };
-    } else if (endY > rect.bottom) {
-      const last = getLastTextNode(blockEl);
-      if (last) endPoint = { node: last, offset: last.length };
-    } else {
-      return null;
-    }
-  }
-
+  const endPoint = resolveDragEnd(blockEl, startX, endX, endY);
   if (!endPoint) return null;
 
   const cmp = startPoint.node.compareDocumentPosition(endPoint.node);
@@ -294,7 +318,7 @@ export function useOneSwipe({
       rafId = requestAnimationFrame(() => {
         rafId = null;
         if (state !== 'SELECTING' || !activeBlockEl || !startPoint) return;
-        const range = buildNormalizedRange(activeBlockEl, startPoint, lastX, lastY);
+        const range = buildNormalizedRange(activeBlockEl, startPoint, startX, lastX, lastY);
         if (range) {
           currentRange = range;
           if (!range.collapsed) {
@@ -363,25 +387,25 @@ export function useOneSwipe({
 
         if (dist < SLOP_PX) return;
 
-        if (dy > dx * ANGLE_RATIO) {
-          state = 'SCROLLING';
-          return;
-        }
-        if (dx > dy * ANGLE_RATIO || dist >= DIAGONAL_FALLBACK_PX) {
-          if (dx >= dy) {
-            state = 'SELECTING';
-            clearNativeSelection();
-            try {
-              container.setPointerCapture(e.pointerId);
-            } catch {
-              // Ignore if pointer capture is unsupported
-            }
-          } else {
+        // A mouse drag never scrolls, so it selects at any angle: down to the next line
+        // included. A pen can scroll, so a mostly vertical stroke is left to the page.
+        if (activePointerType !== 'mouse') {
+          if (dy > dx * ANGLE_RATIO) {
             state = 'SCROLLING';
             return;
           }
-        } else {
-          return;
+          if (dx <= dy * ANGLE_RATIO && dist < DIAGONAL_FALLBACK_PX) return;
+          if (dx < dy) {
+            state = 'SCROLLING';
+            return;
+          }
+        }
+        state = 'SELECTING';
+        clearNativeSelection();
+        try {
+          container.setPointerCapture(e.pointerId);
+        } catch {
+          // Ignore if pointer capture is unsupported
         }
       }
 
@@ -396,7 +420,7 @@ export function useOneSwipe({
       }
     };
 
-    // A mouse drag is a swipe, not a text selection. Touch long-press selection starts
+    // A mouse drag is a swipe, not a text selection. A pen long-press selection starts
     // while the gesture is still PENDING, so it is left alone until a swipe is recognised.
     const handleSelectStart = (e: Event) => {
       if (state === 'IDLE') return;
@@ -415,7 +439,7 @@ export function useOneSwipe({
           rafId = null;
         }
         const finalRange =
-          buildNormalizedRange(activeBlockEl, startPoint, e.clientX, e.clientY) ??
+          buildNormalizedRange(activeBlockEl, startPoint, startX, e.clientX, e.clientY) ??
           currentRange;
 
         if (finalRange && !finalRange.collapsed) {

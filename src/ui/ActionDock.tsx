@@ -431,7 +431,7 @@ export function ActionDock({
     typeof window !== 'undefined' &&
     typeof window.matchMedia === 'function' &&
     window.matchMedia('(any-pointer: coarse)').matches;
-  const isMobileDock = isCoarsePointer || vw < 640 || selection.source === 'native';
+  const isMobileDock = isCoarsePointer || vw < 640 || (selection.source === 'native' && !selection.viaMouse);
   const dockWidth = Math.min(vw - 24, 340);
   const edge = 12;
   const gap = 10;

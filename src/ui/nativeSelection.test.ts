@@ -168,4 +168,41 @@ describe('native touch selection', () => {
     host.remove();
     article.remove();
   });
+
+  it.each(['mouse', 'touch'])('times and labels a %s selection for the right menu', (pointerType) => {
+    vi.useFakeTimers();
+    const text = 'At low tide the causeway appeared.';
+    const { article, p } = mountArticle(text);
+    const onSelect = vi.fn();
+    const host = document.createElement('div');
+    const root: Root = createRoot(host);
+    const doc = makeDoc(text);
+    function Harness() {
+      useNativeSelection({ container: article, doc, enabled: true, onSelect });
+      return null;
+    }
+    act(() => root.render(createElement(Harness)));
+
+    act(() => {
+      document.dispatchEvent(new PointerEvent('pointerdown', { pointerType }));
+      const range = document.createRange();
+      range.setStart(p.firstChild as Text, 3);
+      range.setEnd(p.firstChild as Text, 11);
+      window.getSelection()!.addRange(range);
+      document.dispatchEvent(new Event('selectionchange'));
+      vi.advanceTimersByTime(500);
+    });
+    // Touch handles update the menu as they move; a mouse drag waits for release.
+    expect(onSelect).toHaveBeenCalledTimes(pointerType === 'touch' ? 1 : 0);
+
+    act(() => {
+      document.dispatchEvent(new PointerEvent('pointerup', { pointerType }));
+      vi.advanceTimersByTime(80);
+    });
+    expect(onSelect).toHaveBeenCalledTimes(1);
+    expect(onSelect.mock.calls[0][0].viaMouse).toBe(pointerType === 'mouse' ? true : undefined);
+
+    act(() => root.unmount());
+    article.remove();
+  });
 });
