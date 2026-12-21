@@ -17,7 +17,7 @@ server/*.db-*
 reports/
 .stryker-tmp/
 
-# Landing-page capture sources (regenerable via scripts/capture-landing-videos.mjs)
+# Old landing-page reference material (local only)
 reference/
 playwright-report/
 test-results/
