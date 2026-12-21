@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -309,14 +309,11 @@ describe('LandingPage', () => {
     ]);
   });
 
-  it('share cards are a live demo, not the static card PNGs (the PNG files stay on disk)', async () => {
+  it('share cards are a live demo, not static card PNGs', async () => {
     await renderLanding(0);
     const imgs = [...container.querySelectorAll('img')];
     expect(imgs.some((img) => img.getAttribute('src')?.startsWith('/previews/cards/'))).toBe(false);
     expect(container.querySelector('[data-testid="share-cards-demo"]')).not.toBeNull();
-    for (const name of ['margin-quote-only.png', 'margin-quote-with-note.png']) {
-      expect(existsSync(path.resolve(process.cwd(), 'public', 'previews', 'cards', name))).toBe(true);
-    }
   });
 
   it('updates the static HTML title, description and social metadata', () => {
