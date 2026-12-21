@@ -17,9 +17,7 @@ import { mediaClient, storageClient } from '../workers/workerClient';
 import {
   CURRENT_USER_ID,
   DEFAULT_GROUP_ID,
-  computeKeyboardScrollDelta,
 } from './readerHelpers';
-import { scrollBehavior } from './motion';
 import type { ShareCardQuotePayload } from './ShareCardSheet';
 import type { SelectionResult } from './useOneSwipe';
 import { useVoiceRecorder } from './useVoiceRecorder';
@@ -73,6 +71,8 @@ export function ActionDock({
   const [error, setError] = useState<string | null>(null);
 
   const dockRef = useRef<HTMLDivElement | null>(null);
+  const commentInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const linkInputRef = useRef<HTMLInputElement | null>(null);
   const [dockSize, setDockSize] = useState({ width: 0, height: 0 });
   const [copied, setCopied] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
@@ -260,35 +260,14 @@ export function ActionDock({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [cancelRecording, onCancel]);
 
-  // Mobile keyboard fix: keep the selected line visible above the virtual keyboard
+  // Keep the dimmed reader background completely still when focusing modal inputs.
   useEffect(() => {
-    if (mode !== 'comment') return;
-    const vv = window.visualViewport;
-    if (!vv) return;
-
-    const adjustForKeyboard = () => {
-      const dockHeight = dockRef.current?.getBoundingClientRect().height ?? 210;
-      const delta = computeKeyboardScrollDelta(
-        selection.rect.bottom,
-        vv.height,
-        vv.offsetTop,
-        dockHeight
-      );
-      if (delta > 0) {
-        window.scrollBy({ top: delta, behavior: scrollBehavior() });
-      }
-    };
-
-    vv.addEventListener('resize', adjustForKeyboard);
-    vv.addEventListener('scroll', adjustForKeyboard);
-    const timer = window.setTimeout(adjustForKeyboard, 120);
-
-    return () => {
-      window.clearTimeout(timer);
-      vv.removeEventListener('resize', adjustForKeyboard);
-      vv.removeEventListener('scroll', adjustForKeyboard);
-    };
-  }, [mode, selection.rect.bottom]);
+    if (mode === 'comment') {
+      commentInputRef.current?.focus({ preventScroll: true });
+    } else if (mode === 'link') {
+      linkInputRef.current?.focus({ preventScroll: true });
+    }
+  }, [mode]);
 
   async function saveHighlight(color: HighlightColor = highlightColor) {
     setSaving(true);
@@ -715,7 +694,7 @@ export function ActionDock({
             </p>
             {colorSwatches(pickHighlightColor)}
             <textarea
-              autoFocus
+              ref={commentInputRef}
               rows={3}
               enterKeyHint="send"
               value={commentText}
@@ -769,8 +748,8 @@ export function ActionDock({
               &ldquo;{selection.anchor.exact}&rdquo;
             </p>
             <input
+              ref={linkInputRef}
               type="search"
-              autoFocus
               value={linkQuery}
               onChange={(e) => {
                 const q = e.target.value;

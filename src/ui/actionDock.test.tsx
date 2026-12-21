@@ -115,4 +115,51 @@ describe('ActionDock passage menu', () => {
     act(() => labelled('Note')!.click());
     expect(onModeChange).toHaveBeenCalledWith('comment');
   });
+
+  it('focuses the note textarea with preventScroll and never scrolls the background page', () => {
+    vi.useFakeTimers();
+    const scrollBySpy = vi.spyOn(window, 'scrollBy').mockImplementation(() => {});
+    const originalFocus = HTMLElement.prototype.focus;
+    const focusCalls: Array<{ el: HTMLElement; options?: FocusOptions }> = [];
+    const focusSpy = vi.spyOn(HTMLElement.prototype, 'focus').mockImplementation(function (
+      this: HTMLElement,
+      options?: FocusOptions
+    ) {
+      focusCalls.push({ el: this, options });
+      return originalFocus.call(this, options);
+    });
+
+    const vv = new EventTarget() as EventTarget & { height: number; offsetTop: number };
+    vv.height = 420;
+    vv.offsetTop = 0;
+    const prevVv = window.visualViewport;
+    Object.defineProperty(window, 'visualViewport', { configurable: true, value: vv });
+
+    try {
+      render({
+        selection: {
+          anchor: { exact: 'quote', source_cts_hash: 'doc_menu', block_index: 0 },
+          rect: { top: 600, bottom: 640, left: 20, right: 90, width: 70, height: 40 },
+        },
+      });
+      act(() => labelled('Note')!.click());
+      act(() => {
+        vv.dispatchEvent(new Event('resize'));
+        vv.dispatchEvent(new Event('scroll'));
+        vi.advanceTimersByTime(250);
+      });
+
+      const textarea = container.querySelector('textarea');
+      expect(textarea).not.toBeNull();
+      expect(
+        focusCalls.some((call) => call.el === textarea && call.options?.preventScroll === true)
+      ).toBe(true);
+      expect(scrollBySpy).not.toHaveBeenCalled();
+    } finally {
+      Object.defineProperty(window, 'visualViewport', { configurable: true, value: prevVv });
+      focusSpy.mockRestore();
+      scrollBySpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
 });
