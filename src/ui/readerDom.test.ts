@@ -192,7 +192,7 @@ describe('Reader DOM behaviour', () => {
             bubbles: true,
             isPrimary: true,
             pointerId: 1,
-            pointerType: 'touch',
+            pointerType: 'mouse',
             clientX: x,
             clientY: 200,
           })
@@ -276,6 +276,59 @@ describe('Reader DOM behaviour', () => {
     await act(async () => {
       fire('pointerup');
     });
+    expect(window.getSelection()!.toString()).toBe('long press');
+    window.getSelection()!.removeAllRanges();
+  });
+
+  it('ignores touch pointers so native selection handles stay untouched', async () => {
+    const text = 'Touch long press should remain owned by the browser.';
+    const doc = {
+      cts_hash: 'touch-ignore-test',
+      title: 'Test',
+      author: 'Tester',
+      total_blocks: 1,
+      blocks: [
+        {
+          block_index: 0,
+          chapter_index: 0,
+          kind: 'paragraph',
+          text,
+          normalized_text: text.toLowerCase(),
+        },
+      ],
+    } as unknown as CanonicalDocument;
+    const onSelect = vi.fn<(result: SelectionResult) => void>();
+    function Harness() {
+      const [container, setContainer] = useState<HTMLElement | null>(null);
+      useOneSwipe({ container, doc, enabled: true, onSelect });
+      return createElement('article', { ref: setContainer }, createElement('p', { 'data-block-index': 0 }, text));
+    }
+    const { host } = await mount(createElement(Harness));
+    const p = host.querySelector('p')!;
+    const range = document.createRange();
+    range.setStart(p.firstChild!, 6);
+    range.setEnd(p.firstChild!, 16);
+    const sel = window.getSelection()!;
+    sel.removeAllRanges();
+    sel.addRange(range);
+
+    const fire = (type: string, x: number) =>
+      p.dispatchEvent(
+        new PointerEvent(type, {
+          bubbles: true,
+          isPrimary: true,
+          pointerId: 9,
+          pointerType: 'touch',
+          clientX: x,
+          clientY: 100,
+        })
+      );
+    await act(async () => {
+      fire('pointerdown', 100);
+      fire('pointermove', 220);
+      fire('pointerup', 220);
+    });
+    expect(onSelect).not.toHaveBeenCalled();
     expect(window.getSelection()!.toString()).toBe('long press');
     window.getSelection()!.removeAllRanges();
   });

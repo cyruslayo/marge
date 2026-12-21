@@ -18,6 +18,8 @@ export interface SelectionRect {
 export interface SelectionResult {
   anchor: SyncedAnnotationAnchor;
   rect: SelectionRect;
+  /** How the selection was initiated so native collapses only dismiss native docks. */
+  source?: 'swipe' | 'native' | 'keyboard' | 'highlight';
   /** Chosen with the keyboard, so the action menu should take focus. */
   viaKeyboard?: boolean;
   /** The reader's own plain highlights under a tap; the menu then offers to remove them. */
@@ -57,6 +59,10 @@ let usingFallbackSelection = false;
 export function clearNativeSelection(): void {
   try {
     window.getSelection()?.removeAllRanges();
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && active.closest('.marge-reader-canvas')) {
+      active.blur();
+    }
   } catch {
     // Selection may be unavailable in a detached or test document.
   }
@@ -64,7 +70,15 @@ export function clearNativeSelection(): void {
 
 export function clearActiveSwipeHighlight(): void {
   const cssObj = (globalThis as unknown as { CSS?: CssWithHighlights }).CSS;
-  cssObj?.highlights?.delete('active-swipe');
+  const deleted = cssObj?.highlights?.delete('active-swipe');
+  if (deleted && typeof document !== 'undefined') {
+    const canvas = document.querySelector<HTMLElement>('.marge-reader-canvas');
+    if (canvas) {
+      canvas.classList.add('marge-repaint-flush');
+      void canvas.offsetHeight;
+      canvas.classList.remove('marge-repaint-flush');
+    }
+  }
   if (usingFallbackSelection) {
     usingFallbackSelection = false;
     clearNativeSelection();
@@ -173,12 +187,8 @@ function buildNormalizedRange(
     } else if (endY > rect.bottom) {
       const last = getLastTextNode(blockEl);
       if (last) endPoint = { node: last, offset: last.length };
-    } else if (endX >= rect.left + rect.width / 2) {
-      const last = getLastTextNode(blockEl);
-      if (last) endPoint = { node: last, offset: last.length };
     } else {
-      const first = getFirstTextNode(blockEl);
-      if (first) endPoint = { node: first, offset: 0 };
+      return null;
     }
   }
 
@@ -299,6 +309,8 @@ export function useOneSwipe({
     const handlePointerDown = (e: PointerEvent) => {
       if (!enabledRef.current || !docRef.current) return;
       if (!e.isPrimary) return;
+      // Mobile touch gestures use native OS selection + useNativeSelection exclusively.
+      if (e.pointerType === 'touch') return;
       if (e.pointerType === 'mouse' && e.button !== 0) return;
 
       // Edge Guard: preserve OS back-swipe gestures
@@ -436,6 +448,7 @@ export function useOneSwipe({
             navigator.vibrate?.(10);
             onSelectRef.current({
               anchor,
+              source: 'swipe',
               rect: {
                 top: rectSource.top,
                 bottom: rectSource.bottom,

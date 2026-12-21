@@ -1,7 +1,11 @@
 // @vitest-environment happy-dom
-import { describe, expect, it } from 'vitest';
+import { act, createElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { CanonicalDocument } from '../core/types';
-import { selectionResultFromRange } from './useNativeSelection';
+import { selectionResultFromRange, useNativeSelection } from './useNativeSelection';
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 function makeDoc(text: string): CanonicalDocument {
   return {
@@ -33,6 +37,11 @@ function mountArticle(text: string): { article: HTMLElement; p: HTMLElement } {
 }
 
 describe('native touch selection', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    window.getSelection()?.removeAllRanges();
+  });
+
   it('maps a word selected inside a block to the same anchor a swipe produces', () => {
     const text = 'At low tide the causeway between two sea-stacks.';
     const { article, p } = mountArticle(text);
@@ -41,6 +50,7 @@ describe('native touch selection', () => {
     range.setStart(node, text.indexOf('causeway'));
     range.setEnd(node, text.indexOf('causeway') + 'causeway'.length);
     const result = selectionResultFromRange(article, makeDoc(text), range);
+    expect(result?.source).toBe('native');
     expect(result?.anchor).toMatchObject({
       block_index: 0,
       start_offset: 16,
@@ -51,7 +61,7 @@ describe('native touch selection', () => {
     article.remove();
   });
 
-  it('rejects collapsed, outside and cross-block selections', () => {
+  it('rejects collapsed and outside selections, and clamps forward cross-block selections', () => {
     const text = 'First paragraph. Second paragraph.';
     const { article, p } = mountArticle(text);
     const node = p.firstChild as Text;
@@ -76,9 +86,86 @@ describe('native touch selection', () => {
     const cross = document.createRange();
     cross.setStart(node, 0);
     cross.setEnd(second.firstChild as Text, 5);
-    expect(selectionResultFromRange(article, doc, cross)).toBeNull();
+    expect(selectionResultFromRange(article, doc, cross)?.anchor).toMatchObject({
+      block_index: 0,
+      start_offset: 0,
+      end_offset: text.length,
+      exact: text,
+    });
 
     outside.remove();
+    article.remove();
+  });
+
+  it('debounces selectionchange, emits onClear on collapse, and suppresses onClear when disabled', () => {
+    vi.useFakeTimers();
+    const text = 'At low tide the causeway appeared.';
+    const { article, p } = mountArticle(text);
+    const doc = makeDoc(text);
+    const onSelect = vi.fn();
+    const onClear = vi.fn();
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root: Root = createRoot(host);
+
+    function Harness({ enabled }: { enabled: boolean }) {
+      useNativeSelection({ container: article, doc, enabled, onSelect, onClear });
+      return null;
+    }
+
+    act(() => root.render(createElement(Harness, { enabled: true })));
+
+    const sel = window.getSelection()!;
+    const setWord = (word: string) => {
+      const start = text.indexOf(word);
+      const range = document.createRange();
+      range.setStart(p.firstChild as Text, start);
+      range.setEnd(p.firstChild as Text, start + word.length);
+      sel.removeAllRanges();
+      sel.addRange(range);
+      document.dispatchEvent(new Event('selectionchange'));
+    };
+
+    // Rapid handle updates settle to a single emission.
+    act(() => {
+      setWord('low');
+      setWord('tide');
+      vi.advanceTimersByTime(59);
+    });
+    expect(onSelect).not.toHaveBeenCalled();
+
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(onSelect).toHaveBeenCalledTimes(1);
+    expect(onSelect.mock.calls[0][0]).toMatchObject({
+      source: 'native',
+      anchor: { exact: 'tide' },
+    });
+
+    // Collapsing the native selection clears the active native dock immediately.
+    act(() => {
+      sel.removeAllRanges();
+      document.dispatchEvent(new Event('selectionchange'));
+    });
+    expect(onClear).toHaveBeenCalledTimes(1);
+
+    // Emit again, then disable (e.g. Note composer opened) and confirm collapse does not clear.
+    act(() => {
+      setWord('causeway');
+      vi.advanceTimersByTime(60);
+    });
+    expect(onSelect).toHaveBeenCalledTimes(2);
+
+    act(() => root.render(createElement(Harness, { enabled: false })));
+    act(() => {
+      sel.removeAllRanges();
+      document.dispatchEvent(new Event('selectionchange'));
+    });
+    expect(onClear).toHaveBeenCalledTimes(1);
+
+    act(() => root.unmount());
+    host.remove();
     article.remove();
   });
 });

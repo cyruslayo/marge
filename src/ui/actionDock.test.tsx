@@ -81,4 +81,38 @@ describe('ActionDock passage menu', () => {
     expect(labelled('Back to note')).toBeDefined();
     expect(labelled('Start Mic')).toBeDefined();
   });
+
+  it('prevents mousedown default on the menu dock so native selection stays alive', () => {
+    render();
+    const dock = container.querySelector('[data-action-dock="true"]') as HTMLDivElement;
+    const event = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
+    dock.dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(true);
+  });
+
+  it('dismisses on a clean outside pointerdown+pointerup tap', () => {
+    vi.useFakeTimers();
+    const onCancel = vi.fn();
+    render({ onCancel });
+    act(() => {
+      vi.advanceTimersByTime(10);
+    });
+    const outside = document.createElement('div');
+    document.body.appendChild(outside);
+    act(() => {
+      outside.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientX: 50, clientY: 50 }));
+      outside.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, clientX: 52, clientY: 51 }));
+    });
+    expect(onCancel).toHaveBeenCalledTimes(1);
+    outside.remove();
+    vi.useRealTimers();
+  });
+
+  it('reports mode changes when entering the note composer', () => {
+    const onModeChange = vi.fn();
+    render({ onModeChange });
+    expect(onModeChange).toHaveBeenCalledWith('menu');
+    act(() => labelled('Note')!.click());
+    expect(onModeChange).toHaveBeenCalledWith('comment');
+  });
 });

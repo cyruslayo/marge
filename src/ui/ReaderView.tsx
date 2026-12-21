@@ -29,7 +29,7 @@ import {
   type StageControlPayload,
   type WebRtcSignalPayload,
 } from '../workers/syncClient';
-import { ActionDock } from './ActionDock';
+import { ActionDock, type DockMode } from './ActionDock';
 import { FEATURES } from '../config/features';
 import { CheckpointCard } from './CheckpointCard';
 import { BetaFormCard, isBetaFormDone } from './BetaFormCard';
@@ -154,6 +154,7 @@ export function ReaderView({
   const activeGroupId = groupId || DEFAULT_GROUP_ID;
 
   const [selection, setSelection] = useState<SelectionResult | null>(null);
+  const [dockModalOpen, setDockModalOpen] = useState(false);
   const [activeThread, setActiveThread] = useState<ActiveThreadState | null>(null);
   const [activeSheet, setActiveSheet] = useState<ActiveSheet>('none');
   const [shareCard, setShareCard] = useState<ShareCardRequest | null>(null);
@@ -172,6 +173,7 @@ export function ReaderView({
   // The article's parent is the untranslated page box, so its right edge is the text's.
   const hasSidePanelRoom = useSidePanelFits(canvasEl?.parentElement ?? null);
   const lastScrollYRef = useRef<number>(0);
+  const lastDismissAtRef = useRef<number>(0);
   // Seconds and blocks since the last activity flush, kept outside React state.
   const readActivityRef = useRef({
     seconds: 0,
@@ -241,12 +243,23 @@ export function ReaderView({
   });
 
   // Long-press and native selection handles produce the same passage menu as a swipe.
+  const handleNativeClear = useCallback(() => {
+    lastDismissAtRef.current = performance.now();
+    setSelection((cur) => (cur?.source === 'native' ? null : cur));
+  }, []);
+
   useNativeSelection({
     container: canvasEl,
     doc,
-    enabled: !loading && !loadError,
+    enabled: !loading && !loadError && !dockModalOpen,
     onSelect: setSelection,
+    onClear: handleNativeClear,
   });
+
+  const wasRecentSelectionGesture = useCallback(
+    () => wasRecentSwipe() || performance.now() - lastDismissAtRef.current < 350,
+    [wasRecentSwipe]
+  );
 
   useEffect(() => {
     if (prefs.readingMode !== 'scroll') return;
@@ -588,7 +601,13 @@ export function ReaderView({
       ? activeThread.annotationIds.flatMap((id) => annotationsById.get(id) ?? [])
       : [];
   const closeThread = useCallback(() => setActiveThread(null), []);
+  const handleDockModeChange = useCallback((mode: DockMode) => {
+    setDockModalOpen(mode !== 'menu');
+  }, []);
+
   const cancelSelection = useCallback(() => {
+    lastDismissAtRef.current = performance.now();
+    setDockModalOpen(false);
     clearActiveSwipeHighlight();
     clearNativeSelection();
     setSelection(null);
@@ -1090,6 +1109,7 @@ export function ReaderView({
     setActiveThread(null);
     setSelection({
       anchor,
+      source: 'highlight',
       rect: { top, bottom, left, right, width, height },
       viaKeyboard: !fromMark,
       highlights: anns,
@@ -1103,7 +1123,12 @@ export function ReaderView({
     // Focus moves to the menu, so mark the passage the menu is about.
     highlightPassage(element);
     const { top, bottom, left, right, width, height } = element.getBoundingClientRect();
-    setSelection({ anchor, rect: { top, bottom, left, right, width, height }, viaKeyboard: true });
+    setSelection({
+      anchor,
+      source: 'keyboard',
+      rect: { top, bottom, left, right, width, height },
+      viaKeyboard: true,
+    });
   };
 
   const goToChapter = (chapter: ChapterNavTarget, finishedCurrent: boolean) => {
@@ -1188,7 +1213,7 @@ export function ReaderView({
           (paginatedThread.length === 0 || hasSidePanelRoom)
         }
         pendingPageTargetRef={nav.pendingPageTargetRef}
-        wasRecentSwipe={wasRecentSwipe}
+        wasRecentSwipe={wasRecentSelectionGesture}
         pulsedBlockIndex={pulsedBlockIndex}
         activeReadBlockIndex={canHighlightSentences() ? null : readAloud.activeBlockIndex}
         reserveReadAloudBar={readAloud.status !== 'idle'}
@@ -1296,13 +1321,15 @@ export function ReaderView({
 
       {selection && (
         <ActionDock
-          // A new selection starts again at the menu.
-          key={`${selection.anchor.block_index}:${selection.anchor.start_offset}:${selection.anchor.end_offset}`}
+          // Keep the dock mounted across native handle adjustments; only remount when toggling mode target.
+          key={selection.highlights ? 'existing' : 'new'}
           selection={selection}
           groupId={activeGroupId}
           authorId={userId}
           hasE2eeKey={hasE2eeKey}
+          onModeChange={handleDockModeChange}
           onSaved={(saved) => {
+            setDockModalOpen(false);
             clearActiveSwipeHighlight();
             clearNativeSelection();
             setSelection(null);

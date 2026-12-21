@@ -25,7 +25,7 @@ import type { SelectionResult } from './useOneSwipe';
 import { useVoiceRecorder } from './useVoiceRecorder';
 import type { RecordedVoiceResult } from './useVoiceRecorder';
 
-type DockMode = 'menu' | 'comment' | 'voice' | 'link' | 'define';
+export type DockMode = 'menu' | 'comment' | 'voice' | 'link' | 'define';
 
 interface ActionDockProps {
   selection: SelectionResult;
@@ -34,6 +34,8 @@ interface ActionDockProps {
   hasE2eeKey?: boolean;
   onSaved: (saved: Annotation) => void;
   onCancel: () => void;
+  /** Fires whenever the dock switches between the compact menu and a composer/define view. */
+  onModeChange?: (mode: DockMode) => void;
   /** Offered instead of Highlight and Copy when the selection is an existing highlight. */
   onRemoveHighlight?: () => void;
   onLaser?: () => void;
@@ -52,6 +54,7 @@ export function ActionDock({
   hasE2eeKey = false,
   onSaved,
   onCancel,
+  onModeChange,
   onRemoveHighlight,
   onLaser,
   onShareCard,
@@ -128,20 +131,75 @@ export function ActionDock({
     }
   }
 
-  // A tap anywhere else dismisses the floating menu.
+  useEffect(() => {
+    onModeChange?.(mode);
+  }, [mode, onModeChange]);
+
+  useEffect(() => {
+    return () => {
+      onModeChange?.('menu');
+    };
+  }, [onModeChange]);
+
+  // Reset transient menu feedback when the selection range updates without remounting.
+  useEffect(() => {
+    setCopied(false);
+    setMoreOpen(false);
+    setError(null);
+  }, [
+    selection.anchor.block_index,
+    selection.anchor.start_offset,
+    selection.anchor.end_offset,
+  ]);
+
+  // A tap anywhere else dismisses the floating menu. Use pointerdown+pointerup in addition
+  // to click so iOS Safari margins and prose blocks dismiss reliably.
   useEffect(() => {
     if (mode !== 'menu' && mode !== 'define') return;
-    const handleClick = (e: MouseEvent) => {
-      // The path is fixed at dispatch, so it still holds a menu that has since re-rendered.
-      const inside = e
+    let down: { x: number; y: number; inside: boolean } | null = null;
+    let handledPointerUp = false;
+
+    const isInsideDock = (e: Event) =>
+      e
         .composedPath()
         .some((node) => node instanceof Element && node.hasAttribute('data-action-dock'));
-      if (!inside) onCancel();
+
+    const handlePointerDown = (e: PointerEvent) => {
+      down = { x: e.clientX, y: e.clientY, inside: isInsideDock(e) };
+      handledPointerUp = false;
     };
+
+    const handlePointerUp = (e: PointerEvent) => {
+      if (!down) return;
+      const dx = Math.abs(e.clientX - down.x);
+      const dy = Math.abs(e.clientY - down.y);
+      const wasOutside = !down.inside;
+      down = null;
+      if (wasOutside && Math.hypot(dx, dy) < 10) {
+        handledPointerUp = true;
+        onCancel();
+      }
+    };
+
+    const handleClick = (e: MouseEvent) => {
+      if (handledPointerUp) {
+        handledPointerUp = false;
+        return;
+      }
+      // The path is fixed at dispatch, so it still holds a menu that has since re-rendered.
+      if (!isInsideDock(e)) onCancel();
+    };
+
     // Deferred, so the tap that opened the menu is not counted.
-    const timer = window.setTimeout(() => document.addEventListener('click', handleClick));
+    const timer = window.setTimeout(() => {
+      document.addEventListener('pointerdown', handlePointerDown, true);
+      document.addEventListener('pointerup', handlePointerUp, true);
+      document.addEventListener('click', handleClick);
+    });
     return () => {
       window.clearTimeout(timer);
+      document.removeEventListener('pointerdown', handlePointerDown, true);
+      document.removeEventListener('pointerup', handlePointerUp, true);
       document.removeEventListener('click', handleClick);
     };
   }, [mode, onCancel]);
@@ -390,6 +448,11 @@ export function ActionDock({
 
   const vw = typeof window !== 'undefined' ? window.innerWidth : 800;
   const vh = typeof window !== 'undefined' ? window.innerHeight : 700;
+  const isCoarsePointer =
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(any-pointer: coarse)').matches;
+  const isMobileDock = isCoarsePointer || vw < 640 || selection.source === 'native';
   const dockWidth = Math.min(vw - 24, 340);
   const edge = 12;
   const gap = 10;
@@ -401,6 +464,10 @@ export function ActionDock({
   const placeBelow = spaceAbove < dockHeight && spaceBelow >= spaceAbove;
   const rawTop = placeBelow ? selection.rect.bottom + gap : selection.rect.top - gap - dockHeight;
   const top = Math.max(edge, Math.min(vh - edge - dockHeight, rawTop));
+  const floatingStyle = isMobileDock
+    ? { bottom: 'calc(0.75rem + env(safe-area-inset-bottom, 0px))', width: `${dockWidth}px` }
+    : { left: `${left}px`, top: `${top}px`, width: `${dockWidth}px` };
+  const floatingPositionClass = isMobileDock ? 'fixed left-1/2 -translate-x-1/2' : 'fixed';
 
   const menuButton =
     'min-h-[44px] min-w-0 flex-1 whitespace-nowrap rounded-xl px-1 text-[11px] font-medium transition-transform duration-100 ease-out marge-hover active:scale-95 sm:px-2 sm:text-xs cursor-pointer';
@@ -444,8 +511,8 @@ export function ActionDock({
         ref={dockRef}
         data-action-dock="true"
         data-interactive="true"
-        style={{ left: `${left}px`, top: `${top}px`, width: `${dockWidth}px` }}
-        className="fixed z-40 rounded-2xl border marge-panel p-2 shadow-xl backdrop-blur-md animate-fade-in"
+        style={floatingStyle}
+        className={`${floatingPositionClass} z-40 rounded-2xl border marge-panel p-2 shadow-xl backdrop-blur-md animate-fade-in`}
       >
         <div className="flex items-start justify-between gap-2 px-1 pt-0.5">
           <div className="min-w-0">
@@ -507,8 +574,9 @@ export function ActionDock({
         ref={dockRef}
         data-action-dock="true"
         data-interactive="true"
-        style={{ left: `${left}px`, top: `${top}px`, width: `${dockWidth}px` }}
-        className="fixed z-40 rounded-2xl border marge-panel p-1.5 shadow-xl backdrop-blur-md animate-fade-in"
+        onMouseDown={(e) => e.preventDefault()}
+        style={floatingStyle}
+        className={`${floatingPositionClass} z-40 rounded-2xl border marge-panel p-1.5 shadow-xl backdrop-blur-md animate-fade-in`}
       >
         {!onRemoveHighlight && colorSwatches(highlightWithColor)}
         <div className="flex items-center justify-between gap-1">

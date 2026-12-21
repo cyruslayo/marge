@@ -427,6 +427,17 @@
   color: inherit;
 }
 
+[data-action-dock="true"] {
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+
+/* Force WebKit to repaint after deleting a CSS Custom Highlight without touching transform. */
+.marge-repaint-flush {
+  opacity: 0.999;
+}
+
 .marge-serif {
   font-family: Georgia, Cambria, "Times New Roman", Times, serif;
 }
