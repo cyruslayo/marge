@@ -93,10 +93,12 @@ import { isOwnAnnotation, useAnnotationUndo } from './useAnnotationUndo';
 import { useGroupSync } from './useGroupSync';
 import {
   clearActiveSwipeHighlight,
+  clearNativeSelection,
   highlightPassage,
   type SelectionResult,
   useOneSwipe,
 } from './useOneSwipe';
+import { useNativeSelection } from './useNativeSelection';
 import { usePaginatedNavigation } from './usePaginatedNavigation';
 import { indexDocumentText } from './documentIndex';
 import { useReaderDocument } from './useReaderDocument';
@@ -238,6 +240,14 @@ export function ReaderView({
     onSelect: setSelection,
   });
 
+  // Long-press and native selection handles produce the same passage menu as a swipe.
+  useNativeSelection({
+    container: canvasEl,
+    doc,
+    enabled: !loading && !loadError,
+    onSelect: setSelection,
+  });
+
   useEffect(() => {
     if (prefs.readingMode !== 'scroll') return;
     lastScrollYRef.current = window.scrollY;
@@ -273,6 +283,7 @@ export function ReaderView({
       setNoteKey(null);
       setActiveThread(null);
       clearActiveSwipeHighlight();
+      clearNativeSelection();
       setSelection(null);
     }, []),
   });
@@ -579,6 +590,7 @@ export function ReaderView({
   const closeThread = useCallback(() => setActiveThread(null), []);
   const cancelSelection = useCallback(() => {
     clearActiveSwipeHighlight();
+    clearNativeSelection();
     setSelection(null);
   }, []);
 
@@ -1074,6 +1086,7 @@ export function ReaderView({
     }
     const { top, bottom, left, right, width, height } = from.getBoundingClientRect();
     clearActiveSwipeHighlight();
+    clearNativeSelection();
     setActiveThread(null);
     setSelection({
       anchor,
@@ -1133,6 +1146,7 @@ export function ReaderView({
         remainingBookWords={remainingWords.book}
         onBack={() => {
           clearActiveSwipeHighlight();
+          clearNativeSelection();
           onBack();
         }}
         onOpenToc={() => setActiveSheet('toc')}
@@ -1290,6 +1304,7 @@ export function ReaderView({
           hasE2eeKey={hasE2eeKey}
           onSaved={(saved) => {
             clearActiveSwipeHighlight();
+            clearNativeSelection();
             setSelection(null);
             offerCreated(saved);
           }}

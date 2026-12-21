@@ -99,7 +99,7 @@ export function BookListRow({
         <button
           type="button"
           onClick={() => onShare(doc)}
-          className="min-h-[34px] shrink-0 rounded-full border border-stone-200 bg-stone-50 px-2.5 text-[11px] font-medium text-stone-700 hover:bg-stone-100 active:scale-95 cursor-pointer"
+          className="min-h-[44px] shrink-0 rounded-full border border-stone-200 bg-stone-50 px-2.5 text-[11px] font-medium text-stone-700 hover:bg-stone-100 active:scale-95 cursor-pointer"
         >
           Circle
         </button>

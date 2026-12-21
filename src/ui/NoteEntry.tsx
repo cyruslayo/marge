@@ -73,7 +73,7 @@ export function NoteEntry({ note, roster, now, canDelete, onDelete, onOpen }: No
             <button
               type="button"
               onClick={() => onOpen(note)}
-              className="min-h-[40px] rounded-xl px-3 text-xs font-semibold text-amber-800 hover:bg-amber-50 cursor-pointer"
+              className="min-h-[44px] rounded-xl px-3 text-xs font-semibold text-amber-800 hover:bg-amber-50 cursor-pointer"
             >
               Open in book
             </button>
@@ -83,7 +83,7 @@ export function NoteEntry({ note, roster, now, canDelete, onDelete, onOpen }: No
               type="button"
               onClick={() => onDelete(note)}
               aria-label={`Delete ${kind.label.toLowerCase()}`}
-              className="min-h-[40px] rounded-xl px-3 text-xs font-medium text-stone-500 hover:bg-stone-100 cursor-pointer"
+              className="min-h-[44px] rounded-xl px-3 text-xs font-medium text-stone-500 hover:bg-stone-100 cursor-pointer"
             >
               Delete
             </button>

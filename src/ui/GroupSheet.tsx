@@ -837,7 +837,7 @@ export function GroupSheet({
               <button
                 type="button"
                 onClick={() => setEditingProfile(true)}
-                className="min-h-[44px] shrink-0 px-2 text-xs font-medium text-amber-800 underline cursor-pointer"
+                className="min-h-[44px] min-w-[44px] shrink-0 px-2 text-xs font-medium text-amber-800 underline cursor-pointer"
               >
                 Edit
               </button>

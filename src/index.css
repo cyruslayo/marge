@@ -246,6 +246,16 @@
   }
 }
 
+/* iOS Safari zooms the page when a text field under 16px receives focus. Tailwind
+   utilities set smaller sizes on many fields, so enforce the minimum on touch devices. */
+@media (any-pointer: coarse) {
+  input:not([type='range']):not([type='checkbox']):not([type='radio']):not([type='color']):not([type='file']):not([type='hidden']),
+  textarea,
+  select {
+    font-size: 16px;
+  }
+}
+
 .safe-top {
   padding-top: env(safe-area-inset-top, 0px);
 }
@@ -389,10 +399,16 @@
 }
 
 .marge-reader-canvas {
-  user-select: none;
-  -webkit-user-select: none;
-  -webkit-touch-callout: none;
+  /* Prose stays selectable so phones can long-press to select, and WebKit will paint
+     CSS Custom Highlights such as read-aloud inside selectable text. */
+  user-select: text;
+  -webkit-user-select: text;
   touch-action: pan-y;
+}
+
+.marge-reader-canvas ::selection {
+  background-color: var(--reader-highlight, rgba(217, 119, 6, 0.28));
+  color: inherit;
 }
 
 /* The sentence being read aloud. Only the words on screen light up, never a whole paragraph. */
@@ -686,8 +702,10 @@ ul.marge-list ul.marge-list {
   cursor: pointer;
 }
 
-.marge-internal-link:hover {
-  text-decoration-color: color-mix(in srgb, currentColor 70%, transparent);
+@media (hover: hover) and (pointer: fine) {
+  .marge-internal-link:hover {
+    text-decoration-color: color-mix(in srgb, currentColor 70%, transparent);
+  }
 }
 
 .marge-paginated-track {
@@ -741,9 +759,14 @@ ul.marge-list ul.marge-list {
   color: var(--reader-bg);
 }
 
-.marge-hover:hover,
 .marge-hover:active {
   background-color: var(--reader-highlight-rest);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .marge-hover:hover {
+    background-color: var(--reader-highlight-rest);
+  }
 }
 
 .marge-scrubber {

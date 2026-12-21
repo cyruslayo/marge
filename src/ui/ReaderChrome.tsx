@@ -415,7 +415,7 @@ export function ReaderChrome({
               type="button"
               onClick={onReturnToPreviousSpot}
               style={{ color: 'var(--reader-accent)' }}
-              className="min-h-[36px] text-xs font-semibold cursor-pointer"
+              className="min-h-[44px] text-xs font-semibold cursor-pointer"
             >
               ← Back to previous spot
             </button>
@@ -424,7 +424,7 @@ export function ReaderChrome({
               onClick={onDismissReturnLocation}
               aria-label="Dismiss back button"
               style={{ color: 'var(--reader-muted)' }}
-              className="flex h-8 w-8 items-center justify-center rounded-full text-xs hover:opacity-80 cursor-pointer"
+              className="flex h-11 w-11 items-center justify-center rounded-full text-xs hover:opacity-80 cursor-pointer"
             >
               ✕
             </button>

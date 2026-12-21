@@ -3,7 +3,7 @@ import { act, createElement, type ComponentProps, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { compileEpubToCTS } from '../core/epubCompiler';
-import type { CanonicalBlock } from '../core/types';
+import type { CanonicalBlock, CanonicalDocument } from '../core/types';
 import type { VisibleAnnotation } from '../workers/rpcTypes';
 import { ReaderCanvas } from './ReaderCanvas';
 import { DEFAULT_READER_PREFS } from './readerPrefs';
@@ -221,6 +221,63 @@ describe('Reader DOM behaviour', () => {
     // The article overflows in paginated mode; that must not disable selection.
     widths(host.querySelector('article')!, 2000, 300);
     expect(await swipe(p)).toBe(1);
+  });
+
+  it('keeps a long-press native selection after pointerup when no swipe occurs', async () => {
+    const text = 'A long press selects this phrase.';
+    const doc = {
+      cts_hash: 'long-press-test',
+      title: 'Test',
+      author: 'Tester',
+      total_blocks: 1,
+      blocks: [
+        {
+          block_index: 0,
+          chapter_index: 0,
+          kind: 'paragraph',
+          text,
+          normalized_text: text.toLowerCase(),
+        },
+      ],
+    } as unknown as CanonicalDocument;
+    function Harness() {
+      const [container, setContainer] = useState<HTMLElement | null>(null);
+      useOneSwipe({ container, doc, enabled: true, onSelect: noop });
+      return createElement('article', { ref: setContainer }, createElement('p', { 'data-block-index': 0 }, text));
+    }
+    const { host } = await mount(createElement(Harness));
+    const p = host.querySelector('p')!;
+    stub(document, 'caretPositionFromPoint', { value: undefined });
+    stub(document, 'caretRangeFromPoint', {
+      value: () => ({ startContainer: p.firstChild, startOffset: 2 }),
+    });
+    const fire = (type: string) =>
+      p.dispatchEvent(
+        new PointerEvent(type, {
+          bubbles: true,
+          isPrimary: true,
+          pointerId: 7,
+          pointerType: 'touch',
+          clientX: 100,
+          clientY: 100,
+        })
+      );
+    await act(async () => {
+      fire('pointerdown');
+    });
+    // The browser creates the native selection while the finger is held still.
+    const range = document.createRange();
+    range.setStart(p.firstChild!, 2);
+    range.setEnd(p.firstChild!, 12);
+    const sel = window.getSelection()!;
+    sel.removeAllRanges();
+    sel.addRange(range);
+    expect(sel.toString()).toBe('long press');
+    await act(async () => {
+      fire('pointerup');
+    });
+    expect(window.getSelection()!.toString()).toBe('long press');
+    window.getSelection()!.removeAllRanges();
   });
 
   it('re-measures when web fonts arrive and keeps the reader on the anchored block', async () => {

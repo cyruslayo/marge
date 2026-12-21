@@ -44,7 +44,7 @@ export function BookMenu({ title, onRemove, onNotes, onEditDetails, onAddToShelf
         aria-haspopup="menu"
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
-        className="flex min-h-[34px] min-w-[34px] items-center justify-center rounded-full border border-stone-200 bg-stone-50 text-stone-700 hover:bg-stone-100 active:scale-95 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-700"
+        className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-full border border-stone-200 bg-stone-50 text-stone-700 hover:bg-stone-100 active:scale-95 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-700"
       >
         <span aria-hidden="true" className="text-base leading-none">
           ⋯
@@ -63,7 +63,7 @@ export function BookMenu({ title, onRemove, onNotes, onEditDetails, onAddToShelf
                 setOpen(false);
                 onEditDetails();
               }}
-              className="flex min-h-[40px] w-full items-center rounded-lg px-3 text-left text-sm text-stone-800 hover:bg-stone-100 cursor-pointer"
+              className="flex min-h-[44px] w-full items-center rounded-lg px-3 text-left text-sm text-stone-800 hover:bg-stone-100 cursor-pointer"
             >
               Edit details
             </button>
@@ -76,7 +76,7 @@ export function BookMenu({ title, onRemove, onNotes, onEditDetails, onAddToShelf
                 setOpen(false);
                 onAddToShelf();
               }}
-              className="flex min-h-[40px] w-full items-center rounded-lg px-3 text-left text-sm text-stone-800 hover:bg-stone-100 cursor-pointer"
+              className="flex min-h-[44px] w-full items-center rounded-lg px-3 text-left text-sm text-stone-800 hover:bg-stone-100 cursor-pointer"
             >
               Add to shelf…
             </button>
@@ -89,7 +89,7 @@ export function BookMenu({ title, onRemove, onNotes, onEditDetails, onAddToShelf
                 setOpen(false);
                 onNotes();
               }}
-              className="flex min-h-[40px] w-full items-center rounded-lg px-3 text-left text-sm text-stone-800 hover:bg-stone-100 cursor-pointer"
+              className="flex min-h-[44px] w-full items-center rounded-lg px-3 text-left text-sm text-stone-800 hover:bg-stone-100 cursor-pointer"
             >
               Notes
             </button>
@@ -101,7 +101,7 @@ export function BookMenu({ title, onRemove, onNotes, onEditDetails, onAddToShelf
               setOpen(false);
               onRemove();
             }}
-            className="flex min-h-[40px] w-full items-center rounded-lg px-3 text-left text-sm text-rose-700 hover:bg-rose-50 cursor-pointer"
+            className="flex min-h-[44px] w-full items-center rounded-lg px-3 text-left text-sm text-rose-700 hover:bg-rose-50 cursor-pointer"
           >
             Remove from library
           </button>

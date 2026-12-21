@@ -298,7 +298,7 @@ export function InlineThread({ annotations, onClose, bare = false }: InlineThrea
                           ? 'var(--reader-accent, #B45309)'
                           : 'var(--reader-border, #E7E5E4)',
                       }}
-                      className={`inline-flex min-h-[28px] items-center gap-1 rounded-full border px-2 text-[11px] cursor-pointer transition-transform active:scale-95 ${
+                      className={`inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1 rounded-full border px-2.5 text-xs cursor-pointer transition-transform active:scale-95 ${
                         active ? 'font-semibold' : 'opacity-75 hover:opacity-100'
                       }`}
                     >
@@ -321,7 +321,7 @@ export function InlineThread({ annotations, onClose, bare = false }: InlineThrea
                   }
                   aria-label="Share this margin note as a card"
                   style={{ color: 'var(--reader-muted, #78716C)' }}
-                  className="inline-flex min-h-[36px] items-center gap-1 rounded-xl px-2.5 text-xs font-medium transition-transform duration-100 ease-out hover:opacity-80 active:scale-95 cursor-pointer"
+                  className="inline-flex min-h-[44px] items-center gap-1 rounded-xl px-2.5 text-xs font-medium transition-transform duration-100 ease-out hover:opacity-80 active:scale-95 cursor-pointer"
                 >
                   <svg
                     viewBox="0 0 16 16"
@@ -344,7 +344,7 @@ export function InlineThread({ annotations, onClose, bare = false }: InlineThrea
                     setReplyText('');
                   }}
                   style={{ color: 'var(--reader-muted, #78716C)' }}
-                  className="min-h-[36px] rounded-xl px-2.5 text-xs font-medium hover:opacity-80 cursor-pointer"
+                  className="min-h-[44px] rounded-xl px-2.5 text-xs font-medium hover:opacity-80 cursor-pointer"
                 >
                   Reply
                 </button>
@@ -355,7 +355,7 @@ export function InlineThread({ annotations, onClose, bare = false }: InlineThrea
                   onClick={() => actions.onDelete(ann)}
                   aria-label={`Delete ${KIND_LABEL[ann.type]}`}
                   style={{ color: 'var(--reader-muted, #78716C)' }}
-                  className="min-h-[36px] rounded-xl px-2.5 text-xs font-medium transition-transform duration-100 ease-out hover:opacity-80 active:scale-95 cursor-pointer"
+                  className="min-h-[44px] rounded-xl px-2.5 text-xs font-medium transition-transform duration-100 ease-out hover:opacity-80 active:scale-95 cursor-pointer"
                 >
                   Delete
                 </button>
@@ -383,7 +383,7 @@ export function InlineThread({ annotations, onClose, bare = false }: InlineThrea
                 borderColor: 'var(--reader-border, #E7E5E4)',
                 color: 'var(--reader-text, #1C1917)',
               }}
-              className="min-h-[36px] flex-1 rounded-xl border px-3 text-xs"
+              className="min-h-[44px] flex-1 rounded-xl border px-3 text-xs"
             />
             <button
               type="submit"
@@ -392,7 +392,7 @@ export function InlineThread({ annotations, onClose, bare = false }: InlineThrea
                 backgroundColor: 'var(--reader-accent, #B45309)',
                 color: '#FFFFFF',
               }}
-              className="min-h-[36px] rounded-xl px-3 text-xs font-medium disabled:opacity-40 cursor-pointer"
+              className="min-h-[44px] rounded-xl px-3 text-xs font-medium disabled:opacity-40 cursor-pointer"
             >
               Send
             </button>

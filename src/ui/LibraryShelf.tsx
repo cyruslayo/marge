@@ -1042,7 +1042,7 @@ export function LibraryShelf({
                 type="button"
                 onClick={onOpenLanding}
                 aria-label="Back to the Marge landing page"
-                className="marge-serif text-2xl font-semibold tracking-tight text-stone-900 transition-colors hover:text-amber-900 cursor-pointer"
+                className="marge-serif inline-flex min-h-[44px] items-center px-0.5 text-2xl font-semibold tracking-tight text-stone-900 transition-colors hover:text-amber-900 cursor-pointer"
               >
                 Marge
               </button>
@@ -1809,7 +1809,7 @@ export function LibraryShelf({
                 <button
                   type="button"
                   onClick={() => setEditingProfile(true)}
-                  className="min-h-[44px] px-2 text-xs font-medium text-amber-800 underline cursor-pointer"
+                  className="min-h-[44px] min-w-[44px] px-2 text-xs font-medium text-amber-800 underline cursor-pointer"
                 >
                   Edit
                 </button>

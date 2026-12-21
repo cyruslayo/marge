@@ -62,7 +62,7 @@ export function ProfileEditor({
           Enter a name between 1 and {PROFILE_NAME_MAX} characters.
         </p>
       )}
-      <div role="radiogroup" aria-label="Your colour" className="flex flex-wrap gap-2">
+      <div role="radiogroup" aria-label="Your colour" className="flex flex-wrap gap-0.5">
         {PROFILE_COLORS.map((c) => (
           <button
             key={c}
@@ -71,11 +71,16 @@ export function ProfileEditor({
             aria-checked={c === color}
             aria-label={`Colour ${c}`}
             onClick={() => setColor(c)}
-            style={{ backgroundColor: c }}
-            className={`h-8 w-8 rounded-full border-2 cursor-pointer ${
-              c === color ? 'border-stone-900 ring-2 ring-stone-400 ring-offset-2' : 'border-white'
-            }`}
-          />
+            className="flex h-11 w-11 items-center justify-center rounded-full cursor-pointer"
+          >
+            <span
+              aria-hidden="true"
+              style={{ backgroundColor: c }}
+              className={`h-8 w-8 rounded-full border-2 ${
+                c === color ? 'border-stone-900 ring-2 ring-stone-400 ring-offset-2' : 'border-white'
+              }`}
+            />
+          </button>
         ))}
       </div>
       <div className="flex gap-2">

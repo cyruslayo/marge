@@ -403,7 +403,7 @@ export function LibrarySearch({
           onSearchChange('');
           e.currentTarget.blur();
         }}
-        className={`min-h-[44px] w-full rounded-xl border border-stone-200 bg-white py-2 pl-9 pr-9 text-base text-stone-900 placeholder:text-stone-500 sm:text-sm [&::-webkit-search-cancel-button]:hidden focus:border-amber-700 focus:outline-none focus:ring-2 focus:ring-amber-700/25`}
+        className={`min-h-[44px] w-full rounded-xl border border-stone-200 bg-white py-2 pl-9 pr-11 text-base text-stone-900 placeholder:text-stone-500 sm:text-sm [&::-webkit-search-cancel-button]:hidden focus:border-amber-700 focus:outline-none focus:ring-2 focus:ring-amber-700/25`}
       />
       {search && (
         <button
@@ -413,7 +413,7 @@ export function LibrarySearch({
             onSearchChange('');
             searchRef.current?.focus();
           }}
-          className={`absolute right-1 top-1/2 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-lg text-stone-500 hover:bg-stone-100 hover:text-stone-900 cursor-pointer ${FOCUS_RING}`}
+          className={`absolute right-0.5 top-1/2 flex h-11 w-11 -translate-y-1/2 items-center justify-center rounded-lg text-stone-500 hover:bg-stone-100 hover:text-stone-900 cursor-pointer ${FOCUS_RING}`}
         >
           <span aria-hidden="true">✕</span>
         </button>
@@ -433,7 +433,7 @@ export function NotesSearchRow({ query, onSearchNotes }: NotesSearchRowProps) {
     <button
       type="button"
       onClick={() => onSearchNotes(query)}
-      className={`flex min-h-[40px] w-full items-center gap-2 rounded-xl border border-stone-200 bg-white px-3 text-left text-sm text-stone-800 hover:bg-stone-50 cursor-pointer ${FOCUS_RING}`}
+      className={`flex min-h-[44px] w-full items-center gap-2 rounded-xl border border-stone-200 bg-white px-3 text-left text-sm text-stone-800 hover:bg-stone-50 cursor-pointer ${FOCUS_RING}`}
     >
       <SearchIcon />
       <span className="min-w-0 truncate">
@@ -466,14 +466,14 @@ export function SelectionBar({ count, onRemove, onCancel }: SelectionBarProps) {
             type="button"
             disabled={count === 0}
             onClick={onRemove}
-            className={`min-h-[40px] rounded-xl bg-rose-700 px-4 text-sm font-medium text-white hover:bg-rose-800 disabled:opacity-50 cursor-pointer ${FOCUS_RING}`}
+            className={`min-h-[44px] rounded-xl bg-rose-700 px-4 text-sm font-medium text-white hover:bg-rose-800 disabled:opacity-50 cursor-pointer ${FOCUS_RING}`}
           >
             Remove
           </button>
           <button
             type="button"
             onClick={onCancel}
-            className={`min-h-[40px] rounded-xl border border-stone-300 bg-white px-4 text-sm font-medium text-stone-800 hover:bg-stone-50 cursor-pointer ${FOCUS_RING}`}
+            className={`min-h-[44px] rounded-xl border border-stone-300 bg-white px-4 text-sm font-medium text-stone-800 hover:bg-stone-50 cursor-pointer ${FOCUS_RING}`}
           >
             Cancel
           </button>

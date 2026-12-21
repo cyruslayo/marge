@@ -1309,8 +1309,8 @@ export function ReaderCanvas({
         >
           <span>
             {isPaginated
-              ? 'Tap left/right edges to turn pages, center for bars, or swipe across text to annotate.'
-              : 'Swipe across any phrase to annotate. Tap marked passages for notes, or tap the page to toggle bars.'}
+              ? 'Tap left/right edges to turn pages, center for bars, or hold or swipe across text to annotate.'
+              : 'Hold or swipe across any phrase to annotate. Tap marked passages for notes, or tap the page to toggle bars.'}
           </span>
           <button
             type="button"

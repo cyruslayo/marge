@@ -138,7 +138,7 @@ export function CircleIndicator({ circle }: CircleIndicatorProps) {
         aria-expanded={open}
         aria-controls={open ? popoverId : undefined}
         onClick={() => setOpen((value) => !value)}
-        className="flex min-h-[34px] items-center gap-1.5 rounded-full px-1 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-700 active:scale-95"
+        className="flex min-h-[44px] items-center gap-1.5 rounded-full px-1 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-700 active:scale-95"
       >
         <span className="flex items-center -space-x-1.5" aria-hidden="true">
           {avatars.map((row) => (

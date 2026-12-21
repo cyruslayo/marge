@@ -40,6 +40,23 @@ describe('Font shelf', () => {
   });
 });
 
+describe('Touch and WebKit reading surface', () => {
+  it('keeps book prose selectable for long-press selection and WebKit highlights', () => {
+    const canvas = css.match(/\.marge-reader-canvas\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(canvas).toMatch(/user-select:\s*text;/);
+    expect(canvas).toMatch(/-webkit-user-select:\s*text;/);
+    expect(canvas).not.toMatch(/user-select:\s*none/);
+    expect(canvas).not.toMatch(/-webkit-touch-callout:\s*none/);
+  });
+
+  it('keeps touch form fields at 16px so mobile Safari does not zoom the page', () => {
+    const touchFields = css.match(/@media \(any-pointer: coarse\)\s*\{[\s\S]*?\n\}/)?.[0] ?? '';
+    expect(touchFields).toContain('font-size: 16px;');
+    expect(touchFields).toContain('textarea');
+    expect(touchFields).toContain('select');
+  });
+});
+
 const noop = () => {};
 
 function block(index: number, text: string, kind: CanonicalBlock['kind'] = 'paragraph'): CanonicalBlock {

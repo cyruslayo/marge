@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { nextLocalHlcAbove, tickLocalHlc } from '../core/hlc';
 import {
   DEFAULT_HIGHLIGHT_COLOR,
@@ -70,6 +70,7 @@ export function ActionDock({
   const [error, setError] = useState<string | null>(null);
 
   const dockRef = useRef<HTMLDivElement | null>(null);
+  const [dockSize, setDockSize] = useState({ width: 0, height: 0 });
   const [copied, setCopied] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
   // A stopped recording waits here until it is saved or discarded.
@@ -90,6 +91,26 @@ export function ActionDock({
       URL.revokeObjectURL(url);
     };
   }, [review]);
+
+  // Measure the floating menu so it can sit clear of the selected text on every screen size.
+  useLayoutEffect(() => {
+    if (mode !== 'menu' && mode !== 'define') return;
+    const el = dockRef.current;
+    if (!el) return;
+    const measure = () => {
+      const rect = el.getBoundingClientRect();
+      setDockSize((prev) =>
+        Math.abs(prev.height - rect.height) < 0.5 && Math.abs(prev.width - rect.width) < 0.5
+          ? prev
+          : { width: rect.width, height: rect.height }
+      );
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [mode]);
 
   async function togglePreview() {
     const audio = previewRef.current;
@@ -370,20 +391,25 @@ export function ActionDock({
   const vw = typeof window !== 'undefined' ? window.innerWidth : 800;
   const vh = typeof window !== 'undefined' ? window.innerHeight : 700;
   const dockWidth = Math.min(vw - 24, 340);
-  const left = Math.max(12, Math.min(vw - dockWidth - 12, selection.rect.left));
-  const placeBelow = selection.rect.top < 120;
-  const top = placeBelow
-    ? Math.min(vh - 72, selection.rect.bottom + 10)
-    : Math.max(60, selection.rect.top - 60);
+  const edge = 12;
+  const gap = 10;
+  const left = Math.max(edge, Math.min(vw - dockWidth - edge, selection.rect.left));
+  const fallbackDockHeight = mode === 'menu' ? (onRemoveHighlight ? 56 : 108) : 96;
+  const dockHeight = dockSize.height > 0 ? dockSize.height : fallbackDockHeight;
+  const spaceAbove = selection.rect.top - gap - edge;
+  const spaceBelow = vh - selection.rect.bottom - gap - edge;
+  const placeBelow = spaceAbove < dockHeight && spaceBelow >= spaceAbove;
+  const rawTop = placeBelow ? selection.rect.bottom + gap : selection.rect.top - gap - dockHeight;
+  const top = Math.max(edge, Math.min(vh - edge - dockHeight, rawTop));
 
   const menuButton =
-    'min-h-[44px] flex-1 rounded-xl px-2 text-xs font-medium transition-transform duration-100 ease-out marge-hover active:scale-95 cursor-pointer';
+    'min-h-[44px] min-w-0 flex-1 whitespace-nowrap rounded-xl px-1 text-[11px] font-medium transition-transform duration-100 ease-out marge-hover active:scale-95 sm:px-2 sm:text-xs cursor-pointer';
 
   const colorSwatches = (onPick: (color: HighlightColor) => void) => (
     <div
       role="group"
       aria-label="Highlight color"
-      className="flex items-center justify-center gap-2.5 px-1 pb-1.5 pt-0.5"
+      className="flex items-center justify-center gap-1 px-1 pb-1 pt-0.5"
     >
       {HIGHLIGHT_COLORS.map((color) => (
         <button
@@ -394,15 +420,20 @@ export function ActionDock({
           title={HIGHLIGHT_COLOR_LABELS[color]}
           aria-pressed={highlightColor === color}
           onClick={() => onPick(color)}
-          style={{
-            backgroundColor: `var(--hl-${color}-solid, #D97706)`,
-            boxShadow:
-              highlightColor === color
-                ? '0 0 0 2px var(--reader-surface, #FFFFFF), 0 0 0 3.5px var(--reader-text, #1C1917)'
-                : undefined,
-          }}
-          className="h-6 w-6 rounded-full border border-black/10 transition-transform duration-100 ease-out hover:scale-110 active:scale-95 focus-visible:outline-2 focus-visible:outline-offset-2 cursor-pointer"
-        />
+          className="flex h-11 w-11 items-center justify-center rounded-full transition-transform duration-100 ease-out active:scale-95 focus-visible:outline-2 focus-visible:outline-offset-2 cursor-pointer disabled:opacity-50"
+        >
+          <span
+            aria-hidden="true"
+            style={{
+              backgroundColor: `var(--hl-${color}-solid, #D97706)`,
+              boxShadow:
+                highlightColor === color
+                  ? '0 0 0 2px var(--reader-surface, #FFFFFF), 0 0 0 3.5px var(--reader-text, #1C1917)'
+                  : undefined,
+            }}
+            className="h-6 w-6 rounded-full border border-black/10 transition-transform duration-100 ease-out hover:scale-110"
+          />
+        </button>
       ))}
     </div>
   );
@@ -429,7 +460,7 @@ export function ActionDock({
             type="button"
             onClick={onCancel}
             aria-label="Close dictionary"
-            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl text-xs marge-muted marge-hover cursor-pointer"
+            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl text-xs marge-muted marge-hover cursor-pointer"
           >
             ✕
           </button>
@@ -519,7 +550,7 @@ export function ActionDock({
                   onClick={() => setMoreOpen((v) => !v)}
                   aria-label="More actions"
                   aria-expanded={moreOpen}
-                  className="flex min-h-[44px] min-w-[38px] items-center justify-center rounded-xl px-2 text-xs font-medium marge-muted marge-hover transition-transform duration-100 ease-out active:scale-95 cursor-pointer"
+                  className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl px-2 text-xs font-medium marge-muted marge-hover transition-transform duration-100 ease-out active:scale-95 cursor-pointer"
                 >
                   ⋯
                 </button>
@@ -533,7 +564,7 @@ export function ActionDock({
                           onCancel();
                           onShareCard({ quote: selection.anchor.exact });
                         }}
-                        className="flex min-h-[40px] w-full items-center rounded-lg px-2.5 text-left text-xs font-medium marge-hover cursor-pointer"
+                        className="flex min-h-[44px] w-full items-center rounded-lg px-2.5 text-left text-xs font-medium marge-hover cursor-pointer"
                       >
                         Share image
                       </button>
@@ -544,7 +575,7 @@ export function ActionDock({
                         setMoreOpen(false);
                         setMode('link');
                       }}
-                      className="flex min-h-[40px] w-full items-center rounded-lg px-2.5 text-left text-xs font-medium marge-hover cursor-pointer"
+                      className="flex min-h-[44px] w-full items-center rounded-lg px-2.5 text-left text-xs font-medium marge-hover cursor-pointer"
                     >
                       Link passage
                     </button>
@@ -555,7 +586,7 @@ export function ActionDock({
                           setMoreOpen(false);
                           onLaser();
                         }}
-                        className="flex min-h-[40px] w-full items-center rounded-lg px-2.5 text-left text-xs font-medium marge-hover cursor-pointer"
+                        className="flex min-h-[44px] w-full items-center rounded-lg px-2.5 text-left text-xs font-medium marge-hover cursor-pointer"
                       >
                         Laser pointer
                       </button>
@@ -686,14 +717,14 @@ export function ActionDock({
                 }
               }}
               placeholder="Search any book in your library…"
-              className="min-h-[40px] w-full rounded-xl border marge-field px-3 text-xs"
+              className="min-h-[44px] w-full rounded-xl border marge-field px-3 text-xs"
             />
             <input
               type="text"
               value={linkNote}
               onChange={(e) => setLinkNote(e.target.value)}
               placeholder="Optional connection note…"
-              className="min-h-[38px] w-full rounded-xl border marge-field px-3 text-xs"
+              className="min-h-[44px] w-full rounded-xl border marge-field px-3 text-xs"
             />
             <div className="max-h-40 space-y-1.5 overflow-y-auto">
               {linkHits.map((hit, idx) => (

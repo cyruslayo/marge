@@ -77,7 +77,7 @@ export function TocSheet({
                 ? { backgroundColor: 'var(--reader-bg)', color: 'var(--reader-text)' }
                 : { color: 'var(--reader-muted)' }
             }
-            className="min-h-[40px] rounded-lg text-xs font-semibold shadow-sm transition-colors cursor-pointer"
+            className="min-h-[44px] rounded-lg text-xs font-semibold shadow-sm transition-colors cursor-pointer"
           >
             Chapters
           </button>
@@ -91,7 +91,7 @@ export function TocSheet({
                 ? { backgroundColor: 'var(--reader-bg)', color: 'var(--reader-text)' }
                 : { color: 'var(--reader-muted)' }
             }
-            className="min-h-[40px] rounded-lg text-xs font-semibold shadow-sm transition-colors cursor-pointer"
+            className="min-h-[44px] rounded-lg text-xs font-semibold shadow-sm transition-colors cursor-pointer"
           >
             Bookmarks ({bookmarks.length})
           </button>

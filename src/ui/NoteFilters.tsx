@@ -23,14 +23,14 @@ const TYPE_CHIPS: Array<{ value: NoteTypeFilter; label: string }> = [
 ];
 
 const chipClass = (on: boolean) =>
-  `min-h-[36px] rounded-full border px-3 text-xs font-medium transition-colors cursor-pointer ${
+  `min-h-[44px] rounded-full border px-3 text-xs font-medium transition-colors cursor-pointer ${
     on
       ? 'border-amber-700 bg-amber-700 text-white'
       : 'border-stone-200 bg-white text-stone-700 hover:bg-stone-100'
   }`;
 
 const selectClass =
-  'min-h-[36px] rounded-xl border border-stone-200 bg-white px-2.5 text-xs text-stone-800 cursor-pointer';
+  'min-h-[44px] rounded-xl border border-stone-200 bg-white px-2.5 text-xs text-stone-800 cursor-pointer';
 
 /** Type, person, chapter or book, and text filters shared by the notebook and all notes. */
 export function NoteFilters({ filters, onChange, people, chapters, books }: NoteFiltersProps) {
@@ -44,7 +44,7 @@ export function NoteFilters({ filters, onChange, people, chapters, books }: Note
         placeholder="Search quotes and notes"
         value={filters.query}
         onChange={(e) => set({ query: e.target.value })}
-        className="min-h-[40px] w-full rounded-xl border border-stone-200 bg-white px-3 text-sm text-stone-900 placeholder:text-stone-400"
+        className="min-h-[44px] w-full rounded-xl border border-stone-200 bg-white px-3 text-sm text-stone-900 placeholder:text-stone-400"
       />
 
       <div role="group" aria-label="Note type" className="flex flex-wrap gap-1.5">
@@ -61,12 +61,12 @@ export function NoteFilters({ filters, onChange, people, chapters, books }: Note
         ))}
       </div>
 
-      <div role="group" aria-label="Highlight color" className="flex flex-wrap items-center gap-2">
+      <div role="group" aria-label="Highlight color" className="flex flex-wrap items-center gap-1">
         <button
           type="button"
           aria-pressed={filters.color === 'all'}
           onClick={() => set({ color: 'all' })}
-          className={`min-h-[32px] rounded-full border px-3 text-xs font-medium transition-colors cursor-pointer ${
+          className={`min-h-[44px] rounded-full border px-3 text-xs font-medium transition-colors cursor-pointer ${
             filters.color === 'all'
               ? 'border-stone-700 bg-stone-800 text-white'
               : 'border-stone-200 bg-white text-stone-600 hover:bg-stone-100'
@@ -84,14 +84,19 @@ export function NoteFilters({ filters, onChange, people, chapters, books }: Note
               title={`${HIGHLIGHT_COLOR_LABELS[color]} highlights`}
               aria-pressed={on}
               onClick={() => set({ color: on ? 'all' : color })}
-              style={{
-                backgroundColor: `var(--hl-${color}-solid)`,
-                boxShadow: on
-                  ? '0 0 0 2px #FFFFFF, 0 0 0 4px #1C1917'
-                  : '0 0 0 1px rgba(28, 25, 23, 0.12)',
-              }}
-              className="h-6 w-6 rounded-full transition-transform duration-100 ease-out hover:scale-110 active:scale-95 cursor-pointer"
-            />
+              className="flex h-11 w-11 items-center justify-center rounded-full transition-transform duration-100 ease-out active:scale-95 cursor-pointer"
+            >
+              <span
+                aria-hidden="true"
+                style={{
+                  backgroundColor: `var(--hl-${color}-solid)`,
+                  boxShadow: on
+                    ? '0 0 0 2px #FFFFFF, 0 0 0 4px #1C1917'
+                    : '0 0 0 1px rgba(28, 25, 23, 0.12)',
+                }}
+                className="h-6 w-6 rounded-full transition-transform duration-100 ease-out hover:scale-110"
+              />
+            </button>
           );
         })}
       </div>

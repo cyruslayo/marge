@@ -50,13 +50,25 @@ const SLOP_PX = 10;
 const DIAGONAL_FALLBACK_PX = 18;
 const ANGLE_RATIO = 1.15;
 
+// Only a fallback active-swipe selection lives in the native Selection. Touch long-press
+// selections also use window.getSelection(), so clearing the swipe must not clear those.
+let usingFallbackSelection = false;
+
+export function clearNativeSelection(): void {
+  try {
+    window.getSelection()?.removeAllRanges();
+  } catch {
+    // Selection may be unavailable in a detached or test document.
+  }
+}
+
 export function clearActiveSwipeHighlight(): void {
   const cssObj = (globalThis as unknown as { CSS?: CssWithHighlights }).CSS;
-  if (cssObj?.highlights) {
-    cssObj.highlights.delete('active-swipe');
-    return;
+  cssObj?.highlights?.delete('active-swipe');
+  if (usingFallbackSelection) {
+    usingFallbackSelection = false;
+    clearNativeSelection();
   }
-  window.getSelection()?.removeAllRanges();
 }
 
 /** Mark a whole passage, for selections made without a swipe. */
@@ -73,12 +85,14 @@ function setActiveSwipeHighlight(range: Range): void {
   ).Highlight;
   if (cssObj?.highlights && HighlightCtor) {
     cssObj.highlights.set('active-swipe', new HighlightCtor(range));
+    usingFallbackSelection = false;
     return;
   }
   const sel = window.getSelection();
   if (sel) {
     sel.removeAllRanges();
     sel.addRange(range);
+    usingFallbackSelection = true;
   }
 }
 
@@ -246,6 +260,7 @@ export function useOneSwipe({
     let lastY = 0;
     let rafId: number | null = null;
     let activeBlockEl: HTMLElement | null = null;
+    let activePointerType = '';
     let startPoint: { node: Text; offset: number } | null = null;
     let currentRange: Range | null = null;
 
@@ -307,7 +322,11 @@ export function useOneSwipe({
       if (!resolvedStart) return;
 
       clearActiveSwipeHighlight();
+      // A new touch starts from a clean slate; a long press may still create its own
+      // native selection before pointerup.
+      clearNativeSelection();
       state = 'PENDING';
+      activePointerType = e.pointerType;
       pointerId = e.pointerId;
       startX = e.clientX;
       startY = e.clientY;
@@ -339,6 +358,7 @@ export function useOneSwipe({
         if (dx > dy * ANGLE_RATIO || dist >= DIAGONAL_FALLBACK_PX) {
           if (dx >= dy) {
             state = 'SELECTING';
+            clearNativeSelection();
             try {
               container.setPointerCapture(e.pointerId);
             } catch {
@@ -360,6 +380,15 @@ export function useOneSwipe({
 
     const handleTouchMove = (e: TouchEvent) => {
       if (state === 'SELECTING') {
+        e.preventDefault();
+      }
+    };
+
+    // A mouse drag is a swipe, not a text selection. Touch long-press selection starts
+    // while the gesture is still PENDING, so it is left alone until a swipe is recognised.
+    const handleSelectStart = (e: Event) => {
+      if (state === 'IDLE') return;
+      if (activePointerType === 'mouse' || state === 'SELECTING') {
         e.preventDefault();
       }
     };
@@ -442,6 +471,7 @@ export function useOneSwipe({
     container.addEventListener('pointerup', handlePointerUp);
     container.addEventListener('pointercancel', handlePointerCancel);
     container.addEventListener('touchmove', handleTouchMove, { passive: false });
+    container.addEventListener('selectstart', handleSelectStart);
     container.addEventListener('click', handleCaptureClick, true);
 
     return () => {
@@ -451,6 +481,7 @@ export function useOneSwipe({
       container.removeEventListener('pointerup', handlePointerUp);
       container.removeEventListener('pointercancel', handlePointerCancel);
       container.removeEventListener('touchmove', handleTouchMove);
+      container.removeEventListener('selectstart', handleSelectStart);
       container.removeEventListener('click', handleCaptureClick, true);
     };
   }, [container]);

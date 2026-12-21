@@ -32,6 +32,8 @@ interface ReadAloudBarProps {
 
 /** Gap between the bottom of the screen and the bar: room for the running footer below it. */
 const READ_ALOUD_BAR_BOTTOM = '2rem';
+/** While the reader toolbar is showing, sit above its bottom navigation bar. */
+const READ_ALOUD_BAR_RAISED_BOTTOM = '7.5rem';
 
 /**
  * Space the page keeps free at its bottom while the bar is open: the bar's height plus a gap,
@@ -79,8 +81,14 @@ export function ReadAloudBar({
   }, [status, tuneOpen]);
 
   const bottom = raised
-    ? 'calc(6.75rem + env(safe-area-inset-bottom, 0px))'
+    ? `calc(${READ_ALOUD_BAR_RAISED_BOTTOM} + env(safe-area-inset-bottom, 0px))`
     : `calc(${READ_ALOUD_BAR_BOTTOM} + env(safe-area-inset-bottom, 0px))`;
+  const tuneBottom = raised
+    ? `calc(${READ_ALOUD_BAR_RAISED_BOTTOM} + 4.5rem + env(safe-area-inset-bottom, 0px))`
+    : `calc(${READ_ALOUD_BAR_BOTTOM} + 4.5rem + env(safe-area-inset-bottom, 0px))`;
+  const tuneMaxHeight = raised
+    ? 'calc(100dvh - 12.5rem - env(safe-area-inset-bottom, 0px))'
+    : 'calc(100dvh - 7rem - env(safe-area-inset-bottom, 0px))';
   if (status === 'idle') return null;
 
   const playing = status === 'playing';
@@ -106,12 +114,11 @@ export function ReadAloudBar({
             backgroundColor: 'var(--reader-surface, #FFFFFF)',
             borderColor: 'var(--reader-border, #E7E5E4)',
             color: 'var(--reader-text, #1C1917)',
-            bottom: raised
-              ? `calc(6.75rem + 4.5rem + env(safe-area-inset-bottom, 0px))`
-              : `calc(${READ_ALOUD_BAR_BOTTOM} + 4.5rem + env(safe-area-inset-bottom, 0px))`,
+            bottom: tuneBottom,
+            maxHeight: tuneMaxHeight,
             transition: 'bottom 200ms ease-out',
           }}
-          className="fixed left-1/2 z-30 w-[calc(100%-1.5rem)] max-w-sm -translate-x-1/2 rounded-2xl border p-3 shadow-xl backdrop-blur-md animate-fade-in"
+          className="sheet-scroll fixed left-1/2 z-30 w-[calc(100%-1.5rem)] max-w-sm -translate-x-1/2 overflow-y-auto rounded-2xl border p-3 shadow-xl backdrop-blur-md animate-fade-in"
           role="dialog"
           aria-label="Voice tuning"
         >
@@ -122,7 +129,7 @@ export function ReadAloudBar({
               onClick={() => setTuneOpen(false)}
               aria-label="Close voice tuning"
               style={{ color: 'var(--reader-muted, #78716C)' }}
-              className="flex h-6 w-6 items-center justify-center rounded-full text-[11px] cursor-pointer hover:opacity-80"
+              className="-mr-2 flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-[11px] cursor-pointer hover:opacity-80"
             >
               ✕
             </button>
@@ -144,7 +151,7 @@ export function ReadAloudBar({
               value={pitch}
               onChange={(event) => onPitchChange(Number(event.target.value))}
               aria-label="Voice pitch"
-              className="w-full cursor-pointer accent-[var(--reader-accent,#B45309)]"
+              className="h-11 w-full cursor-pointer accent-[var(--reader-accent,#B45309)]"
             />
             <div
               className="flex justify-between text-[10px]"
@@ -173,13 +180,45 @@ export function ReadAloudBar({
                 borderColor: 'var(--reader-border, #E7E5E4)',
                 color: 'var(--reader-text, #1C1917)',
               }}
-              className="h-[30px] flex-1 rounded-full border px-2 text-[11px] cursor-pointer"
+              className="h-11 min-w-0 flex-1 rounded-full border px-3 text-base cursor-pointer sm:text-[11px]"
             >
               {READ_ALOUD_RATES.map((value) => (
                 <option key={value} value={value}>
                   {rateLabel(value)}
                 </option>
               ))}
+            </select>
+          </div>
+
+          <div className="mb-3 flex items-center gap-2 sm:hidden">
+            <label
+              htmlFor="read-aloud-voice-tune"
+              className="text-[11px]"
+              style={{ color: 'var(--reader-muted, #78716C)' }}
+            >
+              Voice
+            </label>
+            <select
+              id="read-aloud-voice-tune"
+              value={voiceURI}
+              onChange={(event) => onSelectVoice(event.target.value)}
+              aria-label="Read-aloud voice"
+              style={{
+                backgroundColor: 'var(--reader-surface, #FFFFFF)',
+                borderColor: 'var(--reader-border, #E7E5E4)',
+                color: 'var(--reader-text, #1C1917)',
+              }}
+              className="min-h-[44px] min-w-0 flex-1 rounded-full border px-3 text-base cursor-pointer"
+            >
+              <option value="">System default</option>
+              {hasPreferredVoices && (
+                <optgroup label="Natural / online voices">{preferredVoices.map(renderVoiceOption)}</optgroup>
+              )}
+              {otherVoices.length > 0 && (
+                <optgroup label={hasPreferredVoices ? 'Other voices' : 'System voices'}>
+                  {otherVoices.map(renderVoiceOption)}
+                </optgroup>
+              )}
             </select>
           </div>
 
@@ -199,7 +238,7 @@ export function ReadAloudBar({
                   onSelectRate(preset.rate);
                 }}
                 style={{ borderColor: 'var(--reader-border, #E7E5E4)' }}
-                className="min-h-[26px] rounded-full border px-2.5 text-[10px] cursor-pointer hover:opacity-80 active:scale-95"
+                className="min-h-[44px] rounded-full border px-3 text-[11px] cursor-pointer hover:opacity-80 active:scale-95"
               >
                 {preset.label}
               </button>
@@ -213,7 +252,7 @@ export function ReadAloudBar({
                 onClick={onPreviewVoice}
                 disabled={previewing}
                 style={{ backgroundColor: 'var(--reader-accent, #B45309)', color: '#FFFFFF' }}
-                className="min-h-[30px] rounded-full px-3 text-[11px] font-medium cursor-pointer active:scale-95 disabled:opacity-60"
+                className="min-h-[44px] rounded-full px-4 text-xs font-medium cursor-pointer active:scale-95 disabled:opacity-60"
               >
                 {previewing ? 'Testing…' : 'Test voice'}
               </button>
@@ -246,7 +285,7 @@ export function ReadAloudBar({
           bottom,
           transition: 'bottom 200ms ease-out',
         }}
-        className="fixed left-1/2 z-30 flex w-[calc(100%-1.5rem)] max-w-xl -translate-x-1/2 items-center gap-1 overflow-hidden rounded-full border px-1.5 py-1.5 shadow-lg backdrop-blur-md animate-fade-in sm:gap-1.5 sm:px-2"
+        className="fixed left-1/2 z-30 flex w-[calc(100%-1.5rem)] max-w-xl -translate-x-1/2 items-center justify-between gap-0.5 overflow-hidden rounded-full border px-1.5 py-1 shadow-lg backdrop-blur-md animate-fade-in sm:justify-start sm:gap-1.5 sm:px-2"
         role="group"
         aria-label="Read aloud controls"
       >
@@ -255,7 +294,7 @@ export function ReadAloudBar({
           onClick={onTogglePlay}
           aria-label={playing ? 'Pause read aloud' : 'Resume read aloud'}
           style={{ backgroundColor: 'var(--reader-accent, #B45309)', color: '#FFFFFF' }}
-          className="flex min-h-[38px] min-w-[38px] shrink-0 items-center justify-center rounded-full cursor-pointer active:scale-95"
+          className="flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-full cursor-pointer active:scale-95"
         >
           {playing ? (
             <svg viewBox="0 0 20 20" className="h-4 w-4 fill-current" aria-hidden="true">
@@ -274,7 +313,7 @@ export function ReadAloudBar({
           onClick={onPrev}
           aria-label="Previous paragraph"
           style={{ color: 'var(--reader-muted, #78716C)' }}
-          className="flex min-h-[36px] w-7 shrink-0 items-center justify-center rounded-full cursor-pointer hover:opacity-80 active:scale-95 sm:w-8"
+          className="flex min-h-[44px] w-11 shrink-0 items-center justify-center rounded-full cursor-pointer hover:opacity-80 active:scale-95"
         >
           <svg viewBox="0 0 20 20" className="h-4 w-4 stroke-current" fill="none" strokeWidth="1.8">
             <path d="M12.5 5.5L8 10l4.5 4.5" strokeLinecap="round" strokeLinejoin="round" />
@@ -285,7 +324,7 @@ export function ReadAloudBar({
           onClick={onNext}
           aria-label="Next paragraph"
           style={{ color: 'var(--reader-muted, #78716C)' }}
-          className="flex min-h-[36px] w-7 shrink-0 items-center justify-center rounded-full cursor-pointer hover:opacity-80 active:scale-95 sm:w-8"
+          className="flex min-h-[44px] w-11 shrink-0 items-center justify-center rounded-full cursor-pointer hover:opacity-80 active:scale-95"
         >
           <svg viewBox="0 0 20 20" className="h-4 w-4 stroke-current" fill="none" strokeWidth="1.8">
             <path d="M7.5 5.5L12 10l-4.5 4.5" strokeLinecap="round" strokeLinejoin="round" />
@@ -309,7 +348,7 @@ export function ReadAloudBar({
           onClick={onCycleSpeed}
           aria-label={`Reading speed ${rateLabel(rate)}. Change speed`}
           style={{ borderColor: 'var(--reader-border, #E7E5E4)' }}
-          className="marge-tabular min-h-[34px] shrink-0 rounded-full border px-2.5 font-mono text-[11px] font-medium cursor-pointer hover:opacity-80 active:scale-95"
+          className="marge-tabular min-h-[44px] shrink-0 rounded-full border px-2.5 font-mono text-[11px] font-medium cursor-pointer hover:opacity-80 active:scale-95"
         >
           {rateLabel(rate)}
         </button>
@@ -321,7 +360,7 @@ export function ReadAloudBar({
           aria-expanded={tuneOpen}
           title="Pitch, speed and voice presets"
           style={{ color: 'var(--reader-muted, #78716C)' }}
-          className="flex min-h-[34px] min-w-[30px] shrink-0 items-center justify-center rounded-full cursor-pointer hover:opacity-80 active:scale-95"
+          className="flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-full cursor-pointer hover:opacity-80 active:scale-95"
         >
           <svg viewBox="0 0 20 20" className="h-3.5 w-3.5 stroke-current" fill="none" strokeWidth="1.6" aria-hidden="true">
             <path d="M4 6h7M14 6h2M4 10h2M9 10h7M4 14h4M11 14h5" strokeLinecap="round" />
@@ -345,7 +384,7 @@ export function ReadAloudBar({
             borderColor: 'var(--reader-border, #E7E5E4)',
             color: 'var(--reader-text, #1C1917)',
           }}
-          className="h-[34px] w-[6.25rem] min-w-0 shrink-0 truncate whitespace-nowrap rounded-full border px-2 text-[11px] leading-[32px] sm:w-[9.5rem] cursor-pointer"
+          className="hidden h-11 w-[9.5rem] min-w-0 shrink-0 truncate whitespace-nowrap rounded-full border px-2.5 text-base leading-none sm:block sm:text-[11px] cursor-pointer"
         >
           <option value="">System default</option>
           {hasPreferredVoices && (
@@ -363,7 +402,7 @@ export function ReadAloudBar({
           onClick={onClose}
           aria-label="Close read aloud"
           style={{ color: 'var(--reader-muted, #78716C)' }}
-          className="flex min-h-[34px] min-w-[34px] shrink-0 items-center justify-center rounded-full text-xs cursor-pointer hover:opacity-80 active:scale-95"
+          className="flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-full text-xs cursor-pointer hover:opacity-80 active:scale-95"
         >
           ✕
         </button>

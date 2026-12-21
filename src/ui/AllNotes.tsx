@@ -234,7 +234,7 @@ export function AllNotes({ documents, userId, onBack, onOpenInBook }: AllNotesPr
             <button
               type="button"
               onClick={() => setDebrief((v) => !v)}
-              className="min-h-[40px] rounded-lg px-3 font-semibold text-amber-900 hover:bg-amber-100 cursor-pointer"
+              className="min-h-[44px] rounded-lg px-3 font-semibold text-amber-900 hover:bg-amber-100 cursor-pointer"
             >
               {debrief ? 'Hide them' : 'Show anyway'}
             </button>
@@ -251,7 +251,7 @@ export function AllNotes({ documents, userId, onBack, onOpenInBook }: AllNotesPr
             type="button"
             onClick={exportMarkdown}
             disabled={visible.length === 0}
-            className="min-h-[40px] rounded-xl border border-stone-200 bg-white px-3 text-xs font-semibold text-stone-700 hover:bg-stone-100 disabled:opacity-50 cursor-pointer"
+            className="min-h-[44px] rounded-xl border border-stone-200 bg-white px-3 text-xs font-semibold text-stone-700 hover:bg-stone-100 disabled:opacity-50 cursor-pointer"
           >
             Export Markdown
           </button>
@@ -270,7 +270,7 @@ export function AllNotes({ documents, userId, onBack, onOpenInBook }: AllNotesPr
               <button
                 type="button"
                 onClick={() => setFilters(DEFAULT_NOTE_FILTERS)}
-                className="mt-2 min-h-[40px] rounded-lg px-3 font-semibold text-amber-800 cursor-pointer"
+                className="mt-2 min-h-[44px] rounded-lg px-3 font-semibold text-amber-800 cursor-pointer"
               >
                 Clear filters
               </button>
