@@ -161,6 +161,17 @@ export function sanitizeResolvedContinuation(value: unknown): ResolvedPiece[] | 
     : undefined;
 }
 
+/** Whether two anchors name the same place. Quoted text is not compared: it may be blanked. */
+export function isSameAnchorPosition(
+  a: Partial<SyncedAnnotationAnchor> | undefined,
+  b: Partial<SyncedAnnotationAnchor> | undefined
+): boolean {
+  if (!a || !b) return false;
+  return (['source_cts_hash', 'block_index', 'start_offset', 'end_offset'] as const).every(
+    (key) => a[key] === b[key]
+  );
+}
+
 /** The two synced passage fields, left out entirely when there is no continuation. */
 export function passageFields(source: {
   continuation?: unknown;

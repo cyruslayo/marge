@@ -3,7 +3,20 @@ import { drainGroupOutbox } from '../workers/outboxDrainer';
 import { pushGroupAnnotation, uploadBlob } from '../workers/syncClient';
 import { mediaClient, storageClient } from '../workers/workerClient';
 import { DEFAULT_GROUP_ID } from './readerHelpers';
-import { toDeletionWire, toWireAnnotation } from './useGroupSync';
+import { circleSealing, toDeletionWire, toWireAnnotation } from './useGroupSync';
+
+/** Send what is queued for a circle, sealed if the circle is. Rejects, sending nothing, if unsure. */
+async function drainCircle(groupId: string): Promise<void> {
+  const sealing = await circleSealing(groupId);
+  await drainGroupOutbox({
+    groupId,
+    storage: storageClient,
+    media: mediaClient,
+    pushAnnotation: pushGroupAnnotation,
+    uploadBlob,
+    ...sealing,
+  });
+}
 
 /** Tell the note's circle a note exists again (after an undo). The personal margin never syncs. */
 export function publishNoteToCircle(ann: Annotation): void {
@@ -18,15 +31,7 @@ export function publishNoteToCircle(ann: Annotation): void {
         op_type: 'upsert',
         payload_json: JSON.stringify(wire),
       })
-      .then(() =>
-        drainGroupOutbox({
-          groupId: ann.group_id,
-          storage: storageClient,
-          media: mediaClient,
-          pushAnnotation: pushGroupAnnotation,
-          uploadBlob,
-        })
-      )
+      .then(() => drainCircle(ann.group_id))
       .catch(() => {});
     return;
   }
@@ -46,15 +51,7 @@ export function retractNoteFromCircle(ann: Annotation): void {
         op_type: 'delete',
         payload_json: JSON.stringify(wire),
       })
-      .then(() =>
-        drainGroupOutbox({
-          groupId: ann.group_id,
-          storage: storageClient,
-          media: mediaClient,
-          pushAnnotation: pushGroupAnnotation,
-          uploadBlob,
-        })
-      )
+      .then(() => drainCircle(ann.group_id))
       .catch(() => {});
     return;
   }

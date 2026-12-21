@@ -11,7 +11,12 @@ import {
   annotationSigningPayload,
   continuationSigningPayload,
 } from '../core/annotationSignature';
-import { localPassageFields, passageFields, resolvePassage } from '../core/passage';
+import {
+  isSameAnchorPosition,
+  localPassageFields,
+  passageFields,
+  resolvePassage,
+} from '../core/passage';
 import { hlcStrictlyAfter, nextLocalHlcAbove, observeLocalHlc } from '../core/hlc';
 import { generateSigningKeyPair, signPayload } from '../core/signing';
 import type { Annotation, CanonicalDocument } from '../core/types';
@@ -43,7 +48,7 @@ import {
   uploadBlob,
   type WebRtcSignalPayload,
 } from '../workers/syncClient';
-import { drainGroupOutbox } from '../workers/outboxDrainer';
+import { type DrainOutboxOptions, drainGroupOutbox } from '../workers/outboxDrainer';
 import { mediaClient, storageClient } from '../workers/workerClient';
 import { DEFAULT_GROUP_ID } from './readerHelpers';
 import { cacheVoiceBlob } from './voiceCache';
@@ -148,13 +153,16 @@ export function toWireAnnotation(ann: Annotation): SyncedAnnotationWire {
 
 /**
  * What the server sees of an annotation in an encrypted circle. An explicit field list: quoted
- * text, including any continuation, exists only inside the envelope.
+ * text exists only inside the envelopes. The continuation gets one of its own, tied to its note,
+ * so that an older app re-encrypting the note cannot lose it.
  */
 export async function encryptAnnotationWire(
   key: CryptoKey,
   wire: SyncedAnnotationWire
 ): Promise<SyncedAnnotationWire> {
-  const envelope = await encryptJson(key, wire);
+  const { continuation, continuation_signature, ...note } = wire;
+  const rest = passageFields({ continuation, continuation_signature });
+  const envelope = await encryptJson(key, note);
   return {
     id: wire.id,
     doc_hash: wire.doc_hash,
@@ -172,6 +180,50 @@ export async function encryptAnnotationWire(
     ...(wire.hlc ? { hlc: wire.hlc } : {}),
     ...(wire.deleted_at ? { deleted_at: wire.deleted_at } : {}),
     e2ee: envelope,
+    ...(rest.continuation && !wire.deleted_at
+      ? {
+          e2ee_continuation: await encryptJson(key, { id: wire.id, anchor: wire.anchor, ...rest }),
+        }
+      : {}),
+  };
+}
+
+/**
+ * Open an annotation from an encrypted circle; a plain one is returned as it came. Throws when
+ * the note itself cannot be opened. A continuation that cannot be opened, or that belongs to
+ * another note, is left out so that the note still arrives.
+ */
+export async function decryptAnnotationWire(
+  key: CryptoKey,
+  raw: SyncedAnnotationWire
+): Promise<SyncedAnnotationWire> {
+  if (!isEncryptedEnvelope(raw.e2ee)) return raw;
+  const wire = await decryptJson<SyncedAnnotationWire>(key, raw.e2ee);
+  if (wire.deleted_at || !isEncryptedEnvelope(raw.e2ee_continuation)) return wire;
+  try {
+    const rest = await decryptJson<Partial<SyncedAnnotationWire>>(key, raw.e2ee_continuation);
+    if (rest.id !== wire.id || !isSameAnchorPosition(rest.anchor, wire.anchor)) return wire;
+    return { ...wire, ...passageFields(rest) };
+  } catch {
+    return wire;
+  }
+}
+
+/**
+ * How to seal what leaves this device for a circle; empty when the circle is not encrypted.
+ * Rejects when the key cannot be read, so that a caller keeps the note queued rather than
+ * sending it in the clear.
+ */
+export async function circleSealing(
+  groupId: string
+): Promise<Pick<DrainOutboxOptions, 'encryptWire' | 'encryptBlob'>> {
+  if (typeof storageClient.getGroupKey !== 'function') return {};
+  const keyB64 = await storageClient.getGroupKey({ group_id: groupId });
+  if (!keyB64) return {};
+  const key = await importGroupKey(keyB64);
+  return {
+    encryptWire: (wire) => encryptAnnotationWire(key, wire),
+    encryptBlob: (data) => encryptBytes(key, data),
   };
 }
 
@@ -554,9 +606,9 @@ export function useGroupSync({
       const currentDoc = docRef.current;
       if (!currentDoc) return;
       let wire = rawWire;
-      if (wire.e2ee && isEncryptedEnvelope(wire.e2ee) && cryptoKeyRef.current) {
+      if (cryptoKeyRef.current) {
         try {
-          wire = await decryptJson<SyncedAnnotationWire>(cryptoKeyRef.current, wire.e2ee);
+          wire = await decryptAnnotationWire(cryptoKeyRef.current, rawWire);
         } catch {
           return;
         }
@@ -663,7 +715,9 @@ export function useGroupSync({
 
   const drainOutbox = useCallback(async () => {
     if (!isSyncedGroup) return;
-    const key = cryptoKeyRef.current;
+    // Asked for on every drain: the key ref is empty until it has loaded.
+    const sealing = await circleSealing(groupId).catch(() => null);
+    if (!sealing) return;
     await drainGroupOutbox({
       groupId,
       storage: storageClient,
@@ -680,8 +734,7 @@ export function useGroupSync({
       },
       uploadBlob,
       broadcast: (wire) => socketRef.current?.send('ANNOTATION_UPSERT', wire),
-      encryptWire: key ? (wire) => encryptAnnotationWire(key, wire) : undefined,
-      encryptBlob: key ? (buf) => encryptBytes(key, buf) : undefined,
+      ...sealing,
     }).catch(() => {});
   }, [groupId, isSyncedGroup, notifyAuthRequired]);
 
@@ -752,8 +805,8 @@ export function useGroupSync({
             () => cancelled,
             cryptoKeyRef.current
               ? async (rawWire) =>
-                  rawWire.e2ee && isEncryptedEnvelope(rawWire.e2ee) && cryptoKeyRef.current
-                    ? await decryptJson<SyncedAnnotationWire>(cryptoKeyRef.current, rawWire.e2ee)
+                  cryptoKeyRef.current
+                    ? await decryptAnnotationWire(cryptoKeyRef.current, rawWire)
                     : rawWire
               : undefined
           );

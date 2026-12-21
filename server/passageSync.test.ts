@@ -3,9 +3,9 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { decryptJson, generateGroupKey } from '../src/core/e2ee';
+import { decryptJson, encryptJson, generateGroupKey } from '../src/core/e2ee';
 import type { Annotation, SyncedAnnotationAnchor } from '../src/core/types';
-import { encryptAnnotationWire, toWireAnnotation } from '../src/ui/useGroupSync';
+import { decryptAnnotationWire, encryptAnnotationWire, toWireAnnotation } from '../src/ui/useGroupSync';
 import type { SyncedAnnotationWire } from '../src/workers/syncClient';
 import { createMargeServer } from './index';
 
@@ -88,8 +88,104 @@ describe('passages on the server', () => {
     expect(outer).not.toHaveProperty('continuation');
     expect(outer).not.toHaveProperty('continuation_signature');
     expect(JSON.stringify(outer)).not.toMatch(/SECRET|First paragraph|rest-sig/);
-    const inner = await decryptJson<SyncedAnnotationWire>(key, outer.e2ee!);
-    expect(inner.continuation).toEqual(PASSAGE.continuation);
+    const inner = await decryptAnnotationWire(key, outer);
+    expect(inner).toEqual(toWireAnnotation(PASSAGE));
+    // A single-paragraph note is sent exactly as before.
+    const { continuation: _c, continuation_signature: _s, ...single } = toWireAnnotation(PASSAGE);
+    expect(await encryptAnnotationWire(key, single)).not.toHaveProperty('e2ee_continuation');
+  });
+
+  it('delivers a whole encrypted passage to a newcomer after an older app reacts', async () => {
+    const { key } = await generateGroupKey();
+    const accounts = ['writer', 'older', 'newcomer'].map((name) => {
+      const user = server.repo.upsertUserByEmail({ email: `${name}@sealed.test` });
+      const token = `t-${crypto.randomUUID()}`;
+      server.repo.createSession(user.id, crypto.createHash('sha256').update(token).digest('hex'));
+      return { id: user.id, token };
+    });
+    const [writer, older, newcomer] = accounts;
+    server.repo.createGroup({
+      id: 'sealed-g',
+      mode: 'byo_epub',
+      title: 'Circle',
+      cts_hash: 'doc',
+      shingle_signature: [1],
+      host_user_id: writer.id,
+    });
+    for (const account of accounts) {
+      server.repo.upsertMember('sealed-g', account.id, { display_name: 'R', color: null });
+    }
+    const url = `${base}/api/groups/sealed-g/annotations`;
+    const post = async (wire: unknown, token: string) => {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify(wire),
+      });
+      expect(res.status).toBe(200);
+    };
+    const pull = async (token: string) => {
+      const res = await fetch(`${url}?since_seq=0`, { headers: { Authorization: `Bearer ${token}` } });
+      return ((await res.json()) as { annotations: SyncedAnnotationWire[] }).annotations;
+    };
+    const note = { ...PASSAGE, id: 'sealed', group_id: 'sealed-g', author_id: writer.id };
+    await post(await encryptAnnotationWire(key, toWireAnnotation(note)), writer.token);
+
+    // The released app: opens `e2ee` only, and rebuilds the outer note from a fixed field list.
+    const oldAppPush = async (change: Partial<SyncedAnnotationWire>) => {
+      const [raw] = await pull(older.token);
+      const wire = { ...(await decryptJson<SyncedAnnotationWire>(key, raw.e2ee!)), ...change };
+      expect(wire).not.toHaveProperty('continuation');
+      await post(
+        {
+          id: wire.id,
+          doc_hash: wire.doc_hash,
+          group_id: wire.group_id,
+          author_id: wire.author_id,
+          type: wire.type,
+          anchor: { ...wire.anchor, exact: '', prefix: '', suffix: '' },
+          created_at: wire.created_at,
+          hlc: wire.hlc,
+          ...(wire.deleted_at ? { deleted_at: wire.deleted_at } : {}),
+          e2ee: await encryptJson(key, wire),
+        },
+        older.token
+      );
+    };
+    await oldAppPush({ hlc: '2', reactions: { '👍': [older.id] } });
+    await oldAppPush({ hlc: '3', reactions: { '👍': [older.id], '🔥': [older.id] } });
+
+    const [raw] = await pull(newcomer.token);
+    expect(JSON.stringify(raw)).not.toMatch(/SECRET|First paragraph|rest-sig/);
+    expect(await decryptAnnotationWire(key, raw)).toMatchObject({
+      hlc: '3',
+      reactions: { '👍': [older.id], '🔥': [older.id] },
+      anchor: PASSAGE.anchor,
+      continuation: PASSAGE.continuation,
+      continuation_signature: 'rest-sig',
+    });
+
+    await oldAppPush({ hlc: '4', deleted_at: 9 });
+    expect((await pull(newcomer.token))[0]).not.toHaveProperty('e2ee_continuation');
+  });
+
+  it('still opens a note whose continuation is damaged or belongs elsewhere', async () => {
+    const { key } = await generateGroupKey();
+    const seal = (ann: Annotation) => encryptAnnotationWire(key, toWireAnnotation(ann));
+    const outer = await seal(PASSAGE);
+    const otherNote = await seal({ ...PASSAGE, id: 'p2' });
+    const otherPlace = await seal({ ...PASSAGE, anchor: anchor(0, 'Elsewhere.') });
+    const malformed = await encryptJson(key, { id: 'p1', anchor: PASSAGE.anchor, continuation: [1] });
+    for (const e2ee_continuation of [
+      { ...outer.e2ee_continuation!, ct: 'AAAA' },
+      otherNote.e2ee_continuation,
+      otherPlace.e2ee_continuation,
+      malformed,
+    ]) {
+      const wire = await decryptAnnotationWire(key, { ...outer, e2ee_continuation });
+      expect(wire.anchor).toEqual(PASSAGE.anchor);
+      expect(wire).not.toHaveProperty('continuation');
+    }
   });
 
   it('words a notification as safe only once the last block is reached', async () => {

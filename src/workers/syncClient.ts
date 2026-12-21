@@ -76,6 +76,11 @@ export interface SyncedAnnotationWire extends Omit<Annotation, 'waveform_peaks'>
   seq?: number;
   /** Encrypted envelope when E2EE is active. */
   e2ee?: { v: 1; iv: string; ct: string };
+  /**
+   * The rest of a multi-block passage, sealed on its own. An older app that re-encrypts the
+   * note leaves it out, and the server can then carry it over without reading it.
+   */
+  e2ee_continuation?: { v: 1; iv: string; ct: string };
 }
 
 export interface ProgressSnapshot {

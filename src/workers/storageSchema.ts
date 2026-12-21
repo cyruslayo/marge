@@ -43,6 +43,7 @@ import type {
 } from './rpcTypes';
 import {
   endMarker,
+  isSameAnchorPosition,
   passageFields,
   sanitizeContinuation,
   sanitizeResolvedContinuation,
@@ -933,10 +934,7 @@ export function mergeWithStored(
     }
   }
 
-  const sameAnchor = (['source_cts_hash', 'block_index', 'start_offset', 'end_offset'] as const).every(
-    (key) => stored.anchor[key] === input.anchor[key]
-  );
-  if (!sameAnchor) return merged;
+  if (!isSameAnchorPosition(stored.anchor, input.anchor)) return merged;
 
   if (!sanitizeContinuation(merged.continuation)) {
     const source = stored.continuation ? stored : input;

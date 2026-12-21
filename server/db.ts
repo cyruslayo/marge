@@ -6,7 +6,8 @@ import {
   createAuthorFeedbackMethods,
   type AuthorFeedbackRepositoryMethods,
 } from './authorFeedbackDb';
-import { sanitizeContinuation } from '../src/core/passage';
+import { isEncryptedEnvelope } from '../src/core/e2ee';
+import { isSameAnchorPosition, sanitizeContinuation } from '../src/core/passage';
 
 export type GroupMode = 'byo_epub' | 'author_beta';
 export type PlanTier = 'free' | 'book_club_pro' | 'author_pass';
@@ -1683,8 +1684,9 @@ function payloadIsTombstone(payload: unknown): boolean {
 
 /**
  * An older app re-pushes a whole note on a reaction and leaves out the continuation of a
- * multi-block passage. Anchors never change, so the stored one is kept. Encrypted payloads
- * and tombstones are left alone.
+ * multi-block passage. Anchors never change, so the stored one is kept. In an encrypted
+ * circle the continuation is an envelope of its own, carried over unread. Nothing is carried
+ * into a tombstone, or between plain and encrypted payloads.
  */
 function withStoredContinuation(existingJson: string | undefined, payload: unknown): string {
   const incomingJson = typeof payload === 'string' ? payload : JSON.stringify(payload);
@@ -1692,13 +1694,18 @@ function withStoredContinuation(existingJson: string | undefined, payload: unkno
   try {
     const prev = JSON.parse(existingJson);
     const next = JSON.parse(incomingJson);
-    if (next.deleted_at || next.e2ee || prev.deleted_at || prev.e2ee) return incomingJson;
+    if (next.deleted_at || prev.deleted_at || Boolean(next.e2ee) !== Boolean(prev.e2ee)) {
+      return incomingJson;
+    }
+    if (!isSameAnchorPosition(prev.anchor, next.anchor)) return incomingJson;
+    if (next.e2ee) {
+      if (!isEncryptedEnvelope(prev.e2ee_continuation) || isEncryptedEnvelope(next.e2ee_continuation)) {
+        return incomingJson;
+      }
+      return JSON.stringify({ ...next, e2ee_continuation: prev.e2ee_continuation });
+    }
     const kept = sanitizeContinuation(prev.continuation);
     if (!kept || sanitizeContinuation(next.continuation)) return incomingJson;
-    const sameAnchor = ['source_cts_hash', 'block_index', 'start_offset', 'end_offset'].every(
-      (key) => prev.anchor?.[key] === next.anchor?.[key]
-    );
-    if (!sameAnchor) return incomingJson;
     return JSON.stringify({
       ...next,
       continuation: kept,
