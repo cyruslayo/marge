@@ -1,3 +1,5 @@
+import { useRef } from 'react';
+import { HowItStartsDemo } from './landing/demos/HowItStartsDemo';
 import { LandingCtaButtons, type LandingActionProps } from './landingCtas';
 
 const STEPS = [
@@ -28,8 +30,10 @@ const STEPS = [
   },
 ] as const;
 
-/** Section 4: how it starts — steps, files, pricing, joining. */
+/** Section 4: how it starts — steps, a live demo of them, pricing, joining. */
 export function HowItStartsSection(props: LandingActionProps) {
+  const stepsRef = useRef<HTMLOListElement | null>(null);
+
   return (
     <section
       id="start"
@@ -49,17 +53,28 @@ export function HowItStartsSection(props: LandingActionProps) {
           </h2>
         </div>
 
-        <ol className="mt-12 grid grid-cols-1 gap-8 border-t border-[#DFD7CA] pt-10 md:grid-cols-3 md:gap-10 lg:mt-14">
-          {STEPS.map((step) => (
-            <li key={step.number} className="min-w-0 space-y-2.5">
-              <p className="marge-font-source-serif text-lg font-semibold leading-snug text-[#1C1917]">
-                <span className="marge-tabular mr-1.5 text-[#B45309]">{step.number}</span>
-                {step.title}
-              </p>
-              <p className="text-sm leading-[1.68] text-[#4E4843]">{step.body}</p>
-            </li>
-          ))}
-        </ol>
+        <div className="mt-12 grid grid-cols-1 gap-10 lg:mt-14 lg:grid-cols-12 lg:items-start lg:gap-12">
+          <ol
+            ref={stepsRef}
+            className="marge-demo-hs-steps min-w-0 space-y-8 border-t border-[#DFD7CA] pt-10 lg:col-span-4"
+          >
+            {STEPS.map((step, index) => (
+              <li key={step.number} data-step={index + 1} className="min-w-0 space-y-2.5">
+                <p className="marge-font-source-serif text-lg font-semibold leading-snug text-[#1C1917]">
+                  <span className="marge-demo-hs-n marge-tabular mr-1.5 text-[#B45309]">
+                    {step.number}
+                  </span>
+                  <span className="marge-demo-hs-title">{step.title}</span>
+                </p>
+                <p className="text-sm leading-[1.68] text-[#4E4843]">{step.body}</p>
+              </li>
+            ))}
+          </ol>
+
+          <div className="min-w-0 lg:col-span-8">
+            <HowItStartsDemo stepsRef={stepsRef} />
+          </div>
+        </div>
 
         <div className="mt-14 grid grid-cols-1 gap-8 border-t border-[#DFD7CA] pt-10 lg:grid-cols-12 lg:gap-12">
           <div className="lg:col-span-4">

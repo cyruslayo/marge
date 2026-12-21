@@ -13,6 +13,8 @@ interface DemoStageProps {
   controlsHidden: boolean;
   onTogglePause: () => void;
   onReplay: () => void;
+  /** Painted wash: 'amber' (hero, the default), 'sage' (friend-note section), 'peach' (share-card section) or 'lilac' (how-it-starts section). */
+  tone?: 'amber' | 'sage' | 'peach' | 'lilac';
 }
 
 const CONTROL_CLASS =
@@ -26,15 +28,34 @@ export function DemoStage({
   controlsHidden,
   onTogglePause,
   onReplay,
+  tone = 'amber',
 }: DemoStageProps) {
+  const stageClass =
+    tone === 'sage'
+      ? ' marge-demo-fn-stage'
+      : tone === 'peach'
+        ? ' marge-demo-sc-stage'
+        : tone === 'lilac'
+          ? ' marge-demo-hs-stage'
+          : '';
+  const sceneClass =
+    tone === 'sage'
+      ? 'marge-demo-fn-scene'
+      : tone === 'peach'
+        ? 'marge-demo-sc-scene'
+        : tone === 'lilac'
+          ? 'marge-demo-hs-scene'
+          : 'marge-demo-scene';
   return (
-    <div className="marge-demo-stage relative rounded-[28px] p-3 sm:p-6 lg:p-9">
+    <div
+      className={`marge-demo-stage relative rounded-[28px] p-3 sm:p-6 lg:p-9${stageClass}`}
+    >
       <div
         role="img"
         aria-label={label}
         className="marge-demo-card relative rounded-[20px] border border-[#E5DFD5] bg-[rgba(250,248,245,0.86)] shadow-[0_40px_80px_-40px_rgba(28,25,23,0.35)] [backdrop-filter:blur(10px)]"
       >
-        <div ref={sceneRef} aria-hidden="true" inert className="marge-demo-scene relative">
+        <div ref={sceneRef} aria-hidden="true" inert className={`${sceneClass} relative`}>
           {children}
         </div>
       </div>

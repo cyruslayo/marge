@@ -309,17 +309,13 @@ describe('LandingPage', () => {
     ]);
   });
 
-  it('references the two static sample card images with alt text', async () => {
+  it('share cards are a live demo, not the static card PNGs (the PNG files stay on disk)', async () => {
     await renderLanding(0);
     const imgs = [...container.querySelectorAll('img')];
-    expect(imgs.map((img) => img.getAttribute('src'))).toEqual([
-      '/previews/cards/margin-quote-only.png',
-      '/previews/cards/margin-quote-with-note.png',
-    ]);
-    for (const img of imgs) {
-      expect(img.getAttribute('alt')?.trim().length).toBeGreaterThan(20);
-      const file = path.resolve(process.cwd(), 'public', img.getAttribute('src')!.slice(1));
-      expect(existsSync(file)).toBe(true);
+    expect(imgs.some((img) => img.getAttribute('src')?.startsWith('/previews/cards/'))).toBe(false);
+    expect(container.querySelector('[data-testid="share-cards-demo"]')).not.toBeNull();
+    for (const name of ['margin-quote-only.png', 'margin-quote-with-note.png']) {
+      expect(existsSync(path.resolve(process.cwd(), 'public', 'previews', 'cards', name))).toBe(true);
     }
   });
 

@@ -288,3 +288,1060 @@
     animation: none !important;
   }
 }
+
+/* ------------------------------------------------------------------ */
+/* Friend-note demo: sage stage, threads inline under their paragraph. */
+/* Reuses the registered --rose-a / --sky-a and the hero's mark classes. */
+/* Threads are collapsed by default (height 0), so the text never moves */
+/* until the timeline opens them.                                      */
+/* ------------------------------------------------------------------ */
+
+.marge-demo-fn-stage {
+  background:
+    radial-gradient(60% 55% at 12% 0%, rgba(221, 230, 218, 0.95), transparent 70%),
+    radial-gradient(55% 60% at 94% 100%, rgba(238, 241, 234, 0.95), transparent 70%),
+    radial-gradient(45% 50% at 84% 78%, rgba(245, 241, 235, 0.9), transparent 75%),
+    #DDE6DA;
+}
+
+.marge-demo-fn-scene {
+  position: relative;
+  padding: 18px 16px 16px;
+  color: #1C1917;
+  user-select: text;
+}
+
+/* Desktop and tablet: room under the card's pause and replay controls, so they never cover the voice pill. */
+@media (min-width: 640px) {
+  .marge-demo-fn-scene {
+    padding: 24px 30px 64px;
+  }
+}
+
+@media (min-width: 1024px) {
+  .marge-demo-fn-scene {
+    padding: 28px 36px 68px;
+  }
+}
+
+.marge-demo-fn-viewport {
+  position: relative;
+  height: 340px;
+  overflow: hidden;
+  /* Gutter for the reading-line marker: the text column starts after it, so no glyph overlaps it. */
+  padding-left: 14px;
+}
+
+@media (min-width: 640px) {
+  .marge-demo-fn-viewport {
+    height: 380px;
+  }
+}
+
+@media (min-width: 1024px) {
+  .marge-demo-fn-viewport {
+    height: 340px;
+    padding-left: 20px;
+  }
+}
+
+.marge-demo-fn-track {
+  position: relative;
+  padding-top: 18px;
+  will-change: transform;
+}
+
+/* The reading line: a short 2px amber rule inside the viewport's left gutter, at the reader's place. */
+.marge-demo-fn-readline {
+  position: absolute;
+  left: 0;
+  top: 0;
+  z-index: 2;
+  width: 8px;
+  height: 2px;
+  border-radius: 2px;
+  background: #d97706;
+}
+
+/* Thread wrapper: animejs (or the static frame) animates its height. Closed = 0. */
+.marge-demo-fn-wrap {
+  height: 0;
+  overflow: hidden;
+}
+
+.marge-demo-fn-thread {
+  margin: 12px 0 4px;
+  padding: 12px 14px 13px;
+  border: 1px solid #D5DDD0;
+  border-radius: 14px;
+  background: rgba(250, 248, 245, 0.94);
+  box-shadow: 0 16px 30px -22px rgba(28, 25, 23, 0.35);
+}
+
+.marge-demo-fn-thread-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: #6B645F;
+}
+
+.marge-demo-fn-collapse {
+  color: #4E4843;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: default;
+}
+
+.marge-demo-fn-entry {
+  margin-top: 8px;
+}
+
+.marge-demo-fn-entry-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  font-size: 12px;
+  color: #6B645F;
+}
+
+.marge-demo-fn-name {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 9999px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 16px;
+}
+
+.marge-demo-fn-name-rose {
+  background: rgba(184, 59, 103, 0.14);
+  color: #8F2D50;
+}
+
+.marge-demo-fn-name-sky {
+  background: rgba(3, 105, 161, 0.14);
+  color: #0369a1;
+}
+
+.marge-demo-fn-type {
+  font-weight: 500;
+  text-transform: capitalize;
+}
+
+.marge-demo-fn-time {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+}
+
+.marge-demo-fn-anchor {
+  margin: 6px 0 0;
+  font-size: 13px;
+  font-style: italic;
+  line-height: 1.5;
+  color: #6B645F;
+}
+
+.marge-demo-fn-body {
+  margin: 4px 0 0;
+  font-size: 14px;
+  line-height: 1.55;
+  color: #3B3530;
+}
+
+/* Voice pill: amber play circle, a bar waveform, and a monospace duration. */
+.marge-demo-fn-voice {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 10px;
+  padding: 5px 12px 5px 5px;
+  border-radius: 9999px;
+  border: 1px solid #E5DFD5;
+  background: #F4F0E8;
+}
+
+.marge-demo-fn-play {
+  display: inline-flex;
+  flex: 0 0 44px;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 9999px;
+  background: #d97706;
+  color: #FFFFFF;
+  box-shadow: 0 6px 14px -8px rgba(180, 83, 9, 0.7);
+}
+
+.marge-demo-fn-wave {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 2px;
+  height: 28px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.marge-demo-fn-bar {
+  display: block;
+  flex: 0 0 2px;
+  width: 2px;
+  border-radius: 2px;
+  background: #D6CFC4;
+}
+
+.marge-demo-fn-dur {
+  flex: 0 0 auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  color: #4E4843;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ------------------------------------------------------------------ */
+/* Share-card demo: peach stage, one reader page, bottom sheet.        */
+/* Only transform, opacity (on bar and menu, never on book text) and   */
+/* background-size are animated. The lift uses a registered property.  */
+/* ------------------------------------------------------------------ */
+
+.marge-demo-sc-stage {
+  background:
+    radial-gradient(60% 55% at 12% 0%, rgba(246, 227, 216, 0.9), transparent 70%),
+    radial-gradient(55% 60% at 94% 100%, rgba(249, 238, 230, 0.9), transparent 70%),
+    radial-gradient(45% 50% at 84% 78%, rgba(250, 248, 245, 0.8), transparent 75%),
+    #F6E3D8;
+}
+
+.marge-demo-sc-scene {
+  position: relative;
+  height: 560px;
+  overflow: hidden;
+  padding: 20px 20px 0;
+  color: #1C1917;
+  user-select: text;
+}
+
+@media (min-width: 640px) {
+  .marge-demo-sc-scene {
+    height: 600px;
+    padding: 26px 30px 0;
+  }
+}
+
+@media (min-width: 1024px) {
+  .marge-demo-sc-scene {
+    height: 640px;
+    padding: 30px 40px 0;
+  }
+}
+
+.marge-demo-sc-header {
+  font-size: 12px;
+  line-height: 1.4;
+  color: #6B645F;
+  letter-spacing: 0.01em;
+  padding-bottom: 14px;
+  margin-bottom: 22px;
+  border-bottom: 1px solid #E5DFD5;
+}
+
+.marge-demo-sc-p {
+  font-size: 17px;
+  line-height: 1.65;
+  margin: 0 0 1em;
+  text-wrap: pretty;
+}
+
+@media (min-width: 640px) {
+  .marge-demo-sc-p {
+    font-size: 18px;
+  }
+}
+
+@media (min-width: 1024px) {
+  .marge-demo-sc-p {
+    font-size: 19px;
+  }
+}
+
+/* Selection wash: one inline span, grown with background-size (never with opacity). */
+.marge-demo-sc-wash {
+  background-image: linear-gradient(rgba(53, 119, 168, 0.22), rgba(53, 119, 168, 0.22));
+  background-repeat: no-repeat;
+  background-size: 0% 100%;
+  background-position: 0 0;
+  box-decoration-break: slice;
+  -webkit-box-decoration-break: slice;
+  border-radius: 3px;
+}
+
+/* Action bar: floats over the page. Hidden until the timeline shows it. */
+.marge-demo-sc-bar {
+  position: absolute;
+  left: 0;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px 6px 10px;
+  border-radius: 999px;
+  border: 1px solid #DFD7CA;
+  background: #FFFFFF;
+  box-shadow: 0 10px 24px -14px rgba(28, 25, 23, 0.45);
+  white-space: nowrap;
+  opacity: 0;
+  transform-origin: 50% 100%;
+}
+
+.marge-demo-sc-dots {
+  display: flex;
+  gap: 6px;
+}
+
+.marge-demo-sc-dot {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  border-radius: 999px;
+}
+
+.marge-demo-sc-copy {
+  font-size: 12px;
+  font-weight: 600;
+  color: #1C1917;
+  padding: 4px 6px;
+}
+
+.marge-demo-sc-more {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  background: #F5F1EB;
+  color: #1C1917;
+  font-size: 16px;
+  line-height: 1;
+}
+
+/* The menu opens below the bar, right-aligned to the ⋯ button. */
+.marge-demo-sc-menu {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 8px);
+  display: flex;
+  flex-direction: column;
+  min-width: 150px;
+  padding: 6px;
+  border-radius: 14px;
+  border: 1px solid #DFD7CA;
+  background: #FFFFFF;
+  box-shadow: 0 14px 28px -16px rgba(28, 25, 23, 0.45);
+  opacity: 0;
+}
+
+.marge-demo-sc-menu-item {
+  font-size: 13px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  color: #1C1917;
+  white-space: nowrap;
+}
+
+@media (max-width: 639px) {
+  .marge-demo-sc-bar {
+    gap: 6px;
+    padding: 5px 6px 5px 8px;
+  }
+
+  .marge-demo-sc-dots {
+    gap: 4px;
+  }
+
+  .marge-demo-sc-dot {
+    width: 14px;
+    height: 14px;
+  }
+}
+
+/* Bottom sheet: sits below the scene until the timeline slides it up. */
+.marge-demo-sc-sheet {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 3;
+  display: grid;
+  grid-template-columns: 230px minmax(0, 1fr);
+  grid-template-areas:
+    "preview head"
+    "preview actions";
+  grid-template-rows: auto 1fr;
+  column-gap: 22px;
+  row-gap: 12px;
+  align-items: start;
+  padding: 20px 24px;
+  border-top: 1px solid #E5DFD5;
+  border-radius: 20px 20px 0 0;
+  background: #FAF8F5;
+  box-shadow: 0 -18px 36px -24px rgba(28, 25, 23, 0.35);
+  transform: translateY(100%);
+}
+
+@media (max-width: 639px) {
+  .marge-demo-sc-sheet {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas:
+      "head"
+      "preview"
+      "actions";
+    grid-template-rows: auto;
+    justify-items: center;
+    row-gap: 10px;
+    padding: 18px 18px 16px;
+  }
+}
+
+.marge-demo-sc-head {
+  grid-area: head;
+  justify-self: start;
+  align-self: start;
+}
+
+.marge-demo-sc-title {
+  font-family: "Source Serif 4", Georgia, Cambria, serif;
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 1.25;
+  color: #1C1917;
+  margin: 0;
+}
+
+.marge-demo-sc-sub {
+  font-size: 13px;
+  line-height: 1.4;
+  color: #6B645F;
+  margin: 2px 0 0;
+}
+
+/* The card preview: a fixed 9:16 box, so its size is the same before and after the image arrives. */
+.marge-demo-sc-preview {
+  grid-area: preview;
+  position: relative;
+  width: 230px;
+  max-width: 100%;
+  aspect-ratio: 9 / 16;
+  overflow: hidden;
+  border-radius: 16px;
+  border: 1px solid #DFD7CA;
+  background: linear-gradient(160deg, #F9EEE6 0%, #FAF8F5 100%);
+  transform-origin: 100% 50%;
+  will-change: transform;
+  box-shadow:
+    0 calc(8px + var(--sc-lift) * 16px) calc(18px + var(--sc-lift) * 28px) -12px
+      rgba(28, 25, 23, calc(0.22 + var(--sc-lift) * 0.26));
+}
+
+@media (max-width: 639px) {
+  .marge-demo-sc-preview {
+    width: 150px;
+  }
+}
+
+@property --sc-lift {
+  syntax: '<number>';
+  inherits: false;
+  initial-value: 0;
+}
+
+.marge-demo-sc-img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.marge-demo-sc-placeholder {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
+  padding: 12px;
+  text-align: center;
+  font-size: 12px;
+  line-height: 1.4;
+  color: #6B645F;
+}
+
+.marge-demo-sc-actions {
+  grid-area: actions;
+  align-self: start;
+  justify-self: stretch;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.marge-demo-sc-btn {
+  flex: 1 1 120px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 40px;
+  border-radius: 999px;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.marge-demo-sc-btn-primary {
+  background: #1C1917;
+  color: #FAF8F5;
+}
+
+.marge-demo-sc-btn-outline {
+  border: 1px solid #1C1917;
+  color: #1C1917;
+}
+
+.marge-demo-sc-meta {
+  flex-basis: 100%;
+  font-size: 11px;
+  line-height: 1.4;
+  color: #6B645F;
+  margin: 2px 0 0;
+  text-align: center;
+}
+
+@media (min-width: 640px) {
+  .marge-demo-sc-meta {
+    text-align: left;
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* How-it-starts demo: lilac stage, a shelf, and a bottom sheet.       */
+/* Only transform and opacity are animated (on buttons, rows and the    */
+/* cursor). Book text never fades. The sheet and the created pane sit  */
+/* off-screen by default, the way the share-card sheet does.           */
+/* ------------------------------------------------------------------ */
+
+.marge-demo-hs-stage {
+  background:
+    radial-gradient(60% 55% at 12% 0%, rgba(233, 227, 241, 0.95), transparent 70%),
+    radial-gradient(55% 60% at 94% 100%, rgba(245, 241, 235, 0.9), transparent 70%),
+    radial-gradient(45% 50% at 84% 78%, rgba(245, 241, 235, 0.8), transparent 75%),
+    #F2EEF6;
+}
+
+.marge-demo-hs-scene {
+  position: relative;
+  height: 580px;
+  overflow: hidden;
+  padding: 20px 16px 0;
+  color: #1C1917;
+}
+
+@media (min-width: 640px) {
+  .marge-demo-hs-scene {
+    padding: 24px 28px 0;
+  }
+}
+
+@media (min-width: 1024px) {
+  .marge-demo-hs-scene {
+    height: 460px;
+    padding: 28px 36px 0;
+  }
+}
+
+.marge-demo-hs-shelf-label {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: #6B645F;
+  margin: 0 0 10px;
+}
+
+/* Book card: the real BookCard's parts, laid out as a row. */
+.marge-demo-hs-card {
+  display: flex;
+  gap: 12px;
+  padding: 10px;
+  margin-bottom: 10px;
+  border-radius: 14px;
+  border: 1px solid #E5DFD5;
+  background: #FFFFFF;
+}
+
+.marge-demo-hs-cover {
+  flex: 0 0 64px;
+  height: 96px;
+  border-radius: 4px;
+  box-shadow: 0 6px 14px -8px rgba(28, 25, 23, 0.45);
+  overflow: hidden;
+}
+
+.marge-demo-hs-cover-title {
+  display: block;
+  height: 100%;
+  padding: 7px 4px;
+  font-family: "Source Serif 4", Georgia, Cambria, serif;
+  font-size: 9.5px;
+  font-weight: 600;
+  line-height: 1.15;
+  overflow-wrap: normal;
+  hyphens: manual;
+  color: #F5F1EB;
+  background: linear-gradient(170deg, #1F4E53, #163A3E);
+}
+
+.marge-demo-hs-cover-plain {
+  background: #D6D3D1;
+}
+
+.marge-demo-hs-card-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+}
+
+.marge-demo-hs-card-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.25;
+  color: #1C1917;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.marge-demo-hs-card-author {
+  margin: 2px 0 0;
+  font-size: 12px;
+  color: #6B645F;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.marge-demo-hs-bar {
+  height: 3px;
+  border-radius: 9999px;
+  background: #E7E5E4;
+  overflow: hidden;
+}
+
+.marge-demo-hs-bar > span {
+  display: block;
+  height: 100%;
+  background: #B45309;
+}
+
+.marge-demo-hs-card-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.marge-demo-hs-card-progress {
+  min-width: 0;
+  font-size: 11px;
+  color: #6B645F;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The "Circle" pill: rounded-full, stone-200 border, stone-50 fill, 11px medium, stone-700. */
+.marge-demo-hs-pill {
+  flex: 0 0 auto;
+  padding: 3px 10px;
+  border-radius: 9999px;
+  border: 1px solid #E7E5E4;
+  background: #FAFAF9;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 16px;
+  color: #44403C;
+  transform-origin: 50% 50%;
+}
+
+/* Phone: the shelf shows two cards, stacked. */
+@media (max-width: 639px) {
+  .marge-demo-hs-card-extra {
+    display: none;
+  }
+}
+
+/* Desktop: two shelf cards and a shorter scene. The sheet covers the rest once it opens. */
+@media (min-width: 1024px) {
+  .marge-demo-hs-card-extra {
+    display: none;
+  }
+}
+
+/* Sheet: opaque, sits on the bottom edge of the scene, and is off-screen until the timeline opens it. */
+.marge-demo-hs-sheet {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 3;
+  padding: 16px 20px 56px;
+  border-top: 1px solid #E5DFD5;
+  border-radius: 20px 20px 0 0;
+  background: #FFFFFF;
+  box-shadow: 0 -18px 36px -24px rgba(28, 25, 23, 0.35);
+  transform: translateY(100%);
+}
+
+@media (max-width: 639px) {
+  .marge-demo-hs-sheet {
+    padding: 14px 14px 16px;
+  }
+}
+
+.marge-demo-hs-grip {
+  display: block;
+  width: 36px;
+  height: 4px;
+  margin: 0 auto 10px;
+  border-radius: 9999px;
+  background: #D6D3D1;
+}
+
+.marge-demo-hs-title-sheet {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: #1C1917;
+}
+
+.marge-demo-hs-sub {
+  margin: 2px 0 0;
+  font-size: 12px;
+  color: #6B645F;
+}
+
+.marge-demo-hs-head {
+  padding-bottom: 12px;
+  margin-bottom: 12px;
+  border-bottom: 1px solid #EFEAE2;
+}
+
+/* Fixed height, so the two panes never shift the sheet. Panes stack in one cell and slide. */
+.marge-demo-hs-body {
+  position: relative;
+  height: 288px;
+  overflow: hidden;
+}
+
+.marge-demo-hs-pane {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.marge-demo-hs-pane-created {
+  transform: translateY(100%);
+}
+
+.marge-demo-hs-text {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.55;
+  color: #4E4843;
+}
+
+.marge-demo-hs-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.marge-demo-hs-box {
+  flex: 0 0 16px;
+  width: 16px;
+  height: 16px;
+  margin-top: 1px;
+  border-radius: 4px;
+  border: 1.5px solid #A8A29E;
+  background: #FFFFFF;
+}
+
+.marge-demo-hs-check-text {
+  min-width: 0;
+}
+
+.marge-demo-hs-check-label {
+  display: block;
+  font-weight: 500;
+  color: #1C1917;
+}
+
+.marge-demo-hs-check-detail {
+  display: block;
+  margin-top: 2px;
+  font-size: 11px;
+  color: #6B645F;
+}
+
+@media (max-width: 639px) {
+  .marge-demo-hs-pane {
+    gap: 8px;
+  }
+
+  .marge-demo-hs-text {
+    font-size: 13px;
+  }
+
+  .marge-demo-hs-check {
+    font-size: 12px;
+  }
+
+  /* Phone: the muted label is clamped to two lines. */
+  .marge-demo-hs-check-detail {
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+}
+
+.marge-demo-hs-primary {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 40px;
+  border-radius: 12px;
+  background: #1C1917;
+  color: #FAF8F5;
+  font-size: 13px;
+  font-weight: 500;
+  transform-origin: 50% 50%;
+}
+
+.marge-demo-hs-badge {
+  align-self: flex-start;
+  padding: 2px 9px;
+  border-radius: 9999px;
+  background: #FEF3C7;
+  color: #92400E;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.marge-demo-hs-url {
+  display: block;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid #DFD7CA;
+  background: #FAF8F5;
+  font-size: 12px;
+  color: #1C1917;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.marge-demo-hs-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* Copy and Copied share one grid cell: the box is as wide as the longer label, and the labels cross-fade. */
+.marge-demo-hs-swap {
+  display: grid;
+  align-items: center;
+  justify-items: center;
+}
+
+.marge-demo-hs-swap > span {
+  grid-area: 1 / 1;
+}
+
+.marge-demo-hs-copied {
+  opacity: 0;
+}
+
+.marge-demo-hs-readers {
+  margin: 4px 0 0;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: #6B645F;
+}
+
+.marge-demo-hs-roster {
+  display: flex;
+  flex-direction: column;
+}
+
+.marge-demo-hs-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 34px;
+  font-size: 13px;
+  color: #1C1917;
+  border-top: 1px solid #EFEAE2;
+}
+
+.marge-demo-hs-avatar,
+.marge-demo-hs-avatar-spacer {
+  flex: 0 0 22px;
+  width: 22px;
+  height: 22px;
+  border-radius: 9999px;
+}
+
+.marge-demo-hs-avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: #b83b67;
+  color: #FFFFFF;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+/* Step sync: the timeline sets data-active on the list. Only colour changes; the text stays visible. */
+.marge-demo-hs-steps[data-active="1"] li:not([data-step="1"]) .marge-demo-hs-n,
+.marge-demo-hs-steps[data-active="1"] li:not([data-step="1"]) .marge-demo-hs-title,
+.marge-demo-hs-steps[data-active="2"] li:not([data-step="2"]) .marge-demo-hs-n,
+.marge-demo-hs-steps[data-active="2"] li:not([data-step="2"]) .marge-demo-hs-title,
+.marge-demo-hs-steps[data-active="3"] li:not([data-step="3"]) .marge-demo-hs-n,
+.marge-demo-hs-steps[data-active="3"] li:not([data-step="3"]) .marge-demo-hs-title {
+  color: #8A827C;
+  transition: color 240ms ease;
+}
+
+.marge-demo-hs-n,
+.marge-demo-hs-title {
+  transition: color 240ms ease;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .marge-demo-hs-n,
+  .marge-demo-hs-title {
+    transition: none;
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Finale: privacy (paper wash, three frosted cards) and the closing   */
+/* dark panel. Only the underline stroke animates (stroke-dashoffset). */
+/* Text never fades. Contrast: see the report for the colour pairs.    */
+/* ------------------------------------------------------------------ */
+
+.marge-landing-finale-paper {
+  background:
+    radial-gradient(60% 55% at 12% 0%, rgba(239, 233, 243, 0.9), transparent 70%),
+    radial-gradient(55% 60% at 94% 100%, rgba(243, 238, 230, 0.9), transparent 70%),
+    #FAF8F5;
+}
+
+.marge-landing-finale-cards {
+  display: grid;
+  gap: 1rem;
+}
+
+@media (min-width: 640px) {
+  .marge-landing-finale-cards {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+.marge-landing-finale-card {
+  padding: 1.25rem;
+  border-radius: 1rem;
+  border: 1px solid #E5DFD5;
+  background: rgba(255, 255, 255, 0.7);
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+  text-align: left;
+}
+
+.marge-landing-finale-dusk {
+  position: relative;
+  overflow: hidden;
+  background: linear-gradient(160deg, #1E1B2B, #2A2236 55%, #3A2A2A);
+  color: #FAF8F5;
+}
+
+.marge-landing-finale-line {
+  position: relative;
+}
+
+/* Soft amber glow behind the display line. Sits under the text (z-index). */
+.marge-landing-finale-glow {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  z-index: 0;
+  width: min(640px, 120vw);
+  height: 300px;
+  transform: translate(-50%, -50%);
+  background: radial-gradient(closest-side, rgba(217, 119, 6, 0.18), transparent);
+  pointer-events: none;
+}
+
+.marge-landing-finale-dusk .marge-landing-display {
+  position: relative;
+  z-index: 1;
+  color: #FAF8F5;
+}
+
+.marge-landing-finale-word {
+  position: relative;
+  display: inline-block;
+}
+
+/* Hand-drawn underline under "margin" only. pathLength=1 makes the dash math unit-free. */
+.marge-landing-finale-underline {
+  position: absolute;
+  left: -2%;
+  bottom: -0.14em;
+  width: 104%;
+  height: 0.34em;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.marge-landing-finale-stroke {
+  fill: none;
+  stroke: #d97706;
+  stroke-width: 3;
+  stroke-linecap: round;
+  stroke-dasharray: 1 1;
+  stroke-dashoffset: 1;
+  transition: stroke-dashoffset 900ms ease-out;
+}
+
+.marge-landing-finale-underline[data-drawn="true"] .marge-landing-finale-stroke {
+  stroke-dashoffset: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .marge-landing-finale-stroke {
+    transition: none;
+  }
+}
