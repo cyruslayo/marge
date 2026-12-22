@@ -35,6 +35,7 @@ import {
 } from './circleRhythmClient';
 import { setTelemetryConsent } from './useReadingTelemetry';
 import { BottomSheet } from './BottomSheet';
+import { CopyInviteForApp } from './CopyInviteForApp';
 import { indexDocumentText } from './documentIndex';
 import { ProfileEditor } from './ProfileEditor';
 
@@ -407,6 +408,19 @@ export function GroupSheet({
     }
   }
 
+  /** Keeps the key of an encrypted Circle, which travels only in the invite address. */
+  async function saveKeyFromInvite(groupId: string) {
+    const keyFromUrl = extractKeyFromHash(window.location.hash);
+    if (!keyFromUrl || typeof storageClient.saveGroupKey !== 'function') return;
+    await storageClient.saveGroupKey({ group_id: groupId, key_b64: keyFromUrl });
+    const cleanHash = stripKeyFromHash(window.location.hash);
+    window.history.replaceState(
+      window.history.state,
+      '',
+      `${window.location.pathname}${window.location.search}${cleanHash}`
+    );
+  }
+
   async function handleJoinWithFile(file: File) {
     if (!joinMeta) return;
     if (!profile) {
@@ -438,18 +452,7 @@ export function GroupSheet({
         }
       }
 
-      if (typeof window !== 'undefined') {
-        const keyFromUrl = extractKeyFromHash(window.location.hash);
-        if (keyFromUrl && typeof storageClient.saveGroupKey === 'function') {
-          await storageClient.saveGroupKey({ group_id: joinMeta.id, key_b64: keyFromUrl });
-          const cleanHash = stripKeyFromHash(window.location.hash);
-          window.history.replaceState(
-            window.history.state,
-            '',
-            `${window.location.pathname}${window.location.search}${cleanHash}`
-          );
-        }
-      }
+      await saveKeyFromInvite(joinMeta.id);
       setSavedGroupForDoc(doc.cts_hash, joinMeta.id);
       onJoinedBook?.(doc, joinMeta.id);
       onClose();
@@ -480,18 +483,7 @@ export function GroupSheet({
       if (fresh.cts_hash && doc.cts_hash !== fresh.cts_hash) {
         throw new Error('Downloaded manuscript does not match the current draft. Please try again.');
       }
-      if (typeof window !== 'undefined') {
-        const keyFromUrl = extractKeyFromHash(window.location.hash);
-        if (keyFromUrl && typeof storageClient.saveGroupKey === 'function') {
-          await storageClient.saveGroupKey({ group_id: joinMeta.id, key_b64: keyFromUrl });
-          const cleanHash = stripKeyFromHash(window.location.hash);
-          window.history.replaceState(
-            window.history.state,
-            '',
-            `${window.location.pathname}${window.location.search}${cleanHash}`
-          );
-        }
-      }
+      await saveKeyFromInvite(joinMeta.id);
       setSavedGroupForDoc(doc.cts_hash, joinMeta.id);
       onJoinedBook?.(doc, joinMeta.id);
       onClose();
@@ -821,6 +813,8 @@ export function GroupSheet({
           </div>
         )}
 
+        {isJoinMode && joinMeta && <CopyInviteForApp />}
+
         {!createdGroup && (!isJoinMode || joinMeta) &&
           (profile && !editingProfile ? (
             <div className="flex items-center justify-between gap-2 rounded-xl border border-stone-200 bg-white/70 px-3.5 py-2.5 text-xs text-stone-800">
@@ -952,8 +946,9 @@ export function GroupSheet({
                     onClick={() => {
                       setJoining(true);
                       void reserveSeat()
-                        .then((seated) => {
+                        .then(async (seated) => {
                           if (!seated) return;
+                          await saveKeyFromInvite(joinMeta.id);
                           setSavedGroupForDoc(matchingShelfDoc.cts_hash, joinMeta.id);
                           onJoinedBook?.(matchingShelfDoc, joinMeta.id);
                           onClose();

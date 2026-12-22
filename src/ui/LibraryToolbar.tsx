@@ -287,6 +287,8 @@ interface ImportMenuProps {
   placement: 'above' | 'below';
   onBookFile: () => void;
   onReadingHistory: () => void;
+  /** Opens the box for pasting a circle invite. */
+  onInviteLink?: () => void;
 }
 
 /**
@@ -300,6 +302,7 @@ export function ImportMenu({
   placement,
   onBookFile,
   onReadingHistory,
+  onInviteLink,
 }: ImportMenuProps) {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -357,6 +360,16 @@ export function ImportMenu({
           >
             Highlights from Kindle or Readwise
           </button>
+          {onInviteLink && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => choose(onInviteLink)}
+              className={`flex min-h-[44px] w-full items-center rounded-lg px-3 text-left text-sm text-stone-800 cursor-pointer hover:bg-stone-100 ${FOCUS_RING}`}
+            >
+              Join with an invite link
+            </button>
+          )}
         </div>
       )}
     </div>

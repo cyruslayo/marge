@@ -71,7 +71,8 @@ function rememberDismissal() {
   }
 }
 
-function detectStandalone(): boolean {
+/** True when this page is running as the installed app. */
+export function detectStandalone(): boolean {
   if (typeof window === 'undefined') return false;
   try {
     if (window.matchMedia?.('(display-mode: standalone)').matches) return true;

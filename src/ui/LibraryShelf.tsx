@@ -71,6 +71,8 @@ import { importMargeArchive } from '../core/margeArchive';
 import { jaccardSimilarity } from '../core/textNormalize';
 import { StorageBanner } from './StorageBanner';
 import { UndoToast } from './UndoToast';
+import { InviteLinkSheet } from './InviteLinkSheet';
+import type { InviteLink } from '../core/inviteLink';
 import { usePwaInstall } from './usePwaInstall';
 
 const CommonplaceSheet = lazy(() =>
@@ -130,6 +132,8 @@ interface LibraryShelfProps {
   onShareBook: (doc: StoredDocumentWithProgress) => void;
   /** Starts the normal join flow for a Discover club. */
   onJoinClub?: (groupId: string) => void;
+  /** Opens an invite the reader pasted in. */
+  onJoinInvite?: (invite: InviteLink) => void;
   /** Opens one book's notebook (by hash), or all notes (null). */
   onOpenNotes?: (ctsHash: string | null) => void;
   onDocumentsChanged: () => Promise<StoredDocumentWithProgress[]>;
@@ -186,6 +190,7 @@ export function LibraryShelf({
   onOpenBookAtBlock,
   onShareBook,
   onJoinClub,
+  onJoinInvite,
   onOpenNotes,
   onDocumentsChanged,
   bannerMessage,
@@ -211,6 +216,8 @@ export function LibraryShelf({
     []
   );
   const [vaultOpen, setVaultOpen] = useState(false);
+  const [inviteLinkOpen, setInviteLinkOpen] = useState(false);
+  const openInviteLink = onJoinInvite ? () => setInviteLinkOpen(true) : undefined;
   const [editionsOpen, setEditionsOpen] = useState(false);
   // A bookmarked commentary track opens Discover straight on the Tracks tab.
   const [initialEditionId] = useState<string | null>(() => {
@@ -1117,6 +1124,7 @@ export function LibraryShelf({
                 }
                 onBookFile={openPicker}
                 onReadingHistory={() => setReadingImportOpen(true)}
+                onInviteLink={openInviteLink}
               />
             </div>
             <button
@@ -1427,6 +1435,15 @@ export function LibraryShelf({
               >
                 Bring your Kindle or Readwise highlights
               </button>
+              {openInviteLink && (
+                <button
+                  type="button"
+                  onClick={openInviteLink}
+                  className="min-h-[44px] text-left text-stone-700 underline decoration-stone-300 underline-offset-4 hover:text-stone-900 cursor-pointer"
+                >
+                  Join with an invite link
+                </button>
+              )}
               {FEATURES.captureAnywhere && (
                 <button
                   type="button"
@@ -1659,6 +1676,7 @@ export function LibraryShelf({
             }
             onBookFile={openPicker}
             onReadingHistory={() => setReadingImportOpen(true)}
+            onInviteLink={openInviteLink}
           />
 
           {onOpenNotes && (
@@ -2046,6 +2064,16 @@ export function LibraryShelf({
             }}
           />
         </Suspense>
+      )}
+
+      {inviteLinkOpen && onJoinInvite && (
+        <InviteLinkSheet
+          onClose={() => setInviteLinkOpen(false)}
+          onInvite={(invite) => {
+            setInviteLinkOpen(false);
+            onJoinInvite(invite);
+          }}
+        />
       )}
 
       {vaultOpen && (
