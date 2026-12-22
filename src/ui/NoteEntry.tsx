@@ -1,3 +1,4 @@
+import { passageText } from '../core/passage';
 import { DEFAULT_HIGHLIGHT_COLOR } from '../core/types';
 import type { VisibleAnnotation } from '../workers/rpcTypes';
 import type { Roster } from '../workers/syncClient';
@@ -57,8 +58,8 @@ export function NoteEntry({ note, roster, now, canDelete, onDelete, onOpen }: No
         </time>
       </div>
 
-      <p className="border-l-2 border-stone-200 pl-2.5 text-xs italic text-stone-500 select-text">
-        &ldquo;{note.anchor.exact}&rdquo;
+      <p className="whitespace-pre-line border-l-2 border-stone-200 pl-2.5 text-xs italic text-stone-500 select-text">
+        &ldquo;{passageText(note)}&rdquo;
       </p>
 
       {(note.type === 'comment' || note.type === 'highlight') && note.body_text && (

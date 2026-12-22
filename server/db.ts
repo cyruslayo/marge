@@ -6,6 +6,8 @@ import {
   createAuthorFeedbackMethods,
   type AuthorFeedbackRepositoryMethods,
 } from './authorFeedbackDb';
+import { isEncryptedEnvelope } from '../src/core/e2ee';
+import { isSameAnchorPosition, sanitizeContinuation } from '../src/core/passage';
 
 export type GroupMode = 'byo_epub' | 'author_beta';
 export type PlanTier = 'free' | 'book_club_pro' | 'author_pass';
@@ -1680,6 +1682,42 @@ function payloadIsTombstone(payload: unknown): boolean {
   return typeof payload === 'string' ? isTombstone(payload) : false;
 }
 
+/**
+ * An older app re-pushes a whole note on a reaction and leaves out the continuation of a
+ * multi-block passage. Anchors never change, so the stored one is kept. In an encrypted
+ * circle the continuation is an envelope of its own, carried over unread. Nothing is carried
+ * into a tombstone, or between plain and encrypted payloads.
+ */
+function withStoredContinuation(existingJson: string | undefined, payload: unknown): string {
+  const incomingJson = typeof payload === 'string' ? payload : JSON.stringify(payload);
+  if (!existingJson) return incomingJson;
+  try {
+    const prev = JSON.parse(existingJson);
+    const next = JSON.parse(incomingJson);
+    if (next.deleted_at || prev.deleted_at || Boolean(next.e2ee) !== Boolean(prev.e2ee)) {
+      return incomingJson;
+    }
+    if (!isSameAnchorPosition(prev.anchor, next.anchor)) return incomingJson;
+    if (next.e2ee) {
+      if (!isEncryptedEnvelope(prev.e2ee_continuation) || isEncryptedEnvelope(next.e2ee_continuation)) {
+        return incomingJson;
+      }
+      return JSON.stringify({ ...next, e2ee_continuation: prev.e2ee_continuation });
+    }
+    const kept = sanitizeContinuation(prev.continuation);
+    if (!kept || sanitizeContinuation(next.continuation)) return incomingJson;
+    return JSON.stringify({
+      ...next,
+      continuation: kept,
+      ...(typeof prev.continuation_signature === 'string'
+        ? { continuation_signature: prev.continuation_signature }
+        : {}),
+    });
+  } catch {
+    return incomingJson;
+  }
+}
+
 /** 10-character URL-safe invite token. Rotation replaces it, invalidating old links. */
 export function generateInviteToken(): string {
   const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
@@ -2565,7 +2603,10 @@ export function createServerRepository(
       }
       const maxRow = stmtMaxGroupSeq.get(groupId) as { max_seq?: number } | undefined;
       const nextSeq = Number(maxRow?.max_seq ?? 0) + 1;
-      const payloadJson = typeof payload === 'string' ? payload : JSON.stringify(payload);
+      const payloadJson = withStoredContinuation(
+        existing ? String(existing.payload_json) : undefined,
+        payload
+      );
       stmtUpsertAnnotation.run(
         id,
         groupId,

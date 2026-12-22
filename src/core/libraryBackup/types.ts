@@ -92,7 +92,7 @@ export interface SnapshotAnchor {
  * A personal/circle annotation in the shape of `src/core/types.ts` +
  * the storage `annotations` table, minus device/sync-local state.
  * Deliberately excluded: `audio_remote_url`, `signature`,
- * `signer_public_jwk`, `hlc`, `sync_status`, `local_*` resolution fields
+ * `continuation_signature`, `signer_public_jwk`, `hlc`, `sync_status`, `local_*` resolution fields
  * and CRDT `reaction_ops` (the materialized `reactions` map is kept).
  * `waveform_peaks` is a plain `number[]` here (the core type uses
  * `Uint8Array`; the normalizer accepts either and always emits numbers).
@@ -107,6 +107,8 @@ export interface SnapshotAnnotation {
   type: 'highlight' | 'comment' | 'voice' | 'scribble';
   highlight_color?: HighlightColor;
   anchor: SnapshotAnchor;
+  /** Further blocks of a multi-block passage; omitted otherwise. */
+  continuation?: SnapshotAnchor[];
   body_text?: string;
   audio_opfs_path?: string;
   waveform_peaks?: number[];

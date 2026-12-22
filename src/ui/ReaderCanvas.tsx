@@ -1,5 +1,5 @@
 import type React from 'react';
-import { Fragment, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { Fragment, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { flattenInlineText } from '../core/contentParser';
 import { partitionBlockIntervals } from '../core/intervalPartitioner';
 import type { CanonicalBlock, InlineNode, TextSpan } from '../core/types';
@@ -164,6 +164,28 @@ export function ReaderCanvas({
 }: ReaderCanvasProps) {
   const isPaginated = prefs.readingMode === 'paginated';
   const roster = useContext(RosterContext);
+  // What to paint per block. A passage is filed under its first block in `annotationsByBlock`
+  // (so it is counted once) but marks every block it covers.
+  const marksByBlock = useMemo(() => {
+    const map = new Map<number, Array<{ id: string; start: number; end: number }>>();
+    for (const anns of annotationsByBlock.values()) {
+      for (const ann of anns) {
+        const first = {
+          block_index: ann.local_block_index,
+          start_offset: ann.local_start_offset,
+          end_offset: ann.local_end_offset,
+        };
+        for (const piece of [first, ...(ann.local_continuation ?? [])]) {
+          // An empty piece only says where the passage ends.
+          if (piece.start_offset === piece.end_offset) continue;
+          const list = map.get(piece.block_index) ?? [];
+          list.push({ id: ann.id, start: piece.start_offset, end: piece.end_offset });
+          map.set(piece.block_index, list);
+        }
+      }
+    }
+    return map;
+  }, [annotationsByBlock]);
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const articleRef = useRef<HTMLElement | null>(null);
   const [pageWidth, setPageWidth] = useState(0);
@@ -543,7 +565,7 @@ export function ReaderCanvas({
         type="button"
         data-cts-skip="true"
         data-interactive="true"
-        aria-expanded={activeThread?.blockIndex === block.block_index}
+        aria-expanded={anns.some((a) => activeThread?.annotationIds.includes(a.id))}
         onClick={(e) => {
           e.stopPropagation();
           toggleThread(
@@ -638,9 +660,9 @@ export function ReaderCanvas({
         const threaded = anns.find((a) => a.type !== 'highlight');
         const author = getAuthorMeta(threaded?.author_id ?? CURRENT_USER_ID, roster);
         const isMulti = span.annotation_ids.length > 1;
-        const isSelected =
-          activeThread?.blockIndex === blockIndex &&
-          span.annotation_ids.some((id) => activeThread.annotationIds.includes(id));
+        const isSelected = span.annotation_ids.some((id) =>
+          activeThread?.annotationIds.includes(id)
+        );
         const ink = anns.find(
           (a) => (a.type === 'highlight' || a.type === 'scribble') && a.highlight_color
         )?.highlight_color;
@@ -804,17 +826,8 @@ export function ReaderCanvas({
   }
 
   function blockSpans(block: CanonicalBlock): TextSpan[] {
-    const blockAnns = annotationsByBlock.get(block.block_index) ?? [];
-    return blockAnns.length > 0
-      ? partitionBlockIntervals(
-          block.text,
-          blockAnns.map((a) => ({
-            id: a.id,
-            start: a.local_start_offset,
-            end: a.local_end_offset,
-          }))
-        )
-      : [];
+    const marks = marksByBlock.get(block.block_index);
+    return marks ? partitionBlockIntervals(block.text, marks) : [];
   }
 
   function renderBlockContent(block: CanonicalBlock) {

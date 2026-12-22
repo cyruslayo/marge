@@ -21,6 +21,7 @@
  * projections in UI form and are always skipped here.
  */
 
+import { passageText } from '../core/passage';
 import { normalizeText } from '../core/textNormalize';
 import { dedupeRecallItems } from '../core/recall/rank';
 import type { RecallItem, RecallItemKind } from '../core/recall/types';
@@ -217,7 +218,7 @@ export function annotationToRecallEntry(
   if (extra.visibility === 'hidden') return null;
   if (!isOwnAnnotation(annotation, options.viewerIds)) return null;
 
-  const exact = trimmed(annotation.anchor?.exact);
+  const exact = trimmed(annotation.anchor && passageText(annotation));
   const body = trimmed(annotation.body_text);
   const transcript = trimmed(annotation.transcript_text);
   let kind: RecallItemKind;

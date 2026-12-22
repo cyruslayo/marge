@@ -358,6 +358,14 @@ function pickAnchor(raw: unknown, path: string): SnapshotAnchor {
   return anchor;
 }
 
+function pickContinuation(raw: Rec, path: string): SnapshotAnchor[] | undefined {
+  const v = raw['continuation'];
+  if (v === undefined || v === null) return undefined;
+  if (!Array.isArray(v)) fail(`${path}.continuation`, `${path}.continuation must be an array`);
+  const pieces = (v as unknown[]).map((item, i) => pickAnchor(item, `${path}.continuation[${i}]`));
+  return pieces.length > 0 ? pieces : undefined;
+}
+
 function pickReactions(raw: Rec, path: string): Record<string, string[]> | undefined {
   const v = raw['reactions'];
   if (v === undefined || v === null) return undefined;
@@ -390,6 +398,7 @@ function pickAnnotation(raw: unknown, path: string): SnapshotAnnotation {
     anchor: pickAnchor(r['anchor'], `${path}.anchor`),
     created_at: reqNumber(r, 'created_at', path),
   };
+  setOpt(ann, 'continuation', pickContinuation(r, path));
   setOpt(ann, 'highlight_color', optEnum(r, 'highlight_color', path, HIGHLIGHT_COLORS));
   setOpt(ann, 'body_text', optString(r, 'body_text', path));
   setOpt(ann, 'audio_opfs_path', optString(r, 'audio_opfs_path', path));

@@ -405,3 +405,40 @@ describe('Cancel, Undo and Delete', () => {
     expect(mark()).toBeNull();
   });
 });
+
+describe('a passage across paragraphs', () => {
+  it('saves as one highlight, is removed from any of its marks, and returns whole', async () => {
+    await openReader();
+    const [from, to] = Array.from(
+      document.querySelectorAll<HTMLElement>('p[data-block-index]')
+    ).slice(0, 2);
+    const firstText = (el: HTMLElement) =>
+      document.createTreeWalker(el, NodeFilter.SHOW_TEXT).nextNode() as Text;
+    await act(async () => {
+      const range = document.createRange();
+      range.setStart(firstText(from), 1);
+      range.setEnd(firstText(to), 3);
+      window.getSelection()!.addRange(range);
+      document.dispatchEvent(new Event('selectionchange'));
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    });
+    await press('Highlight');
+
+    const markedBlocks = () =>
+      new Set(
+        Array.from(document.querySelectorAll('mark'), (m) => m.closest('[data-block-index]'))
+      );
+    expect(rows()).toHaveLength(1);
+    expect(markedBlocks()).toEqual(new Set([from, to]));
+
+    // Tap the mark in the second paragraph.
+    const last = Array.from(document.querySelectorAll('mark')).at(-1)!;
+    await act(async () => last.click());
+    await settle();
+    await press('Remove highlight');
+    expect(mark()).toBeNull();
+    await press('Undo');
+    expect(rows()).toHaveLength(1);
+    expect(markedBlocks()).toEqual(new Set([from, to]));
+  });
+});

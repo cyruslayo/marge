@@ -1,10 +1,12 @@
-import type { CanonicalBlock, CanonicalDocument, SyncedAnnotationAnchor } from '../core/types';
+import type { CanonicalBlock, CanonicalDocument } from '../core/types';
 import {
   getClientUserId,
   getOwnUserIds,
   getProfile,
   type Roster,
 } from '../workers/syncClient';
+
+export { extractCtsAnchor } from '../core/passage';
 
 export const DEFAULT_GROUP_ID = 'local-circle';
 export const CURRENT_USER_ID = 'reader-you';
@@ -124,48 +126,6 @@ export function getAuthorMeta(authorId: string, roster?: Roster): AuthorMeta {
     id: authorId,
     name: authorId.replace(/^friend-/, ''),
     ...palette,
-  };
-}
-
-/**
- * Extract a deterministic CTS anchor from a CanonicalDocument block and character offsets.
- * Normalizes reversed or out-of-bounds offsets and returns null for empty ranges.
- */
-export function extractCtsAnchor(
-  doc: CanonicalDocument,
-  blockIndex: number,
-  startOffset: number,
-  endOffset: number,
-  contextChars = 32
-): SyncedAnnotationAnchor | null {
-  const block =
-    doc.blocks.find((b) => b.block_index === blockIndex) ?? doc.blocks[blockIndex];
-  if (!block) return null;
-
-  const text = block.text;
-  const len = text.length;
-  if (len === 0) return null;
-
-  const rawStart = Number.isFinite(startOffset) ? Math.floor(startOffset) : 0;
-  const rawEnd = Number.isFinite(endOffset) ? Math.floor(endOffset) : 0;
-
-  const start = Math.max(0, Math.min(len, Math.min(rawStart, rawEnd)));
-  const end = Math.max(0, Math.min(len, Math.max(rawStart, rawEnd)));
-  if (start >= end) return null;
-
-  const safeContext = Math.max(0, Math.floor(contextChars));
-  const prefixStart = Math.max(0, start - safeContext);
-  const suffixEnd = Math.min(len, end + safeContext);
-
-  return {
-    source_cts_hash: doc.cts_hash,
-    block_index: block.block_index,
-    start_offset: start,
-    end_offset: end,
-    relative_progress: doc.total_blocks > 0 ? block.block_index / doc.total_blocks : 0,
-    exact: text.slice(start, end),
-    prefix: text.slice(prefixStart, start),
-    suffix: text.slice(end, suffixEnd),
   };
 }
 

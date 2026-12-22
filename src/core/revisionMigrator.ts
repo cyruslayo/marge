@@ -1,4 +1,4 @@
-import { resolveEditionAnchor } from './editionMatcher';
+import { resolvePassage } from './passage';
 import type { Annotation, CanonicalDocument, ResolvedAnchor } from './types';
 
 export type MigrationStatus = 'unchanged' | 'edited' | 'resolved_or_removed';
@@ -26,7 +26,7 @@ export function migrateAnnotationsToDraft(
   let resolved_or_removed = 0;
 
   const items: MigratedAnnotationItem[] = priorAnnotations.map((annotation) => {
-    const resolved = resolveEditionAnchor(annotation.anchor, newDoc);
+    const resolved = resolvePassage(annotation.anchor, annotation.continuation, newDoc);
     let classification: MigrationStatus;
     if (resolved.status === 'exact') {
       classification = 'unchanged';

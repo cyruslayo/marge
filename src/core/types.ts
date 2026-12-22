@@ -181,6 +181,13 @@ export interface Annotation {
   /** Ink of a highlight, or the margin colour of a comment. Defaults to amber. */
   highlight_color?: HighlightColor;
   anchor: SyncedAnnotationAnchor;
+  /**
+   * One anchor per further block of a multi-block passage, in reading order; `anchor` covers
+   * only the first. Omitted (never empty) for a single-block annotation.
+   */
+  continuation?: SyncedAnnotationAnchor[];
+  /** Signs `continuation`; `signature` covers the first block only, so older apps still verify it. */
+  continuation_signature?: string;
   body_text?: string;
   audio_opfs_path?: string;
   audio_remote_url?: string;
@@ -198,11 +205,19 @@ export interface Annotation {
   unlock_chapter_title?: string;
 }
 
+/** Where one further block of a passage sits in a local book. */
+export interface ResolvedPiece {
+  block_index: number;
+  start_offset: number;
+  end_offset: number;
+}
+
 export interface ResolvedAnchor {
   block_index: number;
   start_offset: number;
   end_offset: number;
   status: 'exact' | 'fuzzy' | 'orphaned';
+  continuation?: ResolvedPiece[];
 }
 
 export interface TextSpan {

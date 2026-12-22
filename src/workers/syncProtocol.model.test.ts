@@ -21,6 +21,8 @@ import {
   buildResetSyncCursorsSql,
   buildRestoreAnnotationSql,
   buildSaveAnnotationSql,
+  buildStoredAnnotationSql,
+  mergeWithStored,
   buildSetSyncCursorSql,
   buildUpsertResolvedAnchorSql,
   buildVisibleAnnotationsSql,
@@ -188,8 +190,9 @@ class ClientDevice {
 
   /** Mirror of storageHandler `saveAnnotation` (minus its FTS index sync). */
   saveAnnotation(input: SaveAnnotationInput): { id: string } {
-    this.runQuery(buildSaveAnnotationSql(input));
-    this.runQuery(buildUpsertResolvedAnchorSql(input));
+    const merged = mergeWithStored(input, this.rowsQuery(buildStoredAnnotationSql(input.id))[0]);
+    this.runQuery(buildSaveAnnotationSql(merged));
+    this.runQuery(buildUpsertResolvedAnchorSql(merged));
     return { id: input.id };
   }
 

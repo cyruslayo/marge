@@ -41,6 +41,14 @@ import type {
   StoredImportedHighlight,
   StoredReadingRecord,
 } from './rpcTypes';
+import {
+  endMarker,
+  isSameAnchorPosition,
+  passageFields,
+  sanitizeContinuation,
+  sanitizeResolvedContinuation,
+  verbatimResolution,
+} from '../core/passage';
 
 export type SqlBindValue = string | number | Uint8Array | null;
 
@@ -103,7 +111,9 @@ CREATE TABLE IF NOT EXISTS annotations (
   unlock_at_block INTEGER,
   unlock_chapter_title TEXT,
   signature TEXT,
-  signer_public_jwk TEXT
+  signer_public_jwk TEXT,
+  continuation_json TEXT,
+  continuation_signature TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_annotations_anchor
@@ -150,7 +160,10 @@ CREATE TABLE IF NOT EXISTS local_resolved_anchors (
   local_block_index INTEGER NOT NULL,
   local_start_offset INTEGER NOT NULL,
   local_end_offset INTEGER NOT NULL,
-  resolution_status TEXT CHECK(resolution_status IN ('exact', 'fuzzy', 'orphaned'))
+  resolution_status TEXT CHECK(resolution_status IN ('exact', 'fuzzy', 'orphaned')),
+  local_continuation_json TEXT,
+  local_last_block INTEGER,
+  local_last_offset INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS idx_resolved_anchors_lookup
@@ -383,7 +396,8 @@ CREATE INDEX IF NOT EXISTS idx_imported_highlights_external
 // v8: companion reading records, import sources/batches, and imported
 // highlights (additive tables in SCHEMA_MIGRATION_SQL; see section at end
 // of this file for their builders). Existing rows/tables are untouched.
-export const CURRENT_SCHEMA_VERSION = 8;
+// v9: passages spanning several blocks (continuation columns).
+export const CURRENT_SCHEMA_VERSION = 9;
 
 export interface MigrationDbLike {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -409,10 +423,22 @@ const V4_ANNOTATION_COLUMNS: Array<{ name: string; def: string }> = [
   { name: 'highlight_color', def: "TEXT DEFAULT 'amber'" },
 ];
 
+const V9_ANNOTATION_COLUMNS: Array<{ name: string; def: string }> = [
+  { name: 'continuation_json', def: 'TEXT' },
+  { name: 'continuation_signature', def: 'TEXT' },
+];
+
 const ANNOTATION_COLUMNS_TO_ADD = [
   ...V2_ANNOTATION_COLUMNS,
   ...V3_ANNOTATION_COLUMNS,
   ...V4_ANNOTATION_COLUMNS,
+  ...V9_ANNOTATION_COLUMNS,
+];
+
+const V9_RESOLVED_ANCHOR_COLUMNS: Array<{ name: string; def: string }> = [
+  { name: 'local_continuation_json', def: 'TEXT' },
+  { name: 'local_last_block', def: 'INTEGER' },
+  { name: 'local_last_offset', def: 'INTEGER' },
 ];
 
 export function runSchemaMigrations(db: MigrationDbLike): void {
@@ -437,6 +463,17 @@ export function runSchemaMigrations(db: MigrationDbLike): void {
   for (const col of ANNOTATION_COLUMNS_TO_ADD) {
     if (!existing.has(col.name)) {
       db.exec(`ALTER TABLE annotations ADD COLUMN ${col.name} ${col.def}`);
+    }
+  }
+  const resolvedCols = db.exec({
+    sql: 'PRAGMA table_info(local_resolved_anchors)',
+    rowMode: 'object',
+    returnValue: 'resultRows',
+  }) as Array<{ name?: string }>;
+  const resolvedExisting = new Set(resolvedCols.map((c) => String(c.name ?? '')));
+  for (const col of V9_RESOLVED_ANCHOR_COLUMNS) {
+    if (!resolvedExisting.has(col.name)) {
+      db.exec(`ALTER TABLE local_resolved_anchors ADD COLUMN ${col.name} ${col.def}`);
     }
   }
   // v7: monotonic outbox ordering. Ordering by created_at alone let same-ms
@@ -465,6 +502,11 @@ export function runSchemaMigrations(db: MigrationDbLike): void {
   db.exec(
     'CREATE INDEX IF NOT EXISTS idx_sync_outbox_enqueue_seq ON sync_outbox(group_id, enqueue_seq)'
   );
+  // An older build dropped the continuation of circle notes it received: pull them once more.
+  if (currentVersion >= 1 && currentVersion < 9) {
+    const q = buildResetSyncCursorsSql();
+    db.exec({ sql: q.sql, bind: q.params });
+  }
   if (currentVersion < CURRENT_SCHEMA_VERSION) {
     db.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION}`);
   }
@@ -788,6 +830,7 @@ export function mapRowToReadingPosition(row: Record<string, unknown>): StoredRea
 }
 
 export function buildSaveAnnotationSql(input: SaveAnnotationInput): SqlQuery {
+  const continuation = sanitizeContinuation(input.continuation);
   return {
     sql: `
       INSERT OR REPLACE INTO annotations (
@@ -797,8 +840,9 @@ export function buildSaveAnnotationSql(input: SaveAnnotationInput): SqlQuery {
         body_text, audio_opfs_path, audio_remote_url, waveform_peaks,
         sync_status, created_at,
         parent_id, updated_at, hlc, reactions_json, transcript_text,
-        unlock_at_block, unlock_chapter_title, signature, signer_public_jwk
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        unlock_at_block, unlock_chapter_title, signature, signer_public_jwk,
+        continuation_json, continuation_signature
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `,
     params: [
       input.id,
@@ -830,8 +874,89 @@ export function buildSaveAnnotationSql(input: SaveAnnotationInput): SqlQuery {
       input.unlock_chapter_title ?? null,
       input.signature ?? null,
       input.signer_public_jwk ? JSON.stringify(input.signer_public_jwk) : null,
+      continuation ? JSON.stringify(continuation) : null,
+      continuation ? (input.continuation_signature ?? null) : null,
     ],
   };
+}
+
+/** The row a save is about to replace, with or without a resolved position. */
+export function buildStoredAnnotationSql(id: string): SqlQuery {
+  return {
+    sql: `
+      SELECT a.*, lra.local_doc_hash, lra.local_block_index, lra.local_start_offset,
+        lra.local_end_offset, lra.resolution_status, lra.local_continuation_json
+      FROM annotations a
+      LEFT JOIN local_resolved_anchors lra ON lra.annotation_id = a.id
+      WHERE a.id = ?
+    `,
+    params: [id],
+  };
+}
+
+/**
+ * What a save may not take away from the stored row (from buildStoredAnnotationSql).
+ *
+ * - Anchors never change after creation, so a save without the continuation (an older app
+ *   re-pushing the whole note on a reaction) keeps the stored one.
+ * - A copy from the group that is older than this device's (a replay from the start, before a
+ *   pending or local-only edit reached the server) changes nothing but a missing continuation.
+ * - The group never knows where this device cached the audio.
+ */
+export function mergeWithStored(
+  input: SaveAnnotationInput,
+  row: Record<string, unknown> | undefined
+): SaveAnnotationInput {
+  if (!row) return input;
+  const stored = mapRowToVisibleAnnotation(row);
+  const placed = row.local_doc_hash != null;
+  const inbound = input.sync_status === 'synced';
+  const stale = inbound && Boolean(stored.hlc && input.hlc && stored.hlc > input.hlc);
+
+  let merged: SaveAnnotationInput;
+  if (stale) {
+    merged = { ...stored, sync_status: stored.sync_status as SaveAnnotationInput['sync_status'] };
+    // It may still place the note in a book this device has not placed it in.
+    if (!placed || stored.local_doc_hash !== input.local_doc_hash) {
+      Object.assign(merged, {
+        local_continuation: input.local_continuation,
+        local_doc_hash: input.local_doc_hash,
+        local_block_index: input.local_block_index,
+        local_start_offset: input.local_start_offset,
+        local_end_offset: input.local_end_offset,
+        resolution_status: input.resolution_status,
+      });
+    }
+  } else {
+    merged = { ...input };
+    if (inbound && !input.audio_opfs_path && stored.audio_opfs_path) {
+      merged.audio_opfs_path = stored.audio_opfs_path;
+    }
+  }
+
+  if (!isSameAnchorPosition(stored.anchor, input.anchor)) return merged;
+
+  if (!sanitizeContinuation(merged.continuation)) {
+    const source = stored.continuation ? stored : input;
+    merged.continuation = source.continuation;
+    merged.continuation_signature = source.continuation_signature;
+  }
+  const localHash = merged.local_doc_hash ?? merged.doc_hash;
+  if (!merged.local_continuation && merged.continuation) {
+    if (placed && stored.local_continuation && stored.local_doc_hash === localHash) {
+      merged.local_continuation = stored.local_continuation;
+      if (stored.resolution_status === 'fuzzy') merged.resolution_status = 'fuzzy';
+    } else if (stale && input.local_doc_hash === localHash) {
+      merged.local_continuation = input.local_continuation;
+    }
+    if (!merged.local_continuation && merged.local_block_index !== undefined) {
+      // Not placed in this book yet: at least keep the shield on until about its last block.
+      const last = merged.continuation[merged.continuation.length - 1];
+      const span = last.block_index - merged.anchor.block_index;
+      merged.local_continuation = [endMarker(merged.local_block_index + span, 0)];
+    }
+  }
+  return merged;
 }
 
 export function buildUpsertResolvedAnchorSql(input: SaveAnnotationInput): SqlQuery {
@@ -840,18 +965,33 @@ export function buildUpsertResolvedAnchorSql(input: SaveAnnotationInput): SqlQue
   const localStartOffset = input.local_start_offset ?? input.anchor.start_offset;
   const localEndOffset = input.local_end_offset ?? input.anchor.end_offset;
   const status = input.resolution_status ?? 'exact';
+  // Positions from the anchors only make sense when no local ones were worked out.
+  const unresolved =
+    input.local_block_index === undefined &&
+    input.local_start_offset === undefined &&
+    input.local_end_offset === undefined;
+  const candidate =
+    sanitizeResolvedContinuation(input.local_continuation) ??
+    (unresolved ? verbatimResolution(input.anchor, input.continuation).continuation : undefined);
+  // A passage cannot continue before it starts, whatever a peer sent.
+  const pieces = candidate && candidate[0].block_index > localBlockIndex ? candidate : undefined;
+  const last = pieces?.[pieces.length - 1];
 
   return {
     sql: `
       INSERT INTO local_resolved_anchors (
-        annotation_id, local_doc_hash, local_block_index, local_start_offset, local_end_offset, resolution_status
-      ) VALUES (?, ?, ?, ?, ?, ?)
+        annotation_id, local_doc_hash, local_block_index, local_start_offset, local_end_offset, resolution_status,
+        local_continuation_json, local_last_block, local_last_offset
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(annotation_id) DO UPDATE SET
         local_doc_hash = excluded.local_doc_hash,
         local_block_index = excluded.local_block_index,
         local_start_offset = excluded.local_start_offset,
         local_end_offset = excluded.local_end_offset,
-        resolution_status = excluded.resolution_status
+        resolution_status = excluded.resolution_status,
+        local_continuation_json = excluded.local_continuation_json,
+        local_last_block = excluded.local_last_block,
+        local_last_offset = excluded.local_last_offset
     `,
     params: [
       input.id,
@@ -860,6 +1000,9 @@ export function buildUpsertResolvedAnchorSql(input: SaveAnnotationInput): SqlQue
       localStartOffset,
       localEndOffset,
       status,
+      pieces ? JSON.stringify(pieces) : null,
+      last?.block_index ?? null,
+      last?.end_offset ?? null,
     ],
   };
 }
@@ -893,12 +1036,14 @@ export function buildPurgeAnnotationSql(id: string): SqlQuery[] {
   ];
 }
 
+const LAST_BLOCK_SQL = 'COALESCE(lra.local_last_block, lra.local_block_index)';
+
 /** The per-book high-water test: a note is "read past" once the reader has reached its end. */
 const READ_PAST_SQL = `(
-  lra.local_block_index < COALESCE(rp.high_water_block, 0)
+  ${LAST_BLOCK_SQL} < COALESCE(rp.high_water_block, 0)
   OR (
-    lra.local_block_index = COALESCE(rp.high_water_block, 0)
-    AND lra.local_end_offset <= COALESCE(rp.high_water_offset, 0)
+    ${LAST_BLOCK_SQL} = COALESCE(rp.high_water_block, 0)
+    AND COALESCE(lra.local_last_offset, lra.local_end_offset) <= COALESCE(rp.high_water_offset, 0)
   )
 )`;
 
@@ -977,6 +1122,9 @@ const VISIBLE_NOTE_COLUMNS = `
         a.unlock_chapter_title,
         a.signature,
         a.signer_public_jwk,
+        a.continuation_json,
+        a.continuation_signature,
+        lra.local_continuation_json,
         lra.local_doc_hash,
         lra.local_block_index,
         lra.local_start_offset,
@@ -991,7 +1139,7 @@ export function buildVisibleAnnotationsSql(input: GetVisibleAnnotationsInput): S
       ${RESOLVED_NOTE_FROM}
       WHERE lra.local_doc_hash = ?
         AND a.group_id = ?
-        AND lra.local_block_index BETWEEN ? AND ?
+        AND ${LAST_BLOCK_SQL} >= ? AND lra.local_block_index <= ?
         AND ${NOT_TOMBSTONED_NOTE}
         AND ${shield.sql}
       ORDER BY lra.local_block_index ASC, lra.local_start_offset ASC, a.created_at ASC
@@ -1100,7 +1248,7 @@ export function buildUpcomingVoicePrefetchSql(input: GetUpcomingVoicePrefetchInp
         AND a.audio_opfs_path IS NULL
         AND a.audio_remote_url IS NOT NULL
         AND NOT EXISTS (SELECT 1 FROM deleted_annotations x WHERE x.annotation_id = a.id)
-        AND lra.local_block_index >= COALESCE(rp.high_water_block, 0)
+        AND ${LAST_BLOCK_SQL} >= COALESCE(rp.high_water_block, 0)
         AND lra.local_block_index <= COALESCE(rp.high_water_block, 0) + ?
       ORDER BY lra.local_block_index ASC, a.created_at ASC
     `,
@@ -1178,7 +1326,22 @@ export function mapRowToStoredDocument(row: Record<string, unknown>): StoredDocu
   };
 }
 
+function parseJson(value: unknown): unknown {
+  if (typeof value !== 'string' || !value) return undefined;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return undefined;
+  }
+}
+
 export function mapRowToVisibleAnnotation(row: Record<string, unknown>): VisibleAnnotation {
+  const passage = passageFields({
+    continuation: parseJson(row.continuation_json),
+    continuation_signature: row.continuation_signature,
+  });
+  const localContinuation = sanitizeResolvedContinuation(parseJson(row.local_continuation_json));
+
   let waveformPeaks: Uint8Array | undefined;
   if (row.waveform_peaks instanceof Uint8Array) {
     waveformPeaks = row.waveform_peaks;
@@ -1234,6 +1397,8 @@ export function mapRowToVisibleAnnotation(row: Record<string, unknown>): Visible
     ...(typeof row.signer_public_jwk === 'string' && row.signer_public_jwk
       ? { signer_public_jwk: JSON.parse(row.signer_public_jwk) as JsonWebKey }
       : {}),
+    ...passage,
+    ...(localContinuation ? { local_continuation: localContinuation } : {}),
     sync_status: String(row.sync_status ?? 'local'),
     local_doc_hash: String(row.local_doc_hash),
     local_block_index: Number(row.local_block_index),

@@ -97,6 +97,7 @@ export function snapshotArb(blobMax: number, maxItems = 3): fc.Arbitrary<Library
           audioPath: optTextArb,
           created: fc.integer({ min: 0, max: 2000000000000 }),
           exact: textArb(6),
+          continued: fc.integer({ min: 0, max: 2 }),
           waveform: fc.oneof(
             fc.constant(undefined),
             fc.array(fc.nat(255), { maxLength: 6 }),
@@ -263,6 +264,12 @@ export function snapshotArb(blobMax: number, maxItems = 3): fc.Arbitrary<Library
           },
           created_at: raw.created,
         };
+        if (raw.continued > 0) {
+          ann.continuation = Array.from({ length: raw.continued }, (_, n) => ({
+            ...(ann.anchor as Record<string, unknown>),
+            block_index: raw.block + n + 1,
+          }));
+        }
         withOpt(ann, 'highlight_color', raw.color);
         withOpt(ann, 'body_text', raw.body);
         withOpt(ann, 'transcript_text', raw.transcript);

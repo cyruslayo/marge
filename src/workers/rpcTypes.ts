@@ -1,5 +1,5 @@
 import type { ReactionOp } from '../core/reactionCrdt';
-import type { Annotation, CanonicalDocument } from '../core/types';
+import type { Annotation, CanonicalDocument, ResolvedPiece } from '../core/types';
 
 export type StorageMode = 'opfs' | 'memory';
 
@@ -120,6 +120,7 @@ export interface SaveAnnotationInput extends Annotation {
   local_block_index?: number;
   local_start_offset?: number;
   local_end_offset?: number;
+  local_continuation?: ResolvedPiece[];
   resolution_status?: 'exact' | 'fuzzy' | 'orphaned';
 }
 
@@ -138,6 +139,7 @@ export interface VisibleAnnotation extends Annotation {
   local_block_index: number;
   local_start_offset: number;
   local_end_offset: number;
+  local_continuation?: ResolvedPiece[];
   resolution_status: 'exact' | 'fuzzy' | 'orphaned';
 }
 

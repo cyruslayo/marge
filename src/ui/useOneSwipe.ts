@@ -1,8 +1,18 @@
 import { useCallback, useEffect, useRef } from 'react';
+import type { PassagePoint } from '../core/passage';
 import type { CanonicalDocument, SyncedAnnotationAnchor } from '../core/types';
 import type { VisibleAnnotation } from '../workers/rpcTypes';
-import { computeOffsetInBlock, contentTextNodes } from './domOffsets';
-import { extractCtsAnchor } from './readerHelpers';
+import {
+  buildPassage,
+  findBlockElement,
+  getCaretPoint,
+  type Passage,
+  passageRanges,
+  pointInPassage,
+  rangesRect,
+  resolveDragEnd,
+} from './domPassage';
+import { contentTextNodes } from './domOffsets';
 
 export type SwipeState = 'IDLE' | 'PENDING' | 'SCROLLING' | 'SELECTING';
 
@@ -17,23 +27,19 @@ export interface SelectionRect {
 
 export interface SelectionResult {
   anchor: SyncedAnnotationAnchor;
+  /** One anchor per further block of a passage that runs past its first. */
+  continuation?: SyncedAnnotationAnchor[];
+  /** The selection was longer than one note can hold. */
+  truncated?: boolean;
   rect: SelectionRect;
   /** How the selection was initiated so native collapses only dismiss native docks. */
   source?: 'swipe' | 'native' | 'keyboard' | 'highlight';
+  /** A native selection drawn with a mouse, so the menu floats beside it as for a swipe. */
+  viaMouse?: boolean;
   /** Chosen with the keyboard, so the action menu should take focus. */
   viaKeyboard?: boolean;
   /** The reader's own plain highlights under a tap; the menu then offers to remove them. */
   highlights?: VisibleAnnotation[];
-}
-
-interface CaretPositionLike {
-  offsetNode: Node;
-  offset: number;
-}
-
-interface DocumentWithCaretApis {
-  caretPositionFromPoint?: (x: number, y: number) => CaretPositionLike | null;
-  caretRangeFromPoint?: (x: number, y: number) => Range | null;
 }
 
 interface HighlightConstructorLike {
@@ -89,61 +95,35 @@ export function clearActiveSwipeHighlight(): void {
 export function highlightPassage(element: Element): void {
   const range = element.ownerDocument.createRange();
   range.selectNodeContents(element);
-  setActiveSwipeHighlight(range);
+  setActiveSwipeHighlight([range]);
 }
 
-function setActiveSwipeHighlight(range: Range): void {
+function setActiveSwipeHighlight(ranges: Range[]): void {
   const cssObj = (globalThis as unknown as { CSS?: CssWithHighlights }).CSS;
   const HighlightCtor = (
     globalThis as unknown as { Highlight?: HighlightConstructorLike }
   ).Highlight;
   if (cssObj?.highlights && HighlightCtor) {
-    cssObj.highlights.set('active-swipe', new HighlightCtor(range));
+    cssObj.highlights.set('active-swipe', new HighlightCtor(...ranges));
     usingFallbackSelection = false;
     return;
   }
   const sel = window.getSelection();
-  if (sel) {
+  const first = ranges[0];
+  const last = ranges[ranges.length - 1];
+  if (sel && first && last) {
+    // The native selection holds one range: from the first piece to the last.
+    const range = document.createRange();
+    range.setStart(first.startContainer, first.startOffset);
+    range.setEnd(last.endContainer, last.endOffset);
     sel.removeAllRanges();
     sel.addRange(range);
     usingFallbackSelection = true;
   }
 }
 
-function getCaretPoint(x: number, y: number): { node: Node; offset: number } | null {
-  const doc = document as unknown as DocumentWithCaretApis;
-  if (typeof doc.caretPositionFromPoint === 'function') {
-    const pos = doc.caretPositionFromPoint(x, y);
-    if (pos && pos.offsetNode) {
-      return { node: pos.offsetNode, offset: pos.offset };
-    }
-  }
-  if (typeof doc.caretRangeFromPoint === 'function') {
-    const range = doc.caretRangeFromPoint(x, y);
-    if (range) {
-      return { node: range.startContainer, offset: range.startOffset };
-    }
-  }
-  return null;
-}
-
-function findBlockElement(node: Node | null): HTMLElement | null {
-  let curr: Node | null = node;
-  while (curr) {
-    if (curr instanceof HTMLElement && curr.dataset.blockIndex !== undefined) {
-      return curr;
-    }
-    curr = curr.parentNode;
-  }
-  return null;
-}
-
 function getFirstTextNode(root: Node): Text | null {
   return contentTextNodes(root)[0] ?? null;
-}
-
-function getLastTextNode(root: Node): Text | null {
-  return contentTextNodes(root).at(-1) ?? null;
 }
 
 function resolveTextPointInBlock(
@@ -162,56 +142,6 @@ function resolveTextPointInBlock(
     return { node: first, offset: 0 };
   }
   return null;
-}
-
-function buildNormalizedRange(
-  blockEl: HTMLElement,
-  startPoint: { node: Text; offset: number },
-  endX: number,
-  endY: number
-): Range | null {
-  let endPoint: { node: Text; offset: number } | null = null;
-  const caret = getCaretPoint(endX, endY);
-  if (caret) {
-    const caretBlock = findBlockElement(caret.node);
-    if (caretBlock === blockEl) {
-      endPoint = resolveTextPointInBlock(blockEl, caret.node, caret.offset);
-    }
-  }
-
-  if (!endPoint) {
-    const rect = blockEl.getBoundingClientRect();
-    if (endY < rect.top) {
-      const first = getFirstTextNode(blockEl);
-      if (first) endPoint = { node: first, offset: 0 };
-    } else if (endY > rect.bottom) {
-      const last = getLastTextNode(blockEl);
-      if (last) endPoint = { node: last, offset: last.length };
-    } else {
-      return null;
-    }
-  }
-
-  if (!endPoint) return null;
-
-  const cmp = startPoint.node.compareDocumentPosition(endPoint.node);
-  let orderedStart = startPoint;
-  let orderedEnd = endPoint;
-
-  if (startPoint.node === endPoint.node) {
-    if (endPoint.offset < startPoint.offset) {
-      orderedStart = endPoint;
-      orderedEnd = startPoint;
-    }
-  } else if (cmp & Node.DOCUMENT_POSITION_PRECEDING) {
-    orderedStart = endPoint;
-    orderedEnd = startPoint;
-  }
-
-  const range = document.createRange();
-  range.setStart(orderedStart.node, orderedStart.offset);
-  range.setEnd(orderedEnd.node, orderedEnd.offset);
-  return range;
 }
 
 function isInteractiveTarget(target: EventTarget | null): boolean {
@@ -271,8 +201,9 @@ export function useOneSwipe({
     let rafId: number | null = null;
     let activeBlockEl: HTMLElement | null = null;
     let activePointerType = '';
-    let startPoint: { node: Text; offset: number } | null = null;
-    let currentRange: Range | null = null;
+    // Kept as a block offset, so a re-render during the drag cannot strand it.
+    let startPoint: PassagePoint | null = null;
+    let currentPassage: Passage | null = null;
 
     const reset = (keepHighlight = false) => {
       if (rafId !== null) {
@@ -286,22 +217,26 @@ export function useOneSwipe({
       pointerId = -1;
       activeBlockEl = null;
       startPoint = null;
-      currentRange = null;
+      currentPassage = null;
+    };
+
+    /** The passage up to (x, y), or the last one found when that point says nothing. */
+    const passageTo = (x: number, y: number): Passage | null => {
+      if (!activeBlockEl || !startPoint || !docRef.current) return null;
+      const end = resolveDragEnd(container, activeBlockEl, startX, x, y);
+      return end ? buildPassage(docRef.current, startPoint, end) : currentPassage;
     };
 
     const scheduleHighlightPaint = () => {
       if (rafId !== null) return;
       rafId = requestAnimationFrame(() => {
         rafId = null;
-        if (state !== 'SELECTING' || !activeBlockEl || !startPoint) return;
-        const range = buildNormalizedRange(activeBlockEl, startPoint, lastX, lastY);
-        if (range) {
-          currentRange = range;
-          if (!range.collapsed) {
-            setActiveSwipeHighlight(range);
-          } else {
-            clearActiveSwipeHighlight();
-          }
+        if (state !== 'SELECTING') return;
+        currentPassage = passageTo(lastX, lastY);
+        if (currentPassage) {
+          setActiveSwipeHighlight(passageRanges(container, currentPassage));
+        } else {
+          clearActiveSwipeHighlight();
         }
       });
     };
@@ -345,8 +280,8 @@ export function useOneSwipe({
       lastX = e.clientX;
       lastY = e.clientY;
       activeBlockEl = blockEl;
-      startPoint = resolvedStart;
-      currentRange = null;
+      startPoint = pointInPassage(blockEl, resolvedStart);
+      currentPassage = null;
     };
 
     const handlePointerMove = (e: PointerEvent) => {
@@ -363,25 +298,25 @@ export function useOneSwipe({
 
         if (dist < SLOP_PX) return;
 
-        if (dy > dx * ANGLE_RATIO) {
-          state = 'SCROLLING';
-          return;
-        }
-        if (dx > dy * ANGLE_RATIO || dist >= DIAGONAL_FALLBACK_PX) {
-          if (dx >= dy) {
-            state = 'SELECTING';
-            clearNativeSelection();
-            try {
-              container.setPointerCapture(e.pointerId);
-            } catch {
-              // Ignore if pointer capture is unsupported
-            }
-          } else {
+        // A mouse drag never scrolls, so it selects at any angle: down to the next line
+        // included. A pen can scroll, so a mostly vertical stroke is left to the page.
+        if (activePointerType !== 'mouse') {
+          if (dy > dx * ANGLE_RATIO) {
             state = 'SCROLLING';
             return;
           }
-        } else {
-          return;
+          if (dx <= dy * ANGLE_RATIO && dist < DIAGONAL_FALLBACK_PX) return;
+          if (dx < dy) {
+            state = 'SCROLLING';
+            return;
+          }
+        }
+        state = 'SELECTING';
+        clearNativeSelection();
+        try {
+          container.setPointerCapture(e.pointerId);
+        } catch {
+          // Ignore if pointer capture is unsupported
         }
       }
 
@@ -396,7 +331,7 @@ export function useOneSwipe({
       }
     };
 
-    // A mouse drag is a swipe, not a text selection. Touch long-press selection starts
+    // A mouse drag is a swipe, not a text selection. A pen long-press selection starts
     // while the gesture is still PENDING, so it is left alone until a swipe is recognised.
     const handleSelectStart = (e: Event) => {
       if (state === 'IDLE') return;
@@ -414,53 +349,16 @@ export function useOneSwipe({
           cancelAnimationFrame(rafId);
           rafId = null;
         }
-        const finalRange =
-          buildNormalizedRange(activeBlockEl, startPoint, e.clientX, e.clientY) ??
-          currentRange;
+        const passage = passageTo(e.clientX, e.clientY);
 
-        if (finalRange && !finalRange.collapsed) {
-          setActiveSwipeHighlight(finalRange);
-          const blockIndex = Number(activeBlockEl.dataset.blockIndex);
-          const startOffset = computeOffsetInBlock(
-            activeBlockEl,
-            finalRange.startContainer,
-            finalRange.startOffset
-          );
-          const endOffset = computeOffsetInBlock(
-            activeBlockEl,
-            finalRange.endContainer,
-            finalRange.endOffset
-          );
-          const anchor = extractCtsAnchor(
-            docRef.current,
-            blockIndex,
-            startOffset,
-            endOffset
-          );
-
-          if (anchor) {
-            const domRect = finalRange.getBoundingClientRect();
-            const fallbackRect = activeBlockEl.getBoundingClientRect();
-            const rectSource =
-              domRect.width > 0 || domRect.height > 0 ? domRect : fallbackRect;
-
-            lastSwipeCommitAtRef.current = performance.now();
-            navigator.vibrate?.(10);
-            onSelectRef.current({
-              anchor,
-              source: 'swipe',
-              rect: {
-                top: rectSource.top,
-                bottom: rectSource.bottom,
-                left: rectSource.left,
-                right: rectSource.right,
-                width: rectSource.width,
-                height: rectSource.height,
-              },
-            });
-            reset(true);
-            return;
-          }
+        if (passage) {
+          const ranges = passageRanges(container, passage);
+          setActiveSwipeHighlight(ranges);
+          const rect = rangesRect(ranges, activeBlockEl);
+          navigator.vibrate?.(10);
+          onSelectRef.current({ ...passage, source: 'swipe', rect });
+          reset(true);
+          return;
         }
       }
 

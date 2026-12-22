@@ -1,3 +1,4 @@
+import { passageText } from '../core/passage';
 import type { VisibleAnnotation } from '../workers/rpcTypes';
 import type { Roster } from '../workers/syncClient';
 import { getAuthorMeta } from './readerHelpers';
@@ -100,7 +101,7 @@ export function CommentaryBar({
               style={{ color: 'var(--reader-muted, #78716C)' }}
               className="block max-w-full truncate text-left text-[11px] hover:underline cursor-pointer"
             >
-              {author.name}: &ldquo;{currentItem.anchor.exact}&rdquo;
+              {author.name}: &ldquo;{passageText(currentItem, ' ')}&rdquo;
             </button>
           ) : (
             <p style={{ color: 'var(--reader-muted, #78716C)' }} className="text-[11px]">

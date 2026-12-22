@@ -1,3 +1,4 @@
+import { localPassageEnd } from '../core/passage';
 import type { VisibleAnnotation } from '../workers/rpcTypes';
 
 /** A note the reader may see now: unsealed, in the chapter, and at or before their position. */
@@ -29,6 +30,8 @@ export function circleChapterNotes(
     if (blockIndex < chapterStartBlock || blockIndex > chapterEndBlock) continue;
     if (blockIndex > highWaterBlock) continue;
     for (const ann of annotationsByBlock.get(blockIndex) ?? []) {
+      // A passage is reached once its last block is.
+      if (localPassageEnd(ann).block_index > highWaterBlock) continue;
       if (!isTopLevelNote(ann) || isSealed(ann)) continue;
       out.push({ blockIndex, ann });
     }
@@ -51,7 +54,9 @@ export function mostAnnotatedBlock(
   for (const [blockIndex, anns] of annotationsByBlock) {
     if (blockIndex < chapterStartBlock || blockIndex > chapterEndBlock) continue;
     if (blockIndex > highWaterBlock) continue;
-    const count = anns.filter((ann) => !isSealed(ann)).length;
+    const count = anns.filter(
+      (ann) => localPassageEnd(ann).block_index <= highWaterBlock && !isSealed(ann)
+    ).length;
     if (count === 0) continue;
     if (
       !best ||
