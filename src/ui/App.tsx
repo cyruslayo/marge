@@ -1,5 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { FEATURES } from '../config/features';
+import { type InviteLink, invitePath } from '../core/inviteLink';
+import { extractKeyFromHash, stripKeyFromHash } from '../core/e2ee';
 import { extractVaultFromUrl } from '../core/qrSvg';
 import { normalizeText } from '../core/textNormalize';
 import { isUnsortedRecord } from './captureFlow';
@@ -22,6 +24,7 @@ import { linkRecordAndPlaceQuotes } from './CompanionBooks';
 import { LibraryShelf } from './LibraryShelf';
 import type { PendingJump } from './ReaderView';
 import { loadSampleBook } from './sampleBook';
+import { detectStandalone } from './usePwaInstall';
 
 const AllNotes = lazy(() => import('./AllNotes').then((m) => ({ default: m.AllNotes })));
 const AuthSheet = lazy(() => import('./AuthSheet').then((m) => ({ default: m.AuthSheet })));
@@ -41,9 +44,13 @@ interface HistoryState {
   fromLanding?: boolean;
 }
 
-/** The marketing page is the front door unless a deep link asks for a specific view. */
+/**
+ * The marketing page is the front door unless a deep link asks for a specific view.
+ * The installed app always opens on the reader's own shelf.
+ */
 function shouldStartOnLanding(): boolean {
   if (typeof window === 'undefined') return true;
+  if (detectStandalone()) return false;
   const params = new URLSearchParams(window.location.search);
   if (params.get('join') || params.get('autostart') === '1') return false;
   const hash = window.location.hash;
@@ -468,6 +475,12 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'auto' });
   }, []);
 
+  /** Opens a pasted invite. The address carries it whole, as if the link itself had been tapped. */
+  const openInvite = useCallback((invite: InviteLink) => {
+    window.history.replaceState({ view: 'shelf' } satisfies HistoryState, '', invitePath(invite));
+    setJoinGroupId(invite.groupId);
+  }, []);
+
   /** Returns to the editorial landing page from the Library Shelf. */
   const openLanding = useCallback(() => {
     setActiveBook(null);
@@ -852,7 +865,8 @@ export default function App() {
         onOpenNotes={openNotes}
         onShareBook={requestShare}
         onJoinClub={(groupId) => setJoinGroupId(groupId)}
-        onOpenLanding={openLanding}
+        onJoinInvite={openInvite}
+        onOpenLanding={detectStandalone() ? undefined : openLanding}
         onDocumentsChanged={refreshDocuments}
         bannerMessage={bannerMessage}
         onDismissBanner={() => setBannerMessage(null)}
@@ -876,11 +890,14 @@ export default function App() {
                 setJoinGroupId(null);
                 const params = new URLSearchParams(window.location.search);
                 params.delete('join');
+                params.delete('t');
                 const nextSearch = params.toString();
+                const { hash } = window.location;
+                const nextHash = extractKeyFromHash(hash) ? stripKeyFromHash(hash) : hash;
                 window.history.replaceState(
                   window.history.state,
                   '',
-                  `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`
+                  `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${nextHash}`
                 );
               }
             }}
