@@ -112,7 +112,10 @@ docker run --rm -p 8787:8787 -e NODE_ENV=production -e SERVE_STATIC=1 marge
 
 SQLite lives at `/data/marge.sqlite`. With all four `R2_*` variables set, the
 entrypoint restores the latest replica and runs the server under
-`litestream replicate` with 7-day retention.
+`litestream replicate` with 7-day retention. Every start begins a new backup set (a Litestream
+"generation"), so `scripts/restore-database.sh` asks R2 for the newest one instead of letting
+Litestream check each in turn. If that fails, Litestream searches them all. If backups exist and none
+can be restored, the server does not start, so an empty database never replaces a real one.
 
 ## Deploying without local Docker (GitHub Actions)
 

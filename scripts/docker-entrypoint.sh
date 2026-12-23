@@ -11,11 +11,7 @@ mkdir -p /app/server/blobs
 if [ -n "${R2_BUCKET:-}" ] && [ -n "${R2_ENDPOINT:-}" ] && \
    [ -n "${R2_ACCESS_KEY_ID:-}" ] && [ -n "${R2_SECRET_ACCESS_KEY:-}" ]; then
   echo "[marge-entrypoint] restoring $DB_PATH from R2 (if a replica exists)"
-  litestream restore \
-    -if-db-not-exists \
-    -if-replica-exists \
-    -config /app/litestream.yml \
-    "$DB_PATH"
+  DB_PATH="$DB_PATH" ./scripts/restore-database.sh
 
   echo "[marge-entrypoint] starting server under litestream replicate"
   exec litestream replicate -config /app/litestream.yml -exec "node server.mjs"

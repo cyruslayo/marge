@@ -11,4 +11,7 @@ dbs:
         secret-access-key: ${R2_SECRET_ACCESS_KEY}
         # Keep 7 days of point-in-time restore history.
         retention: 168h
+        # The default is every hour, but the server usually sleeps again after 2 or 3 minutes, so old
+        # backups would never be cleared.
+        retention-check-interval: 90s
         sync-interval: 1s

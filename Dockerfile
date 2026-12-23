@@ -31,14 +31,16 @@ RUN npm ci --omit=dev
 COPY dist ./dist
 COPY server ./server
 COPY src/core ./src/core
-# Compiled here, not at every start: the container wakes many times a day on 1/8 vCPU, and
+# Compiled here, not at every start: the container wakes many times a day on 1/4 vCPU, and
 # compiling TypeScript each time would take longer than Cloudflare waits for it.
 RUN npx --no-install esbuild server/index.ts --bundle --platform=node --target=node22 \
-      --format=esm --packages=external --outfile=server.mjs
+      --format=esm --packages=external --outfile=server.mjs \
+ && npx --no-install esbuild server/newestBackupMain.ts --bundle --platform=node --target=node22 \
+      --format=esm --outfile=newest-backup.mjs
 COPY litestream.yml ./litestream.yml
-COPY scripts/docker-entrypoint.sh ./scripts/docker-entrypoint.sh
+COPY scripts/docker-entrypoint.sh scripts/restore-database.sh ./scripts/
 
-RUN chmod +x ./scripts/docker-entrypoint.sh \
+RUN chmod +x ./scripts/docker-entrypoint.sh ./scripts/restore-database.sh \
  && mkdir -p /data /app/server/blobs
 
 EXPOSE 8787
