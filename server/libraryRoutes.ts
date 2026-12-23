@@ -41,6 +41,7 @@ import {
   unwrapReaderKey,
   wrapReaderKey,
 } from './libraryCrypto';
+import type { StorageLimit } from './storageLimit';
 import { libraryFileKey, type LibraryBookRow, type LibraryItemRow, type LibraryStore } from './libraryDb';
 
 const PAGE_ROWS = 200;
@@ -48,8 +49,8 @@ const PAGE_BYTES = 2 * 1024 * 1024;
 const MAX_ITEMS = 30_000;
 /** A second device leaves an upload that is still moving alone for this long. */
 const UPLOAD_LEASE_MS = 2 * 60_000;
-/** A ceiling against abuse, not a plan limit. Plan limits come with a later stage. */
-export const LIBRARY_ACCOUNT_BYTES = 5 * 1024 * 1024 * 1024;
+/** All readers share the storage in the $5 Cloudflare plan, so nobody may take much of it. */
+export const LIBRARY_ACCOUNT_BYTES = 500 * 1024 * 1024;
 
 export interface LibraryFiles {
   put(key: string, bytes: Buffer): Promise<void>;
@@ -121,6 +122,8 @@ export interface LibraryRoutesConfig {
   sessionUserId(req: http.IncomingMessage): string | null;
   readBody(req: http.IncomingMessage, maxBytes: number): Promise<Buffer>;
   accountBytes?: number;
+  /** Room for new files across every reader. */
+  storage?: StorageLimit;
 }
 
 class Refusal extends Error {
@@ -288,7 +291,7 @@ export function createLibraryRoutes(config: LibraryRoutesConfig) {
     });
   }
 
-  function startUpload(userId: string, key: Buffer, body: Record<string, unknown>) {
+  async function startUpload(userId: string, key: Buffer, body: Record<string, unknown>) {
     const { id, bytes, parts } = body as Partial<LibraryUploadRequest>;
     if (typeof id !== 'string' || !BOOK_ID_PATTERN.test(id)) throw badRequest('id is not valid');
     if (!Number.isSafeInteger(bytes) || Number(bytes) <= 0) throw badRequest('bytes is not valid');
@@ -321,6 +324,14 @@ export function createLibraryRoutes(config: LibraryRoutesConfig) {
     }
     if (store.sumBookBytes(userId) - (existing?.bytes ?? 0) + total > accountBytes) {
       throw new Refusal(413, 'LIBRARY_FULL', 'This library is full');
+    }
+    if (config.storage && !(await config.storage.reserve(total))) {
+      throw new Refusal(507, 'STORAGE_FULL', 'There is no room for new books right now');
+    }
+    // Another device may have started this book while the room was being checked.
+    const current = store.getBookByName(userId, name);
+    if (current?.package_id !== existing?.package_id || current?.ready !== existing?.ready) {
+      throw new Refusal(409, 'UPLOAD_BUSY', 'Another device is uploading this book');
     }
 
     const packageId = crypto.randomBytes(24).toString('base64url');
@@ -440,7 +451,7 @@ export function createLibraryRoutes(config: LibraryRoutesConfig) {
 
     if (pathname === '/api/library/books' && method === 'POST') {
       const body = parseJson(await config.readBody(req, 64 * 1024));
-      sendJson(res, 200, startUpload(userId, key, body));
+      sendJson(res, 200, await startUpload(userId, key, body));
       return;
     }
 

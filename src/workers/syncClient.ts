@@ -238,6 +238,7 @@ export const GUEST_ENTITLEMENTS: Entitlements = {
 };
 
 const AUTH_CACHE_KEY = 'marge:auth-session';
+const AUTH_CHECKED_KEY = 'marge:auth-checked';
 
 /** Every reader id this device has used; the id is stable per device but may change after storage resets. */
 export function getOwnUserIds(): string[] {
@@ -397,6 +398,19 @@ export function capabilityHeadersFor(url: string, base?: HeadersInit): Record<st
   return headers;
 }
 
+/** Fired once a visit when the server has used up its hours. The detail says when it is back. */
+export const SERVER_RESTING = 'marge:server-resting';
+const RESTING_RETRY_MS = 5 * 60_000;
+let restingSeenAt: number | null = null;
+
+function noteServerResting(message: string): void {
+  const first = restingSeenAt === null;
+  restingSeenAt = Date.now();
+  if (first && typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent<string>(SERVER_RESTING, { detail: message }));
+  }
+}
+
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
   const headers = capabilityHeadersFor(url, init?.headers);
   const res = await fetch(url, {
@@ -405,6 +419,7 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
   });
   const data = (await res.json().catch(() => ({}))) as T & { error?: string; code?: string };
   if (!res.ok) {
+    if (data.code === 'SERVER_RESTING' && data.error) noteServerResting(data.error);
     throw new ApiError(
       data.error || `Request failed (${res.status})`,
       res.status,
@@ -448,6 +463,17 @@ function cacheMe(me: MeResponse): void {
   }
 }
 
+/** Reading needs no server, so a signed-in reader's account is only checked now and then. */
+export function isAccountCheckDue(): boolean {
+  if (!getCachedMe()?.user) return true;
+  try {
+    const age = Date.now() - Number(window.localStorage.getItem(AUTH_CHECKED_KEY));
+    return !(age >= 0 && age < 12 * 3_600_000);
+  } catch {
+    return true;
+  }
+}
+
 export function clearCachedMe(): void {
   try {
     window.localStorage.removeItem(AUTH_CACHE_KEY);
@@ -482,6 +508,11 @@ export function entitlementsForUser(user: AuthUser | null): Entitlements {
 export async function getMe(): Promise<MeResponse> {
   const me = await fetchJson<MeResponse>('/api/auth/me', { credentials: 'include' });
   cacheMe(me);
+  try {
+    window.localStorage.setItem(AUTH_CHECKED_KEY, String(Date.now()));
+  } catch {
+    // Checked again next time.
+  }
   return me;
 }
 
@@ -1928,6 +1959,7 @@ const UNAUTHORIZED_RETRY_MS = 60_000;
 export class GroupSyncSocket {
   private ws: WebSocket | null = null;
   private closed = false;
+  private paused = false;
   private attempt = 0;
   private reconnectTimer: number | null = null;
 
@@ -1941,7 +1973,7 @@ export class GroupSyncSocket {
   }
 
   private connect(): void {
-    if (this.closed || typeof window === 'undefined' || typeof WebSocket === 'undefined') {
+    if (this.closed || this.paused || typeof window === 'undefined' || typeof WebSocket === 'undefined') {
       return;
     }
 
@@ -1957,11 +1989,13 @@ export class GroupSyncSocket {
       this.ws = ws;
 
       ws.addEventListener('open', () => {
+        if (this.ws !== ws) return;
         this.attempt = 0;
         this.onStatusChange?.('connected');
       });
 
       ws.addEventListener('message', (event) => {
+        if (this.ws !== ws) return;
         try {
           const parsed = JSON.parse(String(event.data)) as WsMessage;
           if (parsed && parsed.type) {
@@ -1973,6 +2007,8 @@ export class GroupSyncSocket {
       });
 
       ws.addEventListener('close', (event) => {
+        // A late close from before a pause must not touch the connection made after it.
+        if (this.ws !== ws) return;
         this.ws = null;
         if (!this.closed) {
           this.onStatusChange?.('offline');
@@ -1993,8 +2029,10 @@ export class GroupSyncSocket {
   }
 
   private scheduleReconnect(minDelayMs?: number): void {
-    if (this.closed || this.reconnectTimer !== null) return;
-    const delayMs = Math.max(minDelayMs ?? 0, Math.min(15000, 1000 * Math.pow(2, this.attempt)));
+    if (this.closed || this.paused || this.reconnectTimer !== null) return;
+    const resting = restingSeenAt !== null && Date.now() - restingSeenAt < RESTING_RETRY_MS;
+    const floorMs = resting ? RESTING_RETRY_MS : (minDelayMs ?? 0);
+    const delayMs = Math.max(floorMs, Math.min(15000, 1000 * Math.pow(2, this.attempt)));
     this.attempt += 1;
     this.reconnectTimer = window.setTimeout(() => {
       this.reconnectTimer = null;
@@ -2010,16 +2048,33 @@ export class GroupSyncSocket {
     return true;
   }
 
+  /** Lets the server sleep while the reader is away. `resume` connects again at once. */
+  pause(): void {
+    if (this.closed || this.paused) return;
+    this.paused = true;
+    this.disconnect();
+  }
+
+  resume(): void {
+    if (this.closed || !this.paused) return;
+    this.paused = false;
+    this.attempt = 0;
+    this.connect();
+  }
+
   close(): void {
     this.closed = true;
+    this.disconnect();
+  }
+
+  private disconnect(): void {
     if (this.reconnectTimer !== null) {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
-    if (this.ws) {
-      this.ws.close();
-      this.ws = null;
-    }
+    const ws = this.ws;
+    this.ws = null;
+    ws?.close();
     this.onStatusChange?.('offline');
   }
 }

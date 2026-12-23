@@ -29,6 +29,7 @@ import {
   isAuthRequiredError,
   type GroupMessage,
   type GroupMeta,
+  ApiError,
   GroupSyncSocket,
   type HostFocusPayload,
   type LaserHighlightPayload,
@@ -50,6 +51,7 @@ import {
 } from '../workers/syncClient';
 import { type DrainOutboxOptions, drainGroupOutbox } from '../workers/outboxDrainer';
 import { mediaClient, storageClient } from '../workers/workerClient';
+import { noteReaderActivity, onReaderActive } from './readerActivity';
 import { DEFAULT_GROUP_ID } from './readerHelpers';
 import { cacheVoiceBlob } from './voiceCache';
 
@@ -80,6 +82,11 @@ interface UseGroupSyncOptions {
   }) => void;
   /** The reader's current percent, read when progress is sent. */
   progressPctRef?: RefObject<number | null>;
+  /**
+   * Keeps a connection open, which keeps the server awake. Only for features that are truly live,
+   * such as voice. Everything else works from this device and syncs in short bursts.
+   */
+  live?: boolean;
   /** This reader was removed from the Circle (kicked or banned) or it was archived. */
   onMemberRemoved?: (groupId: string) => void;
   /** Server requires sign-in (401) to sync this Circle; prompt to sign in. */
@@ -129,6 +136,25 @@ export function createAuthRequiredThrottle(): AuthRequiredThrottle {
       return notifiedGroups.has(groupId);
     },
   };
+}
+
+/** Other readers' notes are fetched again after this long, at the next chapter or return. */
+export const CIRCLE_STALE_MS = 15 * 60_000;
+/** Notes written close together go out together. Leaving sends them at once. */
+export const SEND_DELAY_MS = 30_000;
+/** Late enough to take the reader's place along. */
+const OPEN_DELAY_MS = 500;
+const RETRY_DELAYS_MS = [2, 5, 15, 30].map((minutes) => minutes * 60_000);
+/** Fetched with each sync, so voice notes ahead are ready without waking the server. */
+const VOICE_LOOKAHEAD_BLOCKS = 200;
+
+/** What the sync loop of an open Circle book offers the rest of the hook. */
+interface CircleExchange {
+  now: () => Promise<void>;
+  /** Something is waiting to go out. */
+  soon: () => void;
+  /** Fetches others' notes for a new chapter, unless that was done a moment ago. */
+  ifNewChapter: () => void;
 }
 
 /** At most one unknown-reader roster refetch per group in this window; a trailing call catches up. */
@@ -519,6 +545,7 @@ export function useGroupSync({
   progressPctRef,
   onMemberRemoved,
   onRequireAuth,
+  live = false,
 }: UseGroupSyncOptions) {
   const [groupMeta, setGroupMeta] = useState<GroupMeta | null>(null);
   const [connectionStatus, setConnectionStatus] = useState<SocketStatus>('offline');
@@ -577,7 +604,7 @@ export function useGroupSync({
       const items = await storageClient.getUpcomingVoicePrefetch({
         local_doc_hash: currentDoc.cts_hash,
         group_id: groupId,
-        lookahead_blocks: 15,
+        lookahead_blocks: live ? 15 : VOICE_LOOKAHEAD_BLOCKS,
       });
       let cachedAny = false;
       for (const item of items) {
@@ -599,7 +626,7 @@ export function useGroupSync({
     } catch {
       // Ignore prefetch errors
     }
-  }, [groupId, isSyncedGroup]);
+  }, [groupId, isSyncedGroup, live]);
 
   const commitInboundAnnotation = useCallback(
     async (rawWire: SyncedAnnotationWire) => {
@@ -713,12 +740,13 @@ export function useGroupSync({
     return () => setLastViewedNotesAt(groupId, Date.now());
   }, [groupId, isSyncedGroup]);
 
-  const drainOutbox = useCallback(async () => {
-    if (!isSyncedGroup) return;
+  /** Resolves to the number of notes that could not be sent. */
+  const drainOutbox = useCallback(async (): Promise<number> => {
+    if (!isSyncedGroup) return 0;
     // Asked for on every drain: the key ref is empty until it has loaded.
     const sealing = await circleSealing(groupId).catch(() => null);
-    if (!sealing) return;
-    await drainGroupOutbox({
+    if (!sealing) return 1;
+    const result = await drainGroupOutbox({
       groupId,
       storage: storageClient,
       media: mediaClient,
@@ -735,17 +763,33 @@ export function useGroupSync({
       uploadBlob,
       broadcast: (wire) => socketRef.current?.send('ANNOTATION_UPSERT', wire),
       ...sealing,
-    }).catch(() => {});
+    }).catch(() => ({ failed: 1 }));
+    return result.failed;
   }, [groupId, isSyncedGroup, notifyAuthRequired]);
 
   useEffect(() => {
-    if (!isSyncedGroup || typeof window === 'undefined') return;
+    if (!live || !isSyncedGroup || typeof window === 'undefined') return;
     const handleOnline = () => {
       void drainOutbox();
     };
     window.addEventListener('online', handleOnline);
     return () => window.removeEventListener('online', handleOnline);
-  }, [isSyncedGroup, drainOutbox]);
+  }, [live, isSyncedGroup, drainOutbox]);
+
+  /** The reader's place, kept until it has been sent. */
+  const unsentProgressRef = useRef<(() => Promise<void>) | null>(null);
+  const sendProgress = useCallback(async () => {
+    const send = unsentProgressRef.current;
+    if (!send) return;
+    unsentProgressRef.current = null;
+    try {
+      await send();
+    } catch {
+      unsentProgressRef.current ??= send;
+    }
+  }, []);
+  const exchangeRef = useRef<CircleExchange | null>(null);
+  const chapterRef = useRef<number | undefined>(undefined);
 
   useEffect(() => {
     if (!doc || !isSyncedGroup) {
@@ -779,6 +823,13 @@ export function useGroupSync({
 
     void refreshGroupMeta();
 
+    let pulledBefore = false;
+    let pulled = false;
+    const leaveCircle = () => {
+      if (docRef.current) clearSavedGroupForDoc(docRef.current.cts_hash);
+      onMemberRemovedRef.current?.(groupId);
+    };
+
     // One pull at a time, shared by the initial pull and the cursors-reset
     // rerun below. The sequencer also re-applies a reset at the loop
     // boundary: a reset arriving mid-pull is zeroed again after that
@@ -787,7 +838,7 @@ export function useGroupSync({
     const pullSequencer = createGroupSyncPullSequencer({
       beforePull: async () => {
         await loadKey;
-        if (cancelled) return;
+        if (cancelled || !live) return;
         void drainOutbox();
       },
       resetCursors: async () => {
@@ -810,7 +861,13 @@ export function useGroupSync({
                     : rawWire
               : undefined
           );
+          pulled = true;
+          pulledBefore = true;
         } catch (error) {
+          const code = error instanceof ApiError ? error.code : undefined;
+          // Before the first pull it can also mean that joining is still under way.
+          const removed = code === 'NOT_A_MEMBER' && pulledBefore;
+          if (!live && !cancelled && (code === 'CIRCLE_ARCHIVED' || removed)) leaveCircle();
           // 401 only; rethrow so the pull sequencer keeps swallowing
           // offline/server failures exactly as before.
           notifyAuthRequired(error, groupId);
@@ -826,8 +883,109 @@ export function useGroupSync({
       isCancelled: () => cancelled,
     });
 
+    // An unblock resets the durable cursors to zero (see SafetyActions);
+    // rerun the delta pull from there for this doc/group — same ownIds,
+    // storage and decrypt path as the initial pull — without touching
+    // the socket. The sequencer re-applies the reset at the boundary if
+    // a pull is in flight (its cursor write would otherwise undo the
+    // zeroing); offline failures are swallowed by the sequencer.
+    const onSyncCursorsReset = () => {
+      void pullSequencer.requestResetPull();
+    };
+    window.addEventListener(SYNC_CURSORS_RESET, onSyncCursorsReset);
+
+    if (!live) {
+      let syncedAt = 0;
+      let failures = 0;
+      let running: Promise<void> | null = null;
+      let timer: number | null = null;
+      const isStale = () => failures > 0 || Date.now() - syncedAt >= CIRCLE_STALE_MS;
+
+      const after = (ms: number) => {
+        if (timer !== null) window.clearTimeout(timer);
+        timer = window.setTimeout(() => {
+          timer = null;
+          // A sync that is already under way may have missed what this one was for.
+          if (running) after(ms);
+          else if (document.visibilityState !== 'hidden') void exchange();
+        }, ms);
+      };
+      /** One visit to the server: everything waiting goes out, everything new comes in. */
+      const exchange = (): Promise<void> => {
+        if (running) return running;
+        if (timer !== null) window.clearTimeout(timer);
+        timer = null;
+        running = (async () => {
+          setConnectionStatus('connecting');
+          pulled = false;
+          await loadKey;
+          await announceProfile();
+          const [unsent] = await Promise.all([
+            drainOutbox(),
+            sendProgress(),
+            pullSequencer.runPull(),
+          ]);
+          if (cancelled) return;
+          if (syncedAt > 0) void refreshRoster();
+          if (pulled) syncedAt = Date.now();
+          setConnectionStatus(pulled ? 'connected' : 'offline');
+          if (pulled && unsent === 0) {
+            failures = 0;
+          } else if (navigator.onLine !== false && failures < RETRY_DELAYS_MS.length) {
+            after(RETRY_DELAYS_MS[failures++]);
+          } else {
+            failures += 1;
+          }
+        })().finally(() => {
+          running = null;
+        });
+        return running;
+      };
+      const ifStale = () => {
+        if (isStale()) void exchange();
+      };
+      const send = () => {
+        void drainOutbox().then((unsent) => {
+          // Tried again as soon as the reader is back.
+          if (unsent > 0) failures = Math.max(failures, 1);
+        });
+        void sendProgress();
+      };
+      const onVisibility = () => {
+        if (document.visibilityState !== 'hidden') return ifStale();
+        // The device may not wake this page again, so nothing waits for its timer.
+        if (timer !== null) window.clearTimeout(timer);
+        timer = null;
+        send();
+      };
+
+      exchangeRef.current = {
+        now: exchange,
+        soon: () => {
+          // The first sync is about to take it along.
+          if (syncedAt > 0 || timer === null) after(SEND_DELAY_MS);
+        },
+        ifNewChapter: () => {
+          if (syncedAt > 0) ifStale();
+        },
+      };
+      after(OPEN_DELAY_MS);
+      document.addEventListener('visibilitychange', onVisibility);
+      window.addEventListener('online', ifStale);
+      return () => {
+        cancelled = true;
+        exchangeRef.current = null;
+        if (timer !== null) window.clearTimeout(timer);
+        document.removeEventListener('visibilitychange', onVisibility);
+        window.removeEventListener('online', ifStale);
+        window.removeEventListener(SYNC_CURSORS_RESET, onSyncCursorsReset);
+        send();
+      };
+    }
+
     void pullSequencer.runPull();
 
+    let connectedBefore = false;
     const socket = new GroupSyncSocket(
       groupId,
       userId,
@@ -843,6 +1001,8 @@ export function useGroupSync({
           });
         } else if (msg.type === 'HOST_FOCUS') {
           const focus = msg.payload as HostFocusPayload;
+          // Someone following their host may not touch the screen for a long time.
+          noteReaderActivity();
           if (focus && typeof focus.chapterIndex === 'number') {
             onHostFocusRef.current(focus);
           }
@@ -855,6 +1015,7 @@ export function useGroupSync({
             requestRosterRefresh();
           }
         } else if (msg.type === 'LASER_HIGHLIGHT') {
+          noteReaderActivity();
           onLaserRef.current?.(msg.payload as LaserHighlightPayload);
         } else if (msg.type === 'WEBRTC_SIGNAL') {
           onWebRtcRef.current?.(msg.userId, msg.payload as WebRtcSignalPayload);
@@ -904,29 +1065,19 @@ export function useGroupSync({
         if (status === 'connected') {
           void announceProfile();
           void drainOutbox();
+          // The server does not replay what was sent while this device was away.
+          if (connectedBefore) void pullSequencer.runPull();
+          connectedBefore = true;
         }
       }
     );
     socketRef.current = socket;
-
-    // An unblock resets the durable cursors to zero (see SafetyActions);
-    // rerun the delta pull from there for this doc/group — same ownIds,
-    // storage and decrypt path as the initial pull — without touching
-    // the socket. The sequencer re-applies the reset at the boundary if
-    // a pull is in flight (its cursor write would otherwise undo the
-    // zeroing); offline failures are swallowed by the sequencer.
-    const onSyncCursorsReset = () => {
-      void pullSequencer.requestResetPull();
-    };
-    if (typeof window !== 'undefined') {
-      window.addEventListener(SYNC_CURSORS_RESET, onSyncCursorsReset);
-    }
+    const stopWatching = onReaderActive((active) => (active ? socket.resume() : socket.pause()));
 
     return () => {
       cancelled = true;
-      if (typeof window !== 'undefined') {
-        window.removeEventListener(SYNC_CURSORS_RESET, onSyncCursorsReset);
-      }
+      window.removeEventListener(SYNC_CURSORS_RESET, onSyncCursorsReset);
+      stopWatching();
       socket.close();
       if (socketRef.current === socket) {
         socketRef.current = null;
@@ -944,15 +1095,32 @@ export function useGroupSync({
     drainOutbox,
     commitInboundAnnotation,
     runVoicePrefetch,
+    sendProgress,
+    live,
   ]);
 
   useEffect(() => {
     if (!doc || !isSyncedGroup) return;
+    const chapterOf = (blockIndex: number) =>
+      doc.blocks.find((block) => block.block_index === blockIndex)?.chapter_index;
+    if (!live) {
+      const profile = getProfile();
+      const chapter_index = chapterOf(highWaterBlock);
+      unsentProgressRef.current = () =>
+        pushProgress(groupId, userId, highWaterBlock, doc.total_blocks, {
+          progress_pct: progressPctRef?.current ?? undefined,
+          chapter_index,
+          cts_hash: doc.cts_hash,
+          display_name: profile?.display_name,
+          color: profile?.color,
+        });
+      if (chapterRef.current !== chapter_index) exchangeRef.current?.ifNewChapter();
+      chapterRef.current = chapter_index;
+      return;
+    }
     const timer = window.setTimeout(() => {
       const profile = getProfile();
-      const chapterIndex = doc.blocks.find(
-        (block) => block.block_index === highWaterBlock
-      )?.chapter_index;
+      const chapterIndex = chapterOf(highWaterBlock);
       void pushProgress(groupId, userId, highWaterBlock, doc.total_blocks, {
         progress_pct: progressPctRef?.current ?? undefined,
         chapter_index: chapterIndex,
@@ -967,7 +1135,16 @@ export function useGroupSync({
       void runVoicePrefetch();
     }, 500);
     return () => window.clearTimeout(timer);
-  }, [doc, groupId, userId, highWaterBlock, isSyncedGroup, runVoicePrefetch, progressPctRef]);
+  }, [doc, groupId, userId, highWaterBlock, isSyncedGroup, runVoicePrefetch, progressPctRef, live]);
+
+  /** Notes are already safe on this device; without a live feature they go out in a batch. */
+  const sendNotes = useCallback(async () => {
+    if (live) await drainOutbox();
+    else if (exchangeRef.current) exchangeRef.current.soon();
+    else await drainOutbox();
+  }, [live, drainOutbox]);
+
+  const syncNow = useCallback(() => exchangeRef.current?.now() ?? Promise.resolve(), []);
 
   // One send at a time per annotation, so an undo cannot overtake a slow audio upload.
   const sendQueueRef = useRef(new Map<string, Promise<void>>());
@@ -997,14 +1174,14 @@ export function useGroupSync({
             op_type: 'delete',
             payload_json: JSON.stringify(wire),
           });
-          await drainOutbox();
+          await sendNotes();
         } else {
           await pushGroupAnnotation(groupId, wire);
           socketRef.current?.send('ANNOTATION_UPSERT', wire);
         }
       });
     },
-    [groupId, isSyncedGroup, inOrder, drainOutbox]
+    [groupId, isSyncedGroup, inOrder, sendNotes]
   );
 
   const syncOutgoingAnnotation = useCallback(
@@ -1051,7 +1228,7 @@ export function useGroupSync({
             op_type: 'upsert',
             payload_json: JSON.stringify(wire),
           });
-          await drainOutbox();
+          await sendNotes();
         } else {
           let remoteUrl = ann.audio_remote_url;
           if (ann.type === 'voice' && ann.audio_opfs_path && !remoteUrl) {
@@ -1070,7 +1247,7 @@ export function useGroupSync({
         }
       });
     },
-    [groupId, isSyncedGroup, inOrder, drainOutbox]
+    [groupId, isSyncedGroup, inOrder, sendNotes]
   );
 
   const broadcastHostFocus = useCallback(
@@ -1106,6 +1283,7 @@ export function useGroupSync({
     hasE2eeKey,
     lastLoungeMessage,
     refreshGroupMeta,
+    syncNow,
     syncOutgoingAnnotation,
     syncOutgoingDeletion,
     broadcastHostFocus,

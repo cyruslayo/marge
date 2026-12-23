@@ -141,6 +141,29 @@ describe('GroupSyncSocket reconnect and backoff', () => {
     guest.close();
   });
 
+  it('stays away while paused, and ignores the old connection closing late', () => {
+    const statuses: SocketStatus[] = [];
+    const socket = new GroupSyncSocket('g1', 'u1', () => undefined, (s) => statuses.push(s));
+    const first = FakeWebSocket.instances[0];
+    first?.open();
+    // A real browser reports the close some time after it was asked for.
+    const closed = vi.spyOn(first!, 'close').mockImplementation(() => {});
+    socket.pause();
+    expect(closed).toHaveBeenCalled();
+    vi.advanceTimersByTime(3_600_000);
+    expect(FakeWebSocket.instances).toHaveLength(1);
+
+    socket.resume();
+    const second = FakeWebSocket.instances[1];
+    second?.open();
+    first?.emit('close', {});
+    expect(statuses.at(-1)).toBe('connected');
+    expect(socket.send('ANNOTATION_UPSERT', { id: 'a' })).toBe(true);
+    vi.advanceTimersByTime(60_000);
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    socket.close();
+  });
+
   it('waits a minute before retrying after the server refuses access', () => {
     const socket = new GroupSyncSocket('g1', 'u1', () => undefined);
     FakeWebSocket.instances[0]?.close(WS_CLOSE_UNAUTHORIZED);

@@ -107,6 +107,8 @@ class Device {
   sync!: LibrarySync;
   state!: LibrarySyncState;
   fault: Fault = () => null;
+  /** Answers in place of the server. */
+  reply: (url: string, method: string) => Response | null = () => null;
   requests: string[] = [];
   elsewhere: Array<{ cts_hash: string; block_index: number }> = [];
   fromHost = new Set<string>();
@@ -157,6 +159,11 @@ class Device {
       const method = init.method ?? 'GET';
       const fault = this.fault(input, method);
       if (fault === 'drop') throw new TypeError('Failed to fetch');
+      const instead = this.reply(input, method);
+      if (instead) {
+        this.requests.push(`${method} ${input}`);
+        return instead;
+      }
       const { credentials: _c, cache: _k, ...rest } = init;
       const res = await fetch(`${base}${input}`, {
         ...rest,
@@ -566,6 +573,72 @@ describe('interruptions', () => {
     expect(a.book('b')).toMatchObject({ title: 'Mine', page: 400 });
     expect(a.state.phase).toBe('synced');
     expect(a.state.account!.cursor).toBe(internals.getLibrary(me.id)!.last_seq);
+  });
+});
+
+describe('leaving the server asleep', () => {
+  it('does not wake it for every page turn, but sends the place when the reader leaves', async () => {
+    const a = new Device(newAccount());
+    a.add(makeBook('b'));
+    await a.turnOn();
+    a.requests.length = 0;
+    a.read('b', 50);
+    await a.sync.tick();
+    expect(a.requests).toEqual([]);
+    a.rename('b', 'Edited');
+    await a.sync.tick();
+    expect(a.requests.length).toBeGreaterThan(0);
+    a.read('b', 90);
+    a.requests.length = 0;
+    await a.sync.tick('leaving');
+    expect(a.requests).toContain('POST /api/library/changes');
+    // Nothing new, and only a moment ago: opening the app again asks for nothing.
+    a.requests.length = 0;
+    await a.sync.tick('back');
+    expect(a.requests).toEqual([]);
+  });
+
+  it('stops asking about a book there is no room for, and says so', async () => {
+    const a = new Device(newAccount());
+    await a.turnOn();
+    a.reply = (url, method) =>
+      method === 'POST' && url.endsWith('/books')
+        ? Response.json({ error: 'No room', code: 'STORAGE_FULL' }, { status: 507 })
+        : null;
+    a.add(makeBook('b'));
+    await a.sync.sync();
+    expect(a.state.phase).toBe('no-room');
+    a.requests.length = 0;
+    await a.sync.tick();
+    expect(a.requests).toEqual([]);
+    // The reader's place still syncs, and the reason stays on screen.
+    a.read('b', 50);
+    await a.sync.sync();
+    expect(a.requests).toContain('POST /api/library/changes');
+    expect(a.requests).not.toContain('POST /api/library/books');
+    expect(a.state.phase).toBe('no-room');
+
+    a.reply = () => null;
+    a.signIn(a.account);
+    await a.sync.sync();
+    expect(a.state.phase).toBe('synced');
+  });
+
+  it('waits as long as it was told to when the server rests', async () => {
+    const a = new Device(newAccount());
+    a.add(makeBook('b'));
+    await a.turnOn();
+    a.reply = () =>
+      Response.json(
+        { error: 'Resting', code: 'SERVER_RESTING' },
+        { status: 503, headers: { 'Retry-After': '3600' } }
+      );
+    a.read('b', 50);
+    await a.sync.sync();
+    expect(a.state.phase).toBe('unavailable');
+    a.requests.length = 0;
+    await a.sync.sync();
+    expect(a.requests).toEqual([]);
   });
 });
 

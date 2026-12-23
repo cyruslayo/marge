@@ -18,8 +18,8 @@ if [ -n "${R2_BUCKET:-}" ] && [ -n "${R2_ENDPOINT:-}" ] && \
     "$DB_PATH"
 
   echo "[marge-entrypoint] starting server under litestream replicate"
-  exec litestream replicate -config /app/litestream.yml -exec "npx tsx server/index.ts"
+  exec litestream replicate -config /app/litestream.yml -exec "node server.mjs"
 fi
 
 echo "[marge-entrypoint] R2 credentials absent; starting without Litestream"
-exec npx tsx server/index.ts
+exec node server.mjs

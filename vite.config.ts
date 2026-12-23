@@ -66,7 +66,7 @@ export default defineConfig({
     },
   },
   test: {
-    include: ['src/**/*.test.ts', 'src/**/*.test.tsx', 'server/**/*.test.ts'],
+    include: ['src/**/*.test.ts', 'src/**/*.test.tsx', 'server/**/*.test.ts', 'cloudflare/**/*.test.ts'],
     setupFiles: ['./src/test/setup.ts'],
     environment: 'node',
     // Heavy DOM + SQLite suites run in parallel; 5s starved a few of them.

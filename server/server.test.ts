@@ -1385,6 +1385,10 @@ describe('Marge Sync, Blob & Paystack Server', () => {
             : input instanceof URL
               ? input.toString()
               : input.url;
+        // The storage limit measures the bucket before the first upload.
+        if (rawUrl.startsWith('https://r2.test/marge-bucket?list-type=2')) {
+          return new Response('<ListBucketResult></ListBucketResult>');
+        }
         if (rawUrl.startsWith('https://r2.test/')) {
           r2Calls.push({ url: rawUrl, init: init ?? {} });
           if ((init?.method ?? 'GET').toUpperCase() === 'PUT') {

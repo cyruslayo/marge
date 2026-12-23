@@ -517,6 +517,24 @@ describe('the master key', () => {
 });
 
 describe('with R2', () => {
+  it('refuses new books and circle files once all storage is used, and keeps what is there', async () => {
+    const s = await boot({ storageLimitBytes: 3000 });
+    const ann = await s.reader('ann');
+    const ben = await s.reader('ben');
+    const pkg = await s.upload(ann, 'b1', Buffer.alloc(2000, 1));
+    const blob = (name: string, size: number) =>
+      s.call(`/api/blobs/${name}`, { method: 'PUT', token: ben.token, body: new Uint8Array(size) });
+    const refused = await s.startUpload(ben, 'b2', Buffer.alloc(1500, 2));
+    expect(refused.status).toBe(507);
+    expect(await refused.json()).toMatchObject({ code: 'STORAGE_FULL' });
+    expect((await blob('memo-1', 1500)).status).toBe(507);
+    expect((await blob('memo-2', 900)).status).toBe(200);
+    expect((await blob('memo-3', 200)).status).toBe(507);
+    // Asking for a book that is already here takes no room.
+    expect((await s.startUpload(ann, 'b1', Buffer.alloc(2000, 1))).status).toBe(200);
+    expect((await s.call(`/api/library/books/${pkg}/parts/0`, ann)).status).toBe(200);
+  });
+
   it('stores sealed parts under library/ and never serves them from the shared route', async () => {
     const objects = new Map<string, Buffer>();
     const r2 = http.createServer((req, res) => {

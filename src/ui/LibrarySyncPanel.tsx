@@ -18,6 +18,8 @@ export function syncStatusLine(state: LibrarySyncState, now = Date.now()): strin
       return 'Waiting for a connection. Your changes are safe here and will sync later.';
     case 'full':
       return 'Your synced library is full. New books stay on this device.';
+    case 'no-room':
+      return 'Marge has no room for new books right now. They are safe on this device.';
     case 'unavailable':
       return 'Syncing is not available right now. Your books here are safe.';
     case 'error':

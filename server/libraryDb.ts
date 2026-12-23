@@ -258,6 +258,14 @@ export function createLibraryStore(db: DatabaseSync, clock: () => number = Date.
       return Number(row.n);
     },
 
+    /** Every reader's books, finished or not. */
+    sumAllBookBytes(): number {
+      const row = db.prepare('SELECT COALESCE(SUM(bytes), 0) AS n FROM library_books').get() as {
+        n: number;
+      };
+      return Number(row.n);
+    },
+
     sumBookBytes(userId: string): number {
       const row = db
         .prepare('SELECT COALESCE(SUM(bytes), 0) AS n FROM library_books WHERE user_id = ?')
