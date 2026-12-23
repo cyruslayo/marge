@@ -26,12 +26,22 @@ interface BookCoverProps {
   title: string;
   author?: string | null;
   coverAssetId?: string | null;
+  /** A picture already in hand, for a book that is not on this device. */
+  coverUrl?: string;
   /** Sizing comes from the caller, e.g. "w-16 sm:w-20". */
   className?: string;
 }
 
-export function BookCover({ ctsHash, title, author, coverAssetId, className = '' }: BookCoverProps) {
-  const url = useCoverUrl(ctsHash, coverAssetId);
+export function BookCover({
+  ctsHash,
+  title,
+  author,
+  coverAssetId,
+  coverUrl,
+  className = '',
+}: BookCoverProps) {
+  const stored = useCoverUrl(ctsHash, coverUrl ? null : coverAssetId);
+  const url = coverUrl ?? stored;
   const base = `aspect-[2/3] shrink-0 overflow-hidden rounded-lg shadow-xs ${className}`;
 
   if (url) {

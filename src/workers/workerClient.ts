@@ -1,4 +1,5 @@
 /// <reference types="vite/client" />
+import type { LibraryInput, LibraryOperation, LibraryOutput } from './librarySyncStorage';
 import { createMultiTabStorageProxy } from './multiTabRpc';
 import {
   BEFORE_STORAGE_RELEASE,
@@ -306,7 +307,10 @@ export function createStorageClient(
     commitReadingImport: (input: StorageRpcMap['commitReadingImport']['params']) =>
       storageRpc.call('commitReadingImport', input),
     undoReadingImport: (batchId: string) =>
-      storageRpc.call('undoReadingImport', { batch_id: batchId }),  };
+      storageRpc.call('undoReadingImport', { batch_id: batchId }),
+    library: <K extends LibraryOperation>(op: K, input: LibraryInput<K>) =>
+      storageRpc.call('library', { op, input }) as Promise<LibraryOutput<K>>,
+  };
 }
 
 function createMediaClient() {
@@ -347,6 +351,20 @@ function createMediaClient() {
       mediaRpc.call('evictOldAudio', { maxBytes }),
     deleteDocumentFiles: (input: MediaRpcMap['deleteDocumentFiles']['params']) =>
       mediaRpc.call('deleteDocumentFiles', input),
+    packBook: (input: MediaRpcMap['packBook']['params']) => mediaRpc.call('packBook', input),
+    makeCover: (input: MediaRpcMap['makeCover']['params']) => mediaRpc.call('makeCover', input),
+    saveCover: async (input: MediaRpcMap['saveCover']['params']) => {
+      await mediaRpc.call('saveCover', input);
+    },
+    downloadedParts: (input: MediaRpcMap['downloadedParts']['params']) =>
+      mediaRpc.call('downloadedParts', input),
+    savePart: async (input: MediaRpcMap['savePart']['params']) => {
+      await mediaRpc.call('savePart', input, [input.bytes.buffer as ArrayBuffer]);
+    },
+    unpackBook: (input: MediaRpcMap['unpackBook']['params']) => mediaRpc.call('unpackBook', input),
+    forgetParts: async (packageId?: string) => {
+      await mediaRpc.call('forgetParts', { package_id: packageId });
+    },
   };
 }
 

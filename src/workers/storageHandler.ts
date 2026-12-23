@@ -2,6 +2,7 @@ import sqlite3InitModule, { type Database } from '@sqlite.org/sqlite-wasm';
 import { materializeReactions, type ReactionOp } from '../core/reactionCrdt';
 import { toLocalDayKey } from '../core/readingStats';
 import { purgeHiddenAnnotations } from './annotationSweep';
+import { runLibraryOperation, type LibraryInput } from './librarySyncStorage';
 import { removeOpfsFile } from './opfsPath';
 import type { SearchHit, StorageRpcMap } from './rpcTypes';
 import { createStorageSession } from './storageSession';
@@ -48,6 +49,7 @@ import {
   buildListTelemetrySql,
   buildMarkAudioCachedSql,
   buildMarkAnnotationSyncedSql,
+  buildMarkCircleBookSql,
   buildMarkSampleSql,
   buildNewlyUnsealedPredictionsSql,
   buildPurgeAnnotationSql,
@@ -70,7 +72,9 @@ import {
   buildSearchNotesFtsSql,
   buildSetSyncCursorSql,
   buildSetVaultCursorSql,
+  buildStampDetailsEditedSql,
   buildTouchOpenedSql,
+  buildUnmarkCircleBookSql,
   buildUpcomingVoicePrefetchSql,
   buildUpdateAnnotationReactionsSql,
   buildUpdateDocumentTitleSql,
@@ -216,6 +220,10 @@ export async function handleStorageRpc<M extends keyof StorageRpcMap>(
         runStatement(db, clearQ.sql, clearQ.params);
         runStatement(db, upsertQ.sql, upsertQ.params);
         runStatement(db, progQ.sql, progQ.params);
+        const sourceQ = docMeta.from_circle
+          ? buildMarkCircleBookSql(docMeta.cts_hash)
+          : buildUnmarkCircleBookSql(docMeta.cts_hash);
+        runStatement(db, sourceQ.sql, sourceQ.params);
         if (docMeta.sample_id) {
           const sampleQ = buildMarkSampleSql(docMeta.sample_id, docMeta.cts_hash);
           runStatement(db, sampleQ.sql, sampleQ.params);
@@ -226,8 +234,15 @@ export async function handleStorageRpc<M extends keyof StorageRpcMap>(
 
     case 'upsertDocumentMeta': {
       const db = await ensureDb();
-      const q = buildUpsertDocumentMetaSql(params as StorageRpcMap['upsertDocumentMeta']['params']);
-      runStatement(db, q.sql, q.params);
+      const input = params as StorageRpcMap['upsertDocumentMeta']['params'];
+      const q = buildUpsertDocumentMetaSql(input);
+      db.transaction(() => {
+        runStatement(db, q.sql, q.params);
+        if (input.edited) {
+          const stamp = buildStampDetailsEditedSql(input.cts_hash);
+          runStatement(db, stamp.sql, stamp.params);
+        }
+      });
       return { ok: true } as StorageRpcMap[M]['result'];
     }
 
@@ -237,7 +252,11 @@ export async function handleStorageRpc<M extends keyof StorageRpcMap>(
       const clean = String(title ?? '').trim();
       if (!clean) throw new Error('A book title cannot be empty.');
       const q = buildUpdateDocumentTitleSql(cts_hash, clean);
-      runStatement(db, q.sql, q.params);
+      const stamp = buildStampDetailsEditedSql(cts_hash);
+      db.transaction(() => {
+        runStatement(db, q.sql, q.params);
+        runStatement(db, stamp.sql, stamp.params);
+      });
       return { ok: true } as StorageRpcMap[M]['result'];
     }
 
@@ -907,6 +926,16 @@ export async function handleStorageRpc<M extends keyof StorageRpcMap>(
     case 'listBookShelfMap': {
       const db = await ensureDb();
       return mapRowsToBookShelfMap(queryRows(db, SQL_LIST_BOOK_SHELVES)) as StorageRpcMap[M]['result'];
+    }
+
+    case 'library': {
+      const db = await ensureDb();
+      const { op, input } = params as StorageRpcMap['library']['params'];
+      return runLibraryOperation(
+        readingImportDb(db),
+        op,
+        input as LibraryInput<typeof op>
+      ) as StorageRpcMap[M]['result'];
     }
 
     case 'listReadingRecords': {

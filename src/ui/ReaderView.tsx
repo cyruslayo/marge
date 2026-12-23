@@ -508,6 +508,7 @@ export function ReaderView({
         opfs_cts_path: ingested.opfs_cts_path,
         total_blocks: ingested.total_blocks,
         shingle_signature: ingested.shingle_signature,
+        from_circle: true,
       });
       await storageClient.upsertDocumentMeta({
         cts_hash: ingested.cts_hash,

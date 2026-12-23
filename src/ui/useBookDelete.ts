@@ -79,18 +79,21 @@ interface PendingRemoval {
   hashes: string[];
 }
 
-function removalMessage(docs: StoredDocumentWithProgress[]): string {
-  if (docs.length === 1) return `Removed “${docs[0].title}”`;
-  return `Removed ${docs.length} books`;
+function removalMessage(docs: StoredDocumentWithProgress[], synced: boolean): string {
+  const where = synced ? ' from this device' : '';
+  if (docs.length === 1) return `Removed “${docs[0].title}”${where}`;
+  return `Removed ${docs.length} books${where}`;
 }
 
 interface UseBookDeleteOptions {
   /** Reloads the shelf. Awaited, so the hidden books are unhidden only once it has run. */
   onChanged: () => unknown;
+  /** The account keeps a copy, so removing a book here does not remove it everywhere. */
+  synced?: boolean;
 }
 
 /** One removal can be undone at a time. A newer one, or the toast timing out, makes it final. */
-export function useBookDelete({ onChanged }: UseBookDeleteOptions) {
+export function useBookDelete({ onChanged, synced = false }: UseBookDeleteOptions) {
   const [pendingHidden, setPendingHidden] = useState<ReadonlySet<string>>(() => new Set());
   const [toast, setToast] = useState<ToastState | null>(null);
   const pendingRef = useRef<PendingRemoval | null>(null);
@@ -185,10 +188,10 @@ export function useBookDelete({ onChanged }: UseBookDeleteOptions) {
       }
       pendingRef.current = { hashes };
       setPendingHidden((prev) => new Set([...prev, ...hashes]));
-      show(removalMessage(docs), true);
+      show(removalMessage(docs, synced), true);
       await reload();
     },
-    [reload, settle, show]
+    [reload, settle, show, synced]
   );
 
   const undo = useCallback(async () => {

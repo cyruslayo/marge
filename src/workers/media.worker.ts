@@ -12,6 +12,15 @@ import type {
   RpcRequest,
   RpcResponse,
 } from './rpcTypes';
+import {
+  downloadedParts,
+  forgetParts,
+  packBook,
+  savePart,
+  unpackBook,
+  type FileStore,
+} from './libraryFiles';
+import { saveSyncedCover, shrinkCover } from './libraryCover';
 import { splitOpfsPath } from './opfsPath';
 
 interface SyncAccessHandleLike {
@@ -110,6 +119,25 @@ async function getOpfsFile(opfsPath: string): Promise<File> {
   });
   return fileHandle.getFile();
 }
+
+const opfsFiles: FileStore = {
+  async read(path) {
+    try {
+      return new Uint8Array(await (await getOpfsFile(path)).arrayBuffer());
+    } catch (err) {
+      if (isNotFound(err)) return null;
+      throw err;
+    }
+  },
+  write: writeOpfsBytes,
+  async removeFolder(path) {
+    try {
+      await removeOpfsEntry(path, true);
+    } catch (err) {
+      if (!isNotFound(err)) throw err;
+    }
+  },
+};
 
 function detectDocumentFormat(filename: string): DocumentFormat {
   const extension = filename.toLowerCase().split('.').pop() ?? '';
@@ -332,6 +360,45 @@ async function handleRpc<M extends keyof MediaRpcMap>(
         result: { deletedFiles, remainingBytes: totalBytes },
         transfer: [],
       };
+    }
+
+    case 'packBook': {
+      const packed = await packBook(opfsFiles, params as MediaRpcMap['packBook']['params']);
+      return { result: packed, transfer: [packed.bytes.buffer as ArrayBuffer] };
+    }
+
+    case 'makeCover':
+      return {
+        result: await shrinkCover(opfsFiles, params as MediaRpcMap['makeCover']['params']),
+        transfer: [],
+      };
+
+    case 'saveCover': {
+      await saveSyncedCover(opfsFiles, params as MediaRpcMap['saveCover']['params']);
+      return { result: undefined, transfer: [] };
+    }
+
+    case 'downloadedParts':
+      return {
+        result: await downloadedParts(opfsFiles, params as MediaRpcMap['downloadedParts']['params']),
+        transfer: [],
+      };
+
+    case 'savePart': {
+      await savePart(opfsFiles, params as MediaRpcMap['savePart']['params']);
+      return { result: undefined, transfer: [] };
+    }
+
+    case 'unpackBook':
+      return {
+        result: await unpackBook(opfsFiles, params as MediaRpcMap['unpackBook']['params']),
+        transfer: [],
+      };
+
+    case 'forgetParts': {
+      const { package_id } = params as MediaRpcMap['forgetParts']['params'];
+      await forgetParts(opfsFiles, package_id);
+      return { result: undefined, transfer: [] };
     }
 
     default:

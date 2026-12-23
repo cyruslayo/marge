@@ -1,0 +1,326 @@
+// @vitest-environment happy-dom
+/** What a signed-in reader sees: the question, books waiting in the account, and the controls. */
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { LibraryQuestion, LibrarySyncDeps, LibrarySyncState } from '../workers/librarySync';
+
+const h = vi.hoisted(() => ({
+  docs: [] as Array<Record<string, unknown>>,
+  deps: null as unknown,
+  engine: {} as Record<string, unknown>,
+}));
+
+vi.mock('../config/features', async (importOriginal) => {
+  const real = await importOriginal<typeof import('../config/features')>();
+  return { ...real, FEATURES: { ...real.FEATURES, librarySync: true } };
+});
+
+vi.mock('../workers/librarySync', () => ({
+  createLibrarySync: (deps: unknown) => {
+    h.deps = deps;
+    return h.engine;
+  },
+}));
+
+vi.mock('../workers/workerClient', () => {
+  const table: Record<string, unknown> = {
+    init: async () => ({ storageMode: 'opfs' }),
+    listDocuments: async () => h.docs,
+    listDocumentsMissingMeta: async () => [],
+    listDeletedDocuments: async () => [],
+    countVisibleAnnotationsByDoc: async () => ({}),
+    listAllNotes: async () => [],
+    listShelves: async () => [],
+    listBookShelfMap: async () => ({}),
+    listReadingRecords: async () => [],
+    onStatusChange: () => () => undefined,
+  };
+  const client = new Proxy(table, {
+    get: (target, prop: string) => target[prop] ?? (async () => ({ ok: true })),
+  });
+  return {
+    storageClient: client,
+    mediaClient: client,
+    broadcastBookDeleted: () => undefined,
+    onBookDeleted: () => () => undefined,
+  };
+});
+
+const ME = { user: { id: 'me', email: 'a@example.test' }, entitlements: { tier: 'free' } };
+vi.mock('../workers/syncClient', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../workers/syncClient')>()),
+  getMe: async () => ME,
+  getCachedMe: () => ME,
+  getProfile: () => ({ display_name: 'Ada', color: '#b45309' }),
+}));
+
+vi.mock('./ReaderView', () => ({
+  ReaderView: (p: { docMeta: { title: string }; pendingJump: { blockIndex: number } | null }) => (
+    <p>
+      Reading {p.docMeta.title} jump:{p.pendingJump?.blockIndex ?? 'none'}
+    </p>
+  ),
+}));
+
+import App from './App';
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+function book(id: string, extra: Record<string, unknown> = {}) {
+  return {
+    cts_hash: id,
+    title: `Book ${id}`,
+    opfs_cts_path: `/docs/${id}.cts.json`,
+    total_blocks: 100,
+    shingle_signature: [],
+    created_at: 1_000,
+    high_water_block: 0,
+    high_water_offset: 0,
+    progress_updated_at: 1_000,
+    author: null,
+    language: null,
+    cover_asset_id: null,
+    progress_pct: 0,
+    finished_at: null,
+    last_opened_at: null,
+    ...extra,
+  };
+}
+const cloudBook = (id: string, extra = {}) =>
+  book(id, { package_id: `p_${id}`, package_bytes: 10, cover: null, ...extra });
+
+function stateOf(patch: Partial<LibrarySyncState> = {}, shelf: object = {}): LibrarySyncState {
+  return {
+    phase: 'synced',
+    account: { enabled: true, asked: true, last_synced_at: Date.now() },
+    shelf: { cloud: [], removed: [], skipped: [], uploads_waiting: 0, problems: [], ...shelf },
+    downloads: {},
+    failed: {},
+    uploading: null,
+    ...patch,
+  } as unknown as LibrarySyncState;
+}
+
+const deps = () => h.deps as LibrarySyncDeps;
+let current: LibrarySyncState;
+function show(state: LibrarySyncState) {
+  current = state;
+  return act(async () => deps().onState(state));
+}
+
+let root: Root;
+let container: HTMLDivElement;
+const text = () => document.body.textContent ?? '';
+const button = (label: string) =>
+  [...document.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+    `${b.getAttribute('aria-label') ?? ''} ${b.textContent ?? ''}`.includes(label)
+  );
+async function until(ready: () => boolean) {
+  await vi.waitFor(
+    async () => {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      });
+      expect(ready()).toBe(true);
+    },
+    { timeout: 10_000, interval: 10 }
+  );
+}
+async function click(label: string) {
+  await until(() => Boolean(button(label)));
+  await act(async () => button(label)!.click());
+}
+async function start(question: LibraryQuestion | null) {
+  h.engine = {
+    open: vi.fn(async () => {}),
+    question: vi.fn(async () => question),
+    describe: vi.fn(async () => question),
+    sync: vi.fn(async () => {}),
+    tick: vi.fn(async () => {}),
+    stop: vi.fn(),
+    state: () => current,
+    turnOn: vi.fn(async () => {}),
+    decline: vi.fn(async () => {}),
+    turnOff: vi.fn(async () => {}),
+    download: vi.fn(async () => true),
+    putBack: vi.fn(async () => {}),
+    addBook: vi.fn(async () => {}),
+  };
+  window.history.replaceState(null, '', '/#shelf');
+  await act(async () => root.render(<App />));
+  await until(() => (h.engine.question as ReturnType<typeof vi.fn>).mock.calls.length > 0);
+}
+
+beforeEach(() => {
+  h.docs = [];
+  h.deps = null;
+  current = stateOf();
+  container = document.body.appendChild(document.createElement('div'));
+  root = createRoot(container);
+});
+afterEach(() => {
+  act(() => root.unmount());
+  container.remove();
+  window.localStorage.clear();
+  window.history.replaceState(null, '', '/');
+});
+
+const OWN = { cts_hash: 'own', title: 'Own', other_account: false };
+const THEIRS = { cts_hash: 'theirs', title: 'Theirs', other_account: true };
+
+describe('the question', () => {
+  it('uploads nothing until the reader says yes, and leaves out another account’s books', async () => {
+    await start({ existing: false, books: [OWN, THEIRS], unsettled: [] });
+    await until(() => text().includes('Keep your books with you?'));
+    expect(text()).toContain('1 book here belongs to another account and will not be added');
+    expect(h.engine.turnOn).not.toHaveBeenCalled();
+    expect(h.engine.sync).not.toHaveBeenCalled();
+    await click('Turn on');
+    expect((h.engine.turnOn as ReturnType<typeof vi.fn>).mock.calls[0][1]).toBe('add');
+    await until(() => !text().includes('Keep your books with you?'));
+  });
+
+  it('remembers "Not now"', async () => {
+    await start({ existing: false, books: [OWN], unsettled: [] });
+    await click('Not now');
+    expect(h.engine.decline).toHaveBeenCalledOnce();
+    expect(h.engine.turnOn).not.toHaveBeenCalled();
+  });
+
+  it('joins without asking when this device has nothing of its own', async () => {
+    await start({ existing: true, books: [], unsettled: [] });
+    await until(() => (h.engine.turnOn as ReturnType<typeof vi.fn>).mock.calls.length === 1);
+    expect(text()).not.toContain('Your library is here');
+  });
+
+  it('asks when it cannot tell yet whether a book is a circle host’s', async () => {
+    await start({ existing: true, books: [], unsettled: ['maybe'] });
+    await until(() => text().includes('1 book of its own'));
+    expect(h.engine.turnOn).not.toHaveBeenCalled();
+  });
+
+  it('can keep this device’s books out of an existing library', async () => {
+    await start({ existing: true, books: [OWN], unsettled: [] });
+    await click('Keep it on this device only');
+    expect((h.engine.turnOn as ReturnType<typeof vi.fn>).mock.calls[0][1]).toBe('keep');
+  });
+
+  it('stays open with an explanation when the answer fails', async () => {
+    await start({ existing: false, books: [OWN], unsettled: [] });
+    h.engine.turnOn = vi.fn(async () => {
+      throw new TypeError('Failed to fetch');
+    });
+    await click('Turn on');
+    await until(() => text().includes('Check your connection'));
+  });
+});
+
+describe('books kept with the account', () => {
+  it('shows on an otherwise empty shelf, and a tap downloads and opens it', async () => {
+    await start(null);
+    await show(stateOf({}, { cloud: [cloudBook('far')] }));
+    expect(text()).toContain('Book far');
+    expect(text()).toContain('Tap to download and read');
+    expect(text()).not.toContain('Your book club, inside the margins');
+    h.engine.download = vi.fn(async () => {
+      h.docs = [book('far')];
+      return true;
+    });
+    await click('Book far');
+    await until(() => text().includes('Reading Book far'));
+    expect(h.engine.download).toHaveBeenCalledExactlyOnceWith('far');
+  });
+
+  it('does not offer a book that is still uploading', async () => {
+    await start(null);
+    await show(stateOf({}, { cloud: [cloudBook('far', { package_id: null })] }));
+    expect(text()).toContain('Still uploading from your other device');
+    expect(button('Book far')!.disabled).toBe(true);
+  });
+
+  it('shows how a download is going, and why it stopped', async () => {
+    await start(null);
+    const shelf = { cloud: [cloudBook('far')] };
+    await show(stateOf({ downloads: { far: 0.5 } }, shelf));
+    expect(document.querySelector('[role=progressbar]')!.getAttribute('aria-valuenow')).toBe('50');
+    await show(stateOf({ failed: { far: 'The download stopped. Tap to carry on.' } }, shelf));
+    expect(text()).toContain('Tap to carry on');
+  });
+
+  it('fetches the book being read by itself, and leaves the others', async () => {
+    await start(null);
+    await show(
+      stateOf(
+        {},
+        { cloud: [cloudBook('old', { last_opened_at: 5_000 }), cloudBook('now', { last_opened_at: 9_000 })] }
+      )
+    );
+    await until(() => (h.engine.download as ReturnType<typeof vi.fn>).mock.calls.length > 0);
+    expect((h.engine.download as ReturnType<typeof vi.fn>).mock.calls).toEqual([['now']]);
+    expect(text()).not.toContain('Reading');
+  });
+});
+
+describe('a place reached on another device', () => {
+  it('is offered in the open book, never forced', async () => {
+    h.docs = [book('a')];
+    await start(null);
+    await show(stateOf());
+    await click('Start reading');
+    await until(() => text().includes('Reading Book a'));
+    await act(async () => deps().onElsewhere([{ cts_hash: 'other', block_index: 4 }]));
+    expect(text()).not.toContain('Go there');
+    await act(async () => deps().onElsewhere([{ cts_hash: 'a', block_index: 77 }]));
+    expect(text()).toContain('jump:none');
+    await click('Go there');
+    expect(text()).toContain('jump:77');
+    expect(text()).not.toContain('Go there');
+  });
+});
+
+describe('the controls in Library & Storage', () => {
+  it('puts back, adds and turns off', async () => {
+    h.docs = [book('a')];
+    await start(null);
+    await show(
+      stateOf(
+        {},
+        {
+          removed: [{ cts_hash: 'gone', title: 'Gone' }],
+          skipped: [
+            { cts_hash: 'mine', title: 'Mine', reason: 'reader' },
+            { cts_hash: 'host', title: 'Hosted', reason: 'circle' },
+          ],
+        }
+      )
+    );
+    await click('Library info and settings');
+    await until(() => text().includes('Library sync'));
+    expect(text()).toContain('Synced just now');
+    await click('Put back: Gone');
+    expect(h.engine.putBack).toHaveBeenCalledWith('gone');
+    await click('Add: Mine');
+    expect(h.engine.addBook).toHaveBeenCalledWith('mine');
+    expect(button('Add: Hosted')).toBeUndefined();
+
+    await click('Turn off…');
+    expect(text()).toContain('stay on this device either way');
+    expect(h.engine.turnOff).not.toHaveBeenCalled();
+    await click('Turn off here');
+    expect(h.engine.turnOff).toHaveBeenCalledWith(false);
+  });
+
+  it.each([
+    ['signin', 'Sign in again'],
+    ['offline', 'Waiting for a connection'],
+    ['full', 'library is full'],
+    ['deleted', 'Your books here are safe'],
+  ] as const)('explains %s', async (phase, words) => {
+    h.docs = [book('a')];
+    await start(null);
+    await show(stateOf({ phase }));
+    await click('Library info and settings');
+    await until(() => text().includes(words));
+  });
+});
