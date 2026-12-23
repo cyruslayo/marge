@@ -67,6 +67,8 @@ export type LibraryPhase =
   /** The synced copy was deleted from another device. */
   | 'deleted'
   | 'full'
+  /** Marge itself has no room for more books. */
+  | 'no-room'
   | 'unavailable'
   | 'error';
 
@@ -113,7 +115,9 @@ export interface LibrarySyncDeps {
 /** Reading everything again now and then repairs whatever a lost backup or a bug left behind. */
 const FULL_CHECK_MS = 24 * 60 * 60_000;
 /** With nothing to send, how often to look for changes from other devices. */
-const IDLE_PULL_MS = 5 * 60_000;
+const IDLE_PULL_MS = 15 * 60_000;
+/** A full library stays full until something is removed, so there is no point in asking often. */
+const FULL_RETRY_MS = 60 * 60_000;
 const MAX_PUSH_ROUNDS = 6;
 
 const PROBLEM_TOO_LARGE = 'This book is too large to sync.';
@@ -142,6 +146,7 @@ export function createLibrarySync(deps: LibrarySyncDeps) {
   let turningOff = false;
   const coversTried = new Set<string>();
   const unsendable = new Set<string>();
+  let full: { phase: 'full' | 'no-room'; until: number } | null = null;
   const downloads = new Map<string, Promise<boolean>>();
 
   function publish(patch: Partial<LibrarySyncState>): void {
@@ -178,7 +183,11 @@ export function createLibrarySync(deps: LibrarySyncDeps) {
     if (err.status === 401) return 'signin';
     if (err.code === 'LIBRARY_GONE' || err.code === 'LIBRARY_CHANGED') return 'deleted';
     if (err.code === 'LIBRARY_FULL') return 'full';
-    if (err.status === 503) return 'unavailable';
+    if (err.code === 'STORAGE_FULL') return 'no-room';
+    if (err.status === 503) {
+      if (err.retryAfter) retryAt = now() + err.retryAfter * 1000;
+      return 'unavailable';
+    }
     if (err.status === 429) {
       retryAt = now() + (err.retryAfter ?? 60) * 1000;
       return 'offline';
@@ -343,6 +352,8 @@ export function createLibrarySync(deps: LibrarySyncDeps) {
     } catch (err) {
       // Another device has the same book on its way.
       if (err instanceof LibraryApiError && err.code === 'UPLOAD_BUSY') return;
+      const phase = phaseFor(err);
+      if (phase === 'full' || phase === 'no-room') full = { phase, until: now() + FULL_RETRY_MS };
       throw err;
     }
     if (!started.ready) {
@@ -367,6 +378,8 @@ export function createLibrarySync(deps: LibrarySyncDeps) {
 
   async function uploadBooks(library: string): Promise<void> {
     const { uploads } = await storage.library('pending', { user_id });
+    if (full && now() < full.until) return;
+    full = null;
     try {
       for (const item of uploads) {
         // A book that cannot be sent is tried once a visit, not on every sync.
@@ -400,7 +413,8 @@ export function createLibrarySync(deps: LibrarySyncDeps) {
       await refreshShelf();
       await uploadBooks(library);
       await refreshShelf();
-      publish({ phase: 'synced' });
+      const waiting = full && (state.shelf?.uploads_waiting ?? 0) > 0;
+      publish({ phase: waiting && full ? full.phase : 'synced' });
     } catch (err) {
       if (stopped) return;
       if (err instanceof Stopped || !(await isOn(library))) {
@@ -525,16 +539,25 @@ export function createLibrarySync(deps: LibrarySyncDeps) {
   return {
     sync,
 
-    /** Syncs only when something is waiting to go out, or it has been a while. */
-    async tick(): Promise<void> {
+    /**
+     * Syncs only when something is waiting to go out, or when the reader comes back after a while.
+     * Page turns alone wait until the reader leaves: each sync wakes the server.
+     */
+    async tick(moment: 'reading' | 'leaving' | 'back' = 'reading'): Promise<void> {
       if (stopped || running) return;
       const account = await storage.library('account', { user_id });
       if (!account?.enabled) return;
-      if (now() - (account.last_synced_at ?? 0) < IDLE_PULL_MS) {
+      if (moment !== 'back' || now() - (account.last_synced_at ?? 0) < IDLE_PULL_MS) {
         const pending = await storage.library('pending', { user_id });
         const fresh = await storage.library('newBooks', { user_id });
-        const uploads = pending.uploads.filter((book) => !unsendable.has(book.cts_hash));
-        if (pending.records.length + uploads.length + fresh.length === 0) return;
+        const uploads =
+          full && now() < full.until
+            ? []
+            : pending.uploads.filter((book) => !unsendable.has(book.cts_hash));
+        const records = pending.records.filter(
+          (record) => moment !== 'reading' || record.kind !== 'place'
+        );
+        if (records.length + uploads.length + fresh.length === 0) return;
       }
       await sync();
     },

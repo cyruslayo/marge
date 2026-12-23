@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { resolveEditionAnchor } from '../core/editionMatcher';
+import { holdReaderActive } from './readerActivity';
 import type { CanonicalDocument, SyncedAnnotationAnchor } from '../core/types';
 import {
   DEFAULT_ICE_SERVERS,
@@ -107,6 +108,9 @@ export function useLiveStage({
       cleanupVoice();
     };
   }, [cleanupVoice]);
+
+  const inVoice = voiceActive || voicePeerCount > 0;
+  useEffect(() => (inVoice ? holdReaderActive() : undefined), [inVoice]);
 
   const handleLaserInbound = useCallback(
     (payload: LaserHighlightPayload) => {

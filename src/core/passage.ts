@@ -132,6 +132,15 @@ function isRange(value: unknown): value is Record<string, unknown> {
   );
 }
 
+/** Whether a place in a book from outside is complete. The quoted text may be blank, as in a sealed note. */
+export function isCompleteAnchor(value: unknown): value is SyncedAnnotationAnchor {
+  return (
+    isRange(value) &&
+    Number.isFinite(value.relative_progress) &&
+    ['source_cts_hash', 'exact', 'prefix', 'suffix'].every((k) => typeof value[k] === 'string')
+  );
+}
+
 /** Each piece must be a later block than the one before: the last one is where a note ends. */
 function inReadingOrder(pieces: Array<Record<string, unknown>>): boolean {
   return pieces.every(
@@ -145,12 +154,7 @@ function inReadingOrder(pieces: Array<Record<string, unknown>>): boolean {
  */
 export function sanitizeContinuation(value: unknown): SyncedAnnotationAnchor[] | undefined {
   if (!Array.isArray(value) || value.length === 0 || value.length > 1000) return undefined;
-  const valid = value.every(
-    (piece) =>
-      isRange(piece) &&
-      Number.isFinite(piece.relative_progress) &&
-      ['source_cts_hash', 'exact', 'prefix', 'suffix'].every((k) => typeof piece[k] === 'string')
-  );
+  const valid = value.every((piece: unknown) => isRange(piece) && isCompleteAnchor(piece));
   return valid && inReadingOrder(value) ? (value as SyncedAnnotationAnchor[]) : undefined;
 }
 

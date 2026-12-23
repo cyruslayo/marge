@@ -1,4 +1,13 @@
 import { Container, getContainer } from '@cloudflare/containers';
+import { GUEST_ENTITLEMENTS, SESSION_COOKIE } from '../src/core/guestAccount';
+import {
+  hoursSetting,
+  isSignedByPaystack,
+  RESTING_HEADER,
+  restingResponse,
+  ServerHours,
+  type HoursRecord,
+} from './serverHours';
 
 /**
  * Edge bindings. `MARGE_CONTAINER` is the singleton Durable Object that owns the
@@ -28,6 +37,9 @@ export interface Env {
   R2_SECRET_ACCESS_KEY?: string;
   MARGE_TELEMETRY_PEPPER?: string;
   LIBRARY_MASTER_KEY?: string;
+  /** Hours this environment's server may be awake in any 31 days. See wrangler.jsonc. */
+  SERVER_HOURS_PER_MONTH?: string;
+  STORAGE_LIMIT_GB?: string;
   TURN_URLS?: string;
   TURN_USERNAME?: string;
   TURN_CREDENTIAL?: string;
@@ -59,6 +71,7 @@ export function containerEnv(env: Env): Record<string, string> {
     'MARGE_TELEMETRY_PEPPER',
     // Without it library sync is off. Changing it makes every synced library unreadable.
     'LIBRARY_MASTER_KEY',
+    'STORAGE_LIMIT_GB',
   ] as const;
 
   const vars: Record<string, string> = {
@@ -74,19 +87,125 @@ export function containerEnv(env: Env): Record<string, string> {
   return vars;
 }
 
+const HOURS_KEY = 'marge:server-hours';
+const MAX_PAYMENT_BYTES = 256 * 1024;
+const NOTES_PATH = /^\/api\/groups\/([^/]{1,200})\/annotations$/;
+const NEWS_PATH = /^\/api\/groups\/([^/]{1,200})\/news$/;
+const newsKey = (circle: string) => `marge:news:${circle}`;
+
 /**
  * One container, one SQLite writer. max_instances = 1 in wrangler.jsonc keeps the
- * single-writer invariant; the container idles out after 30 minutes of no traffic.
+ * single-writer invariant; the container idles out after 2 minutes of no traffic, since the
+ * app only calls it to sync.
  * Litestream restores /data/marge.sqlite from R2 on every cold start.
+ *
+ * It also counts the hours the container is awake, and refuses to go past the limit.
  */
 export class MargeContainer extends Container<Env> {
   defaultPort = 8787;
-  sleepAfter = '30m';
+  sleepAfter = '2m';
   enableInternet = true;
+  private hours: ServerHours;
+  private savedAt = 0;
+  /** A payment message let through while resting gets this long to finish. */
+  private paymentUntil = 0;
 
   constructor(ctx: DurableObjectState<Env>, env: Env) {
     super(ctx, env);
     this.envVars = containerEnv(env);
+    const limit = hoursSetting(env.SERVER_HOURS_PER_MONTH);
+    this.hours = new ServerHours(limit);
+    void ctx.blockConcurrencyWhile(async () => {
+      this.hours = new ServerHours(limit, await ctx.storage.get<HoursRecord>(HOURS_KEY));
+    });
+  }
+
+  override async fetch(request: Request): Promise<Response> {
+    const now = Date.now();
+    await this.countHours(now);
+    if (this.hours.record.resting) {
+      const payment = await this.paymentToLetThrough(request, now);
+      if (!payment) return restingResponse(now, this.hours.resumesAt(now));
+      request = payment;
+    }
+    if (!this.ctx.container?.running) {
+      this.hours.begin(now);
+      await this.saveHours(now);
+    }
+    const response = await super.fetch(request);
+    const circle = NOTES_PATH.exec(new URL(request.url).pathname)?.[1];
+    if (circle && request.method === 'POST' && response.ok) {
+      await this.ctx.storage.put(newsKey(circle), crypto.randomUUID());
+    }
+    return response;
+  }
+
+  /**
+   * Changes whenever a note is saved in the Circle, so the app can ask "anything new?" while
+   * someone reads. Never starts the container. Random, so it tells nothing about the notes.
+   */
+  async newsMarker(circle: string): Promise<string> {
+    return (await this.ctx.storage.get<string>(newsKey(circle))) ?? '';
+  }
+
+  /** The library runs this at least every 3 minutes while the container is awake. */
+  override async alarm(props: Parameters<Container<Env>['alarm']>[0]): Promise<void> {
+    const now = Date.now();
+    await this.countHours(now);
+    // An open circle keeps the container from ever going idle, so it is stopped here.
+    if (this.hours.record.resting && this.ctx.container?.running && now >= this.paymentUntil) {
+      console.warn('[marge] Monthly server hours are used up. Stopping the server.');
+      await this.stop();
+    }
+    return super.alarm(props);
+  }
+
+  override async onStop(): Promise<void> {
+    const now = Date.now();
+    this.hours.count(now, false);
+    await this.saveHours(now);
+  }
+
+  /** For GET /api/server-hours. Never starts the container. */
+  async hoursReport(): Promise<{ used_hours: number; limit_hours: number; resting: boolean }> {
+    const now = Date.now();
+    await this.countHours(now);
+    return {
+      used_hours: Math.round((this.hours.used(now) / 3_600_000) * 100) / 100,
+      limit_hours: hoursSetting(this.env.SERVER_HOURS_PER_MONTH),
+      resting: this.hours.record.resting,
+    };
+  }
+
+  private async countHours(now: number): Promise<void> {
+    const { countedTo, resting } = this.hours.record;
+    this.hours.count(now, this.ctx.container?.running === true);
+    const changed =
+      resting !== this.hours.record.resting ||
+      (countedTo === null) !== (this.hours.record.countedTo === null);
+    // Nothing is lost in between: counting carries on from the last moment that was saved.
+    if (changed || (this.hours.record.countedTo !== null && now - this.savedAt > 30_000)) {
+      await this.saveHours(now);
+    }
+  }
+
+  private async saveHours(now: number): Promise<void> {
+    this.savedAt = now;
+    await this.ctx.storage.put(HOURS_KEY, this.hours.record);
+  }
+
+  /** Paystack only retries for 72 hours, and a renewal it cannot deliver is a plan someone paid for. */
+  private async paymentToLetThrough(request: Request, now: number): Promise<Request | null> {
+    if (request.method !== 'POST' || new URL(request.url).pathname !== '/api/paystack/webhook') {
+      return null;
+    }
+    if (!this.hours.hasPaymentReserve(now)) return null;
+    if (!(Number(request.headers.get('content-length')) <= MAX_PAYMENT_BYTES)) return null;
+    const body = await request.arrayBuffer();
+    const signature = request.headers.get('x-paystack-signature');
+    if (!(await isSignedByPaystack(body, signature, this.env.PAYSTACK_SECRET_KEY))) return null;
+    this.paymentUntil = now + 60_000;
+    return new Request(request.url, { method: 'POST', headers: request.headers, body });
   }
 }
 
@@ -125,9 +244,36 @@ function forContainer(request: Request): Request {
   return new Request(request, { headers });
 }
 
+/** Someone with no session is a guest. Answering that here leaves the container asleep. */
+function isGuestAccountCheck(request: Request, url: URL): boolean {
+  return (
+    request.method === 'GET' &&
+    url.pathname === '/api/auth/me' &&
+    !request.headers.has('authorization') &&
+    !(request.headers.get('cookie') ?? '').includes(`${SESSION_COOKIE}=`)
+  );
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
+
+    if (isGuestAccountCheck(request, url)) {
+      return Response.json(
+        { user: null, entitlements: GUEST_ENTITLEMENTS },
+        { headers: { 'Cache-Control': 'no-store' } }
+      );
+    }
+    if (request.method === 'GET' && url.pathname === '/api/server-hours') {
+      return Response.json(await getContainer(env.MARGE_CONTAINER).hoursReport(), {
+        headers: { 'Cache-Control': 'no-store' },
+      });
+    }
+    const newsCircle = NEWS_PATH.exec(url.pathname)?.[1];
+    if (request.method === 'GET' && newsCircle) {
+      const marker = await getContainer(env.MARGE_CONTAINER).newsMarker(newsCircle);
+      return Response.json({ marker }, { headers: { 'Cache-Control': 'no-store' } });
+    }
 
     if (isContainerRoute(url) || isContainerAsset(url)) {
       const container = getContainer(env.MARGE_CONTAINER);
@@ -136,7 +282,12 @@ export default {
       if (url.pathname === '/ws' || url.pathname.startsWith('/ws/')) {
         return container.fetch(request);
       }
-      return container.fetch(forContainer(request));
+      const response = await container.fetch(forContainer(request));
+      // A shared link still opens the app while the server rests, without its own preview.
+      if (url.pathname === '/' && response.headers.has(RESTING_HEADER)) {
+        return env.ASSETS.fetch(new Request(new URL('/', url)));
+      }
+      return response;
     }
 
     // /assets/*, /icons/*, /fonts/*, /sw.js, /manifest.webmanifest, / and any

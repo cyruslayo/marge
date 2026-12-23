@@ -643,6 +643,16 @@ describe('route authorization matrix (requireAuth)', () => {
     author_id: authorId,
     type: 'comment',
     body_text: 'matrix note',
+    anchor: {
+      source_cts_hash: ctx.group.cts_hash,
+      block_index: 0,
+      start_offset: 0,
+      end_offset: 4,
+      relative_progress: 0,
+      exact: 'text',
+      prefix: '',
+      suffix: '',
+    },
     created_at: Date.now(),
   });
 

@@ -388,12 +388,15 @@ export function ReaderView({
     hasE2eeKey,
     syncOutgoingAnnotation,
     syncOutgoingDeletion,
+    syncNow,
     sendWs,
   } = useGroupSync({
     doc,
+    live: FEATURES.liveStage || FEATURES.chapterLounge,
     groupId: activeGroupId,
     userId,
     highWaterBlock,
+    currentBlock: position?.blockIndex,
     onAnnotationsUpdated: bumpAnnotations,
     onHostFocus: shieldGuard.receiveHostFocus,
     onLaserHighlight: (p) => laserHandlerRef.current?.(p),
@@ -426,6 +429,12 @@ export function ReaderView({
   stageControlHandlerRef.current = liveStage.handleStageControl;
 
   // Reading-time collection belongs to Chapter Pulse analytics, so it stays off until that flag is on.
+  // The Circle page shows what everyone said, so it is worth a visit to the server.
+  const circleOpen = activeSheet === 'circle';
+  useEffect(() => {
+    if (circleOpen) void syncNow();
+  }, [circleOpen, syncNow]);
+
   useReadingTelemetry({
     ctsHash: doc?.cts_hash,
     groupId: activeGroupId,

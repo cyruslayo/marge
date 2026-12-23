@@ -130,7 +130,8 @@ export function useLibrarySync({
 
     const onVisibility = () => {
       // After the reader's own listeners, so the page they just left is already saved.
-      window.setTimeout(() => void engine.sync(), 0);
+      const leaving = document.visibilityState === 'hidden';
+      window.setTimeout(() => void engine.tick(leaving ? 'leaving' : 'back').catch(() => {}), 0);
     };
     const onOnline = () => void engine.sync();
     const timer = window.setInterval(() => {

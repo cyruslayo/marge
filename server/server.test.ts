@@ -109,6 +109,18 @@ async function createTestGroup(base: string, id: string): Promise<void> {
   expect(res.status).toBe(201);
 }
 
+/** A complete place in a book: the server refuses notes without one. */
+const NOTE_ANCHOR = {
+  source_cts_hash: 'hash',
+  block_index: 0,
+  start_offset: 0,
+  end_offset: 4,
+  relative_progress: 0,
+  exact: 'text',
+  prefix: '',
+  suffix: '',
+};
+
 describe('Marge Sync, Blob & Paystack Server', () => {
   let tmpDir: string;
   let baseUrl: string;
@@ -499,6 +511,7 @@ describe('Marge Sync, Blob & Paystack Server', () => {
       body: JSON.stringify({
         id: 'ann-members-1',
         doc_hash: 'hash-members',
+        anchor: NOTE_ANCHOR,
         author_id: 'author-only',
         created_at: 1700000000000,
       }),
@@ -551,7 +564,7 @@ describe('Marge Sync, Blob & Paystack Server', () => {
       fetch(`${baseUrl}/api/groups/${gidA}/annotations`, {
         method: 'POST',
         headers: jsonHeaders,
-        body: JSON.stringify({ id, doc_hash: 'hash-sum', author_id: authorId, created_at: createdAt, ...extra }),
+        body: JSON.stringify({ id, doc_hash: 'hash-sum', author_id: authorId, anchor: NOTE_ANCHOR, created_at: createdAt, ...extra }),
       });
     await annotate('sum-old', 'sam', since - 1000);
     await annotate('sum-new', 'sam', since + 1000);
@@ -606,7 +619,7 @@ describe('Marge Sync, Blob & Paystack Server', () => {
       fetch(`${baseUrl}/api/groups/${gid}/annotations`, {
         method: 'POST',
         headers: jsonHeaders,
-        body: JSON.stringify({ id, doc_hash: 'hash-ex', author_id: authorId, created_at: since + 1000 }),
+        body: JSON.stringify({ id, doc_hash: 'hash-ex', author_id: authorId, anchor: NOTE_ANCHOR, created_at: since + 1000 }),
       });
     await annotate('ex-mine', 'me-ex');
     await annotate('ex-other-1', 'other-ex');
@@ -657,6 +670,33 @@ describe('Marge Sync, Blob & Paystack Server', () => {
     await closeSocket(alice1);
   });
 
+  it('refuses a note without a complete place in the book, but takes sealed notes and deletions', async () => {
+    const gid = 'incomplete-notes';
+    await createTestGroup(baseUrl, gid);
+    const post = async (id: string, extra: Record<string, unknown>) => {
+      const res = await fetch(`${baseUrl}/api/groups/${gid}/annotations`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id, doc_hash: 'd', author_id: 'bob', created_at: 1, ...extra }),
+      });
+      return { status: res.status, code: ((await res.json()) as { code?: string }).code };
+    };
+    const { source_cts_hash: _gone, ...noSource } = NOTE_ANCHOR;
+    const refused = { status: 400, code: 'INVALID_NOTE' };
+    expect(await post('n1', {})).toEqual(refused);
+    expect(await post('n1', { anchor: noSource })).toEqual(refused);
+    expect(await post('n1', { anchor: { ...NOTE_ANCHOR, end_offset: -1 } })).toEqual(refused);
+    expect(await post('n1', { anchor: NOTE_ANCHOR, created_at: null })).toEqual(refused);
+
+    const sealed = { ...NOTE_ANCHOR, exact: '', prefix: '', suffix: '' };
+    const e2ee = { v: 1, iv: 'aa', ct: 'bb' };
+    expect((await post('n2', { anchor: sealed, e2ee })).status).toBe(200);
+    expect((await post('n3', { deleted_at: 5 })).status).toBe(200);
+    const list = await fetch(`${baseUrl}/api/groups/${gid}/annotations`);
+    const { annotations } = (await list.json()) as { annotations: Array<{ id: string }> };
+    expect(annotations.map((a) => a.id).sort()).toEqual(['n2', 'n3']);
+  });
+
   it('supports delta sync via ?since_seq=N and rejects stale HLC updates', async () => {
     const gid = 'delta-hlc';
     await createTestGroup(baseUrl, gid);
@@ -668,6 +708,7 @@ describe('Marge Sync, Blob & Paystack Server', () => {
       body: JSON.stringify({
         id: 'ann-d1',
         doc_hash: 'doc-d',
+        anchor: NOTE_ANCHOR,
         author_id: 'alice',
         body_text: 'v1',
         hlc: '001700000000000-0001-alice',
@@ -684,6 +725,7 @@ describe('Marge Sync, Blob & Paystack Server', () => {
       body: JSON.stringify({
         id: 'ann-d2',
         doc_hash: 'doc-d',
+        anchor: NOTE_ANCHOR,
         author_id: 'bob',
         body_text: 'second',
         hlc: '001700000000010-0000-bob',
@@ -694,6 +736,9 @@ describe('Marge Sync, Blob & Paystack Server', () => {
     expect(p2Json.seq).toBe(2);
 
     // Delta pull since seq=1 returns only ann-d2
+    const news = await fetch(`${baseUrl}/api/groups/${gid}/news`);
+    expect(await news.json()).toEqual({ marker: '2' });
+
     const deltaRes = await fetch(`${baseUrl}/api/groups/${gid}/annotations?since_seq=1`);
     expect(deltaRes.status).toBe(200);
     const deltaJson = (await deltaRes.json()) as {
@@ -710,6 +755,7 @@ describe('Marge Sync, Blob & Paystack Server', () => {
       body: JSON.stringify({
         id: 'ann-d1',
         doc_hash: 'doc-d',
+        anchor: NOTE_ANCHOR,
         author_id: 'alice',
         body_text: 'stale-v0',
         hlc: '001600000000000-0000-alice',
@@ -1385,6 +1431,10 @@ describe('Marge Sync, Blob & Paystack Server', () => {
             : input instanceof URL
               ? input.toString()
               : input.url;
+        // The storage limit measures the bucket before the first upload.
+        if (rawUrl.startsWith('https://r2.test/marge-bucket?list-type=2')) {
+          return new Response('<ListBucketResult></ListBucketResult>');
+        }
         if (rawUrl.startsWith('https://r2.test/')) {
           r2Calls.push({ url: rawUrl, init: init ?? {} });
           if ((init?.method ?? 'GET').toUpperCase() === 'PUT') {
@@ -1970,6 +2020,7 @@ describe('Sprint 1B three-tier entitlements', () => {
       body: JSON.stringify({
         id,
         doc_hash: `hash-${groupId}`,
+        anchor: NOTE_ANCHOR,
         author_id: authorId,
         type: 'voice',
         body_text: JSON.stringify({ mimeType: 'audio/ogg', durationMs: 1000 }),
@@ -2329,6 +2380,7 @@ describe('Sprint 1B three-tier entitlements', () => {
       body: JSON.stringify({
         id: 'expired-note',
         doc_hash: 'expired-hash',
+        anchor: NOTE_ANCHOR,
         author_id: 'beta-one',
         type: 'comment',
         body_text: 'Still readable',
@@ -4583,7 +4635,8 @@ describe('Sprint 4C OG link previews & static delivery', () => {
           doc_hash: `hash-${id}`,
           author_id: 'og-host',
           body_text: 'A private margin note',
-          anchor: { block_index: 4, start_offset: 0, end_offset: 6 },
+          anchor: { ...NOTE_ANCHOR, block_index: 4, start_offset: 0, end_offset: 6 },
+          created_at: Date.now(),
         }),
       });
       expect(pushed.status).toBe(200);
@@ -4801,7 +4854,7 @@ describe('Sprint 5B safety controls', () => {
           doc_hash: group.cts_hash,
           author_id: author,
           type: 'comment',
-          anchor: { exact: body, prefix: '', suffix: '', block_index: 0 },
+          anchor: { ...NOTE_ANCHOR, exact: body, prefix: '', suffix: '', block_index: 0 },
           body_text: body,
           created_at: now,
         },
@@ -5193,7 +5246,7 @@ describe('Author Beta S1 auth, blob gate & responses', () => {
         author_id: member.id,
         type: 'comment',
         body_text: 'This passage drags',
-        anchor: { block_index: 3, start_offset: 0, end_offset: 5, exact: 'This ' },
+        anchor: { ...NOTE_ANCHOR, block_index: 3, start_offset: 0, end_offset: 5, exact: 'This ' },
         created_at: Date.now(),
       }),
     });

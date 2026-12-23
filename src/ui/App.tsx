@@ -15,6 +15,8 @@ import {
   getClientUserId,
   getMe,
   getSavedGroupForDoc,
+  isAccountCheckDue,
+  SERVER_RESTING,
   setSavedGroupForDoc,
   verifyPaystackReference,
   type MeResponse,
@@ -210,7 +212,7 @@ export default function App() {
   const prevDocumentHashesRef = useRef<ReadonlySet<string> | null>(null);
 
   useEffect(() => {
-    if (import.meta.env.MODE === 'test') return;
+    if (import.meta.env.MODE === 'test' || !isAccountCheckDue()) return;
     let active = true;
     void getMe()
       .then((next) => {
@@ -222,6 +224,12 @@ export default function App() {
     return () => {
       active = false;
     };
+  }, []);
+
+  useEffect(() => {
+    const onResting = (event: Event) => setBannerMessage((event as CustomEvent<string>).detail);
+    window.addEventListener(SERVER_RESTING, onResting);
+    return () => window.removeEventListener(SERVER_RESTING, onResting);
   }, []);
 
   // Companion reading records, loaded once so a book ingested later can be

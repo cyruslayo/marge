@@ -92,7 +92,7 @@ describe('useLibraryCircles', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it('fetches summaries with since on mount and again every minute while visible', async () => {
+  it('asks on arrival, never on a timer, and again on a return after 15 minutes', async () => {
     vi.useFakeTimers();
     setSavedGroupForDoc('hash-a', 'circle-1');
     setLastViewedNotesAt('circle-1', 1000);
@@ -114,10 +114,31 @@ describe('useLibraryCircles', () => {
     expect(decodeURIComponent(String(fetchMock.mock.calls[0][0]))).toContain('since=circle-1:1000');
     expect(latest.map?.get('hash-a')?.newNotes).toBe(4);
 
-    await act(async () => {
-      vi.advanceTimersByTime(60_000);
-    });
+    const comeBack = () =>
+      act(async () => void document.dispatchEvent(new Event('visibilitychange')));
+    vi.advanceTimersByTime(14 * 60_000);
+    await comeBack();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(5 * 3_600_000);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await comeBack();
     expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    // Shown again at once from this device, without asking, even offline.
+    await act(async () => root.unmount());
+    root = createRoot(container);
+    fetchMock.mockRejectedValue(new TypeError('Failed to fetch'));
+    await mount([doc('hash-a')]);
+    expect(latest.map?.get('hash-a')?.memberCount).toBe(2);
+    expect(latest.map?.get('hash-a')?.newNotes).toBe(4);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    // Having read the notes since then, they are no longer new.
+    setLastViewedNotesAt('circle-1', Date.now());
+    await act(async () => root.unmount());
+    root = createRoot(container);
+    await mount([doc('hash-a')]);
+    expect(latest.map?.get('hash-a')?.newNotes).toBe(0);
   });
 
   it('baselines a circle seen for the first time at zero new notes', async () => {

@@ -98,7 +98,9 @@ Anyone who already set it up keeps it until library sync has taken over their da
 
 ## Decision 2, for later: how much space
 
-Proposal: a set amount for free accounts and more with Book Club Pro. At the limit, notes and progress keep syncing and only new book uploads pause. The exact figures can wait until staging shows how big real books are after conversion.
+Proposal: a set amount for free accounts and more with Book Club Pro. At the limit, notes and progress keep syncing and only new book uploads pause. For now every reader has 500 MB, and the whole bucket has a limit (see "Staying inside the $5 plan" in DEPLOY.md).
+
+Sync never keeps the server awake. Changes to books go out soon after they are made; the reading place goes out when the reader leaves; other devices' changes are fetched when the reader comes back after 15 minutes or more.
 
 ## Building it
 

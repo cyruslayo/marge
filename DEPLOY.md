@@ -144,6 +144,37 @@ The workflow runs `npm ci`, builds with `npm run build:staging` for staging or
 secrets (`wrangler secret put`) still need to be created once; those commands
 do not need Docker.
 
+## Staying inside the $5 plan
+
+Cloudflare has no hard spending cap for Containers or R2: past the included amounts it bills. These
+limits stop Marge first. The included amounts belong to the whole account, so staging and production
+share them. `cloudflare/plan.test.ts` fails if both together could go past 90% of what is included.
+
+**The server only wakes to sync.** Books, notes and progress are saved on the reader's device. An
+open Circle book syncs when it is opened, about 30 seconds after a note is written, when the reader
+leaves, and on a return if the last sync was over 15 minutes ago. While pages turn, the app asks at
+most every 2 minutes whether the Circle has anything new. The Worker answers that itself
+(`GET /api/groups/:id/news`), and the server wakes only if a friend's note is waiting. The shelf asks
+about Circles and notifications at most every 15 minutes, and only when someone comes to it. Nothing
+runs on a timer while people read. The container sleeps 2 minutes after its last request. Do not
+turn on `liveStage` or `chapterLounge` without planning for this: they hold a connection open, and
+an open connection keeps the server awake.
+
+| Setting (`vars` in `wrangler.jsonc`) | Production | Staging |
+| --- | --- | --- |
+| `SERVER_HOURS_PER_MONTH` | 25 | 20 |
+| `STORAGE_LIMIT_GB` | 6 | 2 |
+
+- **At the hours limit** the server stays asleep until older days drop out of the count. Reading,
+  notes and highlights go on working. Notes wait on the device and are sent later. Signed Paystack
+  webhooks still get through, on 10% held back for them.
+- **At the storage limit** new uploads are refused and everything else goes on working. One reader
+  can keep at most 500 MB of synced books.
+- `GET /api/server-hours` shows the hours used and the limit. Asking does not wake the server.
+
+The meter starts at zero when first deployed, so it does not know about hours used before that. Add
+a budget alert in the Cloudflare dashboard (Billing) as a second check.
+
 ## Library sync
 
 Off unless both are set. The server alone changes nothing readers see.
@@ -202,7 +233,7 @@ writes production data or production's Litestream backups.
    ```
 
    **The four `R2_*` secrets are required.** Container disk is wiped whenever
-   the container sleeps (after 30 idle minutes) or restarts; Litestream on R2
+   the container sleeps (after 2 idle minutes) or restarts; Litestream on R2
    is what brings the database back. Without them staging loses every account,
    Circle and note on each restart.
 

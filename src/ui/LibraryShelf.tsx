@@ -64,6 +64,7 @@ import {
   ViewMenu,
 } from './LibraryToolbar';
 import { loadSampleBook } from './sampleBook';
+import { isFresh, readSavedAnswer, saveAnswer } from './savedAnswer';
 import { CircleIndicator } from './CircleIndicator';
 import { useLibraryCircles } from './useLibraryCircles';
 import { localPassageFields, resolvePassage } from '../core/passage';
@@ -391,18 +392,27 @@ export function LibraryShelf({
     },
     [onOpenBook, onOpenBookAtBlock]
   );
-  // The bell badge refreshes when the app regains focus or the inbox closes.
+  // The bell badge refreshes when the app regains focus after a while, or the inbox closes.
+  const inboxWasOpen = useRef(false);
   useEffect(() => {
+    const inboxClosed = inboxWasOpen.current && !notificationsOpen;
+    inboxWasOpen.current = notificationsOpen;
     if (!me?.user) {
       setUnreadNotifications(0);
       return;
     }
     let cancelled = false;
+    const key = `marge:unread:${me.user.id}`;
+    const saved = readSavedAnswer<number>(key);
+    if (saved) setUnreadNotifications(saved.value);
     const refresh = () => {
+      if (!inboxClosed && isFresh(readSavedAnswer(key))) return;
       void getNotifications()
         .then((list) => {
           // Count only what the inbox shows, so hidden kinds never inflate the bell.
-          if (!cancelled) setUnreadNotifications(countVisibleUnread(list.notifications));
+          const unread = countVisibleUnread(list.notifications);
+          saveAnswer(key, unread);
+          if (!cancelled) setUnreadNotifications(unread);
         })
         .catch(() => {
           // Offline: keep the last badge count.

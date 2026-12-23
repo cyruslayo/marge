@@ -860,6 +860,8 @@ export interface ServerRepository extends AuthorFeedbackRepositoryMethods {
   listPushSubscriptions(userId: string): PushSubscriptionRecord[];
   /** Stores accounting for a blob, replacing the row when the key is overwritten. */
   recordBlobObject(input: RecordBlobObjectInput): BlobObjectRecord;
+  /** Every uploaded file, across all circles. */
+  sumAllBlobBytes(): number;
   /** Total bytes stored for a Circle, used to enforce its storage quota. */
   sumBlobBytesForGroup(groupId: string): number;
   /** Groups (if any) whose live manuscript, a revision, or the durable blob-key history references this key. */
@@ -4008,6 +4010,11 @@ export function createServerRepository(
         content_type: strOrNull(row.content_type),
         created_at: Number(row.created_at),
       };
+    },
+
+    sumAllBlobBytes() {
+      const row = db.prepare('SELECT COALESCE(SUM(bytes), 0) AS total FROM blob_objects').get();
+      return Number((row as { total: number }).total);
     },
 
     sumBlobBytesForGroup(groupId) {

@@ -48,6 +48,12 @@ function noteLabel(ann: VisibleAnnotation): string {
 }
 
 /** Circle: who is reading, how far they have got, and the notes on this chapter. */
+const SYNC_LABELS: Record<SocketStatus, string> = {
+  connecting: 'checking for new notes…',
+  connected: 'up to date',
+  offline: 'not up to date yet',
+};
+
 export function CircleSheet({
   open,
   onClose,
@@ -140,7 +146,7 @@ export function CircleSheet({
       open={open}
       onClose={onClose}
       title="Circle"
-      subtitle={isSyncedGroup ? `${chapterTitle} · ${connectionStatus}` : 'Read with friends'}
+      subtitle={isSyncedGroup ? `${chapterTitle} · ${SYNC_LABELS[connectionStatus]}` : 'Read with friends'}
     >
       <div className="space-y-4 pb-3">
         {isSyncedGroup && formatFinishByLabel(finishBy) && (

@@ -12,6 +12,7 @@ import {
   setLastViewedNotesAt,
 } from '../workers/syncClient';
 import { DEFAULT_GROUP_ID, getAuthorMeta } from './readerHelpers';
+import { isFresh, readSavedAnswer, saveAnswer } from './savedAnswer';
 
 /** Pseudo group id for the sample book's static circle; it never touches the network. */
 export const SAMPLE_CIRCLE_GROUP_ID = 'sample';
@@ -23,7 +24,13 @@ const SAMPLE_MEMBER_COLORS: Record<string, string> = {
   'friend-marcus': '#0369a1',
 };
 
-const POLL_INTERVAL_MS = 60_000;
+const SUMMARIES_KEY = 'marge:circle-summaries';
+
+interface SavedSummaries {
+  /** Which circles it covers: a new one is asked about at once. */
+  groupsKey: string;
+  summaries: Record<string, GroupSummary>;
+}
 
 export interface CircleMember {
   userId: string;
@@ -75,8 +82,8 @@ function savedCircleId(doc: StoredDocumentWithProgress): string | null {
 /**
  * Circle activity for every book on the shelf, keyed by cts_hash.
  *
- * Summaries refresh on mount, when the page becomes visible, and every minute while it is
- * visible. Presence comes from the summary's online list. The library deliberately does not
+ * The last summaries are kept on this device. The server is asked again when the reader comes to
+ * the shelf and they are over 15 minutes old, never on a timer: each question wakes it. Presence comes from the summary's online list. The library deliberately does not
  * open a WebSocket: the server registers every socket as a member and bumps its last_seen_at,
  * so a watcher would make this device look like it is reading, and two library tabs could keep
  * each other's "reading now" lit indefinitely.
@@ -122,36 +129,40 @@ export function useLibraryCircles(documents: StoredDocumentWithProgress[]): Circ
             baselined[id] = summary;
           }
         }
+        if (Object.keys(baselined).length > 0) {
+          saveAnswer<SavedSummaries>(SUMMARIES_KEY, { groupsKey, summaries: baselined });
+        }
         setSummaries((prev) => ({ ...prev, ...baselined }));
       });
     };
 
-    let timer: number | null = null;
-    const stop = () => {
-      if (timer !== null) {
-        window.clearInterval(timer);
-        timer = null;
+    const saved = readSavedAnswer<SavedSummaries>(SUMMARIES_KEY);
+    if (saved) {
+      const shown: Record<string, GroupSummary> = {};
+      for (const id of ids) {
+        const summary = saved.value.summaries[id];
+        if (!summary) continue;
+        const readSince = (getLastViewedNotesAt(id) ?? 0) >= saved.at;
+        shown[id] = {
+          ...summary,
+          // Nobody can say who is reading right now from an old answer.
+          online_user_ids: [],
+          new_annotation_count: readSince ? 0 : summary.new_annotation_count,
+        };
       }
-    };
-    const start = () => {
-      if (timer === null) timer = window.setInterval(refresh, POLL_INTERVAL_MS);
-    };
-    const onVisibilityChange = () => {
-      if (document.visibilityState !== 'hidden') {
-        refresh();
-        start();
-      } else {
-        stop();
-      }
-    };
+      setSummaries((prev) => ({ ...shown, ...prev }));
+    }
 
-    refresh();
-    if (document.visibilityState !== 'hidden') start();
-    document.addEventListener('visibilitychange', onVisibilityChange);
+    const refreshIfOld = () => {
+      if (document.visibilityState === 'hidden') return;
+      const last = readSavedAnswer<SavedSummaries>(SUMMARIES_KEY);
+      if (!isFresh(last) || last?.value.groupsKey !== groupsKey) refresh();
+    };
+    refreshIfOld();
+    document.addEventListener('visibilitychange', refreshIfOld);
     return () => {
       cancelled = true;
-      stop();
-      document.removeEventListener('visibilitychange', onVisibilityChange);
+      document.removeEventListener('visibilitychange', refreshIfOld);
     };
   }, [groupsKey]);
 

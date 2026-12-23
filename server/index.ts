@@ -6,7 +6,7 @@ import { pathToFileURL } from 'node:url';
 import * as webpush from 'web-push';
 import { WebSocket, WebSocketServer } from 'ws';
 import { matchMentionedMembers } from '../src/core/mentions';
-import { sanitizeContinuation } from '../src/core/passage';
+import { isCompleteAnchor, sanitizeContinuation } from '../src/core/passage';
 import { isDiscoverCategory } from '../src/core/discover';
 import {
   createServerRepository,
@@ -34,6 +34,8 @@ import {
   type LibraryFiles,
 } from './libraryRoutes';
 import { signR2Request } from './r2Signer';
+import { createStorageLimit, measureBucket, storageLimitBytes } from './storageLimit';
+import { GUEST_ENTITLEMENTS, SESSION_COOKIE } from '../src/core/guestAccount';
 import {
   buildCircleCalendarFeed,
   normalizeReadingPlan,
@@ -118,6 +120,8 @@ export interface MargeServerOptions {
    * LIBRARY_MASTER_KEY. Without it, library sync is off.
    */
   libraryMasterKey?: string;
+  /** Room for all stored files. Falls back to STORAGE_LIMIT_GB, then to 2 GB. */
+  storageLimitBytes?: number;
   /** Per-IP sliding-window limit per minute on /api/* routes (0 disables). Default 300. */
   rateLimitPerMinute?: number;
   /**
@@ -201,13 +205,7 @@ export interface Entitlements {
   max_voice_memos_per_circle: number;
 }
 
-export const GUEST_ENTITLEMENTS: Entitlements = {
-  tier: 'guest',
-  pro_expires_at: null,
-  max_hosted_circles: 0,
-  max_circle_members: 0,
-  max_voice_memos_per_circle: 0,
-};
+export { GUEST_ENTITLEMENTS };
 
 const FREE_ENTITLEMENTS: Omit<Entitlements, 'pro_expires_at'> = {
   tier: 'free',
@@ -248,7 +246,6 @@ function notificationPrefAllows(prefs: NotificationPrefsRecord, kind: string): b
   }
 }
 
-const SESSION_COOKIE = 'marge_session';
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const OTP_REQUEST_WINDOW_MS = 15 * 60 * 1000;
 const OTP_REQUEST_MAX = 5;
@@ -1528,7 +1525,20 @@ export function createMargeServer(options: MargeServerOptions = {}) {
     return createDiskLibraryFiles(blobsDir);
   }
 
+  const storageLimit = createStorageLimit({
+    limitBytes: options.storageLimitBytes ?? storageLimitBytes(process.env.STORAGE_LIMIT_GB),
+    recorded: () => repo.sumAllBlobBytes() + repo.library.sumAllBookBytes(),
+    measure: r2Config
+      ? () =>
+          measureBucket(
+            `${r2Config.endpoint.replace(/\/$/, '')}/${encodeURIComponent(r2Config.bucket)}`,
+            (targetUrl) => signedR2Headers('GET', targetUrl, null)
+          )
+      : null,
+  });
+
   const libraryRoutes = createLibraryRoutes({
+    storage: storageLimit,
     store: repo.library,
     masterKey: libraryMasterKey,
     files: libraryFiles(),
@@ -3396,6 +3406,17 @@ export function createMargeServer(options: MargeServerOptions = {}) {
         return;
       }
 
+      // GET /api/groups/:id/news. On Cloudflare the Worker answers this without waking the server.
+      const newsMatch = pathname.match(/^\/api\/groups\/([^/]+)\/news$/);
+      if (newsMatch && method === 'GET') {
+        const { latest_seq } = repo.listAnnotationsSince(
+          decodeURIComponent(newsMatch[1]),
+          Number.MAX_SAFE_INTEGER
+        );
+        sendJson(res, 200, { marker: String(latest_seq) });
+        return;
+      }
+
       // GET/POST /api/groups/:id/annotations
       const annMatch = pathname.match(/^\/api\/groups\/([^/]+)\/annotations$/);
       if (annMatch) {
@@ -3491,6 +3512,12 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           }
           if (!payload.id || !payload.doc_hash || !payload.author_id) {
             sendJson(res, 400, { error: 'Annotation payload missing id, doc_hash, or author_id' });
+            return;
+          }
+          // Older apps stop at a note they cannot store, so one of these would block the Circle.
+          const { anchor, deleted_at } = payload as { anchor?: unknown; deleted_at?: unknown };
+          if (!deleted_at && !(isCompleteAnchor(anchor) && Number.isFinite(payload.created_at))) {
+            sendJson(res, 400, { error: 'This note does not say where it belongs', code: 'INVALID_NOTE' });
             return;
           }
           const annotationType = (payload as { type?: unknown }).type;
@@ -6883,6 +6910,13 @@ export function createMargeServer(options: MargeServerOptions = {}) {
               });
               return;
             }
+          }
+          if (!(await storageLimit.reserve(buf.byteLength))) {
+            sendJson(res, 507, {
+              error: 'There is no room for new files right now',
+              code: 'STORAGE_FULL',
+            });
+            return;
           }
 
           if (r2Config) {
