@@ -152,7 +152,9 @@ share them. `cloudflare/plan.test.ts` fails if both together could go past 90% o
 
 **The server only wakes to sync.** Books, notes and progress are saved on the reader's device. An
 open Circle book syncs when it is opened, about 30 seconds after a note is written, when the reader
-leaves, and at a new chapter or a return if the last sync was over 15 minutes ago. The shelf asks
+leaves, and on a return if the last sync was over 15 minutes ago. While pages turn, the app asks at
+most every 2 minutes whether the Circle has anything new. The Worker answers that itself
+(`GET /api/groups/:id/news`), and the server wakes only if a friend's note is waiting. The shelf asks
 about Circles and notifications at most every 15 minutes, and only when someone comes to it. Nothing
 runs on a timer while people read. The container sleeps 2 minutes after its last request. Do not
 turn on `liveStage` or `chapterLounge` without planning for this: they hold a connection open, and

@@ -76,6 +76,8 @@ let hook: ReturnType<typeof useGroupSync>;
 let root: Root;
 let visibility: DocumentVisibilityState;
 let answer: (url: string) => Response;
+/** The Circle's marker at Cloudflare; null when it cannot be reached. */
+let marker: string | null;
 
 function Circle({ page, live }: { page: number; live: boolean }) {
   hook = useGroupSync({ ...options, highWaterBlock: page, live });
@@ -92,11 +94,14 @@ const turnTo = (state: DocumentVisibilityState) =>
     await vi.advanceTimersByTimeAsync(0);
   });
 
-const requests = () =>
+/** Everything that wakes the server. Asking for the marker does not. */
+const requests = () => allRequests().filter((r) => r !== NEWS);
+const allRequests = () =>
   vi
     .mocked(fetch)
     .mock.calls.map(([url, init]) => `${init?.method ?? 'GET'} ${String(url).split('?')[0]}`);
-const count = (request: string) => requests().filter((r) => r === request).length;
+const count = (request: string) => allRequests().filter((r) => r === request).length;
+const NEWS = 'GET /api/groups/circle-1/news';
 const PULL = 'GET /api/groups/circle-1/annotations';
 const NOTE = 'POST /api/groups/circle-1/annotations';
 const PLACE = 'POST /api/groups/circle-1/progress';
@@ -118,13 +123,24 @@ beforeEach(() => {
   FakeWebSocket.all = [];
   outbox.rows = [];
   visibility = 'visible';
+  marker = 'm1';
   answer = () => Response.json({ ok: true, annotations: [], members: [], latest_seq: 0 });
   options.onMemberRemoved.mockClear();
   vi.spyOn(document, 'visibilityState', 'get').mockImplementation(() => visibility);
   vi.stubGlobal('WebSocket', FakeWebSocket);
   vi.stubGlobal(
     'fetch',
-    vi.fn(async (url: string) => answer(url))
+    vi.fn(async (url: string, init?: RequestInit) => {
+      if (String(url).endsWith('/news')) {
+        return marker === null ? new Response('', { status: 404 }) : Response.json({ marker });
+      }
+      const response = answer(url);
+      // Saving a note moves the marker, whoever wrote it.
+      if (init?.method === 'POST' && response.ok && String(url).endsWith('/annotations')) {
+        marker += '+';
+      }
+      return response;
+    })
   );
   root = createRoot(document.createElement('div'));
 });
@@ -178,8 +194,14 @@ describe('reading a Circle book', () => {
     expect(outbox.rows).toHaveLength(2);
     await wait(10_000);
     expect(count(NOTE)).toBe(2);
-    expect(count(PULL)).toBe(2);
     expect(outbox.rows).toEqual([]);
+    // Their own notes are not news: reading on leaves the server asleep.
+    const before = requests().length;
+    for (let page = 4; page < 24; page++) {
+      await show(page);
+      await wait(MINUTE);
+    }
+    expect(requests()).toHaveLength(before);
   });
 
   it('sends a note at once when the reader leaves before its time', async () => {
@@ -211,9 +233,10 @@ describe('reading a Circle book', () => {
     await wait(1000);
     let finish = () => {};
     const slow = new Promise<void>((resolve) => (finish = resolve));
-    vi.mocked(fetch).mockImplementation(async (url) => {
+    const normal = vi.mocked(fetch).getMockImplementation()!;
+    vi.mocked(fetch).mockImplementation(async (url, init) => {
       if (String(url).includes('/annotations?')) await slow;
-      return answer(String(url));
+      return normal(url, init);
     });
     await act(async () => void hook.syncNow());
     await write('a');
@@ -223,24 +246,88 @@ describe('reading a Circle book', () => {
     expect(outbox.rows).toEqual([]);
   });
 
-  it('fetches others’ notes at a new chapter or a return, but not more than every 15 minutes', async () => {
+  it('brings a friend’s new highlight in while they read, before they reach it', async () => {
+    await show(3);
+    await wait(1000);
+    await show(4);
+    marker = 'm2';
+    await show(5);
+    await wait(2 * MINUTE);
+    expect(count(PULL)).toBe(2);
+    expect(count(NEWS)).toBeGreaterThan(1);
+    // Once is enough.
+    await show(6);
+    await wait(10 * MINUTE);
+    expect(count(PULL)).toBe(2);
+  });
+
+  it('asks for news at most every 2 minutes, and not at all when no page turns', async () => {
+    await show(3);
+    await wait(1000);
+    const before = count(NEWS);
+    for (let page = 4; page < 44; page++) {
+      await show(page);
+      await wait(15_000);
+    }
+    expect(count(NEWS) - before).toBeLessThanOrEqual(5);
+    expect(count(NEWS) - before).toBeGreaterThanOrEqual(4);
+    await wait(2 * MINUTE);
+    const stopped = count(NEWS);
+    await wait(5 * 60 * MINUTE);
+    expect(count(NEWS)).toBe(stopped);
+    expect(count(PULL)).toBe(1);
+  });
+
+  it('catches news that arrives during a sync at the next check', async () => {
+    let finish = () => {};
+    const slow = new Promise<void>((resolve) => (finish = resolve));
+    const normal = vi.mocked(fetch).getMockImplementation()!;
+    vi.mocked(fetch).mockImplementation(async (url, init) => {
+      const response = await normal(url, init);
+      if (String(url).includes('/annotations?')) await slow;
+      return response;
+    });
+    await show(3);
+    await wait(1000);
+    marker = 'm2';
+    await act(async () => finish());
+    await show(4);
+    await wait(2 * MINUTE);
+    expect(count(PULL)).toBe(2);
+  });
+
+  it('syncs on a return, and while reading without a marker, at most every 15 minutes', async () => {
+    marker = null;
     await show(3);
     await wait(1000);
     await show(55);
-    await wait(1000);
     await turnTo('hidden');
     await turnTo('visible');
+    await wait(5 * MINUTE);
     expect(count(PULL)).toBe(1);
-    await wait(15 * MINUTE);
+    await wait(10 * MINUTE);
     expect(count(PULL)).toBe(1);
     await turnTo('hidden');
     await turnTo('visible');
     await wait(1000);
     expect(count(PULL)).toBe(2);
     await wait(15 * MINUTE);
-    await show(3);
+    await show(56);
     await wait(1000);
     expect(count(PULL)).toBe(3);
+  });
+
+  it('does not go on asking a server in trouble because of news', async () => {
+    await show(3);
+    await wait(1000);
+    marker = 'm2';
+    answer = () => Response.json({ error: 'Down' }, { status: 502 });
+    for (let page = 4; page < 64; page++) {
+      await show(page);
+      await wait(MINUTE);
+    }
+    expect(count(PULL)).toBeGreaterThan(1);
+    expect(count(PULL)).toBeLessThanOrEqual(8);
   });
 
   it('keeps an unsent note, tries again later, and does not hammer the server', async () => {

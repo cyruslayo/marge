@@ -3406,6 +3406,17 @@ export function createMargeServer(options: MargeServerOptions = {}) {
         return;
       }
 
+      // GET /api/groups/:id/news. On Cloudflare the Worker answers this without waking the server.
+      const newsMatch = pathname.match(/^\/api\/groups\/([^/]+)\/news$/);
+      if (newsMatch && method === 'GET') {
+        const { latest_seq } = repo.listAnnotationsSince(
+          decodeURIComponent(newsMatch[1]),
+          Number.MAX_SAFE_INTEGER
+        );
+        sendJson(res, 200, { marker: String(latest_seq) });
+        return;
+      }
+
       // GET/POST /api/groups/:id/annotations
       const annMatch = pathname.match(/^\/api\/groups\/([^/]+)\/annotations$/);
       if (annMatch) {

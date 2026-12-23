@@ -16,7 +16,7 @@ vi.mock('@cloudflare/containers', () => ({
     async fetch(request: Request) {
       this.ctx.container.running = true;
       this.ctx.requests.push(request);
-      return new Response('from the server');
+      return new Response('from the server', { status: this.ctx.status });
     }
     async alarm() {}
     async stop() {
@@ -34,6 +34,7 @@ class FakeContext {
   container = { running: false };
   requests: Request[] = [];
   stops = 0;
+  status = 200;
   saved = new Map<string, unknown>();
   ready: Promise<unknown> = Promise.resolve();
   storage = {
@@ -147,6 +148,34 @@ describe('the server-hours limit', () => {
     expect(ctx.container.running).toBe(false);
     await visit('/api/auth/me', signedIn);
     expect(ctx.container.running).toBe(true);
+  });
+
+  it('tells a Circle that something is new, without waking the server', async () => {
+    const { ctx, server, visit } = await boot();
+    const marker = async (circle: string) =>
+      ((await (await visit(`/api/groups/${circle}/news`)).json()) as { marker: string }).marker;
+    const note = { method: 'POST', body: '{}' };
+    expect(await marker('a')).toBe('');
+    expect(ctx.container.running).toBe(false);
+
+    await visit('/api/groups/a/annotations', note);
+    const first = await marker('a');
+    expect(first).not.toBe('');
+    await visit('/api/groups/a/annotations');
+    await visit('/api/groups/a/progress', note);
+    expect(await marker('a')).toBe(first);
+    ctx.status = 403;
+    await visit('/api/groups/a/annotations', note);
+    expect(await marker('a')).toBe(first);
+    ctx.status = 200;
+    await visit('/api/groups/a/annotations', note);
+    expect(await marker('a')).not.toBe(first);
+    expect(await marker('b')).toBe('');
+
+    await server.stop();
+    const last = await marker('a');
+    expect(await (await boot(ctx)).server.newsMarker('a')).toBe(last);
+    expect(ctx.container.running).toBe(false);
   });
 
   it('reports its hours without waking the server', async () => {

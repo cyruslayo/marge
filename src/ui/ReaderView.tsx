@@ -396,6 +396,7 @@ export function ReaderView({
     groupId: activeGroupId,
     userId,
     highWaterBlock,
+    currentBlock: position?.blockIndex,
     onAnnotationsUpdated: bumpAnnotations,
     onHostFocus: shieldGuard.receiveHostFocus,
     onLaserHighlight: (p) => laserHandlerRef.current?.(p),

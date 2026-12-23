@@ -89,6 +89,9 @@ export function containerEnv(env: Env): Record<string, string> {
 
 const HOURS_KEY = 'marge:server-hours';
 const MAX_PAYMENT_BYTES = 256 * 1024;
+const NOTES_PATH = /^\/api\/groups\/([^/]{1,200})\/annotations$/;
+const NEWS_PATH = /^\/api\/groups\/([^/]{1,200})\/news$/;
+const newsKey = (circle: string) => `marge:news:${circle}`;
 
 /**
  * One container, one SQLite writer. max_instances = 1 in wrangler.jsonc keeps the
@@ -129,7 +132,20 @@ export class MargeContainer extends Container<Env> {
       this.hours.begin(now);
       await this.saveHours(now);
     }
-    return super.fetch(request);
+    const response = await super.fetch(request);
+    const circle = NOTES_PATH.exec(new URL(request.url).pathname)?.[1];
+    if (circle && request.method === 'POST' && response.ok) {
+      await this.ctx.storage.put(newsKey(circle), crypto.randomUUID());
+    }
+    return response;
+  }
+
+  /**
+   * Changes whenever a note is saved in the Circle, so the app can ask "anything new?" while
+   * someone reads. Never starts the container. Random, so it tells nothing about the notes.
+   */
+  async newsMarker(circle: string): Promise<string> {
+    return (await this.ctx.storage.get<string>(newsKey(circle))) ?? '';
   }
 
   /** The library runs this at least every 3 minutes while the container is awake. */
@@ -252,6 +268,11 @@ export default {
       return Response.json(await getContainer(env.MARGE_CONTAINER).hoursReport(), {
         headers: { 'Cache-Control': 'no-store' },
       });
+    }
+    const newsCircle = NEWS_PATH.exec(url.pathname)?.[1];
+    if (request.method === 'GET' && newsCircle) {
+      const marker = await getContainer(env.MARGE_CONTAINER).newsMarker(newsCircle);
+      return Response.json({ marker }, { headers: { 'Cache-Control': 'no-store' } });
     }
 
     if (isContainerRoute(url) || isContainerAsset(url)) {

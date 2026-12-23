@@ -939,6 +939,15 @@ export async function listGroupAnnotationsDelta(
   };
 }
 
+/** Changes whenever a note is saved in the Circle. Asking does not wake the server. */
+export async function fetchCircleNews(groupId: string): Promise<string> {
+  const res = await fetchJson<{ marker?: unknown }>(
+    `/api/groups/${encodeURIComponent(groupId)}/news`
+  );
+  if (typeof res.marker !== 'string') throw new Error('No news marker');
+  return res.marker;
+}
+
 export async function pushGroupAnnotation(
   groupId: string,
   annotation: SyncedAnnotationWire

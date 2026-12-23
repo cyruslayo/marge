@@ -694,6 +694,9 @@ describe('Marge Sync, Blob & Paystack Server', () => {
     expect(p2Json.seq).toBe(2);
 
     // Delta pull since seq=1 returns only ann-d2
+    const news = await fetch(`${baseUrl}/api/groups/${gid}/news`);
+    expect(await news.json()).toEqual({ marker: '2' });
+
     const deltaRes = await fetch(`${baseUrl}/api/groups/${gid}/annotations?since_seq=1`);
     expect(deltaRes.status).toBe(200);
     const deltaJson = (await deltaRes.json()) as {

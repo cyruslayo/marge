@@ -30,6 +30,7 @@ import {
   type GroupMessage,
   type GroupMeta,
   ApiError,
+  fetchCircleNews,
   GroupSyncSocket,
   type HostFocusPayload,
   type LaserHighlightPayload,
@@ -60,6 +61,8 @@ interface UseGroupSyncOptions {
   groupId: string;
   userId: string;
   highWaterBlock: number;
+  /** Where the page is now. Unlike `highWaterBlock` it also changes when reading back. */
+  currentBlock?: number;
   onAnnotationsUpdated: () => void;
   onHostFocus: (payload: HostFocusPayload) => void;
   onLaserHighlight?: (payload: LaserHighlightPayload) => void;
@@ -138,8 +141,10 @@ export function createAuthRequiredThrottle(): AuthRequiredThrottle {
   };
 }
 
-/** Other readers' notes are fetched again after this long, at the next chapter or return. */
+/** A reader who comes back after this long gets a full sync. */
 export const CIRCLE_STALE_MS = 15 * 60_000;
+/** While pages turn, "anything new?" is asked this often. Only a yes wakes the server. */
+export const NEWS_CHECK_MS = 2 * 60_000;
 /** Notes written close together go out together. Leaving sends them at once. */
 export const SEND_DELAY_MS = 30_000;
 /** Late enough to take the reader's place along. */
@@ -153,8 +158,8 @@ interface CircleExchange {
   now: () => Promise<void>;
   /** Something is waiting to go out. */
   soon: () => void;
-  /** Fetches others' notes for a new chapter, unless that was done a moment ago. */
-  ifNewChapter: () => void;
+  /** Someone is reading, so a friend's new note should be here before they reach it. */
+  pageTurned: () => void;
 }
 
 /** At most one unknown-reader roster refetch per group in this window; a trailing call catches up. */
@@ -534,6 +539,7 @@ export function useGroupSync({
   groupId,
   userId,
   highWaterBlock,
+  currentBlock,
   onAnnotationsUpdated,
   onHostFocus,
   onLaserHighlight,
@@ -740,13 +746,12 @@ export function useGroupSync({
     return () => setLastViewedNotesAt(groupId, Date.now());
   }, [groupId, isSyncedGroup]);
 
-  /** Resolves to the number of notes that could not be sent. */
-  const drainOutbox = useCallback(async (): Promise<number> => {
-    if (!isSyncedGroup) return 0;
+  const drainOutbox = useCallback(async (): Promise<{ sent: number; failed: number }> => {
+    if (!isSyncedGroup) return { sent: 0, failed: 0 };
     // Asked for on every drain: the key ref is empty until it has loaded.
     const sealing = await circleSealing(groupId).catch(() => null);
-    if (!sealing) return 1;
-    const result = await drainGroupOutbox({
+    if (!sealing) return { sent: 0, failed: 1 };
+    return drainGroupOutbox({
       groupId,
       storage: storageClient,
       media: mediaClient,
@@ -763,8 +768,7 @@ export function useGroupSync({
       uploadBlob,
       broadcast: (wire) => socketRef.current?.send('ANNOTATION_UPSERT', wire),
       ...sealing,
-    }).catch(() => ({ failed: 1 }));
-    return result.failed;
+    }).catch(() => ({ sent: 0, failed: 1 }));
   }, [groupId, isSyncedGroup, notifyAuthRequired]);
 
   useEffect(() => {
@@ -789,7 +793,6 @@ export function useGroupSync({
     }
   }, []);
   const exchangeRef = useRef<CircleExchange | null>(null);
-  const chapterRef = useRef<number | undefined>(undefined);
 
   useEffect(() => {
     if (!doc || !isSyncedGroup) {
@@ -896,7 +899,16 @@ export function useGroupSync({
 
     if (!live) {
       let syncedAt = 0;
+      let triedAt = 0;
       let failures = 0;
+      /** The Circle's marker as of the last sync; null when it could not be read. */
+      let seenNews: string | null = null;
+      let newsAskedAt = 0;
+      let newsTimer: number | null = null;
+      const readNews = () => {
+        newsAskedAt = Date.now();
+        return fetchCircleNews(groupId).catch(() => null);
+      };
       let running: Promise<void> | null = null;
       let timer: number | null = null;
       const isStale = () => failures > 0 || Date.now() - syncedAt >= CIRCLE_STALE_MS;
@@ -918,14 +930,25 @@ export function useGroupSync({
         running = (async () => {
           setConnectionStatus('connecting');
           pulled = false;
+          triedAt = Date.now();
           await loadKey;
           await announceProfile();
-          const [unsent] = await Promise.all([
+          // Read before the notes are fetched, so one saved in between still counts as new.
+          let news = await readNews();
+          const [{ sent, failed: unsent }] = await Promise.all([
             drainOutbox(),
             sendProgress(),
             pullSequencer.runPull(),
           ]);
+          if (sent > 0 && pulled && !cancelled) {
+            // This device's own notes moved the marker. Catching up now, while the server is
+            // awake, keeps them from waking it again as if they were news.
+            pulled = false;
+            news = await readNews();
+            await pullSequencer.runPull();
+          }
           if (cancelled) return;
+          if (pulled) seenNews = news;
           if (syncedAt > 0) void refreshRoster();
           if (pulled) syncedAt = Date.now();
           setConnectionStatus(pulled ? 'connected' : 'offline');
@@ -944,15 +967,35 @@ export function useGroupSync({
       const ifStale = () => {
         if (isStale()) void exchange();
       };
+      const checkNews = async () => {
+        newsTimer = null;
+        // A sync that is under way or due soon brings the news along.
+        if (running || timer !== null || document.visibilityState === 'hidden') return;
+        // The server is having trouble: the retries above decide when to ask again.
+        if (failures > 0 && Date.now() - triedAt < CIRCLE_STALE_MS) return;
+        const news = await readNews();
+        if (cancelled) return;
+        if (news === null ? isStale() : news !== seenNews) void exchange();
+      };
+      /** Asks now, or once two minutes have passed. Without page turns nothing is asked. */
+      const pageTurned = () => {
+        if (syncedAt === 0 || newsTimer !== null) return;
+        const wait = Math.max(0, newsAskedAt + NEWS_CHECK_MS - Date.now());
+        newsTimer = window.setTimeout(() => void checkNews(), wait);
+      };
       const send = () => {
-        void drainOutbox().then((unsent) => {
+        void drainOutbox().then(({ failed }) => {
           // Tried again as soon as the reader is back.
-          if (unsent > 0) failures = Math.max(failures, 1);
+          if (failed > 0) failures = Math.max(failures, 1);
         });
         void sendProgress();
       };
       const onVisibility = () => {
-        if (document.visibilityState !== 'hidden') return ifStale();
+        if (document.visibilityState !== 'hidden') {
+          ifStale();
+          pageTurned();
+          return;
+        }
         // The device may not wake this page again, so nothing waits for its timer.
         if (timer !== null) window.clearTimeout(timer);
         timer = null;
@@ -965,9 +1008,7 @@ export function useGroupSync({
           // The first sync is about to take it along.
           if (syncedAt > 0 || timer === null) after(SEND_DELAY_MS);
         },
-        ifNewChapter: () => {
-          if (syncedAt > 0) ifStale();
-        },
+        pageTurned,
       };
       after(OPEN_DELAY_MS);
       document.addEventListener('visibilitychange', onVisibility);
@@ -976,6 +1017,7 @@ export function useGroupSync({
         cancelled = true;
         exchangeRef.current = null;
         if (timer !== null) window.clearTimeout(timer);
+        if (newsTimer !== null) window.clearTimeout(newsTimer);
         document.removeEventListener('visibilitychange', onVisibility);
         window.removeEventListener('online', ifStale);
         window.removeEventListener(SYNC_CURSORS_RESET, onSyncCursorsReset);
@@ -1114,8 +1156,6 @@ export function useGroupSync({
           display_name: profile?.display_name,
           color: profile?.color,
         });
-      if (chapterRef.current !== chapter_index) exchangeRef.current?.ifNewChapter();
-      chapterRef.current = chapter_index;
       return;
     }
     const timer = window.setTimeout(() => {
@@ -1136,6 +1176,11 @@ export function useGroupSync({
     }, 500);
     return () => window.clearTimeout(timer);
   }, [doc, groupId, userId, highWaterBlock, isSyncedGroup, runVoicePrefetch, progressPctRef, live]);
+
+  const pageBlock = currentBlock ?? highWaterBlock;
+  useEffect(() => {
+    exchangeRef.current?.pageTurned();
+  }, [pageBlock]);
 
   /** Notes are already safe on this device; without a live feature they go out in a batch. */
   const sendNotes = useCallback(async () => {
