@@ -26,6 +26,13 @@ import {
   type ServerRepository,
   type UserRecord,
 } from './db';
+import { parseMasterKey } from './libraryCrypto';
+import {
+  createDiskLibraryFiles,
+  createLibraryRoutes,
+  createR2LibraryFiles,
+  type LibraryFiles,
+} from './libraryRoutes';
 import { signR2Request } from './r2Signer';
 import {
   buildCircleCalendarFeed,
@@ -106,6 +113,11 @@ export interface MargeServerOptions {
   r2BucketUrl?: string;
   /** Injectable R2 configuration for tests. Falls back to the R2_* env vars. */
   r2Config?: R2Config;
+  /**
+   * Seals every reader's library key: 32 bytes as base64 or hex. Falls back to
+   * LIBRARY_MASTER_KEY. Without it, library sync is off.
+   */
+  libraryMasterKey?: string;
   /** Per-IP sliding-window limit per minute on /api/* routes (0 disables). Default 300. */
   rateLimitPerMinute?: number;
   /**
@@ -246,6 +258,17 @@ function normalizeEmail(raw: unknown): string | null {
   const email = raw.trim().toLowerCase();
   if (!email || email.length > 254 || !EMAIL_PATTERN.test(email)) return null;
   return email;
+}
+
+/** True for /api/blobs/library and anything under it, however the slash is written. */
+function isLibraryBlobPath(pathname: string): boolean {
+  let decoded = pathname;
+  try {
+    decoded = decodeURIComponent(pathname);
+  } catch {
+    // A malformed address is judged as it stands.
+  }
+  return /^\/api\/blobs\/+library(?:[\\/]|$)/i.test(decoded);
 }
 
 function isProduction(): boolean {
@@ -871,6 +894,14 @@ export function createMargeServer(options: MargeServerOptions = {}) {
     )}/${encodeURIComponent(key)}`;
   }
 
+  /** Like r2ObjectUrl, but "/" in the key stays a separator instead of becoming %2F. */
+  function r2NestedObjectUrl(key: string): string {
+    if (!r2Config) throw new Error('R2 is not configured');
+    return `${r2Config.endpoint.replace(/\/$/, '')}/${encodeURIComponent(
+      r2Config.bucket
+    )}/${key.split('/').map(encodeURIComponent).join('/')}`;
+  }
+
   /** Signs an R2 request and strips Host, which the HTTP client sets itself. */
   function signedR2Headers(
     method: string,
@@ -1476,6 +1507,36 @@ export function createMargeServer(options: MargeServerOptions = {}) {
     }
     rooms.delete(groupId);
   }
+
+  let libraryMasterKey: Buffer | null = null;
+  try {
+    libraryMasterKey = parseMasterKey(options.libraryMasterKey ?? process.env.LIBRARY_MASTER_KEY);
+  } catch (err) {
+    console.error('[marge-library] Library sync is off:', (err as Error).message);
+  }
+
+  /** The container's own disk is wiped when it sleeps, so production keeps books in R2 or nowhere. */
+  function libraryFiles(): LibraryFiles | null {
+    if (r2Config) {
+      return createR2LibraryFiles({
+        url: r2NestedObjectUrl,
+        headers: (method, targetUrl, body) => signedR2Headers(method, targetUrl, body),
+      });
+    }
+    if (options.r2BucketUrl ?? process.env.R2_BUCKET_URL) return null;
+    if (isProduction()) return null;
+    return createDiskLibraryFiles(blobsDir);
+  }
+
+  const libraryRoutes = createLibraryRoutes({
+    store: repo.library,
+    masterKey: libraryMasterKey,
+    files: libraryFiles(),
+    sessionUserId: (req) => userFromRequest(req)?.id ?? null,
+    readBody: readRawBody,
+  });
+  // Finishes deletions that a restart interrupted.
+  void libraryRoutes.drainTrash();
 
   const rateLimitPerMinute = options.rateLimitPerMinute ?? 300;
   const rateBuckets = new Map<string, number[]>();
@@ -6726,6 +6787,15 @@ export function createMargeServer(options: MargeServerOptions = {}) {
         } catch {
           sendJson(res, 200, { transcript: null, provider: 'none' });
         }
+        return;
+      }
+
+      if (await libraryRoutes.handle(req, res, url)) return;
+
+      // Synced books live beside the shared files but are private to one account. This route
+      // answers anyone who knows a name, so it never touches them.
+      if (isLibraryBlobPath(pathname)) {
+        sendJson(res, 404, { error: 'Blob not found' });
         return;
       }
 

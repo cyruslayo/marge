@@ -68,6 +68,7 @@ export function BookMetaSheet({ open, doc, onClose, onChanged }: BookMetaSheetPr
         author: doc.author,
         language: doc.language,
         cover_asset_id: written.asset_id,
+        edited: true,
       });
       setCoverAssetId(written.asset_id);
       setNotice('Cover updated.');
@@ -103,6 +104,7 @@ export function BookMetaSheet({ open, doc, onClose, onChanged }: BookMetaSheetPr
           author: nextAuthor,
           language: doc.language,
           cover_asset_id: coverAssetId,
+          edited: true,
         });
       }
       await onChanged();

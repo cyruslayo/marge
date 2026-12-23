@@ -1,5 +1,7 @@
+import type { CoverRecord } from '../core/librarySync/records';
 import type { ReactionOp } from '../core/reactionCrdt';
 import type { Annotation, CanonicalDocument, ResolvedPiece } from '../core/types';
+import type { LibraryOperation } from './librarySyncStorage';
 
 export type StorageMode = 'opfs' | 'memory';
 
@@ -38,6 +40,8 @@ export interface DocumentMetaInput {
   created_at?: number;
   /** Set only for a book bundled with the app. */
   sample_id?: string;
+  /** Set for a manuscript received from a circle host. It is not the reader's to sync. */
+  from_circle?: boolean;
 }
 
 /** EPUB facts recorded per book. Progress is not part of this. */
@@ -46,6 +50,8 @@ export interface DocumentMetaFieldsInput {
   author?: string | null;
   language?: string | null;
   cover_asset_id?: string | null;
+  /** The reader made this change, rather than an import. */
+  edited?: boolean;
 }
 
 export interface UpdateReadingStatsInput {
@@ -960,7 +966,13 @@ export interface StorageRpcMap {
   undoReadingImport: {
     params: { batch_id: string };
     result: ReadingImportUndoResult;
-  };}
+  };
+  /** One library sync operation; see librarySyncStorage.ts for each. */
+  library: {
+    params: { op: LibraryOperation; input: unknown };
+    result: unknown;
+  };
+}
 
 export interface IngestEpubResult {
   cts_hash: string;
@@ -1019,5 +1031,33 @@ export interface MediaRpcMap {
   evictOldAudio: {
     params: { maxBytes?: number };
     result: { deletedFiles: string[]; remainingBytes: number };
+  };
+  packBook: {
+    params: { cts_hash: string; opfs_cts_path: string };
+    result: { bytes: Uint8Array; parts: string[] };
+  };
+  makeCover: {
+    params: { cts_hash: string; opfs_cts_path: string; asset_id: string };
+    result: CoverRecord | null;
+  };
+  saveCover: {
+    params: { cts_hash: string; cover: CoverRecord };
+    result: undefined;
+  };
+  downloadedParts: {
+    params: { package_id: string; parts: string[] };
+    result: number[];
+  };
+  savePart: {
+    params: { package_id: string; index: number; sha256: string; bytes: Uint8Array };
+    result: undefined;
+  };
+  unpackBook: {
+    params: { package_id: string; cts_hash: string; bytes: number; parts: string[] };
+    result: { opfs_cts_path: string; total_blocks: number; shingle_signature: number[] };
+  };
+  forgetParts: {
+    params: { package_id?: string };
+    result: undefined;
   };
 }

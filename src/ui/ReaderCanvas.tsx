@@ -240,6 +240,9 @@ export function ReaderCanvas({
     };
   }, [bumpLayout]);
 
+  /** The page the saved place was last restored to. */
+  const restoredPageRef = useRef<number | null>(null);
+
   useLayoutEffect(() => {
     if (!isPaginated || pageWidth <= 0) return;
     const articleEl = articleRef.current;
@@ -248,6 +251,7 @@ export function ReaderCanvas({
     const measuredTotal = computePageCount(articleEl.scrollWidth, pageWidth, PAGE_GAP_PX);
     const pending = pendingPageTargetRef.current;
     let resolvedPage: number | undefined;
+    restoredPageRef.current = null;
 
     if (pending !== null) {
       pendingPageTargetRef.current = null;
@@ -293,6 +297,7 @@ export function ReaderCanvas({
           first,
           Math.min(last, measuredTotal - 1)
         );
+        restoredPageRef.current = resolvedPage;
       }
     }
 
@@ -373,6 +378,10 @@ export function ReaderCanvas({
     const frame = requestAnimationFrame(() => {
       const articleEl = articleRef.current;
       if (!articleEl || pendingPageTargetRef.current !== null) return;
+      // Put here by a new measurement, not by the reader. Pages shift while pictures load, and
+      // saving a passing layout would lose the place it was meant to keep.
+      if (restoredPageRef.current === currentPage) return;
+      restoredPageRef.current = null;
       const trackLeft = articleEl.getBoundingClientRect().left;
       const first = Array.from(
         articleEl.querySelectorAll<HTMLElement>('[data-block-index]')

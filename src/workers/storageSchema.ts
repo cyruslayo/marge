@@ -196,7 +196,56 @@ CREATE TABLE IF NOT EXISTS document_meta (
   cover_asset_id TEXT,
   progress_pct REAL,
   finished_at INTEGER,
-  last_opened_at INTEGER
+  last_opened_at INTEGER,
+  -- When the reader last edited the title, author or cover themselves.
+  details_edited_at INTEGER
+);
+
+-- Manuscripts received from a circle host. They belong to the host, so they never sync.
+CREATE TABLE IF NOT EXISTS circle_books (
+  cts_hash TEXT PRIMARY KEY
+);
+
+-- Library sync, per account used on this device (see librarySyncStorage.ts).
+CREATE TABLE IF NOT EXISTS library_accounts (
+  user_id TEXT PRIMARY KEY,
+  library_id TEXT,
+  enabled INTEGER NOT NULL DEFAULT 0,
+  asked INTEGER NOT NULL DEFAULT 0,
+  cursor INTEGER NOT NULL DEFAULT 0,
+  last_full_at INTEGER NOT NULL DEFAULT 0,
+  last_synced_at INTEGER
+);
+
+-- The last version of each record shared with the server.
+CREATE TABLE IF NOT EXISTS library_records (
+  user_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  id TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  data TEXT NOT NULL,
+  PRIMARY KEY (user_id, kind, id)
+);
+
+CREATE TABLE IF NOT EXISTS library_books (
+  user_id TEXT NOT NULL,
+  cts_hash TEXT NOT NULL,
+  skip TEXT,
+  had_local INTEGER NOT NULL DEFAULT 0,
+  gone INTEGER NOT NULL DEFAULT 0,
+  package_id TEXT,
+  package_bytes INTEGER NOT NULL DEFAULT 0,
+  problem TEXT,
+  PRIMARY KEY (user_id, cts_hash)
+);
+
+-- Details that lost a merge, kept so that nothing the reader typed is gone for good.
+CREATE TABLE IF NOT EXISTS library_kept (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id TEXT NOT NULL,
+  cts_hash TEXT NOT NULL,
+  data TEXT NOT NULL,
+  kept_at INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS sync_outbox (
@@ -397,7 +446,7 @@ CREATE INDEX IF NOT EXISTS idx_imported_highlights_external
 // highlights (additive tables in SCHEMA_MIGRATION_SQL; see section at end
 // of this file for their builders). Existing rows/tables are untouched.
 // v9: passages spanning several blocks (continuation columns).
-export const CURRENT_SCHEMA_VERSION = 9;
+export const CURRENT_SCHEMA_VERSION = 10;
 
 export interface MigrationDbLike {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -476,6 +525,15 @@ export function runSchemaMigrations(db: MigrationDbLike): void {
       db.exec(`ALTER TABLE local_resolved_anchors ADD COLUMN ${col.name} ${col.def}`);
     }
   }
+  // v10: when the reader edited a book's details, so sync can tell an edit from an import.
+  const metaCols = db.exec({
+    sql: 'PRAGMA table_info(document_meta)',
+    rowMode: 'object',
+    returnValue: 'resultRows',
+  }) as Array<{ name?: string }>;
+  if (!metaCols.some((c) => c.name === 'details_edited_at')) {
+    db.exec('ALTER TABLE document_meta ADD COLUMN details_edited_at INTEGER');
+  }
   // v7: monotonic outbox ordering. Ordering by created_at alone let same-ms
   // entries reorder intents (`del:<id>` sorted before `upsert:<id>`), and a
   // re-enqueued op kept its original position. enqueue_seq is assigned at every
@@ -529,7 +587,11 @@ export function buildUpsertDocumentSql(doc: DocumentMetaInput, now = Date.now())
       INSERT INTO documents (cts_hash, title, opfs_cts_path, total_blocks, shingle_signature, created_at)
       VALUES (?, ?, ?, ?, ?, ?)
       ON CONFLICT(cts_hash) DO UPDATE SET
-        title = excluded.title,
+        -- Importing the same file again must not undo a title the reader typed.
+        title = CASE WHEN EXISTS (
+          SELECT 1 FROM document_meta m
+          WHERE m.cts_hash = documents.cts_hash AND m.details_edited_at IS NOT NULL
+        ) THEN documents.title ELSE excluded.title END,
         opfs_cts_path = excluded.opfs_cts_path,
         total_blocks = excluded.total_blocks,
         shingle_signature = excluded.shingle_signature
@@ -702,16 +764,44 @@ export const SQL_LIST_DOCUMENTS_MISSING_META = `
   ORDER BY d.created_at DESC
 `;
 
-/** Writes only the EPUB facts. The progress columns are left alone. */
+/** The reader changed this book's details. */
+export function buildStampDetailsEditedSql(ctsHash: string, now = Date.now()): SqlQuery {
+  return {
+    sql: `
+      INSERT INTO document_meta (cts_hash, details_edited_at) VALUES (?, ?)
+      ON CONFLICT(cts_hash) DO UPDATE SET details_edited_at = excluded.details_edited_at
+    `,
+    params: [ctsHash, now],
+  };
+}
+
+export function buildMarkCircleBookSql(ctsHash: string): SqlQuery {
+  return { sql: 'INSERT OR IGNORE INTO circle_books (cts_hash) VALUES (?)', params: [ctsHash] };
+}
+
+/** The reader added their own copy of the file. */
+export function buildUnmarkCircleBookSql(ctsHash: string): SqlQuery {
+  return { sql: 'DELETE FROM circle_books WHERE cts_hash = ?', params: [ctsHash] };
+}
+
+/**
+ * Writes only the EPUB facts. The progress columns are left alone, and so are an author and
+ * cover the reader edited, unless this is such an edit.
+ */
 export function buildUpsertDocumentMetaSql(input: DocumentMetaFieldsInput): SqlQuery {
+  const keepEdited = (column: string) =>
+    input.edited
+      ? `excluded.${column}`
+      : `CASE WHEN document_meta.details_edited_at IS NULL
+           THEN excluded.${column} ELSE document_meta.${column} END`;
   return {
     sql: `
       INSERT INTO document_meta (cts_hash, author, language, cover_asset_id)
       VALUES (?, ?, ?, ?)
       ON CONFLICT(cts_hash) DO UPDATE SET
-        author = excluded.author,
+        author = ${keepEdited('author')},
         language = excluded.language,
-        cover_asset_id = excluded.cover_asset_id
+        cover_asset_id = ${keepEdited('cover_asset_id')}
     `,
     params: [
       input.cts_hash,

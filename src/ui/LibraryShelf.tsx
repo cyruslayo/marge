@@ -103,6 +103,10 @@ const RecallSearchSheet = lazy(() =>
 const FromYourMarginsSheet = lazy(() =>
   import('./FromYourMarginsSheet').then((m) => ({ default: m.FromYourMarginsSheet }))
 );
+import type { CloudBook } from '../workers/librarySyncStorage';
+import { CloudBookCard } from './CloudBookCard';
+import { LibrarySyncPanel } from './LibrarySyncPanel';
+import type { LibrarySyncView } from './useLibrarySync';
 import { useBookDelete, useFinishPendingBookDeletions } from './useBookDelete';
 import { useMetaBackfill } from './useMetaBackfill';
 import { FEATURES } from '../config/features';
@@ -119,6 +123,13 @@ const TOAST_THEME = {
   '--reader-accent': '#92400e',
 } as CSSProperties;
 
+const NO_CLOUD_BOOKS: CloudBook[] = [];
+
+/** A book kept with the account that is not on this device. */
+function isCloudBook(doc: StoredDocumentWithProgress): doc is CloudBook {
+  return 'package_id' in doc;
+}
+
 interface LibraryShelfProps {
   documents: StoredDocumentWithProgress[];
   /** Null until storage has answered. */
@@ -129,6 +140,9 @@ interface LibraryShelfProps {
   loading: boolean;
   onOpenBook: (doc: StoredDocumentWithProgress) => void;
   onOpenBookAtBlock?: (doc: StoredDocumentWithProgress, blockIndex: number) => void;
+  /** Library sync, when the reader is signed in and it is available. */
+  librarySync?: LibrarySyncView | null;
+  onDownloadBook?: (ctsHash: string) => void;
   onShareBook: (doc: StoredDocumentWithProgress) => void;
   /** Starts the normal join flow for a Discover club. */
   onJoinClub?: (groupId: string) => void;
@@ -188,6 +202,8 @@ export function LibraryShelf({
   loading,
   onOpenBook,
   onOpenBookAtBlock,
+  librarySync,
+  onDownloadBook,
   onShareBook,
   onJoinClub,
   onJoinInvite,
@@ -410,8 +426,10 @@ export function LibraryShelf({
   useEffect(() => () => window.clearTimeout(dragEndTimer.current), []);
   const { removeBooks, pendingHidden, toast, undo, dismiss } = useBookDelete({
     onChanged: onDocumentsChanged,
+    synced: librarySync?.state.account?.enabled === true,
   });
   const { sort, filter, view } = prefs;
+  const cloudBooks = librarySync?.state.shelf?.cloud ?? NO_CLOUD_BOOKS;
 
   const personalBookCount = documents.filter((doc) => !doc.sample_id).length;
   const guestBookLimitReached = !me?.user && personalBookCount >= 2;
@@ -461,9 +479,14 @@ export function LibraryShelf({
 
   const shelfDocs = useMemo(() => {
     const live = documents.filter((doc) => !pendingHidden.has(doc.cts_hash));
-    if (!activeShelf) return live;
-    return live.filter((doc) => (bookShelfMap[doc.cts_hash] ?? []).includes(activeShelf));
-  }, [documents, pendingHidden, activeShelf, bookShelfMap]);
+    if (activeShelf) {
+      return live.filter((doc) => (bookShelfMap[doc.cts_hash] ?? []).includes(activeShelf));
+    }
+    // Nothing here can be removed or sorted onto a shelf until it is on this device.
+    if (selecting || cloudBooks.length === 0) return live;
+    const here = new Set(documents.map((doc) => doc.cts_hash));
+    return [...live, ...cloudBooks.filter((book) => !here.has(book.cts_hash))];
+  }, [documents, pendingHidden, activeShelf, bookShelfMap, cloudBooks, selecting]);
 
   // Circle membership lives in localStorage and changes without a reload of the documents, so
   // it is read on every render. The key makes the memos below notice a book joining a circle.
@@ -515,11 +538,12 @@ export function LibraryShelf({
   const defaultMode =
     !search.trim() && filter === DEFAULT_LIBRARY_PREFS.filter && sort === DEFAULT_LIBRARY_PREFS.sort;
   const showHero = defaultMode && !selecting;
-  const heroDoc = showHero ? (visible[0] ?? null) : null;
-  const listDocs = showHero ? visible.slice(1) : visible;
+  // A book still to be downloaded leads the list instead: there is nothing to resume yet.
+  const heroDoc = showHero && visible[0] && !isCloudBook(visible[0]) ? visible[0] : null;
+  const listDocs = heroDoc ? visible.slice(1) : visible;
   const heroProgress = heroDoc ? progressOf(heroDoc) : 0;
   const readingSummary = formatReadingSummary(readingStats);
-  const libraryCount = documents.length + companionRecords.length;
+  const libraryCount = documents.length + cloudBooks.length + companionRecords.length;
   // Arranging one or two books is noise, but a saved sort, filter or shelf must stay reachable.
   const showViewMenu = libraryCount >= 3 || shelves.length > 0 || !defaultMode || selecting;
   const listedCount = listDocs.length + visibleCompanions.length;
@@ -547,6 +571,19 @@ export function LibraryShelf({
     setSelecting(false);
     setSelected(new Set());
   }, []);
+
+  function cloudCard(book: CloudBook, cardView: 'grid' | 'list') {
+    return (
+      <CloudBookCard
+        key={book.cts_hash}
+        book={book}
+        view={cardView}
+        progress={librarySync?.state.downloads[book.cts_hash]}
+        failed={librarySync?.state.failed[book.cts_hash]}
+        onDownload={(b) => onDownloadBook?.(b.cts_hash)}
+      />
+    );
+  }
 
   function shelfCount(shelfId: string): number {
     return documents.filter((doc) => (bookShelfMap[doc.cts_hash] ?? []).includes(shelfId)).length;
@@ -1507,7 +1544,10 @@ export function LibraryShelf({
                 </div>
               ) : view === 'list' ? (
                 <div className="space-y-2.5">
-                  {listDocs.map((doc) => (
+                  {listDocs.map((doc) =>
+                    isCloudBook(doc) ? (
+                      cloudCard(doc, 'list')
+                    ) : (
                     <BookListRow
                       key={doc.cts_hash}
                       doc={doc}
@@ -1525,7 +1565,8 @@ export function LibraryShelf({
                       bookmarks={bookmarksByDoc[doc.cts_hash]}
                       onOpenBookmark={openBookmark}
                     />
-                  ))}
+                    )
+                  )}
                   {visibleCompanions.map((record) => (
                     <CompanionBookCard
                       key={`companion-${record.id}`}
@@ -1537,7 +1578,10 @@ export function LibraryShelf({
                 </div>
               ) : (
                 <div className="grid gap-3 sm:grid-cols-2">
-                  {listDocs.map((doc) => (
+                  {listDocs.map((doc) =>
+                    isCloudBook(doc) ? (
+                      cloudCard(doc, 'grid')
+                    ) : (
                     <BookCard
                       key={doc.cts_hash}
                       doc={doc}
@@ -1555,7 +1599,8 @@ export function LibraryShelf({
                       bookmarks={bookmarksByDoc[doc.cts_hash]}
                       onOpenBookmark={openBookmark}
                     />
-                  ))}
+                    )
+                  )}
                   {visibleCompanions.map((record) => (
                     <CompanionBookCard
                       key={`companion-${record.id}`}
@@ -1797,6 +1842,26 @@ export function LibraryShelf({
             </div>
           )}
 
+          {librarySync && (
+            <LibrarySyncPanel
+              sync={{
+                ...librarySync,
+                // The question is a sheet of its own.
+                askToTurnOn: async () => {
+                  await librarySync.askToTurnOn();
+                  setInfoOpen(false);
+                },
+              }}
+              onSignIn={
+                onOpenAccount &&
+                (() => {
+                  setInfoOpen(false);
+                  onOpenAccount('Sign in again to keep your library in sync');
+                })
+              }
+            />
+          )}
+
           <div className="rounded-2xl border border-stone-200 bg-white p-4 space-y-2">
             <div className="flex items-center justify-between gap-2">
               <span className="text-sm font-medium text-stone-800">Device Storage</span>
@@ -1812,7 +1877,9 @@ export function LibraryShelf({
             </div>
             <p className="text-xs leading-relaxed text-stone-600">
               {canImport
-                ? 'Books, margin notes, and voice memos are saved privately in your browser’s local storage and work offline.'
+                ? librarySync?.state.account?.enabled
+                  ? 'Everything is saved in this browser and works offline. Your books and page are also kept with your account.'
+                  : 'Books, margin notes, and voice memos are saved privately in your browser’s local storage and work offline.'
                 : 'Persistent offline storage is unavailable in this browser context. Data will reset when you close the tab.'}
             </p>
           </div>

@@ -24,6 +24,7 @@ import { linkRecordAndPlaceQuotes } from './CompanionBooks';
 import { LibraryShelf } from './LibraryShelf';
 import type { PendingJump } from './ReaderView';
 import { loadSampleBook } from './sampleBook';
+import { useLibrarySync } from './useLibrarySync';
 import { detectStandalone } from './usePwaInstall';
 
 const AllNotes = lazy(() => import('./AllNotes').then((m) => ({ default: m.AllNotes })));
@@ -31,6 +32,9 @@ const AuthSheet = lazy(() => import('./AuthSheet').then((m) => ({ default: m.Aut
 const GroupSheet = lazy(() => import('./GroupSheet').then((m) => ({ default: m.GroupSheet })));
 const LandingPage = lazy(() =>
   import('./LandingPage').then((m) => ({ default: m.LandingPage }))
+);
+const LibrarySyncSheet = lazy(() =>
+  import('./LibrarySyncSheet').then((m) => ({ default: m.LibrarySyncSheet }))
 );
 const Notebook = lazy(() => import('./Notebook').then((m) => ({ default: m.Notebook })));
 const ReaderView = lazy(() => import('./ReaderView').then((m) => ({ default: m.ReaderView })));
@@ -389,6 +393,11 @@ export default function App() {
 
   const documentsRef = useRef<StoredDocumentWithProgress[]>([]);
   documentsRef.current = documents;
+  // Counts taps that open a book, so one that finishes late does not override a newer one.
+  const openTicketRef = useRef(0);
+  const onShelfRef = useRef(false);
+  onShelfRef.current =
+    !activeBook && !notesView && !showLanding && !joinGroupId && !shareDoc;
   const activeBookRef = useRef<StoredDocumentWithProgress | null>(null);
   activeBookRef.current = activeBook;
 
@@ -397,6 +406,14 @@ export default function App() {
     setDocuments(list);
     return list;
   }, []);
+
+  const librarySync = useLibrarySync({
+    accountId: me?.user?.id ?? null,
+    storageReady: storage?.storageMode === 'opfs' && !loading,
+    documents,
+    refreshDocuments,
+  });
+  const { settlePlace, dismissElsewhere, view: syncView } = librarySync;
 
   /** Reopens the book named in the address, if it is on the shelf. */
   const openFromHash = useCallback((docs: StoredDocumentWithProgress[]) => {
@@ -533,6 +550,9 @@ export default function App() {
       }
       setActiveGroupId(resolvedGroupId);
       setShowLanding(false);
+      openTicketRef.current += 1;
+      // The book opens at the latest place, so an earlier offer to go there is spent.
+      dismissElsewhere();
 
       const targetHash = '#read/' + encodeURIComponent(doc.cts_hash);
       const nextState: HistoryState = {
@@ -547,7 +567,39 @@ export default function App() {
       }
       setActiveBook(doc);
     },
-    []
+    [dismissElsewhere]
+  );
+
+  /** Opens a book from the shelf, at the page another device may have just left. */
+  const openFromShelf = useCallback(
+    async (doc: StoredDocumentWithProgress) => {
+      const wait = settlePlace();
+      if (!wait) {
+        openBook(doc);
+        return;
+      }
+      const ticket = ++openTicketRef.current;
+      await wait;
+      const docs = await refreshDocuments().catch(() => documentsRef.current);
+      // Only the latest tap counts, and only if the reader is still on the shelf.
+      if (ticket !== openTicketRef.current || !onShelfRef.current) return;
+      openBook(docs.find((d) => d.cts_hash === doc.cts_hash) ?? doc);
+    },
+    [openBook, refreshDocuments, settlePlace]
+  );
+
+  /** Fetches a book kept with the account, then opens it if the reader is still waiting for it. */
+  const downloadAndOpen = useCallback(
+    async (ctsHash: string) => {
+      if (!syncView) return;
+      const ticket = ++openTicketRef.current;
+      if (!(await syncView.download(ctsHash))) return;
+      const docs = await refreshDocuments();
+      if (ticket !== openTicketRef.current || !onShelfRef.current) return;
+      const doc = docs.find((d) => d.cts_hash === ctsHash);
+      if (doc) openBook(doc);
+    },
+    [openBook, refreshDocuments, syncView]
   );
 
   /** Loads the sample book from the landing page and opens it, or falls back to the shelf. */
@@ -773,6 +825,34 @@ export default function App() {
     </Suspense>
   );
 
+  const elsewhere = librarySync.elsewhere;
+  const placeToast =
+    activeBook && elsewhere?.cts_hash === activeBook.cts_hash ? (
+      <div
+        role="status"
+        className="fixed inset-x-4 bottom-[calc(5rem+env(safe-area-inset-bottom,0px))] z-[60] mx-auto flex max-w-sm items-center gap-2 rounded-2xl border border-stone-700 bg-stone-900 py-2 pl-4 pr-2 text-sm text-white shadow-lg"
+      >
+        <span className="min-w-0 flex-1">You read on in this book on another device.</span>
+        <button
+          type="button"
+          onClick={() => {
+            setPendingJump({ blockIndex: elsewhere.block_index });
+            dismissElsewhere();
+          }}
+          className="min-h-[44px] shrink-0 rounded-xl bg-white px-3 text-xs font-semibold text-stone-900 hover:bg-stone-100 cursor-pointer"
+        >
+          Go there
+        </button>
+        <button
+          type="button"
+          onClick={dismissElsewhere}
+          className="min-h-[44px] shrink-0 rounded-xl px-3 text-xs font-medium text-stone-200 hover:text-white cursor-pointer"
+        >
+          Stay
+        </button>
+      </div>
+    ) : null;
+
   if (activeBook) {
     return (
       <>
@@ -796,6 +876,7 @@ export default function App() {
           />
         </Suspense>
         {accessSheets}
+        {placeToast}
         {swToast}
       </>
     );
@@ -860,7 +941,9 @@ export default function App() {
         retrying={retrying}
         onRetryStorage={() => void retryStorage()}
         loading={loading}
-        onOpenBook={(doc) => openBook(doc)}
+        onOpenBook={(doc) => void openFromShelf(doc)}
+        librarySync={syncView}
+        onDownloadBook={(ctsHash) => void downloadAndOpen(ctsHash)}
         onOpenBookAtBlock={openNoteInBook}
         onOpenNotes={openNotes}
         onShareBook={requestShare}
@@ -877,6 +960,16 @@ export default function App() {
       />
 
       {accessSheets}
+
+      {librarySync.question && !authOpen && !upgradeOpen && !joinGroupId && !shareDoc && (
+        <Suspense fallback={null}>
+          <LibrarySyncSheet
+            question={librarySync.question}
+            onAnswer={librarySync.answer}
+            onClose={librarySync.postpone}
+          />
+        </Suspense>
+      )}
 
       {Boolean(joinGroupId || shareDoc) && (
         <Suspense fallback={null}>

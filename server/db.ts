@@ -6,6 +6,7 @@ import {
   createAuthorFeedbackMethods,
   type AuthorFeedbackRepositoryMethods,
 } from './authorFeedbackDb';
+import { createLibraryStore, type LibraryStore } from './libraryDb';
 import { isEncryptedEnvelope } from '../src/core/e2ee';
 import { isSameAnchorPosition, sanitizeContinuation } from '../src/core/passage';
 
@@ -915,6 +916,8 @@ export interface ServerRepository extends AuthorFeedbackRepositoryMethods {
   getSession(tokenHash: string, now?: number): AuthSessionRecord | null;
   deleteSession(tokenHash: string): void;
   linkGuestUser(guestUserId: string, userId: string): void;
+  /** Synced libraries. Everything in it is sealed by the route layer. */
+  library: LibraryStore;
   /** Round-trips a trivial query so /api/health can prove SQLite is alive. */
   ping(): boolean;
   close(): void;
@@ -4497,6 +4500,8 @@ export function createServerRepository(
     },
 
     ...createAuthorFeedbackMethods(db),
+
+    library: createLibraryStore(db),
 
     ping() {
       const row = db.prepare('SELECT 1 AS ok').get() as { ok?: number } | undefined;

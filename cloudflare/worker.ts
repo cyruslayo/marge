@@ -27,6 +27,7 @@ export interface Env {
   R2_ACCESS_KEY_ID?: string;
   R2_SECRET_ACCESS_KEY?: string;
   MARGE_TELEMETRY_PEPPER?: string;
+  LIBRARY_MASTER_KEY?: string;
   TURN_URLS?: string;
   TURN_USERNAME?: string;
   TURN_CREDENTIAL?: string;
@@ -56,6 +57,8 @@ export function containerEnv(env: Env): Record<string, string> {
     'TURN_CREDENTIAL',
     'OPENAI_API_KEY',
     'MARGE_TELEMETRY_PEPPER',
+    // Without it library sync is off. Changing it makes every synced library unreadable.
+    'LIBRARY_MASTER_KEY',
   ] as const;
 
   const vars: Record<string, string> = {

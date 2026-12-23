@@ -37,6 +37,7 @@ jobs:
       - name: Build
         env:
           VITE_GOOGLE_CLIENT_ID: ${{ vars.VITE_GOOGLE_CLIENT_ID }}
+          VITE_LIBRARY_SYNC: ${{ vars.VITE_LIBRARY_SYNC }}
         run: |
           if [ "${{ inputs.environment }}" = "staging" ]; then
             npm run build:staging

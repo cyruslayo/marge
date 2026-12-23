@@ -65,6 +65,7 @@ npx wrangler secret put TURN_URLS
 npx wrangler secret put TURN_USERNAME
 npx wrangler secret put TURN_CREDENTIAL
 npx wrangler secret put OPENAI_API_KEY
+npx wrangler secret put LIBRARY_MASTER_KEY       # only with library sync, see below
 npx wrangler secret put MARGE_TELEMETRY_PEPPER   # optional; set before first Author Beta v2 telemetry, never rotate casually
 ```
 
@@ -128,6 +129,7 @@ on your machine.
    - secret `CLOUDFLARE_API_TOKEN`
    - secret `CLOUDFLARE_ACCOUNT_ID`
    - variable `VITE_GOOGLE_CLIENT_ID` (baked into that environment's build)
+   - variable `VITE_LIBRARY_SYNC`, set to `1` to turn library sync on (see [Library sync](#library-sync))
 3. Run it from Actions → **Deploy** → Run workflow and pick the environment,
    or from the CLI:
 
@@ -141,6 +143,28 @@ The workflow runs `npm ci`, builds with `npm run build:staging` for staging or
 `--env staging` for staging). Buckets (`wrangler r2 bucket create`) and Worker
 secrets (`wrangler secret put`) still need to be created once; those commands
 do not need Docker.
+
+## Library sync
+
+Off unless both are set. The server alone changes nothing readers see.
+
+1. `LIBRARY_MASTER_KEY`, a Worker secret of 32 random bytes in base64. Create it once per
+   environment and never reuse staging's in production:
+
+   ```sh
+   node -e "console.log(require('node:crypto').randomBytes(32).toString('base64'))"
+   npx wrangler secret put LIBRARY_MASTER_KEY --env staging   # leave out --env for production
+   ```
+
+   **Save it in a password manager before anyone uses sync. Never change it afterwards.** It
+   unlocks every reader's synced library and is not in the database or its backups. If it is lost,
+   the synced copies cannot be opened again. Books on readers' devices are not affected.
+
+2. `VITE_LIBRARY_SYNC=1` as a GitHub environment variable, or in `.env.staging` for a local
+   deploy. It is baked in at build time, so deploy again after changing it.
+
+It also needs the `R2_*` secrets: without them the server refuses book uploads. Update the
+landing and privacy pages before turning it on in production: they say books are never uploaded.
 
 ## Staging
 

@@ -209,7 +209,7 @@ export function GroupSheet({
     return null;
   }, [documents, joinMeta]);
 
-  async function ingestBytesAndSave(bytes: Uint8Array, filename: string) {
+  async function ingestBytesAndSave(bytes: Uint8Array, filename: string, fromCircle = false) {
     const ingested = await mediaClient.ingestDocument(bytes, filename);
     await storageClient.upsertDocument({
       cts_hash: ingested.cts_hash,
@@ -217,6 +217,7 @@ export function GroupSheet({
       opfs_cts_path: ingested.opfs_cts_path,
       total_blocks: ingested.total_blocks,
       shingle_signature: ingested.shingle_signature,
+      from_circle: fromCircle,
     });
     await storageClient.upsertDocumentMeta({
       cts_hash: ingested.cts_hash,
@@ -479,7 +480,7 @@ export function GroupSheet({
       const buf = await downloadBlob(manuscriptKey, joinMeta.id);
       const bytes = new Uint8Array(buf);
       const filename = manuscriptKey.split('/').pop() || 'manuscript.epub';
-      const { doc } = await ingestBytesAndSave(bytes, filename);
+      const { doc } = await ingestBytesAndSave(bytes, filename, true);
       if (fresh.cts_hash && doc.cts_hash !== fresh.cts_hash) {
         throw new Error('Downloaded manuscript does not match the current draft. Please try again.');
       }
