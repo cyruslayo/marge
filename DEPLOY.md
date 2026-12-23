@@ -162,8 +162,13 @@ an open connection keeps the server awake.
 
 | Setting (`vars` in `wrangler.jsonc`) | Production | Staging |
 | --- | --- | --- |
-| `SERVER_HOURS_PER_MONTH` | 25 | 20 |
+| `SERVER_HOURS_PER_MONTH` | 14 | 8 |
 | `STORAGE_LIMIT_GB` | 6 | 2 |
+
+The server is Cloudflare's `basic` size (1 GiB of memory), so the 25 GiB-hours included are 25 hours
+awake. A 512 MiB server would double that, but Cloudflare refuses custom sizes under 1 vCPU with the
+scheduling this app uses. Its newer `durable_object` scheduling allows them, but needs a replacement
+container application and Durable Object class.
 
 - **At the hours limit** the server stays asleep until older days drop out of the count. Reading,
   notes and highlights go on working. Notes wait on the device and are sent later. Signed Paystack

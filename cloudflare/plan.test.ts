@@ -7,10 +7,16 @@ const PLAN = { memoryGiBHours: 25, diskGBHours: 200, storageGB: 10 };
 /** Room for deploys, the payment reserve, backups and other projects. */
 const SHARE = 0.9;
 
+/** Cloudflare's named sizes that a Marge server could use. It refuses custom ones under 1 vCPU. */
+const SIZES: Record<string, { memoryGiB: number; diskGB: number }> = {
+  basic: { memoryGiB: 1, diskGB: 4 },
+  'standard-1': { memoryGiB: 4, diskGB: 8 },
+};
+
 interface Environment {
   vars: { SERVER_HOURS_PER_MONTH: string; STORAGE_LIMIT_GB: string };
   containers: Array<{
-    instance_type: { vcpu: number; memory_mib: number; disk_mb: number };
+    instance_type: string;
     max_instances: number;
   }>;
 }
@@ -37,8 +43,8 @@ describe('the settings in wrangler.jsonc stay inside the $5 plan', () => {
   });
 
   it('keeps server memory and disk under the allowance, together', () => {
-    const memory = total((env, hours) => (env.containers[0].instance_type.memory_mib / 1024) * hours);
-    const disk = total((env, hours) => (env.containers[0].instance_type.disk_mb / 1000) * hours);
+    const memory = total((env, hours) => SIZES[env.containers[0].instance_type].memoryGiB * hours);
+    const disk = total((env, hours) => SIZES[env.containers[0].instance_type].diskGB * hours);
     expect(memory).toBeLessThanOrEqual(PLAN.memoryGiBHours * SHARE);
     expect(disk).toBeLessThanOrEqual(PLAN.diskGBHours * SHARE);
   });
@@ -49,10 +55,9 @@ describe('the settings in wrangler.jsonc stay inside the $5 plan', () => {
     );
   });
 
-  it('gives each vCPU the 3 GiB of memory Cloudflare asks for', () => {
+  it('uses a server size Cloudflare accepts and Marge fits in', () => {
     for (const env of environments) {
-      const { vcpu, memory_mib } = env.containers[0].instance_type;
-      expect(memory_mib / 1024 / vcpu).toBeGreaterThanOrEqual(3);
+      expect(Object.keys(SIZES)).toContain(env.containers[0].instance_type);
     }
   });
 });
