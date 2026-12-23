@@ -15,6 +15,7 @@ import {
   isSameAnchorPosition,
   localPassageFields,
   passageFields,
+  isCompleteAnchor,
   resolvePassage,
 } from '../core/passage';
 import { hlcStrictlyAfter, nextLocalHlcAbove, observeLocalHlc } from '../core/hlc';
@@ -240,6 +241,17 @@ export async function decryptAnnotationWire(
   }
 }
 
+/** How to open a circle's notes; undefined when this device has no key for it. */
+export async function circleOpening(
+  groupId: string
+): Promise<((raw: SyncedAnnotationWire) => Promise<SyncedAnnotationWire>) | undefined> {
+  if (typeof storageClient.getGroupKey !== 'function') return undefined;
+  const keyB64 = await storageClient.getGroupKey({ group_id: groupId });
+  if (!keyB64) return undefined;
+  const key = await importGroupKey(keyB64);
+  return (raw) => decryptAnnotationWire(key, raw);
+}
+
 /**
  * How to seal what leaves this device for a circle; empty when the circle is not encrypted.
  * Rejects when the key cannot be read, so that a caller keeps the note queued rather than
@@ -311,6 +323,32 @@ export function toDeletionWire(
   };
 }
 
+const NOTE_TYPES = ['highlight', 'comment', 'voice', 'scribble'];
+
+/** The note itself is broken, so no later attempt could store it. */
+export class UnusableNoteError extends Error {}
+
+/** The note may well be fine, but this device cannot read it for now. */
+export class UnreadableNoteError extends Error {}
+
+/** Throws unless the device can store the note. Storage would refuse it with less to say. */
+function assertUsable(wire: SyncedAnnotationWire): void {
+  // Storing a sealed note as it is would leave it blank for good.
+  if (isEncryptedEnvelope(wire.e2ee)) throw new UnreadableNoteError('The note is still sealed');
+  const complete =
+    typeof wire.id === 'string' &&
+    typeof wire.doc_hash === 'string' &&
+    typeof wire.author_id === 'string' &&
+    typeof wire.type === 'string' &&
+    Number.isFinite(wire.created_at) &&
+    (wire.body_text == null || typeof wire.body_text === 'string') &&
+    isCompleteAnchor(wire.anchor);
+  if (!complete) throw new UnusableNoteError(`Note ${String(wire.id)} is not complete`);
+  if (!NOTE_TYPES.includes(wire.type)) {
+    throw new UnreadableNoteError(`Notes of type ${wire.type} need a newer version of Marge`);
+  }
+}
+
 /** Store one annotation received from the group, honouring deletions on either side. */
 export async function applyInboundAnnotation(
   wire: SyncedAnnotationWire,
@@ -330,6 +368,7 @@ export async function applyInboundAnnotation(
     await storage.deleteAnnotation(wire.id);
     return;
   }
+  assertUsable(wire);
   const resolved = resolvePassage(wire.anchor, wire.continuation, doc);
   await storage.saveAnnotation({
     id: wire.id,
@@ -376,6 +415,10 @@ export async function applyInboundAnnotation(
 /**
  * Fetch the circle's annotations for one book and store each one locally.
  * Stops early when `isCancelled` says the caller has moved on. Throws when offline.
+ *
+ * No note holds up the ones after it. A broken one is passed over for good. One that cannot be
+ * read or stored for now is fetched again next time: the cursor stays in front of it. Going over
+ * the later notes again is harmless, since a save never takes away what is newer here.
  */
 export async function pullGroupAnnotations(
   groupId: string,
@@ -399,15 +442,48 @@ export async function pullGroupAnnotations(
   }
 
   let applied = 0;
+  let unsealed = 0;
+  const notOpened: SyncedAnnotationWire[] = [];
+  const again: SyncedAnnotationWire[] = [];
+  const failures: unknown[] = [];
   for (const rawWire of remote) {
-    if (isCancelled()) break;
-    const wire = decryptWire ? await decryptWire(rawWire) : rawWire;
-    await applyInboundAnnotation(wire, doc, groupId, ownIds, storage);
-    applied++;
+    if (isCancelled()) return applied;
+    let wire = rawWire;
+    if (isEncryptedEnvelope(rawWire.e2ee)) {
+      try {
+        if (!decryptWire) throw new UnreadableNoteError('This device does not have the key');
+        wire = await decryptWire(rawWire);
+        unsealed++;
+      } catch {
+        // That a note was deleted is not sealed.
+        if (!rawWire.deleted_at) {
+          notOpened.push(rawWire);
+          continue;
+        }
+      }
+    }
+    try {
+      await applyInboundAnnotation(wire, doc, groupId, ownIds, storage);
+      applied++;
+    } catch (error) {
+      if (error instanceof UnusableNoteError) {
+        console.warn('Passed over a circle note:', error.message);
+        continue;
+      }
+      again.push(rawWire);
+      if (!(error instanceof UnreadableNoteError)) failures.push(error);
+    }
   }
-  if (!isCancelled() && nextSeq !== null && typeof storage.setSyncCursor === 'function') {
+  // A key that opens other notes is the right one, so what it cannot open is damaged.
+  if (unsealed === 0) again.push(...notOpened);
+  if (nextSeq !== null && again.length > 0) {
+    // Without a sequence number the place is unknown, and the cursor stays where it was.
+    nextSeq = Math.min(nextSeq, ...again.map((wire) => (wire.seq ?? 0) - 1));
+  }
+  if (!isCancelled() && nextSeq !== null && nextSeq > 0 && typeof storage.setSyncCursor === 'function') {
     await storage.setSyncCursor({ group_id: groupId, last_seq: nextSeq }).catch(() => {});
   }
+  if (failures.length > 0) throw failures[0];
   return applied;
 }
 
@@ -652,7 +728,9 @@ export function useGroupSync({
         groupId,
         [userId, ...getOwnUserIds()],
         storageClient
-      );
+      ).catch(() => {
+        // The next pull fetches it again if it can be stored at all.
+      });
     },
     [groupId, userId]
   );
@@ -874,6 +952,8 @@ export function useGroupSync({
           // 401 only; rethrow so the pull sequencer keeps swallowing
           // offline/server failures exactly as before.
           notifyAuthRequired(error, groupId);
+          // The notes that did arrive are shown all the same.
+          onAnnotationsUpdatedRef.current();
           throw error;
         }
       },

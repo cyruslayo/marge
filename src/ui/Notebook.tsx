@@ -43,7 +43,7 @@ import {
 import { progressOf } from './libraryProgress';
 import { DEFAULT_GROUP_ID, getAuthorMeta } from './readerHelpers';
 import { isOwnAnnotation, useAnnotationUndo } from './useAnnotationUndo';
-import { pullGroupAnnotations } from './useGroupSync';
+import { circleOpening, pullGroupAnnotations } from './useGroupSync';
 import { publishNoteToCircle, retractNoteFromCircle } from './noteSync';
 import { UndoToast } from './UndoToast';
 import { sourceKindOfRecord } from './CompanionBooks';
@@ -175,7 +175,14 @@ export function Notebook({
         setLastViewedNotesAt(groupId, Date.now());
         if (loaded) {
           try {
-            await pullGroupAnnotations(groupId, loaded, viewerIds, storageClient, () => cancelled);
+            await pullGroupAnnotations(
+              groupId,
+              loaded,
+              viewerIds,
+              storageClient,
+              () => cancelled,
+              await circleOpening(groupId)
+            );
           } catch {
             // Offline: the local copy is what there is.
           }

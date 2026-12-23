@@ -29,6 +29,12 @@ export interface DrainOutboxOptions {
 }
 
 const MAX_BACKOFF_MS = 60_000;
+/** The server will not take this note as it is. A later version of either side may. */
+const REFUSED_RETRY_MS = 24 * 3_600_000;
+
+function isRefusedForGood(error: unknown): boolean {
+  return (error as { code?: unknown } | null)?.code === 'INVALID_NOTE';
+}
 
 export function computeBackoffMs(attempts: number): number {
   return Math.min(MAX_BACKOFF_MS, 1000 * Math.pow(2, Math.max(0, attempts)));
@@ -70,10 +76,12 @@ export async function drainGroupOutbox({
       broadcast?.(outbound);
       await storage.ackOutbox({ id: entry.id, annotation_id: entry.annotation_id });
       sent++;
-    } catch {
-      const nextRetry = now() + computeBackoffMs(entry.attempts);
+    } catch (error) {
+      const refused = isRefusedForGood(error);
+      const nextRetry = now() + (refused ? REFUSED_RETRY_MS : computeBackoffMs(entry.attempts));
       await storage.failOutbox({ id: entry.id, next_retry_at: nextRetry }).catch(() => {});
-      failed++;
+      // Asking again soon would only wake the server for the same answer.
+      if (!refused) failed++;
     }
   }
 

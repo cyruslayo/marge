@@ -6,7 +6,7 @@ import { pathToFileURL } from 'node:url';
 import * as webpush from 'web-push';
 import { WebSocket, WebSocketServer } from 'ws';
 import { matchMentionedMembers } from '../src/core/mentions';
-import { sanitizeContinuation } from '../src/core/passage';
+import { isCompleteAnchor, sanitizeContinuation } from '../src/core/passage';
 import { isDiscoverCategory } from '../src/core/discover';
 import {
   createServerRepository,
@@ -3512,6 +3512,12 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           }
           if (!payload.id || !payload.doc_hash || !payload.author_id) {
             sendJson(res, 400, { error: 'Annotation payload missing id, doc_hash, or author_id' });
+            return;
+          }
+          // Older apps stop at a note they cannot store, so one of these would block the Circle.
+          const { anchor, deleted_at } = payload as { anchor?: unknown; deleted_at?: unknown };
+          if (!deleted_at && !(isCompleteAnchor(anchor) && Number.isFinite(payload.created_at))) {
+            sendJson(res, 400, { error: 'This note does not say where it belongs', code: 'INVALID_NOTE' });
             return;
           }
           const annotationType = (payload as { type?: unknown }).type;
