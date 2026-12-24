@@ -79,11 +79,13 @@ const SHELF_PARAMS = [
 ];
 
 /**
- * The marketing page is the front door, in the browser and in the installed app alike,
- * unless a deep link asks for a specific view.
+ * The marketing page is the front door in a browser, unless a deep link asks for a
+ * specific view. The installed app always opens on the reader's own shelf, never here:
+ * the welcome page stays one tap away, behind the Marge wordmark.
  */
 function shouldStartOnLanding(): boolean {
   if (typeof window === 'undefined') return true;
+  if (detectStandalone()) return false;
   const params = new URLSearchParams(window.location.search);
   if (SHELF_PARAMS.some((name) => params.get(name)) || params.get('autostart') === '1') {
     return false;
@@ -103,19 +105,9 @@ function shouldStartOnLanding(): boolean {
 /** Picks the first screen, and records it so Back returns to it. */
 function launchOnLanding(): boolean {
   if (typeof window === 'undefined') return true;
-  const { history, location } = window;
-  // Icons added before December 2026 still launch "/#shelf". Moving to the shelf inside the
-  // app always records a state, so an address without one is a fresh launch from such an icon.
-  if (detectStandalone() && location.hash === '#shelf' && !history.state) {
-    history.replaceState(
-      { view: 'landing' } satisfies HistoryState,
-      '',
-      location.pathname + location.search
-    );
-  }
   const landing = shouldStartOnLanding();
-  if (!landing && !history.state) {
-    history.replaceState({ view: 'shelf' } satisfies HistoryState, '');
+  if (!landing && !window.history.state) {
+    window.history.replaceState({ view: 'shelf' } satisfies HistoryState, '');
   }
   return landing;
 }
@@ -783,7 +775,7 @@ export default function App() {
       }
       setNotesView(null);
       setActiveBook(null);
-      setShowLanding(shouldStartOnLanding());
+      setShowLanding(state?.view === 'landing' || shouldStartOnLanding());
       void refreshDocuments();
     };
 

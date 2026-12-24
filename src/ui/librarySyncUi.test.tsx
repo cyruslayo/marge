@@ -329,7 +329,7 @@ describe('moving from the browser to the installed app', () => {
     setNavigator('userAgent', IPHONE);
     await start(null);
     await show(stateOf());
-    expect(text()).toContain('Open your shelf there, sign in, and your books will follow');
+    expect(text()).toContain('Sign in there and your books will follow');
     expect(text()).not.toContain('turn on library sync first');
   });
 });

@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-/** The installed app opens like the website, and invites can be carried into it from the browser. */
+/** The installed app opens on the shelf, and invites can be carried into it from the browser. */
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -150,25 +150,32 @@ afterEach(() => {
 });
 
 describe('the installed app', () => {
-  it('opens on the same page as a browser visit, and moves between it and the shelf', async () => {
-    for (const installed of [false, true]) {
-      await open('/', { installed });
-      await until(() => text().includes('Marketing page'));
-      await click(button('Open library'));
-      await until(() => text().includes('Your book club, inside the margins.'));
-      await click(
-        document.querySelector<HTMLElement>('[aria-label="Back to the Marge landing page"]')!
-      );
-      await until(() => text().includes('Marketing page'));
-      act(() => root.unmount());
-      root = createRoot(container);
-    }
+  it('opens on the marketing page in a browser', async () => {
+    await open('/', { installed: false });
+    await until(() => text().includes('Marketing page'));
   });
 
-  it('starts the same way from an icon added when the app opened on the shelf', async () => {
+  // The reader's own shelf comes first in the app. Do not send launches to the welcome page.
+  it.each(['/', '/#shelf'])('always opens on the shelf when launched at %s', async (path) => {
+    await open(path, { installed: true });
+    await until(() => text().includes('Your book club, inside the margins.'));
+    expect(text()).not.toContain('Marketing page');
+  });
+
+  it('can still visit the welcome page from the wordmark, and come back', async () => {
     await open('/#shelf', { installed: true });
+    await until(() => text().includes('Your book club, inside the margins.'));
+    await click(
+      document.querySelector<HTMLElement>('[aria-label="Back to the Marge landing page"]')!
+    );
     await until(() => text().includes('Marketing page'));
-    expect(window.location.hash).toBe('');
+    await click(button('Open library'));
+    await until(() => text().includes('Your book club, inside the margins.'));
+    await act(async () => {
+      window.history.replaceState({ view: 'landing' }, '', '/');
+      window.dispatchEvent(new PopStateEvent('popstate', { state: { view: 'landing' } }));
+    });
+    await until(() => text().includes('Marketing page'));
   });
 
   it('stays on the shelf when it is reloaded there', async () => {
