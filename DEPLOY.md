@@ -117,6 +117,11 @@ entrypoint restores the latest replica and runs the server under
 Litestream check each in turn. If that fails, Litestream searches them all. If backups exist and none
 can be restored, the server does not start, so an empty database never replaces a real one.
 
+Litestream's own cleaning needs longer than the server is usually awake, so 20 seconds after each
+start `server/backups.ts` deletes the sets last written over 7 days before the newest one. The newest
+is always kept. Nothing is cleared while the server sleeps, so if nobody uses Marge for a while, old
+sets go at the next start.
+
 ## Deploying without local Docker (GitHub Actions)
 
 `.github/workflows/deploy.yml` builds and deploys from a GitHub-hosted

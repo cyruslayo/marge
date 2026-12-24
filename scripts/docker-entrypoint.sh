@@ -13,6 +13,9 @@ if [ -n "${R2_BUCKET:-}" ] && [ -n "${R2_ENDPOINT:-}" ] && \
   echo "[marge-entrypoint] restoring $DB_PATH from R2 (if a replica exists)"
   DB_PATH="$DB_PATH" ./scripts/restore-database.sh
 
+  # Once the server is up and has made its own new backup, clear those past their time.
+  (sleep 20 && node backups.mjs clear) &
+
   echo "[marge-entrypoint] starting server under litestream replicate"
   exec litestream replicate -config /app/litestream.yml -exec "node server.mjs"
 fi

@@ -11,7 +11,6 @@ dbs:
         secret-access-key: ${R2_SECRET_ACCESS_KEY}
         # Keep 7 days of point-in-time restore history.
         retention: 168h
-        # The default is every hour, but the server usually sleeps again after 2 or 3 minutes, so old
-        # backups would never be cleared.
-        retention-check-interval: 90s
+        # Litestream looks once an hour, and the server is rarely awake that long, so
+        # server/backups.ts clears old backups at every start. Keep its KEEP_DAYS the same as this.
         sync-interval: 1s

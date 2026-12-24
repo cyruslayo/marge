@@ -35,8 +35,8 @@ COPY src/core ./src/core
 # compiling TypeScript each time would take longer than Cloudflare waits for it.
 RUN npx --no-install esbuild server/index.ts --bundle --platform=node --target=node22 \
       --format=esm --packages=external --outfile=server.mjs \
- && npx --no-install esbuild server/newestBackupMain.ts --bundle --platform=node --target=node22 \
-      --format=esm --outfile=newest-backup.mjs
+ && npx --no-install esbuild server/backupsMain.ts --bundle --platform=node --target=node22 \
+      --format=esm --outfile=backups.mjs
 COPY litestream.yml ./litestream.yml
 COPY scripts/docker-entrypoint.sh scripts/restore-database.sh ./scripts/
 

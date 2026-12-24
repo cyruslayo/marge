@@ -9,7 +9,7 @@ if [ -e "$DB_PATH" ]; then
   exit 0
 fi
 
-generation="$(node newest-backup.mjs || true)"
+generation="$(node backups.mjs newest || true)"
 
 if [ -n "$generation" ]; then
   echo "[marge-restore] restoring the newest backup, $generation"

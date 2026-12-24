@@ -1,4 +1,5 @@
 import { execFile, spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -6,7 +7,15 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { buildSync } from 'esbuild';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { BACKUP_FOLDER, newestBackup } from './newestBackup';
+import {
+  BACKUP_FOLDER,
+  clearExpiredBackups,
+  expiredBackups,
+  KEEP_DAYS,
+  listBackups,
+  newestBackup,
+  type BackupFile,
+} from './backups';
 
 const OLD = '1111111111111111';
 const NEW = '2222222222222222';
@@ -36,14 +45,27 @@ function page(items: Item[], next?: string): string {
 /** Stands in for R2. Each request takes the next answer. */
 let answers: Array<{ status?: number; body: string }>;
 let asked: URL[];
+let deletions: Array<{ keys: string[]; md5Matches: boolean }>;
 let r2: http.Server;
 let endpoint: string;
 
 beforeAll(async () => {
   r2 = http.createServer((req, res) => {
-    asked.push(new URL(req.url ?? '', endpoint));
-    const answer = answers.shift() ?? { status: 500, body: '' };
-    res.writeHead(req.headers.authorization ? (answer.status ?? 200) : 403).end(answer.body);
+    let body = '';
+    req.on('data', (chunk) => (body += chunk));
+    req.on('end', () => {
+      const url = new URL(req.url ?? '', endpoint);
+      asked.push(url);
+      if (req.method === 'POST' && url.searchParams.has('delete')) {
+        deletions.push({
+          keys: [...body.matchAll(/<Key>([^<]*)<\/Key>/g)].map(([, key]) => key),
+          md5Matches:
+            req.headers['content-md5'] === crypto.createHash('md5').update(body).digest('base64'),
+        });
+      }
+      const answer = answers.shift() ?? { status: 500, body: '' };
+      res.writeHead(req.headers.authorization ? (answer.status ?? 200) : 403).end(answer.body);
+    });
   });
   await new Promise<void>((resolve) => r2.listen(0, '127.0.0.1', resolve));
   endpoint = `http://127.0.0.1:${(r2.address() as AddressInfo).port}`;
@@ -52,10 +74,11 @@ afterAll(() => new Promise((resolve) => r2.close(resolve)));
 beforeEach(() => {
   answers = [];
   asked = [];
+  deletions = [];
 });
 
-const find = () =>
-  newestBackup({ endpoint, bucket: 'books', accessKeyId: 'id', secretAccessKey: 'secret' });
+const store = () => ({ endpoint, bucket: 'books', accessKeyId: 'id', secretAccessKey: 'secret' });
+const find = async () => newestBackup(await listBackups(store()));
 
 describe('finding the newest backup', () => {
   it('picks the one saved to last, in one request, whatever the order', async () => {
@@ -100,6 +123,110 @@ describe('finding the newest backup', () => {
   });
 });
 
+const DAY = 24 * 3_600_000;
+const TODAY = Date.parse('2026-12-24T12:00:00.000Z');
+
+/** A backup last written this many days ago. */
+function backup(letter: string, daysAgo: number, parts = ['snapshots', 'wal']): BackupFile[] {
+  const generation = letter.repeat(16);
+  return parts.map((part) => ({
+    key: `${BACKUP_FOLDER}${generation}/${part}/00000000.${part === 'wal' ? 'wal' : 'snapshot'}.lz4`,
+    generation,
+    isSnapshot: part === 'snapshots',
+    savedAt: TODAY - daysAgo * DAY,
+  }));
+}
+const asItems = (files: BackupFile[]): Item[] =>
+  files.map((file) => [
+    file.key.slice(BACKUP_FOLDER.length),
+    new Date(file.savedAt).toISOString(),
+  ]);
+
+describe('clearing expired backups', () => {
+  it('picks whole backups past their time and no others', () => {
+    const old = [...backup('a', 7.01), ...backup('b', 30)];
+    expect(expiredBackups([...backup('c', 0), ...old, ...backup('d', 6.99)])).toEqual(old);
+  });
+
+  it('keeps the newest however old it is, and those of the days before it', () => {
+    expect(expiredBackups(backup('a', 400))).toEqual([]);
+    expect(expiredBackups([...backup('a', 400), ...backup('b', 405)])).toEqual([]);
+  });
+
+  it('keeps all of a backup that was still being written in the last days', () => {
+    const [snapshot] = backup('a', 20);
+    const [, changes] = backup('a', 2);
+    expect(expiredBackups([snapshot, changes, ...backup('b', 0)])).toEqual([]);
+  });
+
+  it('clears nothing while the newest has no snapshot to restore from', () => {
+    expect(expiredBackups([...backup('a', 20), ...backup('b', 0, ['wal'])])).toEqual([]);
+  });
+
+  it('has nothing to do without backups', () => {
+    expect(expiredBackups([])).toEqual([]);
+  });
+
+  it('deletes exactly those, with the checksum storage asks for', async () => {
+    const old = backup('a', 9);
+    answers = [{ body: page(asItems([...old, ...backup('b', 0)])) }, { body: '<DeleteResult/>' }];
+    expect(await clearExpiredBackups(store())).toBe(1);
+    expect(deletions).toEqual([{ keys: old.map((file) => file.key), md5Matches: true }]);
+  });
+
+  it('asks to delete at most 1000 files at once', async () => {
+    const old = Array.from({ length: 1001 }, (_, i) => ({
+      ...backup('a', 9)[1],
+      key: `${BACKUP_FOLDER}${'a'.repeat(16)}/wal/${i.toString(16).padStart(8, '0')}_00000000.wal.lz4`,
+    }));
+    answers = [
+      { body: page(asItems([...old, ...backup('b', 0)])) },
+      { body: '<DeleteResult/>' },
+      { body: '<DeleteResult/>' },
+    ];
+    expect(await clearExpiredBackups(store())).toBe(1);
+    expect(deletions.map(({ keys }) => keys.length)).toEqual([1000, 1]);
+  });
+
+  it('sends no delete when nothing has expired', async () => {
+    answers = [{ body: page(asItems([...backup('a', 3), ...backup('b', 0)])) }];
+    expect(await clearExpiredBackups(store())).toBe(0);
+    expect(deletions).toEqual([]);
+  });
+
+  it('deletes nothing from half a list', async () => {
+    answers = [{ body: page(asItems(backup('a', 9)), 'more') }, { status: 500, body: '' }];
+    await expect(clearExpiredBackups(store())).rejects.toThrow();
+    expect(deletions).toEqual([]);
+  });
+
+  it('never names a file that is not a backup', async () => {
+    const strange: Item = [`${'a'.repeat(16)}/notes.txt`, '2026-12-01T00:00:00.000Z'];
+    answers = [
+      { body: page([strange, ...asItems([...backup('a', 9), ...backup('b', 0)])]) },
+      { body: '<DeleteResult/>' },
+    ];
+    await clearExpiredBackups(store());
+    expect(deletions[0].keys).toEqual(backup('a', 9).map((file) => file.key));
+  });
+
+  it('says so when storage keeps some of them', async () => {
+    const refused = '<DeleteResult><Error><Code>AccessDenied</Code></Error></DeleteResult>';
+    answers = [
+      { body: page(asItems([...backup('a', 9), ...backup('b', 0)])) },
+      { body: refused },
+    ];
+    await expect(clearExpiredBackups(store())).rejects.toThrow('AccessDenied');
+  });
+
+  it('keeps them as long as litestream.yml and the privacy page say', () => {
+    expect(readFileSync('litestream.yml', 'utf8')).toContain(`retention: ${KEEP_DAYS * 24}h`);
+    expect(readFileSync('public/privacy.html', 'utf8')).toContain(
+      `We keep backups of our database for ${KEEP_DAYS} days`
+    );
+  });
+});
+
 const hasShell = spawnSync('sh', ['-c', 'exit 0']).status === 0;
 
 // The real script and the real lookup, with a stand-in for Litestream.
@@ -111,12 +238,12 @@ describe.skipIf(!hasShell)('restoring the database', () => {
     mkdirSync(path.join(dir, 'bin'));
     copyFileSync('scripts/restore-database.sh', path.join(dir, 'restore-database.sh'));
     buildSync({
-      entryPoints: ['server/newestBackupMain.ts'],
+      entryPoints: ['server/backupsMain.ts'],
       bundle: true,
       platform: 'node',
       target: 'node22',
       format: 'esm',
-      outfile: path.join(dir, 'newest-backup.mjs'),
+      outfile: path.join(dir, 'backups.mjs'),
     });
     writeFileSync(
       path.join(dir, 'bin', 'litestream'),
