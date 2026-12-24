@@ -178,6 +178,22 @@ describe('the server-hours limit', () => {
     expect(ctx.container.running).toBe(false);
   });
 
+  it('stops a server that a cancelled request would keep awake', async () => {
+    const { ctx, server, visit } = await boot();
+    await visit('/api/notifications', signedIn);
+    await busyFor(server, 0.15);
+    expect(ctx.container.running).toBe(true);
+    await visit('/api/notifications', signedIn);
+    await busyFor(server, 0.15);
+    expect(ctx.container.running).toBe(true);
+    await busyFor(server, 0.05);
+    expect(ctx.container.running).toBe(false);
+    expect(ctx.stops).toBe(1);
+
+    expect((await visit('/api/notifications', signedIn)).status).toBe(200);
+    expect(ctx.container.running).toBe(true);
+  });
+
   it('reports its hours without waking the server', async () => {
     const { ctx, server, visit } = await boot();
     await visit('/ws');

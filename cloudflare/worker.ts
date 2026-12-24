@@ -88,6 +88,8 @@ export function containerEnv(env: Env): Record<string, string> {
 }
 
 const HOURS_KEY = 'marge:server-hours';
+/** Longer than any real request takes, even a large upload on a slow phone. */
+const QUIET_MS = 10 * 60_000;
 const MAX_PAYMENT_BYTES = 256 * 1024;
 const NOTES_PATH = /^\/api\/groups\/([^/]{1,200})\/annotations$/;
 const NEWS_PATH = /^\/api\/groups\/([^/]{1,200})\/news$/;
@@ -109,6 +111,10 @@ export class MargeContainer extends Container<Env> {
   private savedAt = 0;
   /** A payment message let through while resting gets this long to finish. */
   private paymentUntil = 0;
+  /** When this object last passed a request on. Null until it has. */
+  private lastRequestAt: number | null = null;
+  /** A live connection can be quiet and still in use, so only the hours limit ends it. */
+  private hadLiveConnection = false;
 
   constructor(ctx: DurableObjectState<Env>, env: Env) {
     super(ctx, env);
@@ -132,8 +138,11 @@ export class MargeContainer extends Container<Env> {
       this.hours.begin(now);
       await this.saveHours(now);
     }
+    const { pathname } = new URL(request.url);
+    this.lastRequestAt = now;
+    if (pathname === '/ws' || pathname.startsWith('/ws/')) this.hadLiveConnection = true;
     const response = await super.fetch(request);
-    const circle = NOTES_PATH.exec(new URL(request.url).pathname)?.[1];
+    const circle = NOTES_PATH.exec(pathname)?.[1];
     if (circle && request.method === 'POST' && response.ok) {
       await this.ctx.storage.put(newsKey(circle), crypto.randomUUID());
     }
@@ -156,12 +165,29 @@ export class MargeContainer extends Container<Env> {
     if (this.hours.record.resting && this.ctx.container?.running && now >= this.paymentUntil) {
       console.warn('[marge] Monthly server hours are used up. Stopping the server.');
       await this.stop();
+    } else if (this.isForgotten(now)) {
+      console.warn('[marge] No requests for 10 minutes. Stopping the server.');
+      await this.stop();
     }
     return super.alarm(props);
   }
 
+  /**
+   * The library never sleeps while it thinks a request is open, and a request the reader cancels
+   * while the server is starting can stay open in its count for good.
+   */
+  private isForgotten(now: number): boolean {
+    return (
+      this.ctx.container?.running === true &&
+      !this.hadLiveConnection &&
+      this.lastRequestAt !== null &&
+      now - this.lastRequestAt >= QUIET_MS
+    );
+  }
+
   override async onStop(): Promise<void> {
     const now = Date.now();
+    this.hadLiveConnection = false;
     this.hours.count(now, false);
     await this.saveHours(now);
   }
