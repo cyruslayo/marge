@@ -65,6 +65,7 @@ vi.mock('./ReaderView', () => ({
 }));
 
 import App from './App';
+import { PrivacyClosingSection } from './PrivacyClosingSection';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -215,6 +216,26 @@ describe('the question', () => {
     });
     await click('Turn on');
     await until(() => text().includes('Check your connection'));
+  });
+});
+
+describe('the landing page promise', () => {
+  it('says plainly that Marge holds the key to synced books', async () => {
+    await act(async () =>
+      root.render(
+        <PrivacyClosingSection
+          bookCount={0}
+          loadingSample={false}
+          onOpenLibrary={() => {}}
+          onTrySampleBook={async () => {}}
+        />
+      )
+    );
+    const promise = text().replace(/\s+/g, ' ');
+    expect(promise).toContain('stay on your device unless you turn on library sync');
+    expect(promise).toContain('We hold the key');
+    expect(promise).toContain('we could technically open it. Your notes reach your circle');
+    expect(promise).not.toContain('Your books stay on your device.');
   });
 });
 

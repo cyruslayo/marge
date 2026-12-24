@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type RefObject } from 'react';
 import { BookOpen, Lock, Users, type LucideIcon } from 'lucide-react';
+import { FEATURES } from '../config/features';
 import { LandingCtaButtons, type LandingActionProps } from './landingCtas';
 
 const REDUCED_MOTION_QUERY = '(prefers-reduced-motion: reduce)';
@@ -8,7 +9,13 @@ const DRAW_VISIBLE_RATIO = 0.4;
 
 /** Decorative restatements of the privacy paragraph. Every word comes from that paragraph. */
 const WHERE_THINGS_LIVE: ReadonlyArray<{ Icon: LucideIcon; label: string; line: string }> = [
-  { Icon: BookOpen, label: 'Your books', line: 'stay on your device' },
+  {
+    Icon: BookOpen,
+    label: 'Your books',
+    line: FEATURES.librarySync
+      ? 'stay on your device unless you turn on library sync'
+      : 'stay on your device',
+  },
   { Icon: Users, label: 'Your notes', line: "reach your circle through Marge's server" },
   { Icon: Lock, label: 'Encrypted end to end?', line: 'Tick the box when you start the circle.' },
 ];
@@ -81,9 +88,12 @@ export function PrivacyClosingSection(props: LandingActionProps) {
                 No feed. No followers. No strangers.
               </h2>
               <p className="mx-auto max-w-[58ch] text-[15px] sm:text-base leading-[1.68] text-[#4E4843]">
-                Your books stay on your device. Your notes reach your circle through Marge's server,
-                and stay in the circle unless someone shares one as a card. Want them encrypted end
-                to end? Tick the box when you start the circle.
+                {FEATURES.librarySync
+                  ? 'Your books stay on your device unless you turn on library sync. Then Marge keeps an encrypted copy with your account. We hold the key so that signing in is all you need, which means we could technically open it.'
+                  : 'Your books stay on your device.'}{' '}
+                Your notes reach your circle through Marge's server, and stay in the circle unless
+                someone shares one as a card. Want them encrypted end to end? Tick the box when you
+                start the circle.
               </p>
             </div>
 
