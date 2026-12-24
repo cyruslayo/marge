@@ -9,6 +9,7 @@ const h = vi.hoisted(() => ({
   docs: [] as Array<Record<string, unknown>>,
   deps: null as unknown,
   engine: {} as Record<string, unknown>,
+  me: null as unknown,
 }));
 
 vi.mock('../config/features', async (importOriginal) => {
@@ -50,8 +51,8 @@ vi.mock('../workers/workerClient', () => {
 const ME = { user: { id: 'me', email: 'a@example.test' }, entitlements: { tier: 'free' } };
 vi.mock('../workers/syncClient', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../workers/syncClient')>()),
-  getMe: async () => ME,
-  getCachedMe: () => ME,
+  getMe: async () => h.me,
+  getCachedMe: () => h.me,
   getProfile: () => ({ display_name: 'Ada', color: '#b45309' }),
 }));
 
@@ -64,6 +65,10 @@ vi.mock('./ReaderView', () => ({
 }));
 
 import App from './App';
+import { AuthSheet } from './AuthSheet';
+import { BillingSheet } from './BillingSheet';
+import { PrivacyClosingSection } from './PrivacyClosingSection';
+import { UpgradeSheet } from './UpgradeSheet';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -137,6 +142,7 @@ async function start(question: LibraryQuestion | null) {
     question: vi.fn(async () => question),
     describe: vi.fn(async () => question),
     sync: vi.fn(async () => {}),
+    exchangePlaces: vi.fn(async () => true),
     tick: vi.fn(async () => {}),
     stop: vi.fn(),
     state: () => current,
@@ -147,7 +153,7 @@ async function start(question: LibraryQuestion | null) {
     putBack: vi.fn(async () => {}),
     addBook: vi.fn(async () => {}),
   };
-  window.history.replaceState(null, '', '/#shelf');
+  window.history.replaceState({ view: 'shelf' }, '', '/#shelf');
   await act(async () => root.render(<App />));
   await until(() => (h.engine.question as ReturnType<typeof vi.fn>).mock.calls.length > 0);
 }
@@ -155,6 +161,7 @@ async function start(question: LibraryQuestion | null) {
 beforeEach(() => {
   h.docs = [];
   h.deps = null;
+  h.me = ME;
   current = stateOf();
   container = document.body.appendChild(document.createElement('div'));
   root = createRoot(container);
@@ -216,20 +223,140 @@ describe('the question', () => {
   });
 });
 
+describe('the landing page promise', () => {
+  it('says plainly that Marge holds the key to synced books', async () => {
+    await act(async () =>
+      root.render(
+        <PrivacyClosingSection
+          bookCount={0}
+          loadingSample={false}
+          onOpenLibrary={() => {}}
+          onTrySampleBook={async () => {}}
+        />
+      )
+    );
+    const promise = text().replace(/\s+/g, ' ');
+    expect(promise).toContain('stay on your device unless you turn on library sync');
+    expect(promise).toContain('We hold the key');
+    expect(promise).toContain('we could technically open it. Your notes reach your circle');
+    expect(promise).not.toContain('Your books stay on your device.');
+  });
+});
+
+describe('promises about where books are kept', () => {
+  it('leaves room for library sync on the billing and upgrade screens', async () => {
+    for (const Sheet of [BillingSheet, UpgradeSheet]) {
+      await act(async () => root.render(<Sheet open onClose={() => {}} me={null} />));
+      const promise = text().replace(/\s+/g, ' ');
+      expect(promise).toContain('books stay on this device unless you turn on library sync');
+      expect(promise).not.toContain('EPUB');
+    }
+  });
+
+  it('does not promise at sign-in that books never leave the device', async () => {
+    await act(async () =>
+      root.render(<AuthSheet open onClose={() => {}} me={null} onSignedIn={() => {}} onSignedOut={() => {}} />)
+    );
+    const promise = text().replace(/\s+/g, ' ');
+    expect(promise).toContain('Your books stay on this device unless you turn on library sync.');
+    expect(promise).not.toContain('never leave this device');
+  });
+
+  it('says a dropped book is kept with the account only once sync is on', async () => {
+    const drag = () =>
+      act(async () => {
+        const event = new Event('dragover', { bubbles: true, cancelable: true });
+        Object.defineProperty(event, 'dataTransfer', { value: { types: ['Files'], items: [] } });
+        document.querySelector('main')!.dispatchEvent(event);
+      });
+    await start(null);
+    await drag();
+    expect(text()).toContain('It stays on this device.');
+    await show(stateOf());
+    await drag();
+    expect(text()).toContain('It is saved here and kept with your account.');
+  });
+});
+
+describe('moving from the browser to the installed app', () => {
+  const IPHONE =
+    'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1';
+  const realUserAgent = Object.getOwnPropertyDescriptor(window.navigator, 'userAgent');
+  const setNavigator = (key: string, value: unknown) =>
+    Object.defineProperty(window.navigator, key, { value, configurable: true });
+
+  async function openAsGuest() {
+    h.me = null;
+    window.history.replaceState({ view: 'shelf' }, '', '/#shelf');
+    await act(async () => root.render(<App />));
+    await until(() => text().includes('Your book club, inside the margins.'));
+  }
+
+  afterEach(() => {
+    delete (window.navigator as unknown as Record<string, unknown>).standalone;
+    if (realUserAgent) Object.defineProperty(window.navigator, 'userAgent', realUserAgent);
+    else delete (window.navigator as unknown as Record<string, unknown>).userAgent;
+  });
+
+  it('invites a signed-out reader to bring their books into the installed app', async () => {
+    setNavigator('standalone', true);
+    await openAsGuest();
+    expect(text()).toContain('Already have books in Marge?');
+    const signIn = [...document.querySelectorAll<HTMLButtonElement>('main button')].find(
+      (b) => b.textContent === 'Sign in'
+    );
+    await act(async () => signIn!.click());
+    await until(() => text().includes('Sign in to bring your books here'));
+  });
+
+  it('does not show that invitation in a browser tab, or once signed in', async () => {
+    await openAsGuest();
+    expect(text()).not.toContain('Already have books in Marge?');
+    act(() => root.unmount());
+    root = createRoot(container);
+    h.me = ME;
+    setNavigator('standalone', true);
+    await start(null);
+    expect(text()).not.toContain('Already have books in Marge?');
+  });
+
+  it('tells an iPhone reader to turn on sync before adding to the home screen', async () => {
+    setNavigator('userAgent', IPHONE);
+    await openAsGuest();
+    expect(text()).toContain('sign in and turn on library sync first');
+  });
+
+  it('says the books will follow once sync is on', async () => {
+    setNavigator('userAgent', IPHONE);
+    await start(null);
+    await show(stateOf());
+    expect(text()).toContain('Sign in there and your books will follow');
+    expect(text()).not.toContain('turn on library sync first');
+  });
+});
+
 describe('books kept with the account', () => {
-  it('shows on an otherwise empty shelf, and a tap downloads and opens it', async () => {
+  it('shows on an otherwise empty shelf, and a tap downloads it without opening it', async () => {
     await start(null);
     await show(stateOf({}, { cloud: [cloudBook('far')] }));
     expect(text()).toContain('Book far');
-    expect(text()).toContain('Tap to download and read');
+    expect(text()).toContain('Tap to download');
     expect(text()).not.toContain('Your book club, inside the margins');
     h.engine.download = vi.fn(async () => {
       h.docs = [book('far')];
+      deps().onState(stateOf());
+      deps().onLibraryChanged();
       return true;
     });
     await click('Book far');
-    await until(() => text().includes('Reading Book far'));
+    await until(() => Boolean(button('Start reading')));
     expect(h.engine.download).toHaveBeenCalledExactlyOnceWith('far');
+    expect(text()).toContain('Book far');
+    expect(text()).not.toContain('Tap to download');
+    expect(text()).not.toContain('Reading Book far');
+    expect(window.location.hash).toBe('#shelf');
+    await click('Start reading');
+    await until(() => text().includes('Reading Book far'));
   });
 
   it('does not offer a book that is still uploading', async () => {

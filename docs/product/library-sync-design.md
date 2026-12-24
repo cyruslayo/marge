@@ -21,7 +21,7 @@ The test that matters: upload a book in Safari, add Marge to the home screen, si
 ## What the reader sees
 
 1. **Turning it on.** After signing in, one question: "Keep your books with you?" It says what is uploaded, in one sentence, with **Turn on** and **Not now**. Reading without an account keeps working exactly as it does today.
-2. **A new device or the installed app.** After signing in there, the whole shelf appears with covers. The book being read downloads by itself. Others download when tapped.
+2. **A new device or the installed app.** After signing in there, the whole shelf appears with covers. The book being read downloads by itself. Others download when tapped, and stay on the shelf until the reader opens them.
 3. **Everyday use.** Nothing to press. Changes sync when Marge opens, when it returns to the screen, and shortly after an edit. Offline changes wait and go later.
 4. **Status.** One line in Library & Storage: "Synced just now", "Waiting for a connection", or a plain problem with a way to fix it.
 5. **Removing a book.** Two clear choices: **Remove from this device**, or **Remove everywhere**, which can be undone for 30 days.
@@ -50,7 +50,7 @@ With A, encrypted circles need care. **Their keys and notes are never put in lib
 |---|---|
 | Book content, images, cover, title, author | Identical by content hash. Edited title, author or cover: latest edit wins |
 | Furthest point read | The furthest wins, so spoiler safety never goes backwards |
-| Current page | The latest wins |
+| Current page | The latest wins. A book that was only opened never beats one that was read |
 | Personal highlights and notes | Merged one by one. For the same note, the latest edit wins. Deletions carry over |
 | Voice notes | Audio uploads with the note |
 | Bookmarks | Combined. Two on the same paragraph become one. Deletions carry over |
@@ -84,6 +84,48 @@ Notes in ordinary circles keep using circle sync, as now.
 - Merging happens on the device, one record at a time.
 - **Edit times.** Stage 1 added them for book details. "Latest edit wins" also needs them for bookmarks, shelves and circle links, and circle links sit outside the database. Stage 2 adds those with deletion records, and moves circle links in. On the first sync, records with no edit time are only ever combined: nothing is deleted, and where two differ, the one with a known edit time wins, or else the synced copy, with the other kept so it can be brought back.
 
+### Carrying on from the same page
+
+Added on 24 December 2026, after a reader's page on the web did not reach the installed app.
+
+**What went wrong.** Four separate faults, each reproduced with two simulated devices:
+
+1. The place was only sent when the reader left the page. A phone freezes a page within moments of leaving it, and the sleeping server took 8.4 seconds to answer, so the place often never left.
+2. A web page left open on a computer never sent its place at all.
+3. Opening a book saved its first page as "where the reader is now". Being the latest, it replaced the real place on every device.
+4. Coming back to an app used within the last 15 minutes did not ask for anything new.
+
+**The review.** This was a simulated panel: Claude argued from five points of view. No outside experts took part.
+
+| Round | Raised by | Point | Decision |
+|---|---|---|---|
+| 1. Causes | Local-first sync | "Latest wins" is only right if the time means *reading*, not *opening* | Nothing is saved until the reader touches the book |
+| | Phones and browsers | Work started on leaving cannot be relied on to finish | Send while reading too; on leaving, one small request that may outlive the page |
+| | Reader experience | Waiting on a server before opening a book breaks local-first | The device's copy always opens; the wait is at most 1.5 seconds |
+| 2. Proposals | Cost | Waking the server on every return would use up its monthly hours | A small relay in the Durable Object that is already in front of the server |
+| | Local-first sync | Comparing relay notes with the last synced version makes old notes look new | Compare times only; keep them apart from synced records |
+| | Privacy | The relay must keep the promise of an encrypted copy, and not decide who is allowed | Sealed per library; it only trusts a session after `/api/library/changes`, where the server compares the named library with the account |
+| 3. Attacks | Local-first sync | Page 1 may already be saved over real places | An untouched book loses to one that was read, which repairs those. Starting a book again still works |
+| | Phones and browsers | A clock that runs ahead would win for ever | Times later than now are cut to now |
+| | Phones and browsers | Turning the phone after coming back would save an old page as new | The same spot is not saved again until the reader moves |
+| | Reader experience | Moving someone who is reading is worse than being behind | An open book gets the "Go there" offer, as before |
+| | Privacy | A deleted library must not come back | Deleting it or signing out clears the relay |
+
+**The place relay** (`cloudflare/placeRelay.ts`) answers `POST /api/library/places`. A device sends its changed places and gets back the ones that changed elsewhere. It does this while pages turn (at most every 20 seconds, and in practice every 30), on closing a book, on leaving, on coming back, before opening a book and before finishing a download. The server still gets every place with the next full sync. If the relay cannot answer, the place goes to the server as before.
+
+| Situation | What happens |
+|---|---|
+| Read on the web, then open the app | The app has the page before the book opens, also when the book is not downloaded yet |
+| Computer still open on the desk, phone picked up | At most about half a minute of reading is missing |
+| Book only opened on one device | Changes nothing anywhere |
+| Read offline on two devices | Both are sent when online; the latest reading wins |
+| Same book open on both | The other one is offered the newer page |
+| Went back to page 1 to read again | That is kept, and the spoiler shield stays at the furthest page |
+| Server asleep, or resting for the month | Places still travel |
+| Signed out, or library sync off | Places stay on each device |
+
+Still separate on each device until stage 2: highlights, notes, bookmarks and shelves.
+
 ### The existing "Sync My Devices"
 
 It is replaced. It does not carry books, it syncs only when a button is pressed, and it drops notes for books the device does not have: they are skipped, yet marked as received, so adding the book later does not bring them back unless the other device syncs again. Its server route also has no sign-in check.
@@ -100,7 +142,7 @@ Anyone who already set it up keeps it until library sync has taken over their da
 
 Proposal: a set amount for free accounts and more with Book Club Pro. At the limit, notes and progress keep syncing and only new book uploads pause. For now every reader has 500 MB, and the whole bucket has a limit (see "Staying inside the $5 plan" in DEPLOY.md).
 
-Sync never keeps the server awake. Changes to books go out soon after they are made; the reading place goes out when the reader leaves; other devices' changes are fetched when the reader comes back after 15 minutes or more.
+Sync never keeps the server awake. Changes to books go out soon after they are made; the reading place travels through the place relay, which does not start the server (see "Carrying on from the same page"); other devices' other changes are fetched when the reader comes back after 15 minutes or more.
 
 ## Building it
 

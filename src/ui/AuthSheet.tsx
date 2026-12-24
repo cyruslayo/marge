@@ -1,3 +1,4 @@
+import { FEATURES } from '../config/features';
 import { useEffect, useState } from 'react';
 import {
   entitlementsForUser,
@@ -319,7 +320,7 @@ export function AuthSheet({
             )}
 
           <p className="text-xs leading-relaxed text-stone-600">
-            Your books and notes stay on this device. Signing out forgets this session here but
+            Signing out leaves your books and notes on this device. It forgets this session here but
             keeps your circles on the server for next time.
           </p>
 
@@ -411,8 +412,10 @@ export function AuthSheet({
               )}
 
               <p className="text-[11px] leading-relaxed text-stone-500">
-                Signing in links your reading circles and plan to this email. Your EPUB files never
-                leave this device.
+                Signing in links your reading circles and plan to this email.{' '}
+                {FEATURES.librarySync
+                  ? 'Your books stay on this device unless you turn on library sync.'
+                  : 'Your EPUB files never leave this device.'}
               </p>
               <p className="text-[11px] leading-relaxed text-stone-500">
                 By continuing you agree to the{' '}

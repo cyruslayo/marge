@@ -8,7 +8,7 @@ import { PrivacyClosingSection } from './PrivacyClosingSection';
 import { ShareCardsSection } from './ShareCardsSection';
 import './landing.css';
 
-interface LandingPageProps {
+export interface LandingPageProps {
   bookCount: number;
   onOpenLibrary: () => void;
   onTrySampleBook: () => Promise<void>;

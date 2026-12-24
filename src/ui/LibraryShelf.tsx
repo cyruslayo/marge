@@ -276,7 +276,10 @@ export function LibraryShelf({
   const [noteCounts, setNoteCounts] = useState<Record<string, number>>({});
   const [bookmarksByDoc, setBookmarksByDoc] = useState<Record<string, Bookmark[]>>({});
   const [readingStats, setReadingStats] = useState<ReadingStats | null>(null);
-  const { canInstall, isIosHint, install, dismiss: dismissInstall } = usePwaInstall();
+  const { canInstall, isIosHint, isStandalone, install, dismiss: dismissInstall } = usePwaInstall();
+  // On iPhone the installed app has its own storage, so books only reach it through the account.
+  const booksTravel = librarySync?.state.account?.enabled === true;
+  const offerBooksBack = FEATURES.librarySync && isStandalone && !me?.user && Boolean(onOpenAccount);
   // A file handed over by the OS share sheet is opened once, on the boot that receives it.
   const sharedBootHandled = useRef(false);
 
@@ -1062,7 +1065,11 @@ export function LibraryShelf({
             </p>
             <p className="mt-2 text-sm text-stone-600">
               {canImport
-                ? 'EPUB, PDF, DOCX, Markdown or text. It stays on this device.'
+                ? `EPUB, PDF, DOCX, Markdown or text. ${
+                    booksTravel
+                      ? 'It is saved here and kept with your account.'
+                      : 'It stays on this device.'
+                  }`
                 : 'This browser cannot save books. See the notice at the top of the page.'}
             </p>
           </div>
@@ -1446,6 +1453,21 @@ export function LibraryShelf({
               Highlight a line, leave a note, and read along with friends. You only see their
               notes once you reach the page, so nothing gets spoiled.
             </p>
+            {offerBooksBack && (
+              <div className="mt-5 rounded-2xl border border-amber-200 bg-amber-50 p-4">
+                <p className="text-sm leading-relaxed text-amber-950">
+                  <span className="font-semibold">Already have books in Marge?</span> Sign in to
+                  bring them here. Turn on library sync where you added them first.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => onOpenAccount?.('Sign in to bring your books here')}
+                  className="mt-3 min-h-[44px] w-full rounded-xl bg-amber-800 px-5 text-sm font-semibold text-white transition-transform duration-100 ease-out hover:bg-amber-900 active:scale-[0.97] sm:w-auto cursor-pointer"
+                >
+                  Sign in
+                </button>
+              </div>
+            )}
             {temporary && (
               <p className="mt-2.5 rounded-xl bg-amber-50 px-3 py-2 text-xs leading-relaxed text-amber-900">
                 This browser cannot save books right now, so the sample and imports are paused.
@@ -1673,7 +1695,11 @@ export function LibraryShelf({
             <p className="min-w-0 flex-1 text-sm leading-relaxed text-stone-600">
               <span className="font-medium text-stone-900">Install Marge</span>{' '}
               {isIosHint
-                ? 'to read offline: tap Share, then “Add to Home Screen”.'
+                ? !FEATURES.librarySync
+                  ? 'to read offline: tap Share, then “Add to Home Screen”.'
+                  : booksTravel
+                    ? 'to read offline: tap Share, then “Add to Home Screen”. Sign in there and your books will follow.'
+                    : 'to read offline. To take your books with you, sign in and turn on library sync first. Then tap Share and “Add to Home Screen”.'
                 : 'to read offline and share books straight to it.'}
             </p>
             {canInstall && (
@@ -1847,7 +1873,11 @@ export function LibraryShelf({
               <p className="text-xs leading-relaxed text-stone-600">
                 {canInstall
                   ? 'Run Marge full screen, offline, and share books to it from any app.'
-                  : 'Tap the Share button in Safari, then choose “Add to Home Screen” to install Marge.'}
+                  : !FEATURES.librarySync
+                    ? 'Tap the Share button in Safari, then choose “Add to Home Screen” to install Marge.'
+                    : booksTravel
+                      ? 'Tap the Share button in Safari, then choose “Add to Home Screen”. Sign in there and your books will follow.'
+                      : 'To take your books with you, sign in and turn on library sync first. Then tap the Share button in Safari and choose “Add to Home Screen”.'}
               </p>
             </div>
           )}

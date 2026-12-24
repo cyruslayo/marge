@@ -21,9 +21,9 @@ import { latestActivityAt } from './libraryProgress';
 
 /** How often to look for unsent changes while the app is on screen. */
 const TICK_MS = 30_000;
-/** A place synced this recently is current enough to open a book on. */
+/** Without the place relay, a sync this recent is current enough to open a book on. */
 const FRESH_MS = 20_000;
-const OPEN_WAIT_MS = 1_200;
+const OPEN_WAIT_MS = 1_500;
 const LOCK_NAME = 'marge-library-sync';
 
 /** Only one tab syncs at a time. The others see the result through the shared database. */
@@ -114,6 +114,8 @@ export function useLibrarySync({
     void (async () => {
       try {
         await engine.open();
+        // Quick, and does not wait for the server to start.
+        void engine.exchangePlaces();
         const asked = await engine.question();
         if (!current) return;
         // They already agreed on another device, and there is nothing here to decide about.
@@ -156,7 +158,11 @@ export function useLibrarySync({
   const enabled = state?.account?.enabled === true;
   useEffect(() => {
     if (!enabled) return;
-    const timer = window.setTimeout(() => void engineRef.current?.tick().catch(() => {}), 1_500);
+    const timer = window.setTimeout(() => {
+      const engine = engineRef.current;
+      // Closing a book lands here too: its last page goes out now, not with the next timer.
+      void engine?.exchangePlaces(true).then(() => engine.tick()).catch(() => {});
+    }, 1_500);
     return () => window.clearTimeout(timer);
   }, [enabled, documents]);
 
@@ -197,9 +203,9 @@ export function useLibrarySync({
     const engine = engineRef.current;
     const account = engine?.state().account;
     if (!engine || !account?.enabled || !navigator.onLine) return null;
-    if (Date.now() - (account.last_synced_at ?? 0) < FRESH_MS) return null;
+    const fresh = Date.now() - (account.last_synced_at ?? 0) < FRESH_MS;
     return Promise.race([
-      engine.sync(),
+      engine.exchangePlaces().then((done) => (done || fresh ? undefined : engine.sync())),
       new Promise<void>((resolve) => window.setTimeout(resolve, OPEN_WAIT_MS)),
     ]);
   }, []);

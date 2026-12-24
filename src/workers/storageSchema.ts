@@ -239,6 +239,14 @@ CREATE TABLE IF NOT EXISTS library_books (
   PRIMARY KEY (user_id, cts_hash)
 );
 
+-- The newest place of each book known to every device, passed on without the server.
+CREATE TABLE IF NOT EXISTS library_places (
+  user_id TEXT NOT NULL,
+  cts_hash TEXT NOT NULL,
+  data TEXT NOT NULL,
+  PRIMARY KEY (user_id, cts_hash)
+);
+
 -- Details that lost a merge, kept so that nothing the reader typed is gone for good.
 CREATE TABLE IF NOT EXISTS library_kept (
   id INTEGER PRIMARY KEY AUTOINCREMENT,

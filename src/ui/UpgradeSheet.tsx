@@ -267,8 +267,10 @@ export function UpgradeSheet({
         {!me?.user ? (
           <div className="space-y-3 rounded-2xl border border-stone-200 bg-white p-4">
             <p className="text-sm leading-relaxed text-stone-700">
-              Sign in free first. Your plan and Circles stay with your email, and your EPUB files
-              never leave this device.
+              Sign in free first. Your plan and Circles stay with your email, and your{' '}
+              {FEATURES.librarySync
+                ? 'books stay on this device unless you turn on library sync.'
+                : 'EPUB files never leave this device.'}
             </p>
             <button
               type="button"

@@ -1,8 +1,11 @@
 /** Requests to /api/library. Every one names the library it is meant for. */
 import {
   LIBRARY_HEADER,
+  LIBRARY_PLACES_PATH,
   type LibraryChangesResponse,
   type LibraryManifestResponse,
+  type LibraryPlace,
+  type LibraryPlacesResponse,
   type LibraryPushRecord,
   type LibraryPushResult,
   type LibraryStatusResponse,
@@ -28,12 +31,13 @@ export class LibraryApiError extends Error {
 export function createLibraryApi(request: typeof fetch = (input, init) => fetch(input, init)) {
   async function send(
     path: string,
-    init: { method?: string; library?: string; json?: unknown; bytes?: Uint8Array } = {}
+    init: { method?: string; library?: string; json?: unknown; bytes?: Uint8Array; keepalive?: boolean } = {}
   ): Promise<Response> {
     const res = await request(`/api/library${path}`, {
       method: init.method ?? 'GET',
       credentials: 'include',
       cache: 'no-store',
+      ...(init.keepalive ? { keepalive: true } : {}),
       headers: {
         ...(init.library ? { [LIBRARY_HEADER]: init.library } : {}),
         ...(init.json !== undefined ? { 'Content-Type': 'application/json' } : {}),
@@ -74,6 +78,16 @@ export function createLibraryApi(request: typeof fetch = (input, init) => fetch(
           send('/changes', { method: 'POST', library, json: { records } })
         )
       ).results,
+    /** Never starts the server. `keepalive` lets it finish after the page is left. */
+    places: (library: string, since: number, places: LibraryPlace[]) =>
+      json<LibraryPlacesResponse>(
+        send(LIBRARY_PLACES_PATH.slice('/api/library'.length), {
+          method: 'POST',
+          library,
+          json: { since, places },
+          keepalive: true,
+        })
+      ),
     startUpload: (library: string, input: LibraryUploadRequest) =>
       json<LibraryUploadResponse>(send('/books', { method: 'POST', library, json: input })),
     putPart: async (library: string, packageId: string, index: number, bytes: Uint8Array) => {

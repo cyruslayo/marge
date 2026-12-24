@@ -148,7 +148,7 @@ export function BookMetaSheet({ open, doc, onClose, onChanged }: BookMetaSheetPr
               {busy === 'cover' ? 'Uploading…' : 'Change cover'}
             </button>
             <p className="text-xs leading-relaxed text-stone-500">
-              JPG, PNG, or WebP · up to 5 MB. Stored privately on this device.
+              JPG, PNG, or WebP · up to 5 MB. Saved with your copy of the book.
             </p>
           </div>
         </div>

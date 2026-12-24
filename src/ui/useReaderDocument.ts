@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { SETTLE_BLOCKS } from '../core/librarySync/records';
 import { type CanonicalBlock, type CanonicalDocument } from '../core/types';
 import {
   BEFORE_STORAGE_RELEASE,
@@ -47,6 +48,13 @@ export function useReaderDocument({
   const positionRef = useRef<ReadingPosition | null>(null);
   const positionTimerRef = useRef<number | null>(null);
   const flushPositionRef = useRef<() => void>(() => {});
+  // Opening a book is not reading it. Until the reader touches it, where it happens to land must
+  // not be saved as their place: it could then replace the page they reached on another device.
+  const touchedRef = useRef(false);
+  // Where the reader was when they came back to this page. Turning the phone or a new layout
+  // reports the same spot again, and must not make it look newer than another device's.
+  const returnedAtRef = useRef<ReadingPosition | null>(null);
+  const lastReportRef = useRef<ReadingPosition | null>(null);
   // The percent the reader shows right now, written by ReaderView. Null until it reports.
   const progressPctRef = useRef<number | null>(null);
   const docRef = useRef<CanonicalDocument | null>(null);
@@ -105,6 +113,15 @@ export function useReaderDocument({
     (next: ReadingPosition) => {
       positionRef.current = next;
       setPosition(next);
+      lastReportRef.current = next;
+      if (!touchedRef.current) return;
+      const returnedAt = returnedAtRef.current;
+      if (
+        returnedAt?.chapterIndex === next.chapterIndex &&
+        Math.abs(returnedAt.blockIndex - next.blockIndex) <= SETTLE_BLOCKS
+      ) {
+        return;
+      }
       if (positionTimerRef.current !== null) window.clearTimeout(positionTimerRef.current);
       flushPositionRef.current = () => {
         if (positionTimerRef.current === null) return;
@@ -135,6 +152,28 @@ export function useReaderDocument({
     },
     [docMeta.cts_hash]
   );
+
+  useEffect(() => {
+    touchedRef.current = false;
+    returnedAtRef.current = null;
+    lastReportRef.current = null;
+    const events = ['pointerdown', 'touchstart', 'wheel', 'keydown'] as const;
+    const touched = () => {
+      touchedRef.current = true;
+      returnedAtRef.current = null;
+    };
+    const returned = () => {
+      if (document.visibilityState === 'visible') returnedAtRef.current = lastReportRef.current;
+    };
+    document.addEventListener('visibilitychange', returned);
+    for (const name of events) {
+      window.addEventListener(name, touched, { capture: true, passive: true });
+    }
+    return () => {
+      for (const name of events) window.removeEventListener(name, touched, { capture: true });
+      document.removeEventListener('visibilitychange', returned);
+    };
+  }, [docMeta.cts_hash]);
 
   // Do not lose the last move when the book is closed or the tab is backgrounded.
   useEffect(() => {

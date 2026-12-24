@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { FEATURES } from '../config/features';
 import {
   getBillingSummary,
   initializePaystack,
@@ -122,7 +123,10 @@ export function BillingSheet({
         {!me?.user ? (
           <div className="space-y-3 rounded-2xl border border-stone-200 bg-white p-4">
             <p className="text-sm leading-relaxed text-stone-700">
-              Sign in to see your plan, expiry date and receipts. Your EPUBs stay on this device.
+              Sign in to see your plan, expiry date and receipts.{' '}
+              {FEATURES.librarySync
+                ? 'Your books stay on this device unless you turn on library sync.'
+                : 'Your EPUBs stay on this device.'}
             </p>
             <button
               type="button"

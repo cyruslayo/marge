@@ -46,7 +46,14 @@ vi.mock('../workers/syncClient', async (importOriginal) => ({
 }));
 
 vi.mock('./ReaderView', () => ({ ReaderView: () => <p>Reader open</p> }));
-vi.mock('./LandingPage', () => ({ LandingPage: () => <p>Marketing page</p> }));
+vi.mock('./LandingPage', () => ({
+  LandingPage: ({ onOpenLibrary }: { onOpenLibrary: () => void }) => (
+    <div>
+      <p>Marketing page</p>
+      <button onClick={onOpenLibrary}>Open library</button>
+    </div>
+  ),
+}));
 
 import App from './App';
 
@@ -101,9 +108,12 @@ function setNavigator(key: string, value: unknown) {
   Object.defineProperty(window.navigator, key, { value, configurable: true });
 }
 
-async function open(path: string, { installed }: { installed: boolean }) {
+async function open(
+  path: string,
+  { installed, state = null }: { installed: boolean; state?: unknown }
+) {
   setNavigator('standalone', installed);
-  window.history.replaceState(null, '', path);
+  window.history.replaceState(state, '', path);
   await act(async () => root.render(<App />));
 }
 
@@ -140,24 +150,65 @@ afterEach(() => {
 });
 
 describe('the installed app', () => {
-  it('opens on the shelf, where a browser visit opens on the marketing page', async () => {
+  it('opens on the marketing page in a browser', async () => {
     await open('/', { installed: false });
     await until(() => text().includes('Marketing page'));
-    act(() => root.unmount());
-    root = createRoot(container);
-    await open('/', { installed: true });
-    await until(() => text().includes('Your book club, inside the margins.'));
-    expect(text()).not.toContain('Marketing page');
-    expect(document.querySelector('[aria-label="Back to the Marge landing page"]')).toBeNull();
   });
 
+  // The reader's own shelf comes first in the app. Do not send launches to the welcome page.
+  it.each(['/', '/#shelf'])('always opens on the shelf when launched at %s', async (path) => {
+    await open(path, { installed: true });
+    await until(() => text().includes('Your book club, inside the margins.'));
+    expect(text()).not.toContain('Marketing page');
+  });
+
+  it('can still visit the welcome page from the wordmark, and come back', async () => {
+    await open('/#shelf', { installed: true });
+    await until(() => text().includes('Your book club, inside the margins.'));
+    await click(
+      document.querySelector<HTMLElement>('[aria-label="Back to the Marge landing page"]')!
+    );
+    await until(() => text().includes('Marketing page'));
+    await click(button('Open library'));
+    await until(() => text().includes('Your book club, inside the margins.'));
+    await act(async () => {
+      window.history.replaceState({ view: 'landing' }, '', '/');
+      window.dispatchEvent(new PopStateEvent('popstate', { state: { view: 'landing' } }));
+    });
+    await until(() => text().includes('Marketing page'));
+  });
+
+  it('stays on the shelf when it is reloaded there', async () => {
+    await open('/#shelf', { installed: true, state: { view: 'shelf' } });
+    await until(() => text().includes('Your book club'));
+    expect(text()).not.toContain('Marketing page');
+  });
+
+  it.each([
+    'shared=1',
+    'edition=e1',
+    'upgrade=circle&group=g1',
+    'sponsor=g1',
+    'paystack_ref=r1',
+    `join=g1&t=tok#k=${KEY}`,
+    `vault=v1#k=${KEY}`,
+  ])(
+    'goes straight to the shelf for ?%s',
+    async (query) => {
+      await open(`/?${query}`, { installed: true });
+      await until(() => text().includes('Your book club'));
+      expect(text()).not.toContain('Marketing page');
+      expect(window.history.state).toEqual({ view: 'shelf' });
+    }
+  );
+
   it('joins from a pasted invite with its token and key', async () => {
-    await open('/', { installed: true });
+    await open('/#shelf', { installed: true, state: { view: 'shelf' } });
     await until(() => text().includes('Your book club'));
     backend.docs = [DOC];
     act(() => root.unmount());
     root = createRoot(container);
-    await open('/', { installed: true });
+    await open('/#shelf', { installed: true, state: { view: 'shelf' } });
     await until(() => text().includes('Alpha Quest'));
     await click(
       [...document.querySelectorAll<HTMLButtonElement>('button[aria-haspopup="menu"]')].find((b) =>
@@ -177,14 +228,14 @@ describe('the installed app', () => {
   });
 
   it('explains a paste that is not an invite, and stays on the shelf', async () => {
-    await open('/', { installed: true });
+    await open('/#shelf', { installed: true, state: { view: 'shelf' } });
     await pasteInvite('see you at eight');
     await until(() => text().includes('does not look like a circle invite'));
     expect(backend.getGroup).not.toHaveBeenCalled();
   });
 
   it('leaves no trace of the invite in the address when it is closed', async () => {
-    await open('/', { installed: true });
+    await open('/#shelf', { installed: true, state: { view: 'shelf' } });
     await pasteInvite(`${window.location.origin}/?join=g1&t=tok#k=${KEY}`);
     await until(() => text().includes('Join Reading Circle'));
     await act(async () => {

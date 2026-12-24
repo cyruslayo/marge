@@ -10,7 +10,7 @@
 
   // Limits that keep the account inside the $5 plan, shared with env.staging below and
   // checked together by cloudflare/plan.test.ts. Hours are per rolling 31 days.
-  "vars": { "SERVER_HOURS_PER_MONTH": "14", "STORAGE_LIMIT_GB": "6" },
+  "vars": { "SERVER_HOURS_PER_MONTH": "8", "STORAGE_LIMIT_GB": "6" },
 
   // Static SPA output. Everything not listed in run_worker_first is served
   // straight from the nearest Cloudflare PoP (including Lagos, LOS).
@@ -66,7 +66,7 @@
     "staging": {
       "name": "marge-staging",
       "workers_dev": true,
-      "vars": { "SERVER_HOURS_PER_MONTH": "8", "STORAGE_LIMIT_GB": "2" },
+      "vars": { "SERVER_HOURS_PER_MONTH": "14", "STORAGE_LIMIT_GB": "2" },
       "observability": { "enabled": true },
       "containers": [
         {
