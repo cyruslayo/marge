@@ -1065,7 +1065,11 @@ export function LibraryShelf({
             </p>
             <p className="mt-2 text-sm text-stone-600">
               {canImport
-                ? 'EPUB, PDF, DOCX, Markdown or text. It stays on this device.'
+                ? `EPUB, PDF, DOCX, Markdown or text. ${
+                    booksTravel
+                      ? 'It is saved here and kept with your account.'
+                      : 'It stays on this device.'
+                  }`
                 : 'This browser cannot save books. See the notice at the top of the page.'}
             </p>
           </div>

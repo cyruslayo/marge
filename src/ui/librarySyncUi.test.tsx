@@ -65,7 +65,9 @@ vi.mock('./ReaderView', () => ({
 }));
 
 import App from './App';
+import { BillingSheet } from './BillingSheet';
 import { PrivacyClosingSection } from './PrivacyClosingSection';
+import { UpgradeSheet } from './UpgradeSheet';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -236,6 +238,32 @@ describe('the landing page promise', () => {
     expect(promise).toContain('We hold the key');
     expect(promise).toContain('we could technically open it. Your notes reach your circle');
     expect(promise).not.toContain('Your books stay on your device.');
+  });
+});
+
+describe('promises about where books are kept', () => {
+  it('leaves room for library sync on the billing and upgrade screens', async () => {
+    for (const Sheet of [BillingSheet, UpgradeSheet]) {
+      await act(async () => root.render(<Sheet open onClose={() => {}} me={null} />));
+      const promise = text().replace(/\s+/g, ' ');
+      expect(promise).toContain('books stay on this device unless you turn on library sync');
+      expect(promise).not.toContain('EPUB');
+    }
+  });
+
+  it('says a dropped book is kept with the account only once sync is on', async () => {
+    const drag = () =>
+      act(async () => {
+        const event = new Event('dragover', { bubbles: true, cancelable: true });
+        Object.defineProperty(event, 'dataTransfer', { value: { types: ['Files'], items: [] } });
+        document.querySelector('main')!.dispatchEvent(event);
+      });
+    await start(null);
+    await drag();
+    expect(text()).toContain('It stays on this device.');
+    await show(stateOf());
+    await drag();
+    expect(text()).toContain('It is saved here and kept with your account.');
   });
 });
 
