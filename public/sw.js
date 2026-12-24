@@ -65,7 +65,7 @@ async function handleShareTarget(request) {
   } catch {
     // A malformed share still lands on the shelf instead of an error page.
   }
-  return Response.redirect(new URL('/', self.location.origin).href, 303);
+  return Response.redirect(new URL('/?shared=1', self.location.origin).href, 303);
 }
 
 /** Stores a copy of a response without letting cache failures affect the page. */

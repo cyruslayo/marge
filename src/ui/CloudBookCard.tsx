@@ -11,7 +11,10 @@ interface CloudBookCardProps {
   onDownload: (book: CloudBook) => void;
 }
 
-/** A book kept with the account that is not on this device yet. The whole card downloads it. */
+/**
+ * A book kept with the account that is not on this device yet. The whole card downloads it,
+ * and an ordinary book card takes its place, ready to open when the reader chooses.
+ */
 export function CloudBookCard({
   book,
   progress,
@@ -24,7 +27,7 @@ export function CloudBookCard({
   const status = downloading
     ? 'Downloading…'
     : (failed ??
-      (waiting ? 'Still uploading from your other device' : 'Tap to download and read'));
+      (waiting ? 'Still uploading from your other device' : 'Tap to download'));
   const coverUrl = book.cover
     ? `data:${book.cover.mime_type};base64,${book.cover.data_b64}`
     : undefined;

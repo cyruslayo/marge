@@ -1698,7 +1698,7 @@ export function LibraryShelf({
                 ? !FEATURES.librarySync
                   ? 'to read offline: tap Share, then “Add to Home Screen”.'
                   : booksTravel
-                    ? 'to read offline: tap Share, then “Add to Home Screen”. Sign in there and your books will follow.'
+                    ? 'to read offline: tap Share, then “Add to Home Screen”. Open your shelf there, sign in, and your books will follow.'
                     : 'to read offline. To take your books with you, sign in and turn on library sync first. Then tap Share and “Add to Home Screen”.'
                 : 'to read offline and share books straight to it.'}
             </p>
@@ -1876,7 +1876,7 @@ export function LibraryShelf({
                   : !FEATURES.librarySync
                     ? 'Tap the Share button in Safari, then choose “Add to Home Screen” to install Marge.'
                     : booksTravel
-                      ? 'Tap the Share button in Safari, then choose “Add to Home Screen”. Sign in there and your books will follow.'
+                      ? 'Tap the Share button in Safari, then choose “Add to Home Screen”. Open your shelf there, sign in, and your books will follow.'
                       : 'To take your books with you, sign in and turn on library sync first. Then tap the Share button in Safari and choose “Add to Home Screen”.'}
               </p>
             </div>

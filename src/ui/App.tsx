@@ -1,4 +1,12 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type ComponentType,
+} from 'react';
 import { FEATURES } from '../config/features';
 import { type InviteLink, invitePath } from '../core/inviteLink';
 import { extractKeyFromHash, stripKeyFromHash } from '../core/e2ee';
@@ -23,6 +31,7 @@ import {
 } from '../workers/syncClient';
 import { onBookDeleted, storageClient } from '../workers/workerClient';
 import { linkRecordAndPlaceQuotes } from './CompanionBooks';
+import type { LandingPageProps } from './LandingPage';
 import { LibraryShelf } from './LibraryShelf';
 import type { PendingJump } from './ReaderView';
 import { loadSampleBook } from './sampleBook';
@@ -33,7 +42,10 @@ const AllNotes = lazy(() => import('./AllNotes').then((m) => ({ default: m.AllNo
 const AuthSheet = lazy(() => import('./AuthSheet').then((m) => ({ default: m.AuthSheet })));
 const GroupSheet = lazy(() => import('./GroupSheet').then((m) => ({ default: m.GroupSheet })));
 const LandingPage = lazy(() =>
-  import('./LandingPage').then((m) => ({ default: m.LandingPage }))
+  import('./LandingPage')
+    .then((m) => ({ default: m.LandingPage as ComponentType<LandingPageProps> }))
+    // Offline before the welcome page was ever saved: the reader's books still open.
+    .catch(() => ({ default: SkipToLibrary }))
 );
 const LibrarySyncSheet = lazy(() =>
   import('./LibrarySyncSheet').then((m) => ({ default: m.LibrarySyncSheet }))
@@ -44,21 +56,38 @@ const UpgradeSheet = lazy(() =>
   import('./UpgradeSheet').then((m) => ({ default: m.UpgradeSheet }))
 );
 
+function SkipToLibrary({ onOpenLibrary }: { onOpenLibrary: () => void }) {
+  useEffect(onOpenLibrary, [onOpenLibrary]);
+  return null;
+}
+
 interface HistoryState {
   view?: 'landing' | 'shelf' | 'reader' | 'notes' | 'allnotes';
   cts_hash?: string;
   fromLanding?: boolean;
 }
 
+/** Links that only the shelf, or the sheets above it, can answer. */
+const SHELF_PARAMS = [
+  'join',
+  'shared',
+  'edition',
+  'paystack_ref',
+  'sponsor',
+  'upgrade',
+  'vault',
+];
+
 /**
- * The marketing page is the front door unless a deep link asks for a specific view.
- * The installed app always opens on the reader's own shelf.
+ * The marketing page is the front door, in the browser and in the installed app alike,
+ * unless a deep link asks for a specific view.
  */
 function shouldStartOnLanding(): boolean {
   if (typeof window === 'undefined') return true;
-  if (detectStandalone()) return false;
   const params = new URLSearchParams(window.location.search);
-  if (params.get('join') || params.get('autostart') === '1') return false;
+  if (SHELF_PARAMS.some((name) => params.get(name)) || params.get('autostart') === '1') {
+    return false;
+  }
   const hash = window.location.hash;
   if (
     hash === '#shelf' ||
@@ -69,6 +98,26 @@ function shouldStartOnLanding(): boolean {
     return false;
   }
   return true;
+}
+
+/** Picks the first screen, and records it so Back returns to it. */
+function launchOnLanding(): boolean {
+  if (typeof window === 'undefined') return true;
+  const { history, location } = window;
+  // Icons added before December 2026 still launch "/#shelf". Moving to the shelf inside the
+  // app always records a state, so an address without one is a fresh launch from such an icon.
+  if (detectStandalone() && location.hash === '#shelf' && !history.state) {
+    history.replaceState(
+      { view: 'landing' } satisfies HistoryState,
+      '',
+      location.pathname + location.search
+    );
+  }
+  const landing = shouldStartOnLanding();
+  if (!landing && !history.state) {
+    history.replaceState({ view: 'shelf' } satisfies HistoryState, '');
+  }
+  return landing;
 }
 
 /** The notebook on screen: one book (by hash) or every book. */
@@ -191,7 +240,7 @@ export default function App() {
     return new URLSearchParams(window.location.search).get('join');
   });
   const [notesView, setNotesView] = useState<NotesView | null>(null);
-  const [showLanding, setShowLanding] = useState<boolean>(() => shouldStartOnLanding());
+  const [showLanding, setShowLanding] = useState<boolean>(launchOnLanding);
   // A notebook entry asked the reader to jump to this block once the book is open.
   const [pendingJump, setPendingJump] = useState<PendingJump | null>(null);
   const [bannerMessage, setBannerMessage] = useState<string | null>(null);
@@ -596,20 +645,6 @@ export default function App() {
     [openBook, refreshDocuments, settlePlace]
   );
 
-  /** Fetches a book kept with the account, then opens it if the reader is still waiting for it. */
-  const downloadAndOpen = useCallback(
-    async (ctsHash: string) => {
-      if (!syncView) return;
-      const ticket = ++openTicketRef.current;
-      if (!(await syncView.download(ctsHash))) return;
-      const docs = await refreshDocuments();
-      if (ticket !== openTicketRef.current || !onShelfRef.current) return;
-      const doc = docs.find((d) => d.cts_hash === ctsHash);
-      if (doc) openBook(doc);
-    },
-    [openBook, refreshDocuments, syncView]
-  );
-
   /** Loads the sample book from the landing page and opens it, or falls back to the shelf. */
   const trySampleBook = useCallback(async () => {
     if (storageRef.current?.storageMode === 'memory') {
@@ -951,13 +986,13 @@ export default function App() {
         loading={loading}
         onOpenBook={(doc) => void openFromShelf(doc)}
         librarySync={syncView}
-        onDownloadBook={(ctsHash) => void downloadAndOpen(ctsHash)}
+        onDownloadBook={(ctsHash) => void syncView?.download(ctsHash)}
         onOpenBookAtBlock={openNoteInBook}
         onOpenNotes={openNotes}
         onShareBook={requestShare}
         onJoinClub={(groupId) => setJoinGroupId(groupId)}
         onJoinInvite={openInvite}
-        onOpenLanding={detectStandalone() ? undefined : openLanding}
+        onOpenLanding={openLanding}
         onDocumentsChanged={refreshDocuments}
         bannerMessage={bannerMessage}
         onDismissBanner={() => setBannerMessage(null)}

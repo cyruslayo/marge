@@ -183,7 +183,7 @@ describe('share target service worker', () => {
     const sw = createSw();
     const response = await sw.share({ title: '  ', text: '', url: '' });
     expect(response.status).toBe(303);
-    expect(response.headers.get('location')).toBe(ORIGIN + '/');
+    expect(response.headers.get('location')).toBe(ORIGIN + '/?shared=1');
     expect(sw.store.size).toBe(0);
   });
 });

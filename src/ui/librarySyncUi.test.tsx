@@ -152,7 +152,7 @@ async function start(question: LibraryQuestion | null) {
     putBack: vi.fn(async () => {}),
     addBook: vi.fn(async () => {}),
   };
-  window.history.replaceState(null, '', '/#shelf');
+  window.history.replaceState({ view: 'shelf' }, '', '/#shelf');
   await act(async () => root.render(<App />));
   await until(() => (h.engine.question as ReturnType<typeof vi.fn>).mock.calls.length > 0);
 }
@@ -286,7 +286,7 @@ describe('moving from the browser to the installed app', () => {
 
   async function openAsGuest() {
     h.me = null;
-    window.history.replaceState(null, '', '/#shelf');
+    window.history.replaceState({ view: 'shelf' }, '', '/#shelf');
     await act(async () => root.render(<App />));
     await until(() => text().includes('Your book club, inside the margins.'));
   }
@@ -329,25 +329,33 @@ describe('moving from the browser to the installed app', () => {
     setNavigator('userAgent', IPHONE);
     await start(null);
     await show(stateOf());
-    expect(text()).toContain('Sign in there and your books will follow');
+    expect(text()).toContain('Open your shelf there, sign in, and your books will follow');
     expect(text()).not.toContain('turn on library sync first');
   });
 });
 
 describe('books kept with the account', () => {
-  it('shows on an otherwise empty shelf, and a tap downloads and opens it', async () => {
+  it('shows on an otherwise empty shelf, and a tap downloads it without opening it', async () => {
     await start(null);
     await show(stateOf({}, { cloud: [cloudBook('far')] }));
     expect(text()).toContain('Book far');
-    expect(text()).toContain('Tap to download and read');
+    expect(text()).toContain('Tap to download');
     expect(text()).not.toContain('Your book club, inside the margins');
     h.engine.download = vi.fn(async () => {
       h.docs = [book('far')];
+      deps().onState(stateOf());
+      deps().onLibraryChanged();
       return true;
     });
     await click('Book far');
-    await until(() => text().includes('Reading Book far'));
+    await until(() => Boolean(button('Start reading')));
     expect(h.engine.download).toHaveBeenCalledExactlyOnceWith('far');
+    expect(text()).toContain('Book far');
+    expect(text()).not.toContain('Tap to download');
+    expect(text()).not.toContain('Reading Book far');
+    expect(window.location.hash).toBe('#shelf');
+    await click('Start reading');
+    await until(() => text().includes('Reading Book far'));
   });
 
   it('does not offer a book that is still uploading', async () => {

@@ -41,7 +41,7 @@ export function CopyInviteForApp() {
       </button>
       <p role="status" className={status === 'idle' ? 'sr-only' : undefined}>
         {status === 'copied' &&
-          'Copied. Open Marge from your home screen, tap Import, then “Join with an invite link”.'}
+          'Copied. Open Marge from your home screen, go to your shelf, tap Import, then “Join with an invite link”.'}
         {status === 'failed' && 'Could not copy automatically. Copy the link below instead.'}
       </p>
       {status === 'failed' && (

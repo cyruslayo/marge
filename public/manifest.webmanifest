@@ -4,7 +4,7 @@
   "short_name": "Marge",
   "description": "Spoiler-shielded book clubs, margin voice notes, and offline reading.",
   "display": "standalone",
-  "start_url": "/#shelf",
+  "start_url": "/",
   "scope": "/",
   "background_color": "#FAF8F5",
   "theme_color": "#FAF8F5",

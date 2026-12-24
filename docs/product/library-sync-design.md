@@ -21,7 +21,7 @@ The test that matters: upload a book in Safari, add Marge to the home screen, si
 ## What the reader sees
 
 1. **Turning it on.** After signing in, one question: "Keep your books with you?" It says what is uploaded, in one sentence, with **Turn on** and **Not now**. Reading without an account keeps working exactly as it does today.
-2. **A new device or the installed app.** After signing in there, the whole shelf appears with covers. The book being read downloads by itself. Others download when tapped.
+2. **A new device or the installed app.** After signing in there, the whole shelf appears with covers. The book being read downloads by itself. Others download when tapped, and stay on the shelf until the reader opens them.
 3. **Everyday use.** Nothing to press. Changes sync when Marge opens, when it returns to the screen, and shortly after an edit. Offline changes wait and go later.
 4. **Status.** One line in Library & Storage: "Synced just now", "Waiting for a connection", or a plain problem with a way to fix it.
 5. **Removing a book.** Two clear choices: **Remove from this device**, or **Remove everywhere**, which can be undone for 30 days.
