@@ -411,6 +411,18 @@ export function useReaderDocument({
       : null;
   const currentChapter = currentChapterPos >= 0 ? chapterList[currentChapterPos] : null;
 
+  // The pages a turn can reach across a chapter boundary.
+  const prevIndex = prevChapter?.chapter_index;
+  const nextIndex = nextChapter?.chapter_index;
+  const prevChapterBlocks = useMemo(
+    () => (doc && prevIndex !== undefined ? doc.blocks.filter((b) => b.chapter_index === prevIndex) : []),
+    [doc, prevIndex]
+  );
+  const nextChapterBlocks = useMemo(
+    () => (doc && nextIndex !== undefined ? doc.blocks.filter((b) => b.chapter_index === nextIndex) : []),
+    [doc, nextIndex]
+  );
+
   const markChapterRead = useCallback(async () => {
     if (!doc || chapterBlocks.length === 0) return;
     const targetBlock = chapterBlocks[chapterBlocks.length - 1];
@@ -439,6 +451,8 @@ export function useReaderDocument({
     activeChapterIndex,
     setActiveChapterIndex,
     chapterBlocks,
+    prevChapterBlocks,
+    nextChapterBlocks,
     chapterList,
     prevChapter,
     nextChapter,

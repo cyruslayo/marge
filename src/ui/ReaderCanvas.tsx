@@ -6,6 +6,7 @@ import type { CanonicalBlock, InlineNode, TextSpan } from '../core/types';
 import type { VisibleAnnotation } from '../workers/rpcTypes';
 import { type BlockNode, groupBlocks } from './blockGroups';
 import { prefersReducedMotion } from './motion';
+import { NextChapterPull } from './NextChapterPull';
 import { READ_ALOUD_BAR_RESERVE } from './ReadAloudBar';
 import { sliceInlines } from './domOffsets';
 import { InlineThread, RosterContext } from './InlineThread';
@@ -18,6 +19,7 @@ import {
 } from './readerHelpers';
 import { LINE_HEIGHT_VALUES, READER_FONTS, type ReaderPrefs } from './readerPrefs';
 import { blockPageSpan, pickRestorePosition, type ReadingPosition } from './readingPosition';
+import { usePageFold } from './usePageFold';
 
 export interface ChapterNavTarget {
   chapter_index: number;
@@ -44,6 +46,10 @@ export type PendingPageTarget =
   | null;
 
 const PAGE_GAP_PX = 32;
+/** Wait for a page to settle before laying out the chapter beyond it. */
+const NEIGHBOUR_DELAY_MS = 120;
+/** More than any one page holds, so the page after a chapter's end needs only its opening. */
+const OPENING_CHARS = 9000;
 /** Matches scroll-mt-20 on blocks: the space the top bar covers. */
 const SCROLL_TOP_OFFSET_PX = 80;
 
@@ -76,6 +82,8 @@ interface ReaderCanvasProps {
   onCanvasRef: (el: HTMLElement | null) => void;
   onCenterTap: () => void;
   onTurnPage: (delta: -1 | 1) => void;
+  /** A page has been lifted, and may still be put back. */
+  onTurnStart?: () => void;
   onPageMetricsChange: (totalPages: number, resolvedPage?: number) => void;
   onAdvanceProgress: (blockIndex: number) => void;
   /** `from` is the element tapped, for placing a popover beside it. */
@@ -94,6 +102,9 @@ interface ReaderCanvasProps {
   onPositionChange: (position: ReadingPosition) => void;
   prevChapter: ChapterNavTarget | null;
   nextChapter: ChapterNavTarget | null;
+  /** Text of the chapters either side, shown while a turn crosses into them. */
+  prevChapterBlocks?: CanonicalBlock[];
+  nextChapterBlocks?: CanonicalBlock[];
   onGoToChapter: (chapter: ChapterNavTarget, finishedCurrent: boolean) => void;
   /** Keyboard annotation of a whole passage. */
   onSelectBlock: (blockIndex: number, element: HTMLElement) => void;
@@ -102,6 +113,26 @@ interface ReaderCanvasProps {
   activeReadBlockIndex?: number | null;
   /** Read-aloud's bar is open: keep the bottom of the page free of text for it. */
   reserveReadAloudBar?: boolean;
+}
+
+/** The chapter being rendered: the open one, or a neighbour shown while its page turns. */
+interface ChapterContext {
+  blocks: CanonicalBlock[];
+  frontMatterKind: ReturnType<typeof classifyFrontMatterChapter>;
+}
+
+function chapterContext(title: string | undefined, blocks: CanonicalBlock[]): ChapterContext {
+  return { blocks, frontMatterKind: classifyFrontMatterChapter(title, blocks) };
+}
+
+/** Enough of a chapter's start to fill its first page. */
+function openingBlocks(blocks: CanonicalBlock[]): CanonicalBlock[] {
+  let chars = 0;
+  const end = blocks.findIndex((block) => {
+    chars += block.text.length;
+    return chars > OPENING_CHARS;
+  });
+  return end < 0 ? blocks : blocks.slice(0, end + 1);
 }
 
 function isTocLinkOnlyBlock(block: CanonicalBlock): boolean {
@@ -118,6 +149,9 @@ function isTocLinkOnlyBlock(block: CanonicalBlock): boolean {
   }
   return hasLink;
 }
+
+const NO_BLOCKS: CanonicalBlock[] = [];
+const noop = () => {};
 
 export function ReaderCanvas({
   loading,
@@ -144,6 +178,7 @@ export function ReaderCanvas({
   onCanvasRef,
   onCenterTap,
   onTurnPage,
+  onTurnStart = noop,
   onPageMetricsChange,
   onAdvanceProgress,
   onToggleThread,
@@ -156,6 +191,8 @@ export function ReaderCanvas({
   onPositionChange,
   prevChapter,
   nextChapter,
+  prevChapterBlocks = NO_BLOCKS,
+  nextChapterBlocks = NO_BLOCKS,
   onGoToChapter,
   onSelectBlock,
   pulsedBlockIndex = null,
@@ -191,6 +228,55 @@ export function ReaderCanvas({
   const [pageWidth, setPageWidth] = useState(0);
   const [layoutTick, setLayoutTick] = useState(0);
   const bumpLayout = useCallback(() => setLayoutTick((t) => t + 1), []);
+
+  const rootRef = useRef<HTMLElement | null>(null);
+  const liveSheetRef = useRef<HTMLDivElement | null>(null);
+  const copyHostRef = useRef<HTMLDivElement | null>(null);
+  const prevSheetRef = useRef<HTMLDivElement | null>(null);
+  const nextSheetRef = useRef<HTMLDivElement | null>(null);
+  const foldLayerRef = useRef<HTMLDivElement | null>(null);
+  const [measuredPages, setMeasuredPages] = useState(0);
+  const [measuredChapter, setMeasuredChapter] = useState<number | null>(null);
+  const pagesReady =
+    !loading && hasDoc && pageWidth > 0 && measuredPages > 0 && measuredChapter === activeChapterIndex;
+
+  const { turnPage } = usePageFold({
+    rootRef,
+    liveSheetRef,
+    articleRef,
+    copyHostRef,
+    prevSheetRef,
+    nextSheetRef,
+    foldLayerRef,
+    active: isPaginated,
+    ready: pagesReady,
+    canSwipe: keyboardEnabled && !hasSelection,
+    chapterIndex: activeChapterIndex,
+    currentPage,
+    totalPages: measuredPages,
+    pageWidth,
+    pageGap: PAGE_GAP_PX,
+    layoutTick,
+    hasPrevChapter: Boolean(prevChapter),
+    hasNextChapter: Boolean(nextChapter),
+    onTurnStart,
+    onTurned: onTurnPage,
+  });
+
+  // At a chapter's first or last page, lay out the chapter beyond it so the turn uncovers its
+  // real page. Slightly later than the page itself, which must not wait for it.
+  const atChapterEdge =
+    pagesReady &&
+    ((currentPage === 0 && Boolean(prevChapter)) ||
+      (currentPage >= measuredPages - 1 && Boolean(nextChapter)));
+  const edgeKey = `${activeChapterIndex}:${currentPage}`;
+  const [settledEdge, setSettledEdge] = useState('');
+  useEffect(() => {
+    if (!atChapterEdge) return;
+    const timer = window.setTimeout(() => setSettledEdge(edgeKey), NEIGHBOUR_DELAY_MS);
+    return () => window.clearTimeout(timer);
+  }, [atChapterEdge, edgeKey]);
+  const showNeighbours = isPaginated && atChapterEdge && settledEdge === edgeKey;
 
   const setArticleRef = useCallback(
     (el: HTMLElement | null) => {
@@ -301,6 +387,8 @@ export function ReaderCanvas({
       }
     }
 
+    setMeasuredPages(measuredTotal);
+    setMeasuredChapter(activeChapterIndex);
     onPageMetricsChange(measuredTotal, resolvedPage);
   }, [
     isPaginated,
@@ -497,15 +585,34 @@ export function ReaderCanvas({
       }
       if (e.key === 'ArrowRight' || e.key === 'PageDown') {
         e.preventDefault();
-        onTurnPage(1);
+        turnPage(1);
       } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
         e.preventDefault();
-        onTurnPage(-1);
+        turnPage(-1);
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isPaginated, keyboardEnabled, onTurnPage]);
+  }, [isPaginated, keyboardEnabled, turnPage]);
+
+  // The chapter's text is rendered only when the text, its notes or its style change, not on
+  // every page turn, so its handlers are looked up when they are used.
+  const handlersRef = useRef({
+    onToggleThread,
+    onOpenNote,
+    onJumpToLocation,
+    onOpenLightbox,
+    onDismissLegacyBanner,
+    onDismissHint,
+  });
+  handlersRef.current = {
+    onToggleThread,
+    onOpenNote,
+    onJumpToLocation,
+    onOpenLightbox,
+    onDismissLegacyBanner,
+    onDismissHint,
+  };
 
   const fontClass = READER_FONTS.find((f) => f.id === prefs.fontFamily)?.className ?? '';
 
@@ -523,13 +630,61 @@ export function ReaderCanvas({
     fontSize: `${prefs.fontSize}px`,
     lineHeight: LINE_HEIGHT_VALUES[prefs.lineHeight],
   };
-  const frontMatterKind = classifyFrontMatterChapter(chapterTitle, chapterBlocks);
-  const frontMatterClass =
-    frontMatterKind === 'title_page'
-      ? 'marge-title-page'
-      : frontMatterKind === 'epigraph'
-        ? 'marge-epigraph-page'
-        : '';
+  const articleClass = ({ frontMatterKind }: ChapterContext) =>
+    `marge-reader-canvas ${isPaginated ? 'marge-paginated-track ' : ''}${
+      frontMatterKind === 'title_page'
+        ? 'marge-title-page'
+        : frontMatterKind === 'epigraph'
+          ? 'marge-epigraph-page'
+          : ''
+    } ${prefs.bookIndent ? 'marge-book-indent-enabled' : ''}`;
+  const openChapter = useMemo(
+    () => chapterContext(chapterTitle, chapterBlocks),
+    [chapterTitle, chapterBlocks]
+  );
+  const prevChapterTitle = prevChapter?.title;
+  const nextChapterTitle = nextChapter?.title;
+  const chapterBefore = useMemo(
+    () =>
+      showNeighbours && currentPage === 0 && prevChapterBlocks.length > 0
+        ? chapterContext(prevChapterTitle, prevChapterBlocks)
+        : null,
+    [showNeighbours, currentPage === 0, prevChapterTitle, prevChapterBlocks]
+  );
+  const chapterAfter = useMemo(
+    () =>
+      showNeighbours && currentPage >= measuredPages - 1 && nextChapterBlocks.length > 0
+        ? chapterContext(nextChapterTitle, openingBlocks(nextChapterBlocks))
+        : null,
+    [showNeighbours, currentPage >= measuredPages - 1, nextChapterTitle, nextChapterBlocks]
+  );
+  // Everything the render functions below read.
+  const contentInputs = [
+    isPaginated,
+    prefs,
+    roster,
+    assetUrls,
+    annotationsById,
+    annotationsByBlock,
+    marksByBlock,
+    activeThread,
+    pulsedBlockIndex,
+    activeReadBlockIndex,
+    isLegacyDoc,
+    legacyBannerDismissed,
+    hintDismissed,
+  ];
+  /* eslint-disable react-hooks/exhaustive-deps */
+  const openContent = useMemo(() => bannersAndBlocks(openChapter), [openChapter, ...contentInputs]);
+  const contentBefore = useMemo(
+    () => chapterBefore && bannersAndBlocks(chapterBefore),
+    [chapterBefore, ...contentInputs]
+  );
+  const contentAfter = useMemo(
+    () => chapterAfter && bannersAndBlocks(chapterAfter),
+    [chapterAfter, ...contentInputs]
+  );
+  /* eslint-enable react-hooks/exhaustive-deps */
 
   function handleCanvasClick(e: React.MouseEvent<HTMLElement>) {
     if (hasSelection || wasRecentSwipe()) return;
@@ -546,11 +701,11 @@ export function ReaderCanvas({
     if (isPaginated) {
       const zone = classifyTapZone(e.clientX, window.innerWidth);
       if (zone === 'prev') {
-        onTurnPage(-1);
+        turnPage(-1);
         return;
       }
       if (zone === 'next') {
-        onTurnPage(1);
+        turnPage(1);
         return;
       }
     }
@@ -561,7 +716,7 @@ export function ReaderCanvas({
     const isOpen =
       activeThread?.blockIndex === blockIndex &&
       activeThread.annotationIds.join(',') === annotationIds.join(',');
-    onToggleThread(isOpen ? null : { blockIndex, annotationIds }, from);
+    handlersRef.current.onToggleThread(isOpen ? null : { blockIndex, annotationIds }, from);
   }
 
   /** Keyboard and screen-reader entry to a block's annotations; keeps the prose unbroken. */
@@ -784,7 +939,7 @@ export function ReaderCanvas({
                 onClick={(e) => {
                   e.preventDefault();
                   e.stopPropagation();
-                  onOpenNote(node.note_key!);
+                  handlersRef.current.onOpenNote(node.note_key!);
                 }}
                 className="marge-internal-link hover:opacity-80"
               >
@@ -801,7 +956,7 @@ export function ReaderCanvas({
                 onClick={(e) => {
                   e.preventDefault();
                   e.stopPropagation();
-                  onJumpToLocation(
+                  handlersRef.current.onJumpToLocation(
                     node.target_chapter!,
                     node.target_block,
                     node.target_anchor,
@@ -912,14 +1067,15 @@ export function ReaderCanvas({
     );
   }
 
-  function renderNode(node: BlockNode): React.ReactNode {
+  function renderNode(node: BlockNode, chapter: ChapterContext): React.ReactNode {
+    const { frontMatterKind } = chapter;
     if (node.type === 'list') {
       const Tag = node.ordered ? 'ol' : 'ul';
       return (
         <Tag key={node.key} start={node.start} className="marge-list">
           {node.items.map((item) => (
             <li key={item.key} value={node.ordered ? item.value : undefined}>
-              {item.children.map(renderNode)}
+              {item.children.map((child) => renderNode(child, chapter))}
             </li>
           ))}
         </Tag>
@@ -935,7 +1091,7 @@ export function ReaderCanvas({
             frontMatterKind ? 'text-center px-4' : 'marge-quote border-l-2 py-0.5 pl-4'
           }`}
         >
-          {node.children.map(renderNode)}
+          {node.children.map((child) => renderNode(child, chapter))}
         </blockquote>
       );
     }
@@ -950,9 +1106,15 @@ export function ReaderCanvas({
 
     return (
       <Fragment key={block.block_index}>
-        {renderSemanticBlock(block, index, index === 0, pulsedBlockIndex === block.block_index)}
+        {renderSemanticBlock(
+          block,
+          index,
+          index === 0,
+          pulsedBlockIndex === block.block_index,
+          chapter
+        )}
         {threadAnnotations.length > 0 && (
-          <InlineThread annotations={threadAnnotations} onClose={() => onToggleThread(null)} />
+          <InlineThread annotations={threadAnnotations} onClose={() => handlersRef.current.onToggleThread(null)} />
         )}
       </Fragment>
     );
@@ -962,7 +1124,8 @@ export function ReaderCanvas({
     block: CanonicalBlock,
     idx: number,
     isNewChapter: boolean,
-    isPulsed: boolean
+    isPulsed: boolean,
+    { blocks, frontMatterKind }: ChapterContext
   ) {
     const kind = block.kind;
     const pulse = `${isPulsed ? ' marge-host-focus-pulse rounded-lg' : ''}${
@@ -989,7 +1152,7 @@ export function ReaderCanvas({
             onClick={(e) => {
               e.stopPropagation();
               if (src) {
-                onOpenLightbox({
+                handlersRef.current.onOpenLightbox({
                   src,
                   alt: block.image!.alt,
                   caption: block.image!.caption,
@@ -1059,7 +1222,7 @@ export function ReaderCanvas({
 
       if (level === 1) {
         // Later level-1 headings in the same chapter keep the look but not the rank.
-        const firstTitle = chapterBlocks.find(
+        const firstTitle = blocks.find(
           (b) => (!b.kind || b.kind === 'heading') && (b.heading_level ?? 1) === 1
         );
         const Title = block === firstTitle ? 'h1' : 'h2';
@@ -1291,7 +1454,8 @@ export function ReaderCanvas({
     );
   };
 
-  const bannersAndBlocks = (
+  function bannersAndBlocks(chapter: ChapterContext) {
+    return (
     <>
       {isLegacyDoc && !legacyBannerDismissed && (
         <div
@@ -1310,7 +1474,7 @@ export function ReaderCanvas({
           </span>
           <button
             type="button"
-            onClick={onDismissLegacyBanner}
+            onClick={() => handlersRef.current.onDismissLegacyBanner()}
             aria-label="Dismiss format notice"
             className="flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-xl opacity-70 hover:opacity-100 active:scale-95 cursor-pointer"
           >
@@ -1331,12 +1495,12 @@ export function ReaderCanvas({
         >
           <span>
             {isPaginated
-              ? 'Tap left/right edges to turn pages, center for bars, or hold any phrase to annotate.'
-              : 'Hold any phrase to annotate. Tap marked passages for notes, or tap the page to toggle bars.'}
+              ? 'Swipe or tap an edge to turn the page, tap the middle for bars, or hold any phrase to annotate.'
+              : 'Hold any phrase to annotate. Tap marked passages for notes, or tap the page to toggle bars. Scroll past the end for the next chapter.'}
           </span>
           <button
             type="button"
-            onClick={onDismissHint}
+            onClick={() => handlersRef.current.onDismissHint()}
             aria-label="Dismiss tip"
             className="flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-xl opacity-70 hover:opacity-100 active:scale-95 cursor-pointer"
           >
@@ -1345,22 +1509,55 @@ export function ReaderCanvas({
         </div>
       )}
 
-      {groupBlocks(chapterBlocks).map(renderNode)}
+      {groupBlocks(chapter.blocks).map((node) => renderNode(node, chapter))}
     </>
   );
+  }
 
   if (isPaginated) {
+    const sheetStyle = {
+      paddingTop: 'calc(env(safe-area-inset-top, 0px) + 34px)',
+      // Pages reflow above read-aloud's bar while it is open, so no line sits under it.
+      paddingBottom: reserveReadAloudBar
+        ? `calc(env(safe-area-inset-bottom, 0px) + 34px + ${READ_ALOUD_BAR_RESERVE})`
+        : 'calc(env(safe-area-inset-bottom, 0px) + 34px)',
+    };
+    // The padding keeps prose clear of the running header and footer; the page height is
+    // measured from the box inside it.
+    const pageClass = `mx-auto flex-1 min-h-0 w-full pt-6 pb-5 ${fontClass} ${measureClass}`;
+    const trackStyle = {
+      columnWidth: pageWidth > 0 ? `${pageWidth}px` : undefined,
+      columnGap: `${PAGE_GAP_PX}px`,
+      width: pageWidth > 0 ? `${pageWidth}px` : '100%',
+    };
+    /** The chapter beyond this one, laid out exactly as it will be once it opens. */
+    const neighbourSheet = (
+      ref: React.RefObject<HTMLDivElement | null>,
+      chapter: ChapterContext,
+      content: React.ReactNode
+    ) => {
+      return (
+        <div
+          key={chapter.blocks[0].chapter_index}
+          ref={ref}
+          aria-hidden="true"
+          inert
+          className="marge-page-sheet marge-page-sheet-spare"
+          style={sheetStyle}
+        >
+          <div className={pageClass} style={measureStyle}>
+            <div className="relative h-full w-full overflow-hidden">
+              <article lang={language || undefined} style={trackStyle} className={articleClass(chapter)}>
+                {content}
+              </article>
+            </div>
+          </div>
+        </div>
+      );
+    };
     return (
-      <main
-        className="flex h-dvh w-full flex-col overflow-hidden"
-        style={{
-          paddingTop: 'calc(env(safe-area-inset-top, 0px) + 34px)',
-          // Pages reflow above read-aloud's bar while it is open, so no line sits under it.
-          paddingBottom: reserveReadAloudBar
-            ? `calc(env(safe-area-inset-bottom, 0px) + 34px + ${READ_ALOUD_BAR_RESERVE})`
-            : 'calc(env(safe-area-inset-bottom, 0px) + 34px)',
-        }}
-      >
+      <main ref={rootRef} className="marge-pages relative h-dvh w-full overflow-hidden">
+        <div ref={liveSheetRef} className="marge-page-sheet" style={sheetStyle}>
         {loading && (
           <p
             style={{ color: 'var(--reader-muted)' }}
@@ -1383,9 +1580,7 @@ export function ReaderCanvas({
             // Taps are handled here: on later pages the translated article box is off screen,
             // and a tap in the margins should still turn the page.
             onClick={handleCanvasClick}
-            // The padding keeps prose clear of the running header and footer; the page
-            // height is measured from the box inside it.
-            className={`mx-auto flex-1 min-h-0 w-full pt-6 pb-5 ${fontClass} ${measureClass}`}
+            className={pageClass}
           >
             <div
               ref={viewportRef}
@@ -1399,9 +1594,7 @@ export function ReaderCanvas({
                 aria-label="Book text. Up and down arrows choose a passage, Enter annotates it."
                 lang={language || undefined}
                 style={{
-                  columnWidth: pageWidth > 0 ? `${pageWidth}px` : undefined,
-                  columnGap: `${PAGE_GAP_PX}px`,
-                  width: pageWidth > 0 ? `${pageWidth}px` : '100%',
+                  ...trackStyle,
                   transform:
                     pageWidth > 0
                       ? `translateX(-${currentPage * (pageWidth + PAGE_GAP_PX)}px)`
@@ -1410,15 +1603,35 @@ export function ReaderCanvas({
                     ? 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1)'
                     : 'none',
                 }}
-                className={`marge-reader-canvas marge-paginated-track ${frontMatterClass} ${
-                  prefs.bookIndent ? 'marge-book-indent-enabled' : ''
-                }`}
+                className={articleClass(openChapter)}
               >
-                {bannersAndBlocks}
+                {openContent}
               </article>
             </div>
           </div>
         )}
+        </div>
+
+        <div
+          ref={copyHostRef}
+          aria-hidden="true"
+          inert
+          className="marge-page-sheet marge-page-sheet-spare"
+        />
+        {chapterBefore && neighbourSheet(prevSheetRef, chapterBefore, contentBefore)}
+        {chapterAfter && neighbourSheet(nextSheetRef, chapterAfter, contentAfter)}
+        {/* What lies under the last page of the book: plain paper. */}
+        <div aria-hidden="true" className="marge-page-sheet marge-page-sheet-spare" />
+
+        <div ref={foldLayerRef} aria-hidden="true" className="marge-fold">
+          <div className="marge-fold-cast">
+            <div />
+          </div>
+          <div className="marge-fold-reveal" />
+          <div className="marge-fold-flap">
+            <div />
+          </div>
+        </div>
       </main>
     );
   }
@@ -1459,15 +1672,26 @@ export function ReaderCanvas({
           tabIndex={0}
           aria-label="Book text. Up and down arrows choose a passage, Enter annotates it."
           lang={language || undefined}
-          className={`marge-reader-canvas ${frontMatterClass} ${
-            prefs.bookIndent ? 'marge-book-indent-enabled' : ''
-          }`}
+          className={articleClass(openChapter)}
         >
-          {bannersAndBlocks}
+          {openContent}
         </article>
       )}
 
-      {!loading && !loadError && hasDoc && <div className="mt-10">{chapterControls('bottom')}</div>}
+      {!loading && !loadError && hasDoc && (
+        <div className="mt-10">
+          {chapterControls('bottom')}
+          {nextChapter && (
+            // Unkeyed: it must remember the scroll that opened this chapter, or the rest of
+            // that scroll would open the next one too.
+            <NextChapterPull
+              title={nextChapter.title}
+              enabled={keyboardEnabled && !hasSelection}
+              onAdvance={() => onGoToChapter(nextChapter, true)}
+            />
+          )}
+        </div>
+      )}
     </main>
   );
 }
