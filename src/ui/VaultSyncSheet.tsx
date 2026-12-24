@@ -240,7 +240,8 @@ export function VaultSyncSheet({
             <p className="marge-serif text-lg font-semibold">Sync is a Free-account feature</p>
             <p>
               Sign in free to pair your phone and laptop through your own end-to-end encrypted
-              vault. Your reading progress and personal notes never leave your devices unencrypted.
+              vault. Your reading progress and personal notes are encrypted on this device before they
+              go into it.
             </p>
             <button
               type="button"

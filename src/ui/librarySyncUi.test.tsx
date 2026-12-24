@@ -65,6 +65,7 @@ vi.mock('./ReaderView', () => ({
 }));
 
 import App from './App';
+import { AuthSheet } from './AuthSheet';
 import { BillingSheet } from './BillingSheet';
 import { PrivacyClosingSection } from './PrivacyClosingSection';
 import { UpgradeSheet } from './UpgradeSheet';
@@ -249,6 +250,15 @@ describe('promises about where books are kept', () => {
       expect(promise).toContain('books stay on this device unless you turn on library sync');
       expect(promise).not.toContain('EPUB');
     }
+  });
+
+  it('does not promise at sign-in that books never leave the device', async () => {
+    await act(async () =>
+      root.render(<AuthSheet open onClose={() => {}} me={null} onSignedIn={() => {}} onSignedOut={() => {}} />)
+    );
+    const promise = text().replace(/\s+/g, ' ');
+    expect(promise).toContain('Your books stay on this device unless you turn on library sync.');
+    expect(promise).not.toContain('never leave this device');
   });
 
   it('says a dropped book is kept with the account only once sync is on', async () => {
