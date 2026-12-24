@@ -90,11 +90,12 @@ export function usePaginatedNavigation({
   );
 
   const handleTurnPage = useCallback(
-    (delta: -1 | 1) => {
+    /** `slide` is off when the page has already been seen to turn. */
+    (delta: -1 | 1, slide = true) => {
       onTurnHideChrome();
       if (delta === 1) {
         if (currentPage + 1 < totalPages) {
-          setAnimateTurn(true);
+          setAnimateTurn(slide);
           setCurrentPage((p) => Math.min(totalPages - 1, p + 1));
         } else if (nextChapter) {
           void markChapterRead();
@@ -105,7 +106,7 @@ export function usePaginatedNavigation({
         return;
       }
       if (currentPage > 0) {
-        setAnimateTurn(true);
+        setAnimateTurn(slide);
         setCurrentPage((p) => Math.max(0, p - 1));
       } else if (prevChapter) {
         setAnimateTurn(false);

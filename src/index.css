@@ -719,6 +719,97 @@ ul.marge-list ul.marge-list {
   }
 }
 
+.marge-pages {
+  /* Sideways swipes turn the page, from the margins as well as the text. */
+  touch-action: pan-y;
+}
+
+/* One full-screen sheet of paper. Spare sheets hold the pages a turn is about to uncover. They
+   lie painted under the live sheet, so a turn need not wait for them. */
+.marge-page-sheet {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background-color: var(--reader-bg);
+  /* Always its own clipped layer: becoming one mid-turn repaints the whole chapter. */
+  clip-path: inset(0);
+  will-change: transform;
+}
+
+.marge-page-sheet-spare {
+  z-index: 0;
+  pointer-events: none;
+}
+
+/* The turned-over paper and its shadows. Above the running header (z-20), below the bars. */
+.marge-fold {
+  position: absolute;
+  inset: 0;
+  z-index: 25;
+  overflow: hidden;
+  visibility: hidden;
+  pointer-events: none;
+  --fold-paper: color-mix(in srgb, var(--reader-bg) 95%, #6b5536);
+  --fold-shine: rgba(255, 255, 255, 0.55);
+  --fold-shade: rgba(60, 45, 25, 0.3);
+}
+
+.marge-theme-night .marge-fold {
+  --fold-paper: color-mix(in srgb, var(--reader-bg) 86%, #ffffff);
+  --fold-shine: rgba(255, 255, 255, 0.07);
+  --fold-shade: rgba(0, 0, 0, 0.7);
+}
+
+.marge-fold-cast,
+.marge-fold-cast > div,
+.marge-fold-flap {
+  position: absolute;
+  inset: 0;
+  transform-origin: 0 0;
+}
+
+.marge-fold-cast > div {
+  box-shadow: 0 0 36px 2px var(--fold-shade);
+}
+
+.marge-fold-reveal,
+.marge-fold-flap > div {
+  position: absolute;
+  top: -100vmax;
+  left: 0;
+  height: 200vmax;
+  transform-origin: 0 100vmax;
+}
+
+/* Starts just under the paper, so no light shows along the bend. */
+.marge-fold-reveal {
+  left: -2px;
+  width: 74px;
+  transform-origin: 2px 100vmax;
+  background: linear-gradient(to right, var(--fold-shade), transparent);
+}
+
+.marge-fold-flap {
+  background-color: var(--fold-paper);
+}
+
+/* Light rolling over the bend: dark where it leaves the page, bright on the crest. Wide enough
+   that the last shade carries on past the paper's far corner. */
+.marge-fold-flap > div {
+  width: 400%;
+  background: linear-gradient(
+    to right,
+    var(--fold-shade),
+    transparent 3.5%,
+    var(--fold-shine) 7.5%,
+    transparent 14.5%,
+    color-mix(in srgb, var(--fold-shade) 35%, transparent) 25%
+  );
+}
+
 .marge-paginated-track {
   height: 100%;
   column-fill: auto;

@@ -190,6 +190,8 @@ export function ReaderView({
     activeChapterIndex,
     setActiveChapterIndex,
     chapterBlocks,
+    prevChapterBlocks,
+    nextChapterBlocks,
     chapterList,
     prevChapter,
     nextChapter,
@@ -280,6 +282,11 @@ export function ReaderView({
     return () => window.removeEventListener('scroll', handleScroll);
   }, [activeSheet, selection, prefs.readingMode]);
 
+  const hideChrome = useCallback(() => {
+    setChromeVisible(false);
+    setActiveThread(null);
+  }, []);
+
   const nav = usePaginatedNavigation({
     readingMode: prefs.readingMode,
     activeChapterIndex,
@@ -288,10 +295,7 @@ export function ReaderView({
     nextChapter,
     setActiveChapterIndex,
     markChapterRead,
-    onTurnHideChrome: useCallback(() => {
-      setChromeVisible(false);
-      setActiveThread(null);
-    }, []),
+    onTurnHideChrome: hideChrome,
     onBeforeJump: useCallback(() => {
       setActiveSheet('none');
       setNoteKey(null);
@@ -1239,7 +1243,8 @@ export function ReaderView({
         reserveReadAloudBar={readAloud.status !== 'idle'}
         onCanvasRef={setCanvasEl}
         onCenterTap={() => setChromeVisible((prev) => !prev)}
-        onTurnPage={nav.handleTurnPage}
+        onTurnStart={hideChrome}
+        onTurnPage={(delta) => nav.handleTurnPage(delta, false)}
         onPageMetricsChange={nav.handlePageMetricsChange}
         onAdvanceProgress={advanceProgressToBlock}
         onToggleThread={toggleThread}
@@ -1250,6 +1255,8 @@ export function ReaderView({
         onPositionChange={reportPosition}
         prevChapter={prevChapter}
         nextChapter={nextChapter}
+        prevChapterBlocks={prevChapterBlocks}
+        nextChapterBlocks={nextChapterBlocks}
         onGoToChapter={goToChapter}
         onSelectBlock={selectBlock}
         onDismissLegacyBanner={() => setLegacyBannerDismissed(true)}
