@@ -14,6 +14,25 @@ export const LIBRARY_PUSH_MAX_RECORDS = 100;
 /** Names the library a request is meant for, so a changed account can never receive it. */
 export const LIBRARY_HEADER = 'x-marge-library';
 
+/**
+ * The reader's places, passed between devices without starting the server
+ * (cloudflare/placeRelay.ts). Small enough for a request that outlives the page.
+ */
+export const LIBRARY_PLACES_PATH = '/api/library/places';
+export const LIBRARY_PLACES_MAX = 150;
+export const LIBRARY_PLACES_MAX_BYTES = 60_000;
+
+export interface LibraryPlace {
+  id: string;
+  data: unknown;
+}
+
+export interface LibraryPlacesResponse {
+  /** Pass this as `since` next time. */
+  version: number;
+  places: LibraryPlace[];
+}
+
 export const LIBRARY_KINDS = ['book', 'place', 'cover'] as const;
 export type LibraryKind = (typeof LIBRARY_KINDS)[number];
 

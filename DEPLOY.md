@@ -164,7 +164,9 @@ leaves, and on a return if the last sync was over 15 minutes ago. While pages tu
 most every 2 minutes whether the Circle has anything new. The Worker answers that itself
 (`GET /api/groups/:id/news`), and the server wakes only if a friend's note is waiting. The shelf asks
 about Circles and notifications at most every 15 minutes, and only when someone comes to it. Nothing
-runs on a timer while people read. The container sleeps 2 minutes after its last request, or within about 13 if a cancelled request
+runs against the server on a timer while people read. The reading place is passed between a reader's
+devices by the Worker's Durable Object (`POST /api/library/places`), which never starts the server. It
+is at most about 120 small requests per hour of reading; the plan includes 1 million a month. The container sleeps 2 minutes after its last request, or within about 13 if a cancelled request
 is still counted as open. Do not
 turn on `liveStage` or `chapterLounge` without planning for this: they hold a connection open, and
 an open connection keeps the server awake.

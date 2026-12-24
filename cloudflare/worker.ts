@@ -1,5 +1,7 @@
 import { Container, getContainer } from '@cloudflare/containers';
 import { GUEST_ENTITLEMENTS, SESSION_COOKIE } from '../src/core/guestAccount';
+import { LIBRARY_PLACES_PATH } from '../src/core/librarySync/protocol';
+import { PlaceRelay } from './placeRelay';
 import {
   hoursSetting,
   isSignedByPaystack,
@@ -115,10 +117,12 @@ export class MargeContainer extends Container<Env> {
   private lastRequestAt: number | null = null;
   /** A live connection can be quiet and still in use, so only the hours limit ends it. */
   private hadLiveConnection = false;
+  private relay: PlaceRelay;
 
   constructor(ctx: DurableObjectState<Env>, env: Env) {
     super(ctx, env);
     this.envVars = containerEnv(env);
+    this.relay = new PlaceRelay(ctx.storage, env.LIBRARY_MASTER_KEY);
     const limit = hoursSetting(env.SERVER_HOURS_PER_MONTH);
     this.hours = new ServerHours(limit);
     void ctx.blockConcurrencyWhile(async () => {
@@ -128,6 +132,8 @@ export class MargeContainer extends Container<Env> {
 
   override async fetch(request: Request): Promise<Response> {
     const now = Date.now();
+    // Answered here, so it works while the server sleeps or rests, and never wakes it.
+    if (new URL(request.url).pathname === LIBRARY_PLACES_PATH) return this.relay.handle(request, now);
     await this.countHours(now);
     if (this.hours.record.resting) {
       const payment = await this.paymentToLetThrough(request, now);
@@ -142,6 +148,9 @@ export class MargeContainer extends Container<Env> {
     this.lastRequestAt = now;
     if (pathname === '/ws' || pathname.startsWith('/ws/')) this.hadLiveConnection = true;
     const response = await super.fetch(request);
+    await this.relay
+      .watch(request, response, now)
+      .catch((err) => console.warn('[marge] Could not update the place relay:', err));
     const circle = NOTES_PATH.exec(pathname)?.[1];
     if (circle && request.method === 'POST' && response.ok) {
       await this.ctx.storage.put(newsKey(circle), crypto.randomUUID());

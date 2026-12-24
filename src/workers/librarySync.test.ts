@@ -4,7 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import fc from 'fast-check';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { PlaceRelay, type RelayStorage } from '../../cloudflare/placeRelay';
 import { createMargeServer } from '../../server/index';
 import { LIBRARY_PART_BYTES } from '../core/librarySync/protocol';
 import type { CanonicalDocument } from '../core/types';
@@ -48,6 +49,25 @@ let server: ReturnType<typeof createMargeServer>;
 let base = '';
 let root = '';
 let clock = 1_800_000_000_000;
+/** The real place relay, as Cloudflare runs it in front of the server. Off unless a test starts it. */
+let relay: PlaceRelay | null = null;
+
+function startRelay(): Map<string, unknown> {
+  const saved = new Map<string, unknown>();
+  const storage: RelayStorage = {
+    get: async <T>(key: string) => structuredClone(saved.get(key)) as T | undefined,
+    put: async (key, value) => void saved.set(key, structuredClone(value)),
+    delete: async (key) => saved.delete(key),
+    list: async <T>({ prefix }: { prefix: string }) =>
+      new Map([...saved].filter(([key]) => key.startsWith(prefix))) as Map<string, T>,
+  };
+  relay = new PlaceRelay(storage, 'relay-test-key');
+  return saved;
+}
+
+afterEach(() => {
+  relay = null;
+});
 
 beforeAll(async () => {
   root = mkdtempSync(path.join(os.tmpdir(), 'marge-library-sync-'));
@@ -110,6 +130,8 @@ class Device {
   /** Answers in place of the server. */
   reply: (url: string, method: string) => Response | null = () => null;
   requests: string[] = [];
+  /** Holds a request back until it resolves. */
+  wait: (url: string, method: string) => Promise<void> = async () => {};
   elsewhere: Array<{ cts_hash: string; block_index: number }> = [];
   fromHost = new Set<string>();
   originUnknown = false;
@@ -157,6 +179,7 @@ class Device {
     };
     const request = (async (input: string, init: RequestInit = {}) => {
       const method = init.method ?? 'GET';
+      await this.wait(input, method);
       const fault = this.fault(input, method);
       if (fault === 'drop') throw new TypeError('Failed to fetch');
       const instead = this.reply(input, method);
@@ -164,7 +187,22 @@ class Device {
         this.requests.push(`${method} ${input}`);
         return instead;
       }
-      const { credentials: _c, cache: _k, ...rest } = init;
+      const { credentials: _c, cache: _k, keepalive: _a, ...rest } = init;
+      const seen = () =>
+        new Request(`https://marge.example${input}`, {
+          method,
+          headers: {
+            ...(init.headers as Record<string, string>),
+            cookie: `marge_session=${this.account.token}`,
+          },
+          body: method === 'POST' ? (init.body as string) : undefined,
+        });
+      if (relay && input === '/api/library/places') {
+        const answer = await relay.handle(seen(), clock);
+        this.requests.push(`${method} ${input}`);
+        if (fault === 'lose-reply') throw new TypeError('Failed to fetch');
+        return answer;
+      }
       const res = await fetch(`${base}${input}`, {
         ...rest,
         headers: {
@@ -173,6 +211,7 @@ class Device {
         },
       });
       this.requests.push(`${method} ${input}`);
+      await relay?.watch(seen(), res, clock);
       if (fault === 'lose-reply') {
         await res.arrayBuffer();
         throw new TypeError('Failed to fetch');
@@ -279,6 +318,20 @@ class Device {
   }
 }
 
+/** A book on the web, and the installed app signed in to the same account without it yet. */
+async function webAndApp(download = true) {
+  const me = newAccount();
+  const web = new Device(me);
+  web.add(makeBook('b'));
+  await web.turnOn();
+  const app = new Device(me);
+  await app.turnOn();
+  if (download) await app.sync.download('b');
+  return { me, web, app };
+}
+/** Everything that needs the sleeping server fails; only the relay answers. */
+const asleep: Fault = (url) => (url === '/api/library/places' ? null : 'drop');
+
 const cloudIds = (d: Device) => d.state.shelf!.cloud.map((b) => b.cts_hash).sort();
 
 describe('moving to another device', () => {
@@ -312,7 +365,7 @@ describe('moving to another device', () => {
     // Settled: another round has nothing to send.
     app.requests = [];
     await app.sync.sync();
-    expect(app.requests).toHaveLength(1);
+    expect(app.requests.filter((r) => !r.endsWith('/places'))).toHaveLength(1);
   });
 
   it('follows the reader back and forth', async () => {
@@ -579,15 +632,17 @@ describe('interruptions', () => {
 describe('leaving the server asleep', () => {
   it('does not wake it for every page turn, but sends the place when the reader leaves', async () => {
     const a = new Device(newAccount());
+    // Cloudflare answers these itself. Here there is no relay, so the place goes to the server.
+    const wakes = () => a.requests.filter((r) => !r.endsWith('/places'));
     a.add(makeBook('b'));
     await a.turnOn();
     a.requests.length = 0;
     a.read('b', 50);
     await a.sync.tick();
-    expect(a.requests).toEqual([]);
+    expect(wakes()).toEqual([]);
     a.rename('b', 'Edited');
     await a.sync.tick();
-    expect(a.requests.length).toBeGreaterThan(0);
+    expect(wakes().length).toBeGreaterThan(0);
     a.read('b', 90);
     a.requests.length = 0;
     await a.sync.tick('leaving');
@@ -595,7 +650,7 @@ describe('leaving the server asleep', () => {
     // Nothing new, and only a moment ago: opening the app again asks for nothing.
     a.requests.length = 0;
     await a.sync.tick('back');
-    expect(a.requests).toEqual([]);
+    expect(wakes()).toEqual([]);
   });
 
   it('stops asking about a book there is no room for, and says so', async () => {
@@ -639,6 +694,257 @@ describe('leaving the server asleep', () => {
     a.requests.length = 0;
     await a.sync.sync();
     expect(a.requests).toEqual([]);
+  });
+});
+
+describe('carrying on from the same page', () => {
+  let saved: Map<string, unknown>;
+  beforeEach(() => {
+    saved = startRelay();
+  });
+
+  it('opens a book first read on the web at that page in the app', async () => {
+    const { web, app } = await webAndApp(false);
+    web.open('b');
+    web.read('b', 420);
+    // The phone freezes the page before the server is up. The relay has already answered.
+    web.fault = asleep;
+    await web.sync.tick('leaving');
+    app.fault = asleep;
+    await app.sync.tick('back');
+    expect(app.state.shelf!.cloud).toMatchObject([{ cts_hash: 'b', progress_pct: 42 }]);
+    app.fault = () => null;
+    expect(await app.sync.download('b')).toBe(true);
+    expect(app.book('b')).toMatchObject({ page: 420, far: 420, pct: 42 });
+  });
+
+  it('carries on while the other device still has the book open', async () => {
+    const { web, app } = await webAndApp();
+    web.read('b', 420);
+    await web.sync.tick('reading');
+    app.fault = asleep;
+    await app.sync.tick('back');
+    expect(app.book('b')).toMatchObject({ page: 420 });
+  });
+
+  it('follows the reader back and forth many times without waking the server', async () => {
+    const { web, app } = await webAndApp();
+    web.requests = [];
+    app.requests = [];
+    for (const [i, page] of [100, 250, 240, 600].entries()) {
+      const [here, there] = i % 2 ? [app, web] : [web, app];
+      here.read('b', page);
+      await here.sync.tick('leaving');
+      await there.sync.tick('back');
+      expect(there.book('b')).toMatchObject({ page });
+    }
+    expect(new Set([...web.requests, ...app.requests])).toEqual(new Set(['POST /api/library/places']));
+  });
+
+  it('is not undone by opening the book elsewhere', async () => {
+    const { web, app } = await webAndApp();
+    web.read('b', 420);
+    app.open('b');
+    await app.sync.tick('leaving');
+    await web.sync.tick('back');
+    expect(web.book('b')).toMatchObject({ page: 420 });
+  });
+
+  it('repairs a first page that an earlier version saved over the real place', async () => {
+    const { web, app } = await webAndApp();
+    web.read('b', 420);
+    app.open('b');
+    app.read('b', 0);
+    await app.sync.tick('leaving');
+    await web.sync.tick('back');
+    await app.sync.tick('back');
+    expect(web.book('b')).toMatchObject({ page: 420 });
+    expect(app.book('b')).toMatchObject({ page: 420 });
+  });
+
+  it('repairs it without the relay too', async () => {
+    relay = null;
+    const { web, app } = await webAndApp();
+    web.read('b', 420);
+    app.read('b', 0);
+    await app.sync.sync();
+    await web.sync.sync();
+    await app.sync.sync();
+    expect(web.book('b')).toMatchObject({ page: 420 });
+    expect(app.book('b')).toMatchObject({ page: 420 });
+  });
+
+  it('lets the reader start the book again', async () => {
+    const { web, app } = await webAndApp();
+    web.read('b', 800);
+    await web.sync.tick('leaving');
+    await app.sync.tick('back');
+    app.read('b', 0);
+    await app.sync.tick('leaving');
+    await web.sync.tick('back');
+    expect(web.book('b')).toMatchObject({ page: 0, far: 800 });
+  });
+
+  it('does not take an old note for news after a full sync', async () => {
+    const { web, app } = await webAndApp();
+    web.read('b', 300);
+    await web.sync.tick('leaving');
+    app.fault = (url) => (url === '/api/library/places' ? 'drop' : null);
+    app.read('b', 500);
+    await app.sync.sync();
+    app.fault = () => null;
+    app.signIn(app.account);
+    await app.sync.exchangePlaces();
+    expect(app.book('b')).toMatchObject({ page: 500 });
+    await web.sync.tick('back');
+    expect(web.book('b')).toMatchObject({ page: 500 });
+  });
+
+  it('sends a place read offline once there is a connection, and keeps the latest', async () => {
+    const { web, app } = await webAndApp();
+    app.fault = () => 'drop';
+    app.read('b', 200);
+    await app.sync.tick('leaving');
+    web.read('b', 350);
+    await web.sync.tick('leaving');
+    app.fault = () => null;
+    await app.sync.tick('back');
+    expect(app.book('b')).toMatchObject({ page: 350 });
+    app.fault = () => 'drop';
+    app.read('b', 380);
+    await app.sync.tick('leaving');
+    app.fault = () => null;
+    await app.sync.sync();
+    await web.sync.tick('back');
+    expect(web.book('b')).toMatchObject({ page: 380 });
+  });
+
+  it('passes the place on in the middle of a long upload', async () => {
+    const { web, app } = await webAndApp();
+    let release = () => {};
+    const held = new Promise<void>((resolve) => (release = resolve));
+    web.add(makeBook('big'));
+    let started = () => {};
+    const uploading = new Promise<void>((resolve) => (started = resolve));
+    web.wait = async (url, method) => {
+      if (method === 'POST' && url === '/api/library/books') {
+        started();
+        await held;
+      }
+    };
+    const syncing = web.sync.sync();
+    await uploading;
+    web.read('b', 420);
+    await web.sync.tick('leaving');
+    await app.sync.tick('back');
+    expect(app.book('b')).toMatchObject({ page: 420 });
+    release();
+    await syncing;
+  });
+
+  it('offers the newer page to a book that is open', async () => {
+    const { web, app } = await webAndApp();
+    web.read('b', 420);
+    await web.sync.tick('leaving');
+    app.elsewhere = [];
+    await app.sync.tick('back');
+    expect(app.elsewhere).toEqual([{ cts_hash: 'b', block_index: 420 }]);
+    // Its own place coming back is not news.
+    app.elsewhere = [];
+    app.read('b', 500);
+    await app.sync.tick('leaving');
+    await app.sync.tick('back');
+    expect(app.elsewhere).toEqual([]);
+  });
+
+  it('falls back to the server where the relay does not know the reader', async () => {
+    const { web, app } = await webAndApp();
+    for (const key of [...saved.keys()]) saved.delete(key);
+    web.read('b', 420);
+    web.requests = [];
+    await web.sync.tick('leaving');
+    expect(web.requests).toContain('POST /api/library/changes');
+    await app.sync.sync();
+    expect(app.book('b')).toMatchObject({ page: 420 });
+  });
+
+  it('keeps nothing readable, and forgets everything with the synced copy', async () => {
+    const { web, app } = await webAndApp();
+    web.read('b', 420);
+    await web.sync.tick('leaving');
+    const stored = [...saved].map(([key, value]) => {
+      const sealed = value as { data?: ArrayBuffer };
+      return key + (sealed.data ? Buffer.from(sealed.data).toString('latin1') : JSON.stringify(value));
+    });
+    expect(stored.join()).not.toMatch(/block_index|far_block/);
+    expect(stored.join()).not.toContain(web.account.token);
+    await web.sync.turnOff(true);
+    expect([...saved.keys()].some((key) => key.startsWith('marge:places:'))).toBe(false);
+    // The other device cannot bring it back.
+    app.read('b', 500);
+    await app.sync.tick('leaving');
+    expect(app.state.phase).toBe('deleted');
+    expect([...saved.keys()].some((key) => key.startsWith('marge:places:'))).toBe(false);
+  });
+
+  it('gets every place again after sync is turned off and on', async () => {
+    const { web, app } = await webAndApp();
+    await app.sync.turnOff(false);
+    web.read('b', 420);
+    await web.sync.tick('leaving');
+    await app.sync.turnOn(await app.sync.describe(), 'add');
+    await app.sync.sync();
+    expect(app.book('b')).toMatchObject({ page: 420 });
+  });
+
+  it('refuses a reader who names a library that is not theirs', async () => {
+    const mine = await webAndApp(false);
+    mine.web.read('b', 420);
+    await mine.web.sync.tick('leaving');
+    const before = structuredClone([...saved]);
+    const library = mine.web.state.account!.library_id!;
+    const thief = newAccount();
+    const headers = { 'x-marge-library': library, 'Content-Type': 'application/json' };
+    const as = (path: string, method: string, body?: string) =>
+      new Request(`https://marge.example${path}`, {
+        method,
+        body,
+        headers: { ...headers, cookie: `marge_session=${thief.token}` },
+      });
+    // With and without a library of their own.
+    for (const own of [false, true]) {
+      if (own) await new Device(thief).turnOn();
+      for (const [path, method, body] of [
+        ['/api/library', 'GET'],
+        ['/api/library', 'POST', JSON.stringify({ user_id: thief.id })],
+        ['/api/library/changes?since=0', 'GET'],
+        ['/api/library/changes', 'POST', '{"records":[]}'],
+        ['/api/library', 'DELETE'],
+      ]) {
+        const res = await fetch(`${base}${path}`, {
+          method,
+          body,
+          headers: { ...headers, Authorization: `Bearer ${thief.token}` },
+        });
+        await relay!.watch(as(path, method, body), res, clock);
+        const answer = await relay!.handle(
+          as('/api/library/places', 'POST', '{"since":0,"places":[]}'),
+          clock
+        );
+        expect([path, method, answer.status]).toEqual([path, method, 401]);
+      }
+    }
+    const after = new Map(saved);
+    for (const [key, value] of before) expect(after.get(key)).toEqual(value);
+  });
+
+  it('never mixes two accounts', async () => {
+    const mine = await webAndApp();
+    const theirs = await webAndApp();
+    mine.web.read('b', 420);
+    await mine.web.sync.tick('leaving');
+    await theirs.app.sync.tick('back');
+    expect(theirs.app.book('b')).toMatchObject({ page: null });
   });
 });
 
@@ -834,7 +1140,7 @@ describe('turning it off', () => {
 });
 
 describe('any order of events', () => {
-  it('ends with the same library on every device, and loses no progress', async () => {
+  it.each(['with', 'without'])('ends with the same library and the last page read, %s the relay', async (mode) => {
     const ids = ['x', 'y'];
     const step = fc.oneof(
       { weight: 5, arbitrary: fc.record({ do: fc.constant('read'), d: fc.nat(2), id: fc.constantFrom(...ids), n: fc.nat(900) }) },
@@ -844,6 +1150,7 @@ describe('any order of events', () => {
     );
     await fc.assert(
       fc.asyncProperty(fc.array(step, { minLength: 5, maxLength: 25 }), async (steps) => {
+        if (mode === 'with') startRelay();
         const me = newAccount();
         const devices = [new Device(me), new Device(me), new Device(me)];
         for (const id of ids) devices[0].add(makeBook(id));
@@ -854,11 +1161,15 @@ describe('any order of events', () => {
         }
         const furthest: Record<string, number> = { x: 0, y: 0 };
         const lastTitle: Record<string, string> = { x: 'Title of x', y: 'Title of y' };
-        for (const s of steps) {
+        const lastPage: Record<string, number | null> = { x: null, y: null };
+        for (const [i, s] of steps.entries()) {
           const d = devices[s.d];
           if (s.do === 'read') {
-            d.read(s.id, s.n);
-            furthest[s.id] = Math.max(furthest[s.id], s.n);
+            // Never the same page twice, nor one so near that it looks like settling.
+            const page = ((s.n % 9) * 25 + i) * 3 + 10;
+            d.read(s.id, page);
+            lastPage[s.id] = page;
+            furthest[s.id] = Math.max(furthest[s.id], page);
           } else if (s.do === 'rename') {
             lastTitle[s.id] = `Named ${s.n} at ${clock}`;
             d.rename(s.id, lastTitle[s.id]);
@@ -882,7 +1193,7 @@ describe('any order of events', () => {
           for (const other of rest) {
             expect(other, JSON.stringify([id, first, ...rest])).toEqual(first);
           }
-          expect(first).toMatchObject({ title: lastTitle[id], far: furthest[id] });
+          expect(first).toMatchObject({ title: lastTitle[id], far: furthest[id], page: lastPage[id] });
         }
         for (const d of devices) {
           d.sync.stop();

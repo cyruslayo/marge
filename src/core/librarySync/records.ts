@@ -44,7 +44,7 @@ export interface CoverRecord {
 }
 
 /** Opening a book can settle a paragraph or two away from the saved spot. That is not reading. */
-const SETTLE_BLOCKS = 2;
+export const SETTLE_BLOCKS = 2;
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value);
@@ -176,6 +176,14 @@ export function mergeBook(
   return { merged, displaced: details(merged) === details(local) ? null : local };
 }
 
+/** A book that was opened and never read: still at its very start, and never further. */
+function untouched(place: PlaceRecord): boolean {
+  return (
+    place.far_block <= SETTLE_BLOCKS &&
+    (place.spot === null || place.spot.block_index <= SETTLE_BLOCKS)
+  );
+}
+
 function moved(spot: PlaceSpot | null, base: PlaceSpot | null): boolean {
   return spot !== null && !sameSpot(spot, base);
 }
@@ -224,10 +232,18 @@ export function mergePlace(
     local.far_block > remote.far_block ||
     (local.far_block === remote.far_block && local.far_offset >= remote.far_offset);
   const far = localIsFurther ? local : remote;
+  // Opening a book on a new device shows its first page. However recent, that is not a place the
+  // reader chose over the one they had reached. Going back to re-read is: it leaves `far` behind.
+  const spot =
+    untouched(local) !== untouched(remote) && local.spot && remote.spot
+      ? untouched(local)
+        ? remote.spot
+        : local.spot
+      : mergeSpot(local.spot, remote.spot, base?.spot ?? null);
   return {
     far_block: far.far_block,
     far_offset: far.far_offset,
-    spot: mergeSpot(local.spot, remote.spot, base?.spot ?? null),
+    spot,
     finished_at: earliest(local.finished_at, remote.finished_at),
     last_opened_at: latest(local.last_opened_at, remote.last_opened_at),
   };

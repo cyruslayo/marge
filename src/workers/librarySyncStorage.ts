@@ -25,6 +25,7 @@ import {
 import type {
   LibraryKind,
   LibraryPackageWire,
+  LibraryPlace,
   LibraryPushRecord,
   LibraryRecordWire,
 } from '../core/librarySync/protocol';
@@ -243,6 +244,30 @@ function writeBase(
   );
 }
 
+/** The place other devices passed on, whether or not the book is on this one yet. */
+function readRelayed(db: LibraryDb, userId: string, ctsHash: string): PlaceRecord | null {
+  const row = db.query('SELECT data FROM library_places WHERE user_id = ? AND cts_hash = ?', [
+    userId,
+    ctsHash,
+  ])[0];
+  return row ? parsePlaceRecord(JSON.parse(String(row.data))) : null;
+}
+
+function writeRelayed(db: LibraryDb, userId: string, ctsHash: string, place: PlaceRecord): void {
+  db.run(
+    `INSERT INTO library_places (user_id, cts_hash, data) VALUES (?, ?, ?)
+     ON CONFLICT(user_id, cts_hash) DO UPDATE SET data = excluded.data`,
+    [userId, ctsHash, JSON.stringify(place)]
+  );
+}
+
+/** The newest place known for a book that is not on this device. */
+function readAwayPlace(db: LibraryDb, userId: string, ctsHash: string): PlaceRecord | null {
+  const synced = readBase(db, userId, 'place', ctsHash, parsePlaceRecord)?.data ?? null;
+  const relayed = readRelayed(db, userId, ctsHash);
+  return synced && relayed ? mergePlace(synced, relayed, null) : (relayed ?? synced);
+}
+
 /** Applies a merge of the synced versions over what this device has. */
 function applyMerge(
   db: LibraryDb,
@@ -296,14 +321,14 @@ function refreshPresence(db: LibraryDb, userId: string): boolean {
     if (live && !settled) {
       const local = readLocal(db, ctsHash)!;
       const book = readBase(db, userId, 'book', ctsHash, parseBookRecord);
-      const place = readBase(db, userId, 'place', ctsHash, parsePlaceRecord);
+      const place = readAwayPlace(db, userId, ctsHash);
       changed =
         applyMerge(
           db,
           userId,
           ctsHash,
           local,
-          { book: book?.data, place: place?.data },
+          { book: book?.data, place: place ?? undefined },
           { book: null, place: null }
         ) || changed;
       db.run(
@@ -392,6 +417,7 @@ const operations = {
       // Another library, or none before: nothing remembered about the server still holds.
       db.run('DELETE FROM library_records WHERE user_id = ?', [user_id]);
       db.run('DELETE FROM library_books WHERE user_id = ?', [user_id]);
+      db.run('DELETE FROM library_places WHERE user_id = ?', [user_id]);
     }
     db.run(
       `INSERT INTO library_accounts (user_id, library_id, enabled, asked) VALUES (?, ?, 1, 1)
@@ -422,6 +448,7 @@ const operations = {
     );
     db.run('DELETE FROM library_records WHERE user_id = ?', [user_id]);
     db.run('DELETE FROM library_books WHERE user_id = ?', [user_id]);
+    db.run('DELETE FROM library_places WHERE user_id = ?', [user_id]);
     return { ok: true };
   },
 
@@ -469,6 +496,64 @@ const operations = {
       if (state?.package_id == null) {
         out.uploads.push({ cts_hash: id, opfs_cts_path: local.opfs_cts_path });
       }
+    }
+    return out;
+  },
+
+  /** Places the other devices have not been told about, the book being read first. */
+  unsentPlaces(
+    db: LibraryDb,
+    { user_id, limit }: { user_id: string; limit: number }
+  ): { places: Array<{ id: string; data: PlaceRecord }> } {
+    refreshPresence(db, user_id);
+    const places: Array<{ id: string; data: PlaceRecord }> = [];
+    for (const id of liveSynced(db, user_id)) {
+      const { place } = readLocal(db, id)!;
+      if (!place.spot) continue;
+      const relayed = readRelayed(db, user_id, id);
+      if (!relayed || !samePlace(relayed, place)) places.push({ id, data: place });
+    }
+    places.sort((a, b) => (b.data.last_opened_at ?? 0) - (a.data.last_opened_at ?? 0));
+    return { places: places.slice(0, limit) };
+  },
+
+  /**
+   * Takes in what the relay answered. There is no shared version to compare with here, so the
+   * latest place wins: an old note must not look like news to a device that has since moved on.
+   */
+  takePlaces(
+    db: LibraryDb,
+    { user_id, sent, places }: { user_id: string; sent: LibraryPlace[]; places: LibraryPlace[] }
+  ): Pick<ReceiveResult, 'changed' | 'elsewhere'> {
+    const out: Pick<ReceiveResult, 'changed' | 'elsewhere'> = {
+      changed: refreshPresence(db, user_id),
+      elsewhere: [],
+    };
+    const answered = new Set(places.map((p) => p.id));
+    for (const { id, data } of sent) {
+      const place = answered.has(id) ? null : parsePlaceRecord(data);
+      if (place) writeRelayed(db, user_id, id, place);
+    }
+    for (const { id, data } of places) {
+      const place = parsePlaceRecord(data);
+      if (!place) continue;
+      writeRelayed(db, user_id, id, place);
+      const state = db.query(
+        'SELECT skip, had_local FROM library_books WHERE user_id = ? AND cts_hash = ?',
+        [user_id, id]
+      )[0];
+      if (!state || state.skip != null) continue;
+      const local = readLocal(db, id);
+      if (!local) {
+        out.changed = true;
+        continue;
+      }
+      const merged = mergePlace(local.place, place, null);
+      if (samePlace(merged, local.place)) continue;
+      const spot = spotElsewhere(local.place.spot, merged.spot, local.place.spot);
+      if (spot) out.elsewhere.push({ cts_hash: id, block_index: spot.block_index });
+      writeLocalPlace(db, id, merged);
+      out.changed = true;
     }
     return out;
   },
@@ -674,7 +759,7 @@ const operations = {
         out.removed.push({ cts_hash: id, title });
         continue;
       }
-      const place = readBase(db, user_id, 'place', id, parsePlaceRecord)?.data ?? null;
+      const place = readAwayPlace(db, user_id, id);
       out.cloud.push({
         cts_hash: id,
         title: book.title,

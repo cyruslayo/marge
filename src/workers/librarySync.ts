@@ -8,6 +8,7 @@
 import {
   LIBRARY_MAX_BOOK_BYTES,
   LIBRARY_MAX_RECORD_BYTES,
+  LIBRARY_PLACES_MAX,
   LIBRARY_PUSH_MAX_BYTES,
   LIBRARY_PUSH_MAX_RECORDS,
   type LibraryPushRecord,
@@ -119,6 +120,10 @@ const IDLE_PULL_MS = 15 * 60_000;
 /** A full library stays full until something is removed, so there is no point in asking often. */
 const FULL_RETRY_MS = 60 * 60_000;
 const MAX_PUSH_ROUNDS = 6;
+/** While pages turn, pass the place on this often at most. Leaving never waits. */
+const PLACE_EVERY_MS = 20_000;
+/** A download must not hang on the place; it arrives with the next exchange. */
+const PLACE_WAIT_MS = 3_000;
 
 const PROBLEM_TOO_LARGE = 'This book is too large to sync.';
 const PROBLEM_FILE = 'This book’s file could not be read.';
@@ -148,6 +153,8 @@ export function createLibrarySync(deps: LibrarySyncDeps) {
   const unsendable = new Set<string>();
   let full: { phase: 'full' | 'no-room'; until: number } | null = null;
   const downloads = new Map<string, Promise<boolean>>();
+  let placesSince = 0;
+  let placesAt = 0;
 
   function publish(patch: Partial<LibrarySyncState>): void {
     if (stopped) return;
@@ -215,6 +222,46 @@ export function createLibrarySync(deps: LibrarySyncDeps) {
     }
     if (result.changed) deps.onLibraryChanged();
     if (result.elsewhere.length > 0) deps.onElsewhere(result.elsewhere);
+  }
+
+  /**
+   * Swaps places with the reader's other devices, without starting the server. It does not wait
+   * for a sync in progress: leaving a book during a long upload must still pass the place on.
+   * False when it could not, and then the place has to go the long way.
+   */
+  async function exchangePlaces(onlyIfUnsent = false): Promise<boolean> {
+    if (stopped) return false;
+    try {
+      const account = await storage.library('account', { user_id });
+      const library = account?.enabled ? account.library_id : null;
+      if (!library) return false;
+      const { places } = await storage.library('unsentPlaces', {
+        user_id,
+        limit: LIBRARY_PLACES_MAX,
+      });
+      if (onlyIfUnsent && places.length === 0) return true;
+      if (places.length > 0) placesAt = now();
+      const answer = await api.places(library, placesSince, places);
+      if (!(await isOn(library))) return false;
+      const result = await storage.library('takePlaces', {
+        user_id,
+        sent: places,
+        places: answer.places,
+      });
+      placesSince = Math.max(placesSince, answer.version);
+      if (result.changed) {
+        await refreshShelf();
+        deps.onLibraryChanged();
+      }
+      if (result.elsewhere.length > 0) deps.onElsewhere(result.elsewhere);
+      return true;
+    } catch (err) {
+      // Offline, or this server has no relay, or it does not know this session yet.
+      if (!(err instanceof TypeError || err instanceof LibraryApiError)) {
+        console.warn('Could not pass the reading place on:', err);
+      }
+      return false;
+    }
   }
 
   async function pull(library: string, account: LibraryAccount): Promise<void> {
@@ -410,6 +457,8 @@ export function createLibrarySync(deps: LibrarySyncDeps) {
       await pushChanges(library);
       await pushCovers(library);
       await storage.library('synced', { user_id, now: now() });
+      // The server has just vouched for this session, so the relay takes places from here on.
+      await exchangePlaces();
       await refreshShelf();
       await uploadBooks(library);
       await refreshShelf();
@@ -499,6 +548,11 @@ export function createLibrarySync(deps: LibrarySyncDeps) {
         bytes: manifest.bytes,
         parts: manifest.parts,
       });
+      // The reader may have read on elsewhere since the shelf was last refreshed.
+      await Promise.race([
+        exchangePlaces(),
+        new Promise((resolve) => setTimeout(resolve, PLACE_WAIT_MS)),
+      ]);
       await check(library);
       const { ok } = await storage.library('install', { user_id, cts_hash, ...unpacked });
       await media.forgetParts(manifest.package_id).catch(() => {});
@@ -540,10 +594,14 @@ export function createLibrarySync(deps: LibrarySyncDeps) {
     sync,
 
     /**
-     * Syncs only when something is waiting to go out, or when the reader comes back after a while.
-     * Page turns alone wait until the reader leaves: each sync wakes the server.
+     * Passes the reading place on, then syncs only when something else is waiting to go out, or
+     * when the reader comes back after a while: each sync wakes the server. Where there is no
+     * relay, the place itself wakes it, but only when the reader leaves.
      */
     async tick(moment: 'reading' | 'leaving' | 'back' = 'reading'): Promise<void> {
+      if (stopped) return;
+      const soon = moment === 'reading' && now() - placesAt < PLACE_EVERY_MS;
+      const passedOn = soon || (await exchangePlaces(moment !== 'back'));
       if (stopped || running) return;
       const account = await storage.library('account', { user_id });
       if (!account?.enabled) return;
@@ -555,13 +613,14 @@ export function createLibrarySync(deps: LibrarySyncDeps) {
             ? []
             : pending.uploads.filter((book) => !unsendable.has(book.cts_hash));
         const records = pending.records.filter(
-          (record) => moment !== 'reading' || record.kind !== 'place'
+          (record) => (moment !== 'reading' && !passedOn) || record.kind !== 'place'
         );
         if (records.length + uploads.length + fresh.length === 0) return;
       }
       await sync();
     },
 
+    exchangePlaces,
     state: () => state,
     stop(): void {
       stopped = true;
@@ -589,6 +648,7 @@ export function createLibrarySync(deps: LibrarySyncDeps) {
     /** 'add' puts this device's books in the library; 'keep' leaves them on this device only. */
     async turnOn(question: LibraryQuestion, choice: 'add' | 'keep'): Promise<void> {
       const { library_id } = await api.enable(user_id);
+      placesSince = 0;
       if (stopped) throw new Stopped();
       // Another account's books are only added when the reader was asked about them by number.
       const add = question.books

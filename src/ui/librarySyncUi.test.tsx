@@ -142,6 +142,7 @@ async function start(question: LibraryQuestion | null) {
     question: vi.fn(async () => question),
     describe: vi.fn(async () => question),
     sync: vi.fn(async () => {}),
+    exchangePlaces: vi.fn(async () => true),
     tick: vi.fn(async () => {}),
     stop: vi.fn(),
     state: () => current,

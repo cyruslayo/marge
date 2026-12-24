@@ -40,6 +40,9 @@ class FakeContext {
   storage = {
     get: async (key: string) => structuredClone(this.saved.get(key)),
     put: async (key: string, value: unknown) => void this.saved.set(key, structuredClone(value)),
+    delete: async (key: string) => this.saved.delete(key),
+    list: async ({ prefix }: { prefix: string }) =>
+      new Map([...this.saved].filter(([key]) => key.startsWith(prefix))),
   };
   blockConcurrencyWhile(work: () => Promise<unknown>) {
     this.ready = work();
@@ -51,6 +54,7 @@ async function boot(ctx = new FakeContext()) {
   const env = {
     SERVER_HOURS_PER_MONTH: '2',
     PAYSTACK_SECRET_KEY: 'test-secret',
+    LIBRARY_MASTER_KEY: 'test-master-key',
     ASSETS: { fetch: async (request: Request) => new Response(`page ${new URL(request.url).pathname}`) },
   } as Record<string, unknown>;
   const server = new MargeContainer(ctx as never, env as never);
@@ -176,6 +180,74 @@ describe('the server-hours limit', () => {
     const last = await marker('a');
     expect(await (await boot(ctx)).server.newsMarker('a')).toBe(last);
     expect(ctx.container.running).toBe(false);
+  });
+
+  it('passes reading places between devices without waking the server', async () => {
+    const { ctx, server, visit } = await boot();
+    const as = (session: string, library = 'lib-1') => ({
+      cookie: `marge_session=${session}`,
+      'x-marge-library': library,
+    });
+    const place = (block: number, at: number) => ({
+      id: 'book',
+      data: { far_block: block, far_offset: 0, spot: { chapter_index: 1, block_index: block, chapter_ratio: 0, pct: 5, at } },
+    });
+    const places = (headers: Record<string, string>, list: unknown[] = [], since = 0) =>
+      visit('/api/library/places', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ since, places: list }),
+      });
+    // Nobody is known until the server has said yes to them.
+    expect((await places(as('web'))).status).toBe(401);
+    expect(ctx.container.running).toBe(false);
+    ctx.status = 403;
+    await visit('/api/library/changes', { headers: as('stranger') });
+    ctx.status = 200;
+    await visit('/api/library/changes', { headers: as('web') });
+    await visit('/api/library/changes', { headers: as('app') });
+    await server.stop();
+    ctx.requests.length = 0;
+
+    expect((await places(as('web'), [place(40, START)])).status).toBe(200);
+    const got = (await (await places(as('app'))).json()) as { version: number; places: unknown[] };
+    expect(got.places).toMatchObject([{ id: 'book', data: { spot: { block_index: 40 } } }]);
+    expect(await (await places(as('app'), [], got.version)).json()).toMatchObject({ places: [] });
+    // A clock that runs ahead does not win for ever.
+    await places(as('app'), [place(50, START + 99 * HOUR)]);
+    vi.setSystemTime(START + HOUR);
+    await places(as('web'), [place(60, START + HOUR)]);
+    expect(await (await places(as('app'))).json()).toMatchObject({
+      places: [{ data: { spot: { block_index: 60 } } }],
+    });
+
+    for (const headers of [as('stranger'), as('web', 'lib-2'), { 'x-marge-library': 'lib-1' }]) {
+      expect((await places(headers as Record<string, string>)).status).toBe(401);
+    }
+    expect((await places(as('web'), [{ id: '../x', data: {} }])).status).toBe(400);
+    expect((await places(as('web'), [place(1, 1), 'x'.repeat(70_000)])).status).toBe(413);
+    // It keeps working while the server rests, and after Cloudflare restarts it.
+    ctx.saved.set('marge:server-hours', { days: { [Math.floor(START / (24 * HOUR))]: 99 * HOUR }, countedTo: null, resting: true });
+    const again = await boot(ctx);
+    const after = await again.visit('/api/library/places', {
+      method: 'POST',
+      headers: as('app'),
+      body: '{"since":0,"places":[]}',
+    });
+    expect(await after.json()).toMatchObject({ places: [{ data: { spot: { block_index: 60 } } }] });
+    expect(ctx.requests).toHaveLength(0);
+    expect(ctx.container.running).toBe(false);
+  });
+
+  it('forgets a reader who signs out', async () => {
+    const { visit } = await boot();
+    const headers = { cookie: 'marge_session=web', 'x-marge-library': 'lib-1' };
+    const ask = async () =>
+      (await visit('/api/library/places', { method: 'POST', headers, body: '{"places":[]}' })).status;
+    await visit('/api/library/changes', { headers });
+    expect(await ask()).toBe(200);
+    await visit('/api/auth/logout', { method: 'POST', headers });
+    expect(await ask()).toBe(401);
   });
 
   it('stops a server that a cancelled request would keep awake', async () => {
