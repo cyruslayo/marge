@@ -171,8 +171,10 @@ an open connection keeps the server awake.
 
 | Setting (`vars` in `wrangler.jsonc`) | Production | Staging |
 | --- | --- | --- |
-| `SERVER_HOURS_PER_MONTH` | 14 | 8 |
+| `SERVER_HOURS_PER_MONTH` | 8 | 14 |
 | `STORAGE_LIMIT_GB` | 6 | 2 |
+
+Staging has the larger share while production is not running. Swap them back before it launches.
 
 The server is Cloudflare's `basic` size (1 GiB of memory), so the 25 GiB-hours included are 25 hours
 awake. A 512 MiB server would double that, but Cloudflare refuses custom sizes under 1 vCPU with the
