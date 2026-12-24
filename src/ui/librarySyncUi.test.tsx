@@ -9,6 +9,7 @@ const h = vi.hoisted(() => ({
   docs: [] as Array<Record<string, unknown>>,
   deps: null as unknown,
   engine: {} as Record<string, unknown>,
+  me: null as unknown,
 }));
 
 vi.mock('../config/features', async (importOriginal) => {
@@ -50,8 +51,8 @@ vi.mock('../workers/workerClient', () => {
 const ME = { user: { id: 'me', email: 'a@example.test' }, entitlements: { tier: 'free' } };
 vi.mock('../workers/syncClient', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../workers/syncClient')>()),
-  getMe: async () => ME,
-  getCachedMe: () => ME,
+  getMe: async () => h.me,
+  getCachedMe: () => h.me,
   getProfile: () => ({ display_name: 'Ada', color: '#b45309' }),
 }));
 
@@ -155,6 +156,7 @@ async function start(question: LibraryQuestion | null) {
 beforeEach(() => {
   h.docs = [];
   h.deps = null;
+  h.me = ME;
   current = stateOf();
   container = document.body.appendChild(document.createElement('div'));
   root = createRoot(container);
@@ -213,6 +215,63 @@ describe('the question', () => {
     });
     await click('Turn on');
     await until(() => text().includes('Check your connection'));
+  });
+});
+
+describe('moving from the browser to the installed app', () => {
+  const IPHONE =
+    'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1';
+  const realUserAgent = Object.getOwnPropertyDescriptor(window.navigator, 'userAgent');
+  const setNavigator = (key: string, value: unknown) =>
+    Object.defineProperty(window.navigator, key, { value, configurable: true });
+
+  async function openAsGuest() {
+    h.me = null;
+    window.history.replaceState(null, '', '/#shelf');
+    await act(async () => root.render(<App />));
+    await until(() => text().includes('Your book club, inside the margins.'));
+  }
+
+  afterEach(() => {
+    delete (window.navigator as unknown as Record<string, unknown>).standalone;
+    if (realUserAgent) Object.defineProperty(window.navigator, 'userAgent', realUserAgent);
+    else delete (window.navigator as unknown as Record<string, unknown>).userAgent;
+  });
+
+  it('invites a signed-out reader to bring their books into the installed app', async () => {
+    setNavigator('standalone', true);
+    await openAsGuest();
+    expect(text()).toContain('Already have books in Marge?');
+    const signIn = [...document.querySelectorAll<HTMLButtonElement>('main button')].find(
+      (b) => b.textContent === 'Sign in'
+    );
+    await act(async () => signIn!.click());
+    await until(() => text().includes('Sign in to bring your books here'));
+  });
+
+  it('does not show that invitation in a browser tab, or once signed in', async () => {
+    await openAsGuest();
+    expect(text()).not.toContain('Already have books in Marge?');
+    act(() => root.unmount());
+    root = createRoot(container);
+    h.me = ME;
+    setNavigator('standalone', true);
+    await start(null);
+    expect(text()).not.toContain('Already have books in Marge?');
+  });
+
+  it('tells an iPhone reader to turn on sync before adding to the home screen', async () => {
+    setNavigator('userAgent', IPHONE);
+    await openAsGuest();
+    expect(text()).toContain('sign in and turn on library sync first');
+  });
+
+  it('says the books will follow once sync is on', async () => {
+    setNavigator('userAgent', IPHONE);
+    await start(null);
+    await show(stateOf());
+    expect(text()).toContain('Sign in there and your books will follow');
+    expect(text()).not.toContain('turn on library sync first');
   });
 });
 
