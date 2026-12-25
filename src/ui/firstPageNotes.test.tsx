@@ -79,7 +79,6 @@ function Reader() {
     annotationsByBlock: reader.annotationsByBlock,
     activeThread: null,
     legacyBannerDismissed: true,
-    hintDismissed: true,
     currentPage: nav.currentPage,
     animateTurn: false,
     keyboardEnabled: false,

@@ -1,4 +1,8 @@
+import { useSyncExternalStore } from 'react';
+
 export type ReaderTheme = 'paper' | 'sepia' | 'night';
+/** What the reader picked. `auto` is Paper or Night, following the device. */
+export type ReaderThemeChoice = ReaderTheme | 'auto';
 export type ReaderFontFamily = 'newsreader' | 'source-serif' | 'charter' | 'atkinson';
 export type ReaderLineHeight = 'compact' | 'balanced' | 'airy';
 export type ReaderAlign = 'left' | 'justify';
@@ -6,7 +10,7 @@ export type ReaderMargins = 'tight' | 'standard' | 'wide';
 export type ReaderReadingMode = 'paginated' | 'scroll';
 
 export interface ReaderPrefs {
-  theme: ReaderTheme;
+  theme: ReaderThemeChoice;
   fontFamily: ReaderFontFamily;
   fontSize: number;
   lineHeight: ReaderLineHeight;
@@ -34,6 +38,23 @@ export const THEME_META_COLORS: Record<ReaderTheme, string> = {
   sepia: '#F4ECD8',
   night: '#121214',
 };
+
+const DARK_QUERY = '(prefers-color-scheme: dark)';
+
+function watchDeviceTheme(onChange: () => void): () => void {
+  const query = window.matchMedia?.(DARK_QUERY);
+  query?.addEventListener?.('change', onChange);
+  return () => query?.removeEventListener?.('change', onChange);
+}
+
+/** The theme to show for a choice, kept current as the device moves between light and dark. */
+export function useShownTheme(choice: ReaderThemeChoice): ReaderTheme {
+  const dark = useSyncExternalStore(watchDeviceTheme, () =>
+    Boolean(window.matchMedia?.(DARK_QUERY).matches)
+  );
+  if (choice !== 'auto') return choice;
+  return dark ? 'night' : 'paper';
+}
 
 /** Sync page-level colors so overscroll, native controls and browser UI match the reader theme. */
 export function applyDocumentTheme(theme: ReaderTheme, target: Document = document): void {
@@ -92,7 +113,10 @@ export function loadReaderPrefs(): ReaderPrefs {
     const parsed = JSON.parse(raw) as Partial<ReaderPrefs> & Record<string, unknown>;
     return {
       theme:
-        parsed.theme === 'paper' || parsed.theme === 'sepia' || parsed.theme === 'night'
+        parsed.theme === 'paper' ||
+        parsed.theme === 'sepia' ||
+        parsed.theme === 'night' ||
+        parsed.theme === 'auto'
           ? parsed.theme
           : DEFAULT_READER_PREFS.theme,
       fontFamily: migrateFontFamily(parsed.fontFamily),

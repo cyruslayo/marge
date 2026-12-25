@@ -82,7 +82,9 @@ import {
   extractCtsAnchor,
   isTitleEchoOfOpening,
 } from './readerHelpers';
-import { applyDocumentTheme, loadReaderPrefs, type ReaderPrefs, saveReaderPrefs } from './readerPrefs';
+import { applyDocumentTheme, loadReaderPrefs, type ReaderPrefs, saveReaderPrefs, useShownTheme } from './readerPrefs';
+import { ReaderTip } from './ReaderTip';
+import { useWakeLock } from './useWakeLock';
 import { computeProgressPct } from './readingPosition';
 import { ShieldJumpPrompt } from './ShieldJumpPrompt';
 import { CircleSheet } from './CircleSheet';
@@ -162,6 +164,9 @@ export function ReaderView({
   const [finishedBanner, setFinishedBanner] = useState(false);
   const [chromeVisible, setChromeVisible] = useState(false);
   const [prefs, setPrefs] = useState<ReaderPrefs>(() => loadReaderPrefs());
+  const shownTheme = useShownTheme(prefs.theme);
+  // Kept stable: the whole chapter renders again when this changes.
+  const shownPrefs = useMemo(() => ({ ...prefs, theme: shownTheme }), [prefs, shownTheme]);
   const [lightboxImage, setLightboxImage] = useState<LightboxPayload | null>(null);
   const [noteKey, setNoteKey] = useState<string | null>(null);
   const [legacyBannerDismissed, setLegacyBannerDismissed] = useState(false);
@@ -225,6 +230,8 @@ export function ReaderView({
     }, []),
   });
 
+  useWakeLock(Boolean(doc), readAloud.status === 'playing');
+
   const updatePrefs = useCallback((patch: Partial<ReaderPrefs>) => {
     setPrefs((prev) => {
       const next = { ...prev, ...patch };
@@ -234,9 +241,9 @@ export function ReaderView({
   }, []);
 
   useEffect(() => {
-    applyDocumentTheme(prefs.theme);
+    applyDocumentTheme(shownTheme);
     return () => applyDocumentTheme('paper');
-  }, [prefs.theme]);
+  }, [shownTheme]);
 
   const { wasRecentSwipe } = useOneSwipe({
     container: canvasEl,
@@ -1166,7 +1173,7 @@ export function ReaderView({
     <ThreadActionsContext.Provider value={threadActions}>
     <div
       style={{ backgroundColor: 'var(--reader-bg)', color: 'var(--reader-text)' }}
-      className={`${isPaginated ? 'h-dvh overflow-hidden' : 'min-h-dvh'} transition-colors duration-200 marge-theme-${prefs.theme}`}
+      className={`${isPaginated ? 'h-dvh overflow-hidden' : 'min-h-dvh'} transition-colors duration-200 marge-theme-${shownTheme}`}
     >
       <ReaderChrome
         visible={chromeVisible || activeSheet !== 'none'}
@@ -1220,7 +1227,7 @@ export function ReaderView({
         language={doc?.language}
         activeChapterIndex={activeChapterIndex}
         chapterBlocks={chapterBlocks}
-        prefs={prefs}
+        prefs={shownPrefs}
         assetUrls={assetUrls}
         annotationsById={annotationsById}
         annotationsByBlock={annotationsByBlock}
@@ -1228,7 +1235,6 @@ export function ReaderView({
         hasSelection={Boolean(selection)}
         isLegacyDoc={Boolean(doc && (doc.cts_version ?? 1) < CTS_SCHEMA_VERSION)}
         legacyBannerDismissed={legacyBannerDismissed}
-        hintDismissed={hintDismissed}
         currentPage={nav.currentPage}
         animateTurn={nav.animateTurn}
         keyboardEnabled={
@@ -1242,7 +1248,7 @@ export function ReaderView({
         wasRecentSwipe={wasRecentSelectionGesture}
         pulsedBlockIndex={pulsedBlockIndex}
         activeReadBlockIndex={canHighlightSentences() ? null : readAloud.activeBlockIndex}
-        reserveReadAloudBar={readAloud.status !== 'idle'}
+        reserveBottomBar={readAloud.status !== 'idle' || !hintDismissed}
         onCanvasRef={setCanvasEl}
         onCenterTap={() => setChromeVisible((prev) => !prev)}
         onTurnStart={hideChrome}
@@ -1262,11 +1268,27 @@ export function ReaderView({
         onGoToChapter={goToChapter}
         onSelectBlock={selectBlock}
         onDismissLegacyBanner={() => setLegacyBannerDismissed(true)}
-        onDismissHint={() => {
-          setHintDismissed(true);
-          try { window.localStorage.setItem(HINT_DISMISSED_KEY, '1'); } catch { /* ignore */ }
-        }}
       />
+
+      {/* Everything else that opens at the bottom of the screen comes before the tip. */}
+      {!hintDismissed &&
+        doc &&
+        !chromeVisible &&
+        activeSheet === 'none' &&
+        !selection &&
+        !toast &&
+        !finishedBanner &&
+        !unsealedToast &&
+        readAloud.status === 'idle' &&
+        (!nav.hasReturnLocation || nav.turnedSinceJump) && (
+          <ReaderTip
+            mode={prefs.readingMode}
+            onDismiss={() => {
+              setHintDismissed(true);
+              try { window.localStorage.setItem(HINT_DISMISSED_KEY, '1'); } catch { /* ignore */ }
+            }}
+          />
+        )}
 
       <TocSheet
         open={activeSheet === 'toc'}
@@ -1413,6 +1435,7 @@ export function ReaderView({
       <NoteSheet
         note={(noteKey && doc?.notes?.[noteKey]) || null}
         language={doc?.language}
+        prefs={prefs}
         onClose={() => setNoteKey(null)}
         onJumpToLocation={nav.jumpToLocation}
       />

@@ -363,7 +363,6 @@ function canvas(anns: VisibleAnnotation[], extra: Partial<ComponentProps<typeof 
     hasSelection: false,
     isLegacyDoc: false,
     legacyBannerDismissed: true,
-    hintDismissed: true,
     currentPage: 0,
     animateTurn: false,
     keyboardEnabled: true,
@@ -385,7 +384,6 @@ function canvas(anns: VisibleAnnotation[], extra: Partial<ComponentProps<typeof 
     onOpenLightbox: noop,
     onOpenNote: noop,
     onDismissLegacyBanner: noop,
-    onDismissHint: noop,
     ...extra,
   });
 }

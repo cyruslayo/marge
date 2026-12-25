@@ -85,7 +85,6 @@ function render(
       hasSelection: false,
       isLegacyDoc: false,
       legacyBannerDismissed: true,
-      hintDismissed: true,
       currentPage: 0,
       animateTurn: false,
       keyboardEnabled: true,
@@ -107,7 +106,6 @@ function render(
       onOpenLightbox: noop,
       onOpenNote: noop,
       onDismissLegacyBanner: noop,
-      onDismissHint: noop,
     })
   );
   return host;

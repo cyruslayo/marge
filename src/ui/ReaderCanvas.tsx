@@ -20,6 +20,7 @@ import {
 import { LINE_HEIGHT_VALUES, READER_FONTS, type ReaderPrefs } from './readerPrefs';
 import { blockPageSpan, pickRestorePosition, type ReadingPosition } from './readingPosition';
 import { usePageFold } from './usePageFold';
+import { usePageWheel } from './usePageWheel';
 
 export interface ChapterNavTarget {
   chapter_index: number;
@@ -74,7 +75,6 @@ interface ReaderCanvasProps {
   hasSelection: boolean;
   isLegacyDoc: boolean;
   legacyBannerDismissed: boolean;
-  hintDismissed: boolean;
   currentPage: number;
   animateTurn: boolean;
   keyboardEnabled: boolean;
@@ -102,7 +102,6 @@ interface ReaderCanvasProps {
   onOpenLightbox: (img: LightboxPayload) => void;
   onOpenNote: (noteKey: string) => void;
   onDismissLegacyBanner: () => void;
-  onDismissHint: () => void;
   positionRef: React.MutableRefObject<ReadingPosition | null>;
   onPositionChange: (position: ReadingPosition) => void;
   prevChapter: ChapterNavTarget | null;
@@ -116,8 +115,8 @@ interface ReaderCanvasProps {
   pulsedBlockIndex?: number | null;
   /** The paragraph read aloud right now, given a quiet editorial tint. */
   activeReadBlockIndex?: number | null;
-  /** Read-aloud's bar is open: keep the bottom of the page free of text for it. */
-  reserveReadAloudBar?: boolean;
+  /** Read-aloud's bar or the first-time tip is open: keep the bottom of the page free of text. */
+  reserveBottomBar?: boolean;
 }
 
 /** The chapter being rendered: the open one, or a neighbour shown while its page turns. */
@@ -174,7 +173,6 @@ export function ReaderCanvas({
   hasSelection,
   isLegacyDoc,
   legacyBannerDismissed,
-  hintDismissed,
   currentPage,
   animateTurn,
   keyboardEnabled,
@@ -191,7 +189,6 @@ export function ReaderCanvas({
   onOpenLightbox,
   onOpenNote,
   onDismissLegacyBanner,
-  onDismissHint,
   positionRef,
   onPositionChange,
   prevChapter,
@@ -202,7 +199,7 @@ export function ReaderCanvas({
   onSelectBlock,
   pulsedBlockIndex = null,
   activeReadBlockIndex = null,
-  reserveReadAloudBar = false,
+  reserveBottomBar = false,
 }: ReaderCanvasProps) {
   const isPaginated = prefs.readingMode === 'paginated';
   const roster = useContext(RosterContext);
@@ -267,6 +264,18 @@ export function ReaderCanvas({
     onTurnStart,
     onTurned: onTurnPage,
   });
+
+  // Asked as focus arrives: any key press makes a control left focused by a click match too.
+  const focusedByKeyboardRef = useRef(false);
+  useEffect(() => {
+    const onFocusIn = (e: FocusEvent) => {
+      focusedByKeyboardRef.current = e.target instanceof Element && e.target.matches(':focus-visible');
+    };
+    document.addEventListener('focusin', onFocusIn);
+    return () => document.removeEventListener('focusin', onFocusIn);
+  }, []);
+
+  usePageWheel(rootRef, isPaginated, keyboardEnabled && !hasSelection, turnPage);
 
   // At a chapter's first or last page, lay out the chapter beyond it so the turn uncovers its
   // real page. Slightly later than the page itself, which must not wait for it.
@@ -411,7 +420,6 @@ export function ReaderCanvas({
     prefs.margins,
     prefs.bookIndent,
     assetUrls,
-    hintDismissed,
     legacyBannerDismissed,
     layoutTick,
     pendingPageTargetRef,
@@ -608,6 +616,21 @@ export function ReaderCanvas({
       } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
         e.preventDefault();
         turnPage(-1);
+      } else if (e.key === ' ' && !e.ctrlKey && !e.altKey && !e.metaKey) {
+        const control =
+          target instanceof HTMLElement
+            ? target.closest<HTMLElement>('button, a[href], summary, [role="button"]')
+            : null;
+        if (control) {
+          // Space presses a control the reader has moved to. One that only kept focus after a
+          // click, or that has slid away with the bars, is not what they mean.
+          if (focusedByKeyboardRef.current && getComputedStyle(control).pointerEvents !== 'none') {
+            return;
+          }
+          control.blur();
+        }
+        e.preventDefault();
+        if (!e.repeat) turnPage(e.shiftKey ? -1 : 1);
       }
     };
     window.addEventListener('keydown', handleKeyDown);
@@ -622,7 +645,6 @@ export function ReaderCanvas({
     onJumpToLocation,
     onOpenLightbox,
     onDismissLegacyBanner,
-    onDismissHint,
   });
   handlersRef.current = {
     onToggleThread,
@@ -630,7 +652,6 @@ export function ReaderCanvas({
     onJumpToLocation,
     onOpenLightbox,
     onDismissLegacyBanner,
-    onDismissHint,
   };
 
   const fontClass = READER_FONTS.find((f) => f.id === prefs.fontFamily)?.className ?? '';
@@ -691,7 +712,6 @@ export function ReaderCanvas({
     activeReadBlockIndex,
     isLegacyDoc,
     legacyBannerDismissed,
-    hintDismissed,
   ];
   /* eslint-disable react-hooks/exhaustive-deps */
   const openContent = useMemo(() => bannersAndBlocks(openChapter), [openChapter, ...contentInputs]);
@@ -1502,32 +1522,6 @@ export function ReaderCanvas({
         </div>
       )}
 
-      {!hintDismissed && (
-        <div
-          data-interactive="true"
-          style={{
-            backgroundColor: 'var(--reader-surface)',
-            borderColor: 'var(--reader-border)',
-            color: 'var(--reader-muted)',
-          }}
-          className="mb-6 flex items-center justify-between gap-2 rounded-2xl border pl-3.5 pr-1.5 py-2 text-xs leading-snug"
-        >
-          <span>
-            {isPaginated
-              ? 'Swipe or tap an edge to turn the page, tap the middle for bars, or hold any phrase to annotate.'
-              : 'Hold any phrase to annotate. Tap marked passages for notes, or tap the page to toggle bars. Scroll past the end for the next chapter.'}
-          </span>
-          <button
-            type="button"
-            onClick={() => handlersRef.current.onDismissHint()}
-            aria-label="Dismiss tip"
-            className="flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-xl opacity-70 hover:opacity-100 active:scale-95 cursor-pointer"
-          >
-            ✕
-          </button>
-        </div>
-      )}
-
       {groupBlocks(chapter.blocks).map((node) => renderNode(node, chapter))}
     </>
   );
@@ -1536,8 +1530,8 @@ export function ReaderCanvas({
   if (isPaginated) {
     const sheetStyle = {
       paddingTop: 'calc(env(safe-area-inset-top, 0px) + 34px)',
-      // Pages reflow above read-aloud's bar while it is open, so no line sits under it.
-      paddingBottom: reserveReadAloudBar
+      // Pages reflow above that bar while it is open, so no line sits under it.
+      paddingBottom: reserveBottomBar
         ? `calc(env(safe-area-inset-bottom, 0px) + 34px + ${READ_ALOUD_BAR_RESERVE})`
         : 'calc(env(safe-area-inset-bottom, 0px) + 34px)',
     };
