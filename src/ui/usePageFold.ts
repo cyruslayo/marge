@@ -122,6 +122,7 @@ export function usePageFold(options: PageFoldOptions) {
     const turn = turnRef.current;
     turnRef.current = null;
     if (!turn) return;
+    optsRef.current.rootRef.current?.removeAttribute('data-turning');
     for (const sheet of [turn.top, turn.under]) {
       if (!sheet) continue;
       sheet.style.clipPath = '';
@@ -203,6 +204,8 @@ export function usePageFold(options: PageFoldOptions) {
       if (under) under.style.zIndex = '1';
       top.style.zIndex = '2';
       layer.style.visibility = 'visible';
+      // Notes in the margin belong to the page being lifted, so they leave with it.
+      o.rootRef.current?.setAttribute('data-turning', 'true');
       draw();
       o.onTurnStart();
       return true;

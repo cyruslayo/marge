@@ -88,7 +88,8 @@ import { useWakeLock } from './useWakeLock';
 import { computeProgressPct } from './readingPosition';
 import { ShieldJumpPrompt } from './ShieldJumpPrompt';
 import { CircleSheet } from './CircleSheet';
-import { ThreadPanel, useSidePanelFits } from './ThreadPanel';
+import { useMarginRoom } from './MarginNotes';
+import { ThreadPanel } from './ThreadPanel';
 import { TocSheet } from './TocSheet';
 import { TypographySheet } from './TypographySheet';
 import { UndoToast } from './UndoToast';
@@ -137,6 +138,9 @@ interface ReaderViewProps {
 const PULSE_MS = 2400;
 
 type ActiveSheet = 'none' | 'toc' | 'typography' | 'group' | 'circle' | 'search';
+/** What the page is given while notes are put away. */
+const NO_ANNOTATIONS: Map<string, VisibleAnnotation> = new Map();
+const NO_BLOCK_ANNOTATIONS: Map<number, VisibleAnnotation[]> = new Map();
 const HINT_DISMISSED_KEY = 'marge:reader-hint-dismissed';
 
 export function ReaderView({
@@ -177,7 +181,12 @@ export function ReaderView({
   });
   const [canvasEl, setCanvasEl] = useState<HTMLElement | null>(null);
   // The article's parent is the untranslated page box, so its right edge is the text's.
-  const hasSidePanelRoom = useSidePanelFits(canvasEl?.parentElement ?? null);
+  // In Pages view the text itself runs on sideways, so measure the page it is clipped to.
+  const marginWidth = useMarginRoom(
+    (prefs.readingMode === 'paginated' ? canvasEl?.parentElement : canvasEl) ?? null
+  );
+  /** The switch is only on screen while notes fit, so it only counts then. */
+  const justTheBook = prefs.justTheBook && marginWidth > 0;
   const lastScrollYRef = useRef<number>(0);
   const lastDismissAtRef = useRef<number>(0);
   // Seconds and blocks since the last activity flush, kept outside React state.
@@ -999,10 +1008,10 @@ export function ReaderView({
 
   const handleReply = useCallback(
     async (parent: VisibleAnnotation, bodyText: string) => {
-      if (!doc) return;
+      if (!doc) return false;
       if (isGuest) {
         onRequireAuth?.('Sign in free to reply in a Circle.');
-        return;
+        return false;
       }
       const now = Date.now();
       const hlc = tickLocalHlc(now);
@@ -1036,6 +1045,7 @@ export function ReaderView({
       );
       bumpAnnotations();
       void syncOutgoingAnnotation(reply);
+      return true;
     },
     [doc, activeGroupId, userId, bumpAnnotations, syncOutgoingAnnotation, isGuest, onRequireAuth]
   );
@@ -1082,7 +1092,7 @@ export function ReaderView({
       canDelete,
       onDelete: (ann: VisibleAnnotation) => {
         // The sheet traps focus, so close it to leave Undo reachable.
-        if (isPaginated && !hasSidePanelRoom) setActiveThread(null);
+        if (isPaginated && marginWidth === 0) setActiveThread(null);
         void removeAnnotations([ann]);
       },
       onReply: handleReply,
@@ -1094,7 +1104,7 @@ export function ReaderView({
     [
       canDelete,
       isPaginated,
-      hasSidePanelRoom,
+      marginWidth,
       removeAnnotations,
       handleReply,
       handleToggleReaction,
@@ -1229,8 +1239,9 @@ export function ReaderView({
         chapterBlocks={chapterBlocks}
         prefs={shownPrefs}
         assetUrls={assetUrls}
-        annotationsById={annotationsById}
-        annotationsByBlock={annotationsByBlock}
+        annotationsById={justTheBook ? NO_ANNOTATIONS : annotationsById}
+        annotationsByBlock={justTheBook ? NO_BLOCK_ANNOTATIONS : annotationsByBlock}
+        marginWidth={marginWidth}
         activeThread={activeThread}
         hasSelection={Boolean(selection)}
         isLegacyDoc={Boolean(doc && (doc.cts_version ?? 1) < CTS_SCHEMA_VERSION)}
@@ -1242,7 +1253,7 @@ export function ReaderView({
           !selection &&
           !lightboxImage &&
           !noteKey &&
-          (paginatedThread.length === 0 || hasSidePanelRoom)
+          (paginatedThread.length === 0 || marginWidth > 0)
         }
         pendingPageTargetRef={nav.pendingPageTargetRef}
         wasRecentSwipe={wasRecentSelectionGesture}
@@ -1269,6 +1280,24 @@ export function ReaderView({
         onSelectBlock={selectBlock}
         onDismissLegacyBanner={() => setLegacyBannerDismissed(true)}
       />
+
+      {marginWidth > 0 &&
+        !chromeVisible &&
+        activeSheet === 'none' &&
+        !selection &&
+        (justTheBook || annotationsById.size > 0) && (
+          <button
+            type="button"
+            onClick={() => {
+              setActiveThread(null);
+              updatePrefs({ justTheBook: !justTheBook });
+            }}
+            style={{ top: 'env(safe-area-inset-top, 0px)', color: 'var(--reader-muted)' }}
+            className="marge-hover fixed right-4 z-20 min-h-[44px] rounded-xl px-2.5 text-[13px] font-medium cursor-pointer"
+          >
+            {justTheBook ? 'Show friends’ notes' : 'Just the book'}
+          </button>
+        )}
 
       {/* Everything else that opens at the bottom of the screen comes before the tip. */}
       {!hintDismissed &&
@@ -1385,6 +1414,8 @@ export function ReaderView({
             clearNativeSelection();
             setSelection(null);
             offerCreated(saved);
+            // Never let what the reader just made vanish as they save it.
+            if (justTheBook) updatePrefs({ justTheBook: false });
           }}
           onCancel={cancelSelection}
           onRemoveHighlight={
@@ -1426,9 +1457,8 @@ export function ReaderView({
       )}
 
       <ThreadPanel
-        // The sheet form waits while another sheet (e.g. Display, resizing the text) is open.
-        annotations={hasSidePanelRoom || activeSheet === 'none' ? paginatedThread : []}
-        sidePanel={hasSidePanelRoom}
+        // Waits while another sheet (e.g. Display, resizing the text) is open.
+        annotations={marginWidth === 0 && activeSheet === 'none' ? paginatedThread : []}
         onClose={closeThread}
       />
 

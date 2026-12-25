@@ -6,6 +6,7 @@ import type { CanonicalBlock, InlineNode, TextSpan } from '../core/types';
 import type { VisibleAnnotation } from '../workers/rpcTypes';
 import { type BlockNode, groupBlocks } from './blockGroups';
 import { prefersReducedMotion } from './motion';
+import { MarginNotes } from './MarginNotes';
 import { NextChapterPull } from './NextChapterPull';
 import { READ_ALOUD_BAR_RESERVE } from './ReadAloudBar';
 import { sliceInlines } from './domOffsets';
@@ -16,6 +17,7 @@ import {
   computePageCount,
   CURRENT_USER_ID,
   getAuthorMeta,
+  authorInk,
 } from './readerHelpers';
 import { LINE_HEIGHT_VALUES, READER_FONTS, type ReaderPrefs } from './readerPrefs';
 import { blockPageSpan, pickRestorePosition, type ReadingPosition } from './readingPosition';
@@ -117,6 +119,8 @@ interface ReaderCanvasProps {
   activeReadBlockIndex?: number | null;
   /** Read-aloud's bar or the first-time tip is open: keep the bottom of the page free of text. */
   reserveBottomBar?: boolean;
+  /** How wide notes can be beside the text. 0 keeps them behind their underlines. */
+  marginWidth?: number;
 }
 
 /** The chapter being rendered: the open one, or a neighbour shown while its page turns. */
@@ -200,6 +204,7 @@ export function ReaderCanvas({
   pulsedBlockIndex = null,
   activeReadBlockIndex = null,
   reserveBottomBar = false,
+  marginWidth = 0,
 }: ReaderCanvasProps) {
   const isPaginated = prefs.readingMode === 'paginated';
   const roster = useContext(RosterContext);
@@ -712,6 +717,7 @@ export function ReaderCanvas({
     activeReadBlockIndex,
     isLegacyDoc,
     legacyBannerDismissed,
+    marginWidth > 0,
   ];
   /* eslint-disable react-hooks/exhaustive-deps */
   const openContent = useMemo(() => bannersAndBlocks(openChapter), [openChapter, ...contentInputs]);
@@ -874,6 +880,7 @@ export function ReaderCanvas({
           <mark
             key={`${keyPrefix}-${partIdx++}`}
             data-annotation-span="true"
+            data-annotation-ids={span.annotation_ids.join(' ')}
             data-threaded={threaded ? 'true' : undefined}
             data-active={isSelected ? 'true' : undefined}
             data-highlight-color={ink ?? 'amber'}
@@ -884,6 +891,7 @@ export function ReaderCanvas({
             style={
               threaded
                 ? {
+                    ...({ '--author': authorInk(author) } as React.CSSProperties),
                     textDecorationColor: author.underlineColor,
                     textDecorationStyle: isMulti ? 'double' : 'solid',
                   }
@@ -1137,7 +1145,7 @@ export function ReaderCanvas({
 
     const { block, index } = node;
     const threadAnnotations =
-      !isPaginated && activeThread?.blockIndex === block.block_index
+      !isPaginated && marginWidth === 0 && activeThread?.blockIndex === block.block_index
         ? activeThread.annotationIds
             .map((id) => annotationsById.get(id))
             .filter((a): a is VisibleAnnotation => Boolean(a))
@@ -1527,6 +1535,22 @@ export function ReaderCanvas({
   );
   }
 
+  const marginNotes = marginWidth > 0 && hasDoc && !loading && !loadError && (
+    <MarginNotes
+      articleRef={articleRef}
+      viewportRef={viewportRef}
+      isPaginated={isPaginated}
+      currentPage={currentPage}
+      stride={pageWidth + PAGE_GAP_PX}
+      layoutTick={layoutTick}
+      width={marginWidth}
+      prefs={prefs}
+      annotationsByBlock={annotationsByBlock}
+      activeThread={activeThread}
+      onToggleThread={onToggleThread}
+    />
+  );
+
   if (isPaginated) {
     const sheetStyle = {
       paddingTop: 'calc(env(safe-area-inset-top, 0px) + 34px)',
@@ -1569,7 +1593,11 @@ export function ReaderCanvas({
       );
     };
     return (
-      <main ref={rootRef} className="marge-pages relative h-dvh w-full overflow-hidden">
+      <main
+        ref={rootRef}
+        data-margins={marginWidth > 0 ? 'true' : undefined}
+        className="marge-pages relative h-dvh w-full overflow-hidden"
+      >
         <div ref={liveSheetRef} className="marge-page-sheet" style={sheetStyle}>
         {loading && (
           <p
@@ -1636,6 +1664,8 @@ export function ReaderCanvas({
         {/* What lies under the last page of the book: plain paper. */}
         <div aria-hidden="true" className="marge-page-sheet marge-page-sheet-spare" />
 
+        {marginNotes}
+
         <div ref={foldLayerRef} aria-hidden="true" className="marge-fold">
           <div className="marge-fold-cast">
             <div />
@@ -1652,14 +1682,16 @@ export function ReaderCanvas({
   return (
     <main
       data-measure="true"
+      data-margins={marginWidth > 0 ? 'true' : undefined}
       style={{
         ...measureStyle,
         // Keep the first and last lines clear of the quiet running header and footer.
         paddingTop: 'calc(env(safe-area-inset-top, 0px) + 5rem)',
         paddingBottom: 'calc(env(safe-area-inset-bottom, 0px) + 9rem)',
       }}
-      className={`mx-auto ${fontClass} ${measureClass}`}
+      className={`relative mx-auto ${fontClass} ${measureClass}`}
     >
+      {marginNotes}
       {loading && (
         <p
           style={{ color: 'var(--reader-muted)' }}
