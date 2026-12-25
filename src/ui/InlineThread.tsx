@@ -20,13 +20,22 @@ interface InlineThreadProps {
   onClose: () => void;
   /** Content only, for hosts that supply their own title and close control. */
   bare?: boolean;
+  /**
+   * Set when the thread is open in the margin, beside its passage and under its author's name:
+   * neither is repeated, and a reply can be typed straight away. Holds the notes' text classes.
+   */
+  marginText?: string;
 }
+
+/** Half-typed replies by note, so closing a note or turning the page does not lose one. */
+const replyDrafts = new Map<string, string>();
 
 /** Lets the reader delete, reply to, or react to entries wherever a thread is shown. */
 export const ThreadActionsContext = createContext<{
   canDelete: (annotation: VisibleAnnotation) => boolean;
   onDelete: (annotation: VisibleAnnotation) => void;
-  onReply?: (parent: VisibleAnnotation, bodyText: string) => Promise<void>;
+  /** Resolves to false when the reply was not saved, so its words stay in the field. */
+  onReply?: (parent: VisibleAnnotation, bodyText: string) => Promise<boolean>;
   onToggleReaction?: (annotation: VisibleAnnotation, emoji: string) => Promise<void>;
   currentUserId?: string;
   isSealed?: (annotation: VisibleAnnotation) => boolean;
@@ -81,13 +90,20 @@ function VerifiedBadge({ annotation }: { annotation: VisibleAnnotation }) {
   );
 }
 
-export function InlineThread({ annotations, onClose, bare = false }: InlineThreadProps) {
+export function InlineThread({ annotations, onClose, bare = false, marginText }: InlineThreadProps) {
   const asideRef = useRef<HTMLElement | null>(null);
   const actions = useContext(ThreadActionsContext);
   const roster = useContext(RosterContext);
   const { blockedSet } = useBlockedUsers();
   const [replyTargetId, setReplyTargetId] = useState<string | null>(null);
-  const [replyText, setReplyText] = useState('');
+  const draftId = marginText === undefined ? null : annotations[0]?.id;
+  const [replyText, setReplyTextState] = useState(() => (draftId && replyDrafts.get(draftId)) || '');
+  const setReplyText = (text: string) => {
+    setReplyTextState(text);
+    if (!draftId) return;
+    if (text) replyDrafts.set(draftId, text);
+    else replyDrafts.delete(draftId);
+  };
   const [sendingReply, setSendingReply] = useState(false);
   const [reportTarget, setReportTarget] = useState<ReportTarget | null>(null);
   const [safetyNotice, setSafetyNotice] = useState<string | null>(null);
@@ -132,7 +148,7 @@ export function InlineThread({ annotations, onClose, bare = false }: InlineThrea
     if (!text || !actions?.onReply || sendingReply) return;
     setSendingReply(true);
     try {
-      await actions.onReply(parent, text);
+      if (!(await actions.onReply(parent, text))) return;
       setReplyText('');
       setReplyTargetId(null);
     } finally {
@@ -145,77 +161,118 @@ export function InlineThread({ annotations, onClose, bare = false }: InlineThrea
     const sealed = actions?.isSealed?.(ann) ?? false;
     const replies = isReply ? [] : (repliesByParent.get(ann.id) ?? []);
     const reactions = ann.reactions ?? {};
+    const inMargin = marginText !== undefined;
+    const marginRoot = inMargin && !isReply;
+
+    const replyForm = (marginRoot ? !sealed : replyTargetId === ann.id) && actions?.onReply && (
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          void submitReply(ann);
+        }}
+        className="flex items-center gap-1.5 pt-1"
+      >
+        <input
+          type="text"
+          value={replyText}
+          onChange={(e) => setReplyText(e.target.value)}
+          placeholder={marginRoot ? `Reply to ${author.name}` : 'Write a reply…'}
+          aria-label="Reply text"
+          style={{
+            backgroundColor: 'var(--reader-bg, #FAF8F5)',
+            borderColor: 'var(--reader-border, #E7E5E4)',
+            color: 'var(--reader-text, #1C1917)',
+          }}
+          className="min-h-[44px] min-w-0 flex-1 rounded-xl border px-3 text-xs"
+        />
+        <button
+          type="submit"
+          disabled={!replyText.trim() || sendingReply}
+          style={{
+            backgroundColor: 'var(--reader-accent, #B45309)',
+            color: '#FFFFFF',
+          }}
+          className="min-h-[44px] rounded-xl px-3 text-xs font-medium disabled:opacity-40 cursor-pointer"
+        >
+          Send
+        </button>
+      </form>
+    );
+
+    const header = (
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          {!marginRoot && <span
+            style={author.badgeStyle}
+            className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium ${author.badgeStyle ? '' : author.badgeBg}`}
+          >
+            {author.name}
+          </span>}
+          <VerifiedBadge annotation={ann} />
+          <span
+            style={{ color: 'var(--reader-muted, #A8A29E)' }}
+            className="text-[11px] capitalize"
+          >
+            {ann.unlock_at_block != null ? 'reveal later' : isReply ? 'reply' : ann.type}
+          </span>
+        </div>
+        <div className="flex items-center gap-1">
+          <span
+            style={{ color: 'var(--reader-muted, #A8A29E)' }}
+            className="text-[11px]"
+          >
+            {new Date(ann.created_at).toLocaleTimeString([], {
+              hour: '2-digit',
+              minute: '2-digit',
+            })}
+          </span>
+          {!actions?.currentUserId || ann.author_id !== actions.currentUserId ? (
+            <SafetyMenu
+              label="Note safety actions"
+              items={[
+                {
+                  label: 'Report',
+                  onSelect: () =>
+                    setReportTarget({
+                      kind: 'annotation',
+                      id: ann.id,
+                      groupId: ann.group_id,
+                      label: ann.body_text
+                        ? `“${ann.body_text.slice(0, 90)}”`
+                        : `Note on “${passageText(ann, ' ').slice(0, 60)}”`,
+                    }),
+                },
+                {
+                  label: 'Block user',
+                  tone: 'danger',
+                  onSelect: () => {
+                    void blockReader(ann.author_id)
+                      .then(() =>
+                        setSafetyNotice(`Blocked ${author.name}. Their notes are now hidden.`)
+                      )
+                      .catch((err: unknown) =>
+                        setSafetyNotice(
+                          err instanceof Error ? err.message : 'Could not block this reader'
+                        )
+                      );
+                  },
+                },
+              ]}
+            />
+          ) : null}
+        </div>
+      </div>
+    );
 
     return (
       <div
         key={ann.id}
-        className={isReply ? 'ml-3 border-l-2 pl-3 space-y-1.5' : 'space-y-1.5'}
+        className={isReply && !inMargin ? 'ml-3 border-l-2 pl-3 space-y-1.5' : 'space-y-1.5'}
         style={isReply ? { borderColor: 'var(--reader-border, #E7E5E4)' } : undefined}
       >
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <span
-              style={author.badgeStyle}
-              className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium ${author.badgeStyle ? '' : author.badgeBg}`}
-            >
-              {author.name}
-            </span>
-            <VerifiedBadge annotation={ann} />
-            <span
-              style={{ color: 'var(--reader-muted, #A8A29E)' }}
-              className="text-[11px] capitalize"
-            >
-              {ann.unlock_at_block != null ? 'reveal later' : isReply ? 'reply' : ann.type}
-            </span>
-          </div>
-          <div className="flex items-center gap-1">
-            <span
-              style={{ color: 'var(--reader-muted, #A8A29E)' }}
-              className="text-[11px]"
-            >
-              {new Date(ann.created_at).toLocaleTimeString([], {
-                hour: '2-digit',
-                minute: '2-digit',
-              })}
-            </span>
-            {!actions?.currentUserId || ann.author_id !== actions.currentUserId ? (
-              <SafetyMenu
-                label="Note safety actions"
-                items={[
-                  {
-                    label: 'Report',
-                    onSelect: () =>
-                      setReportTarget({
-                        kind: 'annotation',
-                        id: ann.id,
-                        groupId: ann.group_id,
-                        label: ann.body_text
-                          ? `“${ann.body_text.slice(0, 90)}”`
-                          : `Note on “${passageText(ann, ' ').slice(0, 60)}”`,
-                      }),
-                  },
-                  {
-                    label: 'Block user',
-                    tone: 'danger',
-                    onSelect: () => {
-                      void blockReader(ann.author_id)
-                        .then(() =>
-                          setSafetyNotice(`Blocked ${author.name}. Their notes are now hidden.`)
-                        )
-                        .catch((err: unknown) =>
-                          setSafetyNotice(
-                            err instanceof Error ? err.message : 'Could not block this reader'
-                          )
-                        );
-                    },
-                  },
-                ]}
-              />
-            ) : null}
-          </div>
-        </div>
+        {!marginRoot && header}
 
-        {!isReply && (
+        {!isReply && !inMargin && (
           <p
             style={{
               borderColor: 'var(--reader-border, #E7E5E4)',
@@ -245,7 +302,9 @@ export function InlineThread({ annotations, onClose, bare = false }: InlineThrea
         ) : (
           <>
             {ann.type === 'comment' && ann.body_text && (
-              <p className="text-sm leading-relaxed select-text">{ann.body_text}</p>
+              <p className={`select-text ${inMargin ? marginText : 'text-sm leading-relaxed'}`}>
+                {inMargin ? <span className="marge-prose">{ann.body_text}</span> : ann.body_text}
+              </p>
             )}
 
             {ann.type === 'highlight' && (
@@ -264,6 +323,8 @@ export function InlineThread({ annotations, onClose, bare = false }: InlineThrea
             )}
           </>
         )}
+
+        {marginRoot && header}
 
         {!sealed && (
           actions?.onToggleReaction ||
@@ -325,7 +386,7 @@ export function InlineThread({ annotations, onClose, bare = false }: InlineThrea
                   Share
                 </button>
               )}
-              {!isReply && actions?.onReply && (
+              {!isReply && !inMargin && actions?.onReply && (
                 <button
                   type="button"
                   onClick={() => {
@@ -353,46 +414,15 @@ export function InlineThread({ annotations, onClose, bare = false }: InlineThrea
           </div>
         )}
 
-        {replyTargetId === ann.id && actions?.onReply && (
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              void submitReply(ann);
-            }}
-            className="flex items-center gap-1.5 pt-1"
-          >
-            <input
-              type="text"
-              value={replyText}
-              onChange={(e) => setReplyText(e.target.value)}
-              placeholder="Write a reply…"
-              aria-label="Reply text"
-              style={{
-                backgroundColor: 'var(--reader-bg, #FAF8F5)',
-                borderColor: 'var(--reader-border, #E7E5E4)',
-                color: 'var(--reader-text, #1C1917)',
-              }}
-              className="min-h-[44px] flex-1 rounded-xl border px-3 text-xs"
-            />
-            <button
-              type="submit"
-              disabled={!replyText.trim() || sendingReply}
-              style={{
-                backgroundColor: 'var(--reader-accent, #B45309)',
-                color: '#FFFFFF',
-              }}
-              className="min-h-[44px] rounded-xl px-3 text-xs font-medium disabled:opacity-40 cursor-pointer"
-            >
-              Send
-            </button>
-          </form>
-        )}
+        {!marginRoot && replyForm}
 
         {replies.length > 0 && (
           <div className="space-y-2.5 pt-1">
             {replies.map((reply) => renderEntry(reply, true))}
           </div>
         )}
+
+        {marginRoot && replyForm}
       </div>
     );
   }

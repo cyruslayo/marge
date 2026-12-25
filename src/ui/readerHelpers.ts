@@ -129,6 +129,11 @@ export function getAuthorMeta(authorId: string, roster?: Roster): AuthorMeta {
   };
 }
 
+/** An author's colour at full strength, before it is mixed for legibility on the page. */
+export function authorInk(author: AuthorMeta): string {
+  return author.color ?? author.underlineColor.replace(/^rgba\((.+),[^,]+\)$/, 'rgb($1)');
+}
+
 /**
  * Downsample audio amplitude samples into a fixed-length Uint8Array (default 64 bytes)
  * of peak amplitudes quantized to 0..255.

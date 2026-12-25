@@ -18,6 +18,8 @@ export interface ReaderPrefs {
   margins: ReaderMargins;
   bookIndent: boolean;
   readingMode: ReaderReadingMode;
+  /** Notes and marks are put away. Only applies while notes fit beside the text. */
+  justTheBook: boolean;
 }
 
 export const READER_FONT_SIZES = [15, 16, 17, 18, 19, 20, 22, 24, 26] as const;
@@ -31,6 +33,7 @@ export const DEFAULT_READER_PREFS: ReaderPrefs = {
   margins: 'standard',
   bookIndent: true,
   readingMode: 'paginated',
+  justTheBook: false,
 };
 
 export const THEME_META_COLORS: Record<ReaderTheme, string> = {
@@ -139,6 +142,7 @@ export function loadReaderPrefs(): ReaderPrefs {
         parsed.readingMode === 'paginated' || parsed.readingMode === 'scroll'
           ? parsed.readingMode
           : DEFAULT_READER_PREFS.readingMode,
+      justTheBook: parsed.justTheBook === true,
     };
   } catch {
     return DEFAULT_READER_PREFS;

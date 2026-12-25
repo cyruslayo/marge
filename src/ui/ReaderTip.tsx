@@ -7,7 +7,7 @@ function hasMouse(): boolean {
 function tipFor(mode: ReaderReadingMode): string {
   if (mode === 'paginated') {
     return hasMouse()
-      ? 'Scroll, press Space or click an edge to turn the page. Click the middle for the bars, or drag across a phrase to annotate.'
+      ? 'Scroll, or press Space or an arrow key, to turn the page. Click the middle for the bars, or drag across a phrase to annotate.'
       : 'Swipe or tap an edge to turn the page. Tap the middle for the bars, or hold a phrase to annotate.';
   }
   return hasMouse()

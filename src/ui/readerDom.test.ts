@@ -4,11 +4,10 @@ import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { compileEpubToCTS } from '../core/epubCompiler';
 import type { CanonicalBlock, CanonicalDocument } from '../core/types';
-import type { VisibleAnnotation } from '../workers/rpcTypes';
 import { ReaderCanvas } from './ReaderCanvas';
 import { DEFAULT_READER_PREFS } from './readerPrefs';
 import { buildSampleBookEpub } from './sampleBook';
-import { ThreadPanel, useSidePanelFits } from './ThreadPanel';
+import { useMarginRoom } from './MarginNotes';
 import { highlightPassage, type SelectionResult, useOneSwipe } from './useOneSwipe';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -114,38 +113,24 @@ describe('Reader DOM behaviour', () => {
     expect(window.getSelection()!.toString()).toBe('The chosen passage.');
   });
 
-  it('docks the thread only while it clears the column, else uses the bottom sheet', async () => {
-    stub(window, 'innerWidth', { value: 1280, writable: true });
+  it('gives notes the margin only while it is wide enough, for any text size', async () => {
+    stub(document.documentElement, 'clientWidth', { value: 1280 });
     // Right edge of a ~600px column (18px text) centred in a 1280px window.
     let columnRight = 940;
     const column = document.createElement('div');
     column.getBoundingClientRect = () => ({ right: columnRight }) as DOMRect;
-    const annotation = {
-      id: 'a1',
-      type: 'comment',
-      author_id: 'clara',
-      body_text: 'A margin note',
-      anchor: { exact: 'Text' },
-      created_at: 0,
-    } as unknown as VisibleAnnotation;
     function Harness() {
-      const fits = useSidePanelFits(column);
-      return createElement(ThreadPanel, {
-        annotations: [annotation],
-        sidePanel: fits,
-        onClose: noop,
-      });
+      return createElement('p', null, useMarginRoom(column));
     }
     const { host } = await mount(createElement(Harness));
-    expect(document.querySelector('[role="dialog"]')).toBeNull();
-    expect(host.textContent).toContain('A margin note');
+    expect(host.textContent).toBe('288');
 
     // At 26px the ch-based column widens into the gutter.
     columnRight = 1090;
     await act(async () => {
       window.dispatchEvent(new Event('resize'));
     });
-    expect(document.querySelector('[role="dialog"]')?.textContent).toContain('A margin note');
+    expect(host.textContent).toBe('0');
   });
 
   it('leaves gestures to overflowing tables and code, and still selects elsewhere', async () => {

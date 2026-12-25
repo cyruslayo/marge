@@ -33,7 +33,9 @@ export function usePageWheel(
       if (e.ctrlKey) return;
       const sideways = Math.abs(e.deltaX) > Math.abs(e.deltaY);
       if (sideways && e.target instanceof Element && e.target.closest('[data-overflowing]')) return;
-      // Nothing here scrolls, and a sideways swipe must not leave the book.
+      const scroller = e.target instanceof Element && e.target.closest('[data-wheel-scroll]');
+      if (scroller && scroller.scrollHeight > scroller.clientHeight) return;
+      // Nothing else here scrolls, and a sideways swipe must not leave the book.
       e.preventDefault();
       const raw = sideways ? e.deltaX : e.deltaY;
       const step = e.deltaMode === 1 ? raw * LINE_PX : e.deltaMode === 2 ? raw * NOTCH_PX : raw;
