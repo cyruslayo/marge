@@ -19,7 +19,7 @@ export function isFinished(doc: StoredDocumentWithProgress): boolean {
 export function formatProgressLabel(doc: StoredDocumentWithProgress): string {
   if (isFinished(doc)) return 'Finished';
   const pct = progressOf(doc);
-  if (doc.high_water_block <= 0 && pct <= 10) return 'Just started';
+  if (pct < 1 || (doc.high_water_block <= 0 && pct <= 10)) return 'Just started';
   return `${pct}% read`;
 }
 

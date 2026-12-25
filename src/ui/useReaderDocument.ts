@@ -40,7 +40,10 @@ export function useReaderDocument({
   const [activeChapterIndex, setActiveChapterIndex] = useState(0);
   const [assetUrls, setAssetUrls] = useState<Record<string, string>>({});
 
-  const pendingMaxBlockRef = useRef<number>(docMeta.high_water_block);
+  // -1 until any of the first block has been read.
+  const pendingMaxBlockRef = useRef<number>(
+    docMeta.high_water_block > 0 || docMeta.high_water_offset > 0 ? docMeta.high_water_block : -1
+  );
   const progressTimerRef = useRef<number | null>(null);
   const hasUserScrolledRef = useRef<boolean>(false);
 
@@ -320,9 +323,10 @@ export function useReaderDocument({
   }, [doc, canvasEl, activeChapterIndex, readingMode]);
 
   const advanceProgressToBlock = useCallback(
-    (blockIndex: number) => {
+    (blockIndex: number, openingFrom?: number) => {
       if (!doc || !Number.isFinite(blockIndex)) return;
       if (blockIndex <= pendingMaxBlockRef.current) return;
+      if (openingFrom !== undefined && pendingMaxBlockRef.current < openingFrom - 1) return;
       pendingMaxBlockRef.current = blockIndex;
       if (progressTimerRef.current !== null) {
         window.clearTimeout(progressTimerRef.current);
@@ -337,11 +341,22 @@ export function useReaderDocument({
             high_water_block: targetIdx,
             high_water_offset: targetBlock ? targetBlock.text.length : 0,
           })
-          .then((res) => setHighWaterBlock((prev) => Math.max(prev, res.high_water_block)))
+          .then((res) => {
+            setHighWaterBlock((prev) => Math.max(prev, res.high_water_block));
+            // Reading block 0 leaves the number at 0, so ask for its notes directly.
+            if (targetIdx === 0) setAnnotationVersion((version) => version + 1);
+          })
           .catch((err) => console.warn('Failed to persist reading progress:', err));
+        // Seeing the first page is not progress. Without a percent of its own, the shelf would
+        // work one out from the block just reached.
+        if (openingFrom !== undefined && docMeta.progress_pct == null && !touchedRef.current) {
+          void storageClient
+            .updateReadingStats({ cts_hash: doc.cts_hash, progress_pct: 0 })
+            .catch((err) => console.warn('Failed to persist reading stats:', err));
+        }
       }, 250);
     },
-    [doc]
+    [doc, docMeta.progress_pct]
   );
 
   const annotationsById = useMemo(

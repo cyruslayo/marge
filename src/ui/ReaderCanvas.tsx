@@ -42,7 +42,8 @@ export type PendingPageTarget =
   | 'first'
   | 'last'
   | { blockIndex?: number; anchorId?: string }
-  | { page: number }
+  /** A page seen before. `of` was the chapter's page count then; if it has changed, `blockIndex` is used. */
+  | { page: number; of?: number; blockIndex?: number }
   | null;
 
 const PAGE_GAP_PX = 32;
@@ -85,7 +86,11 @@ interface ReaderCanvasProps {
   /** A page has been lifted, and may still be put back. */
   onTurnStart?: () => void;
   onPageMetricsChange: (totalPages: number, resolvedPage?: number) => void;
-  onAdvanceProgress: (blockIndex: number) => void;
+  /**
+   * The reader has reached `blockIndex`. When `openingFrom` is given they are on a chapter's
+   * first page, which only counts if everything before that block has been read.
+   */
+  onAdvanceProgress: (blockIndex: number, openingFrom?: number) => void;
   /** `from` is the element tapped, for placing a popover beside it. */
   onToggleThread: (next: ActiveThreadState | null, from?: HTMLElement) => void;
   onJumpToLocation: (
@@ -345,11 +350,15 @@ export function ReaderCanvas({
         resolvedPage = 0;
       } else if (pending === 'last') {
         resolvedPage = Math.max(0, measuredTotal - 1);
-      } else if ('page' in pending) {
+      } else if (
+        'page' in pending &&
+        (pending.of === undefined || pending.of === measuredTotal || pending.blockIndex === undefined)
+      ) {
         resolvedPage = Math.max(0, Math.min(measuredTotal - 1, pending.page));
       } else {
-        const selector = pending.anchorId
-          ? `[data-anchor-ids~="${CSS.escape(pending.anchorId)}"]`
+        const anchorId = 'anchorId' in pending ? pending.anchorId : undefined;
+        const selector = anchorId
+          ? `[data-anchor-ids~="${CSS.escape(anchorId)}"]`
           : typeof pending.blockIndex === 'number'
             ? `[data-block-index="${pending.blockIndex}"]`
             : null;
@@ -436,7 +445,8 @@ export function ReaderCanvas({
   ]);
 
   useEffect(() => {
-    if (!isPaginated || pageWidth <= 0 || currentPage <= 0) return;
+    // Until the open chapter is measured, `currentPage` still belongs to the last one.
+    if (!isPaginated || !pagesReady) return;
     const articleEl = articleRef.current;
     if (!articleEl) return;
 
@@ -456,9 +466,18 @@ export function ReaderCanvas({
     });
 
     if (maxBlock >= 0) {
-      onAdvanceProgress(maxBlock);
+      // Jumping to a chapter lands on its first page, and that alone must not reveal notes.
+      onAdvanceProgress(maxBlock, currentPage <= 0 ? chapterBlocks[0]?.block_index : undefined);
     }
-  }, [isPaginated, currentPage, pageWidth, activeChapterIndex, chapterBlocks, onAdvanceProgress]);
+  }, [
+    isPaginated,
+    pagesReady,
+    currentPage,
+    pageWidth,
+    activeChapterIndex,
+    chapterBlocks,
+    onAdvanceProgress,
+  ]);
 
   useEffect(() => {
     if (!isPaginated || pageWidth <= 0 || loading) return;

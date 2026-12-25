@@ -296,6 +296,7 @@ export function ReaderView({
     setActiveChapterIndex,
     markChapterRead,
     onTurnHideChrome: hideChrome,
+    positionRef,
     onBeforeJump: useCallback(() => {
       setActiveSheet('none');
       setNoteKey(null);
@@ -1184,6 +1185,7 @@ export function ReaderView({
         chapterFraction={chapterFraction}
         hasChapters={chapterList.length > 1}
         hasReturnLocation={nav.hasReturnLocation}
+        quietReturn={nav.turnedSinceJump}
         syncStatus={connectionStatus}
         hasActiveGroup={isSyncedGroup}
         isBookmarked={isCurrentBookmarked}
@@ -1280,13 +1282,13 @@ export function ReaderView({
           // An entry without a block goes to its chapter's first block, which is what the guard checks.
           const guardBlock = blk ?? chapterList.find((c) => c.chapter_index === ch)?.start_block ?? 0;
           shieldGuard.requestJump(guardBlock, isSyncedGroup, () =>
-            nav.jumpToLocation(ch, blk, anchor, false)
+            nav.jumpToLocation(ch, blk, anchor, true)
           );
         }}
         onSelectBookmark={(bookmark) => {
           setActiveSheet('none');
           shieldGuard.requestJump(bookmark.block_index, isSyncedGroup, () =>
-            nav.jumpToLocation(bookmark.chapter_index, bookmark.block_index, undefined, false)
+            nav.jumpToLocation(bookmark.chapter_index, bookmark.block_index, undefined, true)
           );
         }}
         onDeleteBookmark={(bookmark) => {
@@ -1829,7 +1831,7 @@ export function ReaderView({
               const targetBlock = doc?.blocks.find((b) => b.block_index === blockIndex);
               if (!targetBlock) return;
               shieldGuard.requestJump(blockIndex, isSyncedGroup, () => {
-                nav.jumpToLocation(targetBlock.chapter_index, blockIndex);
+                nav.jumpToLocation(targetBlock.chapter_index, blockIndex, undefined, true);
                 setPulsedBlockIndex(blockIndex);
               });
             }}

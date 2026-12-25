@@ -53,6 +53,7 @@ describe('formatProgressLabel', () => {
 
   it('reports Just started for a fresh book and a percent otherwise', () => {
     expect(formatProgressLabel(doc())).toBe('Just started');
+    expect(formatProgressLabel(doc({ progress_pct: 0, high_water_block: 5 }))).toBe('Just started');
     expect(formatProgressLabel(doc({ progress_pct: 42, high_water_block: 40 }))).toBe('42% read');
   });
 });

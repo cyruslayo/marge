@@ -18,6 +18,8 @@ interface ReaderChromeProps {
   chapterFraction: number;
   hasChapters: boolean;
   hasReturnLocation?: boolean;
+  /** Show the way back only with the bars, once the reader has gone on reading. */
+  quietReturn?: boolean;
   onBack: () => void;
   onOpenToc: () => void;
   onOpenTypography: () => void;
@@ -57,6 +59,7 @@ export function ReaderChrome({
   chapterFraction,
   hasChapters,
   hasReturnLocation = false,
+  quietReturn = false,
   onBack,
   onOpenToc,
   onOpenTypography,
@@ -401,10 +404,13 @@ export function ReaderChrome({
         </div>
       </nav>
 
-      {hasReturnLocation && onReturnToPreviousSpot && onDismissReturnLocation && (
+      {hasReturnLocation && (showHud || !quietReturn) && onReturnToPreviousSpot && onDismissReturnLocation && (
         <div
           data-interactive="true"
-          style={{ bottom: 'calc(6.75rem + env(safe-area-inset-bottom, 0px))' }}
+          // Clear of the toolbar, and of read-aloud's bar where it sits above the toolbar.
+          style={{
+            bottom: `calc(${listening && showHud ? '12.25rem' : '6.75rem'} + env(safe-area-inset-bottom, 0px))`,
+          }}
           className="fixed inset-x-0 z-30 flex justify-center px-4 pointer-events-none"
         >
           <div
