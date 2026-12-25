@@ -15,13 +15,14 @@
 
   <main>
     <h1>Privacy Policy</h1>
-    <p class="updated">Last updated 24 December 2026</p>
+    <p class="updated">Last updated 25 December 2026</p>
 
     <p>Marge is a reading app built to work on your device first. Your books and private notes stay on your device unless you choose to sync or share them. This page explains what does, why, and who else is involved.</p>
 
     <h2>What stays on your device</h2>
     <p>Your library, the books you open, your highlights, notes, reading progress and voice memos are stored in your browser's private storage on your device. Marge does not need an account for personal reading. We cannot see this data unless you turn on library sync, share it with a Circle or use one of the other features described below.</p>
     <p>Some features use small AI models (speech-to-text and text search) that run inside your browser. The first time you use them, your browser downloads the model files from Hugging Face. Your text and audio are not sent to Hugging Face.</p>
+    <p>The dictionary behind Define is a file from Marge that you can choose to download once. After that, words are looked up on your device, and neither we nor anyone else sees which ones, unless you choose to look a word up online or open its Wiktionary page.</p>
 
     <h2>Your account</h2>
     <p>You need an account to create or join a Circle (a shared reading group) or to buy a paid plan. You can sign in two ways:</p>
@@ -56,6 +57,7 @@
       <li><strong>Resend</strong> delivers sign-in codes by email. It receives your email address and the code.</li>
       <li><strong>Paystack</strong> processes payments. It receives your email address, the amount and which plan you are buying. We never see or store your card details.</li>
       <li><strong>OpenAI</strong> transcribes voice memos when that feature is enabled: if on-device transcription fails, or for voice memos posted to a Circle without end-to-end encryption, the audio is sent to OpenAI's speech-to-text service. Memos in encrypted Circles are never sent.</li>
+      <li><strong>Free Dictionary API</strong> (dictionaryapi.dev) looks up a word only when you choose "Look up online" in Define. It receives that word and, like any website, your IP address. We do not send it your name, your account or the book you are reading.</li>
       <li><strong>Your browser's push service</strong> (for example Google, Apple or Mozilla) delivers notifications if you turn them on.</li>
     </ul>
     <p>We do not sell your data, show ads or use third-party analytics.</p>

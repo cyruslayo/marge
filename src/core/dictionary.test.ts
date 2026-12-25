@@ -4,6 +4,7 @@ import {
   clearDictionaryCache,
   DICTIONARY_OFFLINE,
   isDictionaryCandidate,
+  lookupOnline,
   lookupWord,
   NO_DEFINITION_FOUND,
   normalizeWordSelection,
@@ -43,7 +44,7 @@ function response(body: unknown, status = 200): Response {
   } as unknown as Response;
 }
 
-describe('instant dictionary lookup', () => {
+describe('dictionary lookup', () => {
   const fetchMock = vi.fn();
 
   beforeEach(() => {
@@ -66,10 +67,12 @@ describe('instant dictionary lookup', () => {
     expect(isDictionaryCandidate('quick, brown fox')).toBe(false);
   });
 
-  it('fetches a definition, then serves the next lookup from cache', async () => {
+  it('goes online only when asked, then keeps the answer on the device', async () => {
     fetchMock.mockResolvedValueOnce(response(payload));
 
-    const first = await lookupWord('Serendipity');
+    expect(await lookupWord('serendipity')).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+    const first = await lookupOnline('Serendipity');
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(fetchMock.mock.calls[0][0]).toBe(
       'https://api.dictionaryapi.dev/api/v2/entries/en/serendipity'
@@ -84,8 +87,8 @@ describe('instant dictionary lookup', () => {
 
     const second = await lookupWord('serendipity');
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(second.cached).toBe(true);
-    expect(second.meanings).toEqual(first.meanings);
+    expect(second?.cached).toBe(true);
+    expect(second?.meanings).toEqual(first.meanings);
   });
 
   it('reads a cached answer from localStorage without the network', async () => {
@@ -110,18 +113,18 @@ describe('instant dictionary lookup', () => {
 
     const result = await lookupWord('harbour');
     expect(fetchMock).not.toHaveBeenCalled();
-    expect(result.cached).toBe(true);
-    expect(result.meanings[0].definitions[0].definition).toBe('A sheltered place for ships.');
+    expect(result?.cached).toBe(true);
+    expect(result?.meanings[0].definitions[0].definition).toBe('A sheltered place for ships.');
   });
 
   it('returns clean states for missing words and offline readers', async () => {
     fetchMock.mockResolvedValueOnce(response({}, 404));
-    const missing = await lookupWord('zzzznotaword');
+    const missing = await lookupOnline('zzzznotaword');
     expect(missing.error).toBe(NO_DEFINITION_FOUND);
     expect(missing.meanings).toEqual([]);
 
     fetchMock.mockRejectedValueOnce(new Error('offline'));
-    const offline = await lookupWord('newlycoined');
+    const offline = await lookupOnline('newlycoined');
     expect(offline.error).toBe(DICTIONARY_OFFLINE);
     expect(offline.meanings).toEqual([]);
   });
