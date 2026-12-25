@@ -33,6 +33,9 @@ import {
 import { ActionDock, type DockMode } from './ActionDock';
 import { FEATURES } from '../config/features';
 import { CheckpointCard } from './CheckpointCard';
+import { BookEnding } from './BookEnding';
+import { isLastWords } from './lastWords';
+import { useBookEnding } from './useBookEnding';
 import { BetaFormCard, isBetaFormDone } from './BetaFormCard';
 import { HostJumpToast } from './HostJumpToast';
 import { ImageLightbox } from './ImageLightbox';
@@ -165,7 +168,6 @@ export function ReaderView({
   const [activeThread, setActiveThread] = useState<ActiveThreadState | null>(null);
   const [activeSheet, setActiveSheet] = useState<ActiveSheet>('none');
   const [shareCard, setShareCard] = useState<ShareCardRequest | null>(null);
-  const [finishedBanner, setFinishedBanner] = useState(false);
   const [chromeVisible, setChromeVisible] = useState(false);
   const [prefs, setPrefs] = useState<ReaderPrefs>(() => loadReaderPrefs());
   const shownTheme = useShownTheme(prefs.theme);
@@ -229,6 +231,21 @@ export function ReaderView({
     groupId: activeGroupId,
     userId,
   });
+
+  // Last words wait on the page after the book, not beside its final line.
+  const pageNotesById = useMemo(
+    () => new Map([...annotationsById].filter(([, note]) => !isLastWords(note))),
+    [annotationsById]
+  );
+  const pageNotesByBlock = useMemo(
+    () =>
+      new Map(
+        [...annotationsByBlock]
+          .map(([block, notes]) => [block, notes.filter((note) => !isLastWords(note))] as const)
+          .filter(([, notes]) => notes.length > 0)
+      ),
+    [annotationsByBlock]
+  );
 
   // Word boundaries arrive from the speech engine; the handler needs navigation set up below.
   const readAloudWordRef = useRef<(blockIndex: number, charIndex: number) => void>(() => {});
@@ -303,6 +320,7 @@ export function ReaderView({
     setActiveThread(null);
   }, []);
 
+  const hasEnding = Boolean(doc && currentChapter && !nextChapter);
   const nav = usePaginatedNavigation({
     readingMode: prefs.readingMode,
     activeChapterIndex,
@@ -312,6 +330,7 @@ export function ReaderView({
     setActiveChapterIndex,
     markChapterRead,
     onTurnHideChrome: hideChrome,
+    hasEnding,
     positionRef,
     onBeforeJump: useCallback(() => {
       setActiveSheet('none');
@@ -371,7 +390,7 @@ export function ReaderView({
     focus: pulseBlock,
   });
 
-  const commentary = useCommentaryMode(annotationsByBlock);
+  const commentary = useCommentaryMode(pageNotesByBlock);
   const [unsealedToast, setUnsealedToast] = useState<VisibleAnnotation | null>(null);
   const prevHighWaterRef = useRef<number | null>(null);
 
@@ -642,12 +661,16 @@ export function ReaderView({
     setSelection(null);
   }, []);
 
+  const endingOpen = hasEnding && nav.ending !== 'closed';
+
   // How far through this chapter, 0 at the start and 1 at the end in both reading modes.
   // Before the open chapter's pages are counted, the saved spot stands in, so a placeholder
   // page count never reads as the end of the book and never sets off the finished message.
   const savedChapterRatio =
     position?.chapterIndex === activeChapterIndex ? position.chapterRatio : 0;
-  const chapterFraction = isPaginated
+  const chapterFraction = endingOpen
+    ? 1
+    : isPaginated
     ? !nav.pagesMeasured
       ? savedChapterRatio
       : nav.totalPages > 1
@@ -696,25 +719,6 @@ export function ReaderView({
     const words = blockWordCounts.reduce((total, count) => total + count, 0);
     return estimateReadingMinutes(words);
   }, [doc, blockWordCounts]);
-
-  // Celebrate only the first finish in this session, and only for a book that was not
-  // already finished when it opened.
-  const finishCelebratedRef = useRef(false);
-  useEffect(() => {
-    if (!doc || currentProgressPct < 100 || docMeta.finished_at != null) return;
-    // Only a counted page can prove the reader reached the end.
-    if (isPaginated && !nav.pagesMeasured) return;
-    if (finishCelebratedRef.current) return;
-    finishCelebratedRef.current = true;
-    const key = `marge:finished-card:${docMeta.cts_hash}`;
-    try {
-      if (window.sessionStorage.getItem(key) === '1') return;
-      window.sessionStorage.setItem(key, '1');
-    } catch {
-      // Session storage can be blocked; still celebrate once for this mount.
-    }
-    setFinishedBanner(true);
-  }, [doc, currentProgressPct, docMeta.cts_hash, docMeta.finished_at, isPaginated, nav.pagesMeasured]);
 
   const refreshBookmarks = useCallback(async () => {
     if (!doc || typeof storageClient.listBookmarks !== 'function') return;
@@ -964,9 +968,10 @@ export function ReaderView({
   }, [nav.currentPage, nav.layoutVersion, activeChapterIndex, readAloudPlaying, prefs.readingMode, loading]);
 
   const toggleReadAloud = useCallback(() => {
+    nav.setEnding('closed');
     if (readAloud.status === 'idle') startReadAloudHere();
     else readAloud.stop();
-  }, [readAloud, startReadAloudHere]);
+  }, [nav.setEnding, readAloud, startReadAloudHere]);
 
   const toggleCurrentBookmark = useCallback(async () => {
     if (!doc || !currentBlock || typeof storageClient.toggleBookmark !== 'function') return;
@@ -1000,6 +1005,29 @@ export function ReaderView({
     publish: (ann) => void syncOutgoingAnnotation(ann),
     retract: (ann) => void syncOutgoingDeletion(ann),
   });
+
+  const bookEnding = useBookEnding({
+    open: endingOpen,
+    doc,
+    docMeta,
+    chapters: chapterList,
+    groupId: activeGroupId,
+    userId,
+    accountId: me?.user?.id,
+    isSyncedGroup,
+    mustSignIn: isGuest && isSyncedGroup,
+    onRequireAuth,
+    annotationsById,
+    syncNow,
+    onChanged: bumpAnnotations,
+    publish: syncOutgoingAnnotation,
+    remove: removeAnnotations,
+  });
+  // The book is over, and reading on would turn the page back.
+  const stopReadAloud = readAloud.stop;
+  useEffect(() => {
+    if (endingOpen) stopReadAloud();
+  }, [endingOpen, stopReadAloud]);
 
   const canDelete = useCallback(
     (ann: VisibleAnnotation) => isOwnAnnotation(ann, userId, getOwnUserIds()),
@@ -1178,6 +1206,53 @@ export function ReaderView({
     nav.jumpToLocation(chapter.chapter_index);
   };
 
+  const leaveForShelf = () => {
+    clearActiveSwipeHighlight();
+    clearNativeSelection();
+    onBack();
+  };
+
+  const ending = hasEnding && (
+    <BookEnding
+      view={nav.ending}
+      prefs={shownPrefs}
+      bookTitle={bookTitle}
+      finished={bookEnding.finished}
+      mine={bookEnding.mine}
+      friends={bookEnding.friends}
+      elsewhere={bookEnding.elsewhere}
+      shared={isSyncedGroup}
+      draft={bookEnding.draft}
+      onDraft={bookEnding.setDraft}
+      onLeave={bookEnding.leave}
+      marks={bookEnding.marks}
+      chapters={chapterList}
+      isOwn={bookEnding.isOwn}
+      isSealed={isSealed}
+      onOpenMark={(mark) => {
+        const target = doc?.blocks.find((b) => b.block_index === mark.blockIndex);
+        if (target) pulseBlock(target.chapter_index, target.block_index);
+      }}
+      onView={nav.setEnding}
+      onShare={() =>
+        setShareCard({
+          mode: 'finished',
+          highlightCount: bookHighlights,
+          readingMinutes: bookReadingMinutes,
+          favoriteQuote: favoriteHighlight,
+        })
+      }
+      onShelf={leaveForShelf}
+      extra={
+        finalForm && (
+          <button type="button" onClick={() => setShowFinalForm(true)}>
+            Beta feedback
+          </button>
+        )
+      }
+    />
+  );
+
   return (
     <RosterContext.Provider value={roster}>
     <ThreadActionsContext.Provider value={threadActions}>
@@ -1187,6 +1262,7 @@ export function ReaderView({
     >
       <ReaderChrome
         visible={chromeVisible || activeSheet !== 'none'}
+        bare={endingOpen}
         selectionActive={Boolean(selection)}
         readingMode={prefs.readingMode}
         bookTitle={bookTitle}
@@ -1212,11 +1288,7 @@ export function ReaderView({
         onToggleListen={toggleReadAloud}
         remainingChapterWords={remainingWords.chapter}
         remainingBookWords={remainingWords.book}
-        onBack={() => {
-          clearActiveSwipeHighlight();
-          clearNativeSelection();
-          onBack();
-        }}
+        onBack={leaveForShelf}
         onOpenToc={() => setActiveSheet('toc')}
         onOpenTypography={() => setActiveSheet('typography')}
         onOpenGroup={() => setActiveSheet('group')}
@@ -1239,9 +1311,12 @@ export function ReaderView({
         chapterBlocks={chapterBlocks}
         prefs={shownPrefs}
         assetUrls={assetUrls}
-        annotationsById={justTheBook ? NO_ANNOTATIONS : annotationsById}
-        annotationsByBlock={justTheBook ? NO_BLOCK_ANNOTATIONS : annotationsByBlock}
+        annotationsById={justTheBook ? NO_ANNOTATIONS : pageNotesById}
+        annotationsByBlock={justTheBook ? NO_BLOCK_ANNOTATIONS : pageNotesByBlock}
         marginWidth={marginWidth}
+        ending={ending}
+        endingView={nav.ending}
+        onOpenEnding={nav.openEnding}
         activeThread={activeThread}
         hasSelection={Boolean(selection)}
         isLegacyDoc={Boolean(doc && (doc.cts_version ?? 1) < CTS_SCHEMA_VERSION)}
@@ -1285,7 +1360,8 @@ export function ReaderView({
         !chromeVisible &&
         activeSheet === 'none' &&
         !selection &&
-        (justTheBook || annotationsById.size > 0) && (
+        !endingOpen &&
+        (justTheBook || pageNotesById.size > 0) && (
           <button
             type="button"
             onClick={() => {
@@ -1306,7 +1382,7 @@ export function ReaderView({
         activeSheet === 'none' &&
         !selection &&
         !toast &&
-        !finishedBanner &&
+        !endingOpen &&
         !unsealedToast &&
         readAloud.status === 'idle' &&
         (!nav.hasReturnLocation || nav.turnedSinceJump) && (
@@ -1388,7 +1464,7 @@ export function ReaderView({
           chapterStartBlock={chapterStartBlock}
           chapterEndBlock={chapterEndBlock}
           highWaterBlock={highWaterBlock}
-          annotationsByBlock={annotationsByBlock}
+          annotationsByBlock={pageNotesByBlock}
           isSealed={isSealed}
           roster={roster}
           onInvite={() => setActiveSheet('group')}
@@ -1803,57 +1879,6 @@ export function ReaderView({
             type="button"
             onClick={() => setUnsealedToast(null)}
             aria-label="Dismiss revealed note"
-            className="min-h-[34px] min-w-[34px] shrink-0 rounded-xl text-xs opacity-70 cursor-pointer"
-          >
-            ✕
-          </button>
-        </div>
-      )}
-
-      {finishedBanner && !showFinalForm && (
-        <div
-          role="status"
-          aria-live="polite"
-          style={{
-            backgroundColor: 'var(--reader-surface, #FFFFFF)',
-            borderColor: 'var(--reader-accent, #B45309)',
-            color: 'var(--reader-text, #1C1917)',
-          }}
-          className="fixed bottom-24 left-1/2 z-40 flex w-[calc(100%-2rem)] max-w-md -translate-x-1/2 items-center gap-2 rounded-2xl border px-3.5 py-2.5 shadow-lg"
-        >
-          <div className="min-w-0 flex-1 text-xs">
-            <p className="font-semibold">You finished {bookTitle}!</p>
-            <p className="opacity-80">Share your reading card</p>
-          </div>
-          {finalForm && (
-            <button
-              type="button"
-              onClick={() => setShowFinalForm(true)}
-              className="min-h-[44px] shrink-0 rounded-xl border px-3 text-xs font-semibold cursor-pointer"
-            >
-              Beta feedback
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={() => {
-              setFinishedBanner(false);
-              setShareCard({
-                mode: 'finished',
-                highlightCount: bookHighlights,
-                readingMinutes: bookReadingMinutes,
-                favoriteQuote: favoriteHighlight,
-              });
-            }}
-            style={{ backgroundColor: 'var(--reader-accent, #B45309)', color: '#FFFFFF' }}
-            className="min-h-[34px] shrink-0 rounded-xl px-3 text-xs font-semibold cursor-pointer"
-          >
-            Share card
-          </button>
-          <button
-            type="button"
-            onClick={() => setFinishedBanner(false)}
-            aria-label="Dismiss finished-book message"
             className="min-h-[34px] min-w-[34px] shrink-0 rounded-xl text-xs opacity-70 cursor-pointer"
           >
             ✕

@@ -23,6 +23,7 @@ import { LINE_HEIGHT_VALUES, READER_FONTS, type ReaderPrefs } from './readerPref
 import { blockPageSpan, pickRestorePosition, type ReadingPosition } from './readingPosition';
 import { usePageFold } from './usePageFold';
 import { usePageWheel } from './usePageWheel';
+import type { EndingView } from './usePaginatedNavigation';
 
 export interface ChapterNavTarget {
   chapter_index: number;
@@ -121,6 +122,10 @@ interface ReaderCanvasProps {
   reserveBottomBar?: boolean;
   /** How wide notes can be beside the text. 0 keeps them behind their underlines. */
   marginWidth?: number;
+  /** The page after the book's last one. Given only while the last chapter is open. */
+  ending?: React.ReactNode;
+  endingView?: EndingView;
+  onOpenEnding?: () => void;
 }
 
 /** The chapter being rendered: the open one, or a neighbour shown while its page turns. */
@@ -205,8 +210,13 @@ export function ReaderCanvas({
   activeReadBlockIndex = null,
   reserveBottomBar = false,
   marginWidth = 0,
+  ending = null,
+  endingView = 'closed',
+  onOpenEnding = noop,
 }: ReaderCanvasProps) {
   const isPaginated = prefs.readingMode === 'paginated';
+  const hasEnding = Boolean(ending) && hasDoc && !loading && !loadError;
+  const endingOpen = hasEnding && endingView !== 'closed';
   const roster = useContext(RosterContext);
   // What to paint per block. A passage is filed under its first block in `annotationsByBlock`
   // (so it is counted once) but marks every block it covers.
@@ -241,6 +251,7 @@ export function ReaderCanvas({
   const copyHostRef = useRef<HTMLDivElement | null>(null);
   const prevSheetRef = useRef<HTMLDivElement | null>(null);
   const nextSheetRef = useRef<HTMLDivElement | null>(null);
+  const endSheetRef = useRef<HTMLDivElement | null>(null);
   const foldLayerRef = useRef<HTMLDivElement | null>(null);
   const [measuredPages, setMeasuredPages] = useState(0);
   const [measuredChapter, setMeasuredChapter] = useState<number | null>(null);
@@ -254,6 +265,7 @@ export function ReaderCanvas({
     copyHostRef,
     prevSheetRef,
     nextSheetRef,
+    endSheetRef,
     foldLayerRef,
     active: isPaginated,
     ready: pagesReady,
@@ -266,6 +278,9 @@ export function ReaderCanvas({
     layoutTick,
     hasPrevChapter: Boolean(prevChapter),
     hasNextChapter: Boolean(nextChapter),
+    hasEnding,
+    endingOpen,
+    endingDeep: endingView === 'marks',
     onTurnStart,
     onTurned: onTurnPage,
   });
@@ -615,6 +630,8 @@ export function ReaderCanvas({
       ) {
         return;
       }
+      // The page after the last one scrolls, so there only the back arrow turns.
+      if (endingOpen && e.key !== 'ArrowLeft') return;
       if (e.key === 'ArrowRight' || e.key === 'PageDown') {
         e.preventDefault();
         turnPage(1);
@@ -640,7 +657,7 @@ export function ReaderCanvas({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isPaginated, keyboardEnabled, turnPage]);
+  }, [isPaginated, keyboardEnabled, endingOpen, turnPage]);
 
   // The chapter's text is rendered only when the text, its notes or its style change, not on
   // every page turn, so its handlers are looked up when they are used.
@@ -1474,7 +1491,8 @@ export function ReaderCanvas({
   }
 
   const chapterControls = (placement: 'top' | 'bottom') => {
-    if (!prevChapter && !nextChapter) return null;
+    const endsBook = placement === 'bottom' && !nextChapter && hasEnding;
+    if (!prevChapter && !nextChapter && !endsBook) return null;
     const link = (chapter: ChapterNavTarget, label: string, finished: boolean) => (
       <button
         type="button"
@@ -1494,6 +1512,14 @@ export function ReaderCanvas({
         {nextChapter ? (
           // Only the control below the text means the chapter was read.
           link(nextChapter, 'Next chapter →', placement === 'bottom')
+        ) : endsBook ? (
+          <button
+            type="button"
+            onClick={onOpenEnding}
+            className="marge-muted min-h-[44px] px-2 hover:opacity-80 cursor-pointer"
+          >
+            The last page →
+          </button>
         ) : (
           <span />
         )}
@@ -1535,7 +1561,15 @@ export function ReaderCanvas({
   );
   }
 
-  const marginNotes = marginWidth > 0 && hasDoc && !loading && !loadError && (
+  /** Blank paper at the edge turns back, and the middle brings up the bars, as on any page. */
+  function handleEndingClick(e: React.MouseEvent<HTMLElement>) {
+    if (e.target instanceof Element && e.target.closest('button, a, label, textarea, summary, details, [role="dialog"]')) return;
+    if (window.getSelection()?.toString()) return;
+    if (isPaginated && classifyTapZone(e.clientX, window.innerWidth) === 'prev') turnPage(-1);
+    else onCenterTap();
+  }
+
+  const marginNotes = marginWidth > 0 && !endingOpen && hasDoc && !loading && !loadError && (
     <MarginNotes
       articleRef={articleRef}
       viewportRef={viewportRef}
@@ -1598,7 +1632,7 @@ export function ReaderCanvas({
         data-margins={marginWidth > 0 ? 'true' : undefined}
         className="marge-pages relative h-dvh w-full overflow-hidden"
       >
-        <div ref={liveSheetRef} className="marge-page-sheet" style={sheetStyle}>
+        <div ref={liveSheetRef} inert={endingOpen} className="marge-page-sheet" style={sheetStyle}>
         {loading && (
           <p
             style={{ color: 'var(--reader-muted)' }}
@@ -1663,6 +1697,18 @@ export function ReaderCanvas({
         {chapterAfter && neighbourSheet(nextSheetRef, chapterAfter, contentAfter)}
         {/* What lies under the last page of the book: plain paper. */}
         <div aria-hidden="true" className="marge-page-sheet marge-page-sheet-spare" />
+        {hasEnding && (
+          <div
+            ref={endSheetRef}
+            data-ending={endingView}
+            aria-hidden={!endingOpen}
+            inert={!endingOpen}
+            onClick={handleEndingClick}
+            className={`marge-page-sheet ${endingOpen ? '' : 'marge-page-sheet-spare'}`}
+          >
+            {ending}
+          </div>
+        )}
 
         {marginNotes}
 
@@ -1680,7 +1726,9 @@ export function ReaderCanvas({
   }
 
   return (
+    <>
     <main
+      inert={endingOpen}
       data-measure="true"
       data-margins={marginWidth > 0 ? 'true' : undefined}
       style={{
@@ -1735,8 +1783,21 @@ export function ReaderCanvas({
               onAdvance={() => onGoToChapter(nextChapter, true)}
             />
           )}
+          {!nextChapter && hasEnding && (
+            <NextChapterPull
+              title="the last page"
+              enabled={keyboardEnabled && !hasSelection && !endingOpen}
+              onAdvance={onOpenEnding}
+            />
+          )}
         </div>
       )}
     </main>
+    {endingOpen && (
+      <div data-ending={endingView} onClick={handleEndingClick} className="marge-ending-over">
+        {ending}
+      </div>
+    )}
+    </>
   );
 }
