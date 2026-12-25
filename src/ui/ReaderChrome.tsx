@@ -45,6 +45,8 @@ interface ReaderChromeProps {
   /** Words from here to the end of the chapter and of the book, for the quiet estimate. */
   remainingChapterWords?: number;
   remainingBookWords?: number;
+  /** How fast this reader reads. */
+  readingWpm?: number;
 }
 
 export function ReaderChrome({
@@ -83,6 +85,7 @@ export function ReaderChrome({
   onToggleListen,
   remainingChapterWords = 0,
   remainingBookWords = 0,
+  readingWpm,
 }: ReaderChromeProps) {
   const showHud = visible && !selectionActive;
   const safeTotalPages = Math.max(1, totalPages);
@@ -91,8 +94,8 @@ export function ReaderChrome({
   const chapterPct = Math.round(Math.max(0, Math.min(1, chapterFraction)) * 100);
   // Scrolling prose passes under the quiet lines, so they need paper behind them.
   const isScroll = readingMode === 'scroll';
-  const chapterMinutes = estimateReadingMinutes(remainingChapterWords);
-  const bookMinutes = estimateReadingMinutes(remainingBookWords);
+  const chapterMinutes = estimateReadingMinutes(remainingChapterWords, readingWpm);
+  const bookMinutes = estimateReadingMinutes(remainingBookWords, readingWpm);
   const estimateLabel =
     chapterMinutes > 0
       ? `${formatTimeLeft(chapterMinutes)} left in ch.`
