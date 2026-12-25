@@ -8,6 +8,9 @@ export const PAGE_GAP_PX = 32;
 /** Jumps closer together than this are one look around, with one place to come back to. */
 export const SAME_LOOK_MS = 60_000;
 
+/** The page after the book's last one, or the list of the reader's marks opened from it. */
+export type EndingView = 'closed' | 'last' | 'marks';
+
 /** Where the reader was before they jumped. */
 interface ReturnLocation {
   mode: ReaderReadingMode;
@@ -16,6 +19,7 @@ interface ReturnLocation {
   scrollY: number;
   page: number;
   totalPages: number;
+  ending: EndingView;
   /** The reader has turned a page since, so the way back can step out of the text. */
   turnedSince: boolean;
 }
@@ -30,6 +34,8 @@ interface UsePaginatedNavigationOptions {
   markChapterRead: () => Promise<void>;
   onTurnHideChrome: () => void;
   onBeforeJump: () => void;
+  /** The open chapter is the book's last, and there is a page after it. */
+  hasEnding?: boolean;
   positionRef?: React.MutableRefObject<ReadingPosition | null>;
 }
 
@@ -43,10 +49,12 @@ export function usePaginatedNavigation({
   markChapterRead,
   onTurnHideChrome,
   onBeforeJump,
+  hasEnding = false,
   positionRef,
 }: UsePaginatedNavigationOptions) {
   const [currentPage, setCurrentPage] = useState(0);
   const [totalPages, setTotalPages] = useState(1);
+  const [ending, setEnding] = useState<EndingView>('closed');
   const [animateTurn, setAnimateTurn] = useState(false);
   // Counts page measurements (a resize, a font change, a new chapter laid out), so a page
   // change that comes from reflow can be told apart from a turn.
@@ -104,10 +112,11 @@ export function usePaginatedNavigation({
       scrollY: window.scrollY,
       page: currentPage,
       totalPages,
+      ending,
       turnedSince: false,
     };
     setReturnLocation((prev) => (prev && stillLooking ? { ...prev, turnedSince: false } : here));
-  }, [activeChapterIndex, currentPage, positionRef, readingMode, totalPages]);
+  }, [activeChapterIndex, currentPage, ending, positionRef, readingMode, totalPages]);
 
   // Back on the page they left, by whatever route: nothing to go back to.
   useEffect(() => {
@@ -117,11 +126,18 @@ export function usePaginatedNavigation({
       pagesMeasured &&
       returnLocation.chapterIndex === activeChapterIndex &&
       returnLocation.totalPages === totalPages &&
-      returnLocation.page === currentPage
+      returnLocation.page === currentPage &&
+      returnLocation.ending === ending
     ) {
       setReturnLocation(null);
     }
-  }, [returnLocation, readingMode, pagesMeasured, activeChapterIndex, totalPages, currentPage]);
+  }, [returnLocation, readingMode, pagesMeasured, activeChapterIndex, totalPages, currentPage, ending]);
+
+  /** Turn past the last page. The book has been read to its end. */
+  const openEnding = useCallback(() => {
+    void markChapterRead().catch(() => {});
+    setEnding('last');
+  }, [markChapterRead]);
 
   const handlePageMetricsChange = useCallback(
     (measuredTotal: number, resolvedPage?: number) => {
@@ -142,6 +158,10 @@ export function usePaginatedNavigation({
     (delta: -1 | 1, slide = true) => {
       onTurnHideChrome();
       setReturnLocation((prev) => (prev && !prev.turnedSince ? { ...prev, turnedSince: true } : prev));
+      if (ending !== 'closed') {
+        if (delta === -1) setEnding(ending === 'marks' ? 'last' : 'closed');
+        return;
+      }
       if (delta === 1) {
         if (currentPage + 1 < totalPages) {
           setAnimateTurn(slide);
@@ -151,6 +171,8 @@ export function usePaginatedNavigation({
           setAnimateTurn(false);
           pendingPageTargetRef.current = 'first';
           setActiveChapterIndex(nextChapter.chapter_index);
+        } else if (hasEnding && pagesMeasured) {
+          openEnding();
         }
         return;
       }
@@ -171,12 +193,17 @@ export function usePaginatedNavigation({
       markChapterRead,
       setActiveChapterIndex,
       onTurnHideChrome,
+      ending,
+      hasEnding,
+      pagesMeasured,
+      openEnding,
     ]
   );
 
   const handleScrubPage = useCallback(
     (val: number) => {
       rememberSpot();
+      setEnding('closed');
       if (readingMode === 'paginated') {
         setAnimateTurn(false);
         setCurrentPage(Math.max(0, Math.min(totalPages - 1, val)));
@@ -191,6 +218,7 @@ export function usePaginatedNavigation({
   const jumpToLocation = useCallback(
     (chapterIndex: number, blockIndex?: number, anchorId?: string, recordReturn = false) => {
       if (recordReturn) rememberSpot();
+      setEnding('closed');
       onBeforeJump();
 
       const selector = anchorId
@@ -259,6 +287,7 @@ export function usePaginatedNavigation({
     const target = returnLocation;
     setReturnLocation(null);
     lastJumpAtRef.current = -Infinity;
+    setEnding(target.ending);
     const sameChapter = target.chapterIndex === activeChapterIndex;
     // Pages and scroll offsets do not carry over between views or text sizes; the passage does.
     if (
@@ -267,6 +296,7 @@ export function usePaginatedNavigation({
         (readingMode === 'paginated' && sameChapter && target.totalPages !== totalPages))
     ) {
       jumpToLocation(target.chapterIndex, target.blockIndex);
+      setEnding(target.ending);
       return;
     }
     if (readingMode === 'paginated') {
@@ -309,6 +339,9 @@ export function usePaginatedNavigation({
     /** True once the open chapter's pages have been counted. */
     pagesMeasured,
     animateTurn,
+    ending,
+    openEnding,
+    setEnding,
     layoutVersion,
     hasReturnLocation: Boolean(returnLocation),
     turnedSinceJump: returnLocation?.turnedSince ?? false,

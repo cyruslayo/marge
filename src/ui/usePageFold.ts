@@ -21,6 +21,8 @@ export interface PageFoldOptions {
   /** The chapters either side, rendered only while the reader is at that edge. */
   prevSheetRef: RefObject<HTMLElement | null>;
   nextSheetRef: RefObject<HTMLElement | null>;
+  /** The page after the book's last one, when it has one. */
+  endSheetRef?: RefObject<HTMLElement | null>;
   /** Shadows and the turned-over paper, drawn above the running header. */
   foldLayerRef: RefObject<HTMLElement | null>;
   active: boolean;
@@ -37,6 +39,10 @@ export interface PageFoldOptions {
   layoutTick: number;
   hasPrevChapter: boolean;
   hasNextChapter: boolean;
+  hasEnding?: boolean;
+  endingOpen?: boolean;
+  /** The open ending shows something other than its first page, so there is no sheet to fold back. */
+  endingDeep?: boolean;
   onTurnStart: () => void;
   /** Actually change the page. Called once a turn completes, never during a drag. */
   onTurned: (delta: -1 | 1) => void;
@@ -156,8 +162,13 @@ export function usePageFold(options: PageFoldOptions) {
       if (!o.active || !o.ready || !live || !layer || o.pageWidth <= 0) return false;
       const stride = o.pageWidth + o.pageGap;
       const target = o.currentPage + delta;
+      const end = o.endSheetRef?.current ?? null;
       let other: HTMLElement | null = null;
-      if (target >= 0 && target < o.totalPages) {
+      if (o.endingOpen) {
+        // Only the page just left can be turned back over this one.
+        if (delta === 1 || o.endingDeep || !end) return false;
+        other = live;
+      } else if (target >= 0 && target < o.totalPages) {
         if (!copyFreshRef.current) refreshCopy();
         other = o.copyHostRef.current;
         if (!other) return false;
@@ -184,6 +195,9 @@ export function usePageFold(options: PageFoldOptions) {
         const article = other?.querySelector<HTMLElement>('article');
         if (!other || !article) return false;
         setPage(other, computePageCount(article.scrollWidth, o.pageWidth, o.pageGap) - 1, stride);
+      } else if (delta === 1 && o.hasEnding) {
+        other = end;
+        if (!other) return false;
       } else if (delta === -1) {
         // The front of the book: there is no page to bring back.
         return false;
@@ -191,7 +205,7 @@ export function usePageFold(options: PageFoldOptions) {
 
       const top = delta === 1 ? live : other;
       if (!top) return false;
-      const under = delta === 1 ? other : live;
+      const under = delta === 1 ? other : o.endingOpen ? end : live;
       turnRef.current = {
         delta,
         top,
@@ -252,9 +266,10 @@ export function usePageFold(options: PageFoldOptions) {
     (delta: -1 | 1) => {
       complete();
       const o = optsRef.current;
-      const inBook =
-        delta === 1
-          ? o.currentPage + 1 < o.totalPages || o.hasNextChapter
+      const inBook = o.endingOpen
+        ? delta === -1
+        : delta === 1
+          ? o.currentPage + 1 < o.totalPages || o.hasNextChapter || o.hasEnding
           : o.currentPage > 0 || o.hasPrevChapter;
       if (!inBook || prefersReducedMotion() || !begin(delta)) {
         o.onTurned(delta);
@@ -274,6 +289,7 @@ export function usePageFold(options: PageFoldOptions) {
     options.active,
     options.chapterIndex,
     options.currentPage,
+    options.endingOpen,
     options.pageWidth,
     options.layoutTick,
     tearDown,
@@ -365,7 +381,7 @@ export function usePageFold(options: PageFoldOptions) {
         return;
       }
       if (e.pointerType !== 'touch' || !optsRef.current.canSwipe || !optsRef.current.ready) return;
-      if (e.target instanceof Element && e.target.closest('[data-overflowing]')) return;
+      if (e.target instanceof Element && e.target.closest('[data-overflowing], textarea')) return;
       if (window.getSelection()?.toString()) return;
       phase = 'pending';
       pointerId = e.pointerId;

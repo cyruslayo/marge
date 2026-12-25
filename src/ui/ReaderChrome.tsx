@@ -10,6 +10,8 @@ interface ReaderChromeProps {
   chapterTitle?: string;
   /** Set when the title only repeats the page's own words. */
   hideRunningTitle?: boolean;
+  /** No running header or footer: the page shown is not one of the book's own. */
+  bare?: boolean;
   currentPage: number;
   totalPages: number;
   progressPct: number;
@@ -52,6 +54,7 @@ export function ReaderChrome({
   bookTitle,
   chapterTitle,
   hideRunningTitle = false,
+  bare = false,
   currentPage,
   totalPages,
   progressPct,
@@ -104,7 +107,7 @@ export function ReaderChrome({
         aria-hidden="true"
         className={`fixed inset-x-0 top-0 z-20 safe-top pointer-events-none transition-opacity duration-200 ${
           isScroll ? 'marge-quiet-band-top' : ''
-        } ${showHud ? 'opacity-0' : 'opacity-100'}`}
+        } ${showHud || bare ? 'opacity-0' : 'opacity-100'}`}
       >
         <p
           style={{ color: 'var(--reader-muted)' }}
@@ -119,7 +122,7 @@ export function ReaderChrome({
         aria-hidden="true"
         className={`fixed inset-x-0 bottom-0 z-20 safe-bottom pointer-events-none transition-opacity duration-200 ${
           isScroll ? 'marge-quiet-band-bottom' : ''
-        } ${showHud ? 'opacity-0' : 'opacity-100'}`}
+        } ${showHud || bare ? 'opacity-0' : 'opacity-100'}`}
       >
         <div
           style={{ color: 'var(--reader-muted)' }}

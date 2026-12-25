@@ -865,6 +865,294 @@ ul.marge-list ul.marge-list {
   pointer-events: none;
 }
 
+/* The page after a book's last one. In the scroll view it covers the chapter it follows. */
+.marge-ending-over {
+  position: fixed;
+  inset: 0;
+  z-index: 25;
+  background-color: var(--reader-bg);
+  scrollbar-color: auto;
+}
+
+/* One scrollbar at a time: the chapter's keeps its room, so nothing underneath moves. */
+:root:has(.marge-ending-over) {
+  scrollbar-color: transparent transparent;
+}
+
+/* Always scrollable there, so that scrolling never reaches the chapter underneath. */
+.marge-ending-over .marge-ending-page {
+  min-height: calc(100% + 1px);
+}
+
+.marge-ending {
+  height: 100%;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.marge-ending-page {
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  min-height: 100%;
+  max-width: 648px;
+  margin: 0 auto;
+  padding: calc(env(safe-area-inset-top, 0px) + 12px) 24px calc(env(safe-area-inset-bottom, 0px) + 20px);
+}
+
+.marge-ending h1:focus {
+  outline: none;
+}
+
+.marge-ending-end {
+  margin-top: clamp(4px, 6dvh, 72px);
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.22em;
+  text-transform: uppercase;
+  color: var(--reader-muted);
+}
+
+.marge-ending-title {
+  margin-top: 8px;
+  font-size: clamp(1.7em, 1.1em + 2.2vw, 2.5em);
+  font-weight: 600;
+  line-height: 1.15;
+  letter-spacing: -0.01em;
+  text-wrap: balance;
+}
+
+.marge-ending-date {
+  margin-top: 10px;
+  font-size: 0.9em;
+  font-style: italic;
+  text-wrap: balance;
+  color: color-mix(in srgb, var(--reader-text) 78%, var(--reader-bg));
+}
+
+.marge-ending-rule {
+  width: 72px;
+  height: 1px;
+  margin: clamp(20px, 4dvh, 40px) auto;
+  background-color: var(--reader-border);
+}
+
+.marge-ending-row {
+  display: grid;
+  gap: 24px;
+}
+
+.marge-ending-friends {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.marge-ending-question {
+  display: block;
+  font-size: 1.25em;
+  font-weight: 500;
+  line-height: 1.3;
+}
+
+.marge-ending-field {
+  display: block;
+  width: 100%;
+  margin-top: 10px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--reader-muted);
+  background: transparent;
+  color: inherit;
+  /* Smaller, and iPhones zoom in on the field. */
+  font-size: max(16px, 1em);
+  line-height: 1.6;
+  resize: none;
+  field-sizing: content;
+  min-height: 3.6em;
+}
+
+.marge-ending-field::placeholder {
+  color: var(--reader-muted);
+  opacity: 1;
+}
+
+.marge-ending-aside,
+.marge-ending-quiet,
+.marge-ending-back,
+.marge-ending-leave,
+.marge-ending-links,
+.marge-ending-chapter,
+.marge-ending-you {
+  font-family: ui-sans-serif, system-ui, sans-serif;
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.marge-ending-aside,
+.marge-ending-quiet,
+.marge-ending-back,
+.marge-ending-chapter {
+  color: var(--reader-muted);
+}
+
+.marge-ending-back,
+.marge-ending-quiet {
+  min-height: 44px;
+  align-self: flex-start;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.marge-ending-quiet {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.marge-ending-leave {
+  min-height: 44px;
+  padding: 0 18px;
+  border-radius: 12px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--reader-bg);
+  background-color: var(--reader-accent);
+  cursor: pointer;
+}
+
+.marge-ending-leave:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.marge-ending-you {
+  font-weight: 600;
+  color: var(--reader-accent);
+}
+
+.marge-ending-mine {
+  margin-top: 4px;
+  font-size: 1.35em;
+  line-height: 1.45;
+  white-space: pre-wrap;
+}
+
+.marge-ending-note {
+  position: relative;
+  padding-left: 30px;
+}
+
+.marge-ending-note::before {
+  content: '';
+  position: absolute;
+  top: 9px;
+  left: 0;
+  width: 20px;
+  height: 2px;
+  background-color: var(--author);
+}
+
+.marge-ending-note .marge-margin-name {
+  font-family: ui-sans-serif, system-ui, sans-serif;
+}
+
+/* A full-size target that does not push the words down from the name. */
+.marge-ending-more {
+  margin: -6px 0;
+}
+
+.marge-ending-words {
+  font-size: 0.9em;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  color: color-mix(in srgb, var(--reader-text) 78%, var(--reader-bg));
+}
+
+.marge-ending-links {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  column-gap: 20px;
+  margin-top: auto;
+}
+
+/* Space above the line, however short the page. */
+.marge-ending-links::before {
+  content: '';
+  flex: 0 0 100%;
+  height: 36px;
+  margin-bottom: 6px;
+  border-bottom: 1px solid var(--reader-border);
+}
+
+.marge-ending-links button {
+  min-height: 44px;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.marge-ending-marks {
+  display: flex;
+  flex-direction: column;
+  gap: 32px;
+}
+
+.marge-ending-intro {
+  margin-top: -22px;
+  color: color-mix(in srgb, var(--reader-text) 78%, var(--reader-bg));
+}
+
+.marge-ending-chapter {
+  margin-bottom: 8px;
+  font-weight: 600;
+}
+
+.marge-ending-marks ul {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.marge-ending-marks .marge-ending-row {
+  gap: 12px;
+}
+
+.marge-ending-quote {
+  display: block;
+  min-height: 44px;
+  text-align: left;
+  font-size: 1.05em;
+  line-height: 1.6;
+  cursor: pointer;
+}
+
+.marge-ending-quote > span {
+  background-color: var(--reader-highlight);
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+
+.marge-ending-quote:hover > span {
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 4px;
+}
+
+/* Friends move into the margin once there is one on each side. */
+@media (min-width: 1280px) {
+  .marge-ending-row {
+    grid-template-columns: 600px 280px;
+    width: 908px;
+    column-gap: 28px;
+  }
+
+  .marge-ending-row .marge-ending-friends {
+    padding-top: 8px;
+  }
+}
+
 /* The turned-over paper and its shadows. Above the running header (z-20), below the bars. */
 .marge-fold {
   position: absolute;
