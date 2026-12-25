@@ -2,3 +2,6 @@
 *.sh text eol=lf
 Dockerfile text eol=lf
 *.yml text eol=lf
+
+# The dictionary is compressed data, never text.
+*.bin binary

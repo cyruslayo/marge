@@ -1,11 +1,12 @@
 /**
- * Instant dictionary lookup for the action dock.
+ * Dictionary lookup for the action dock.
  *
- * The dictionary API is only reached when a selection looks like one word (or
- * two) and the answer is not already in the local cache. Everything here is
- * offline-first: a cached entry is returned without touching the network, and
- * every failure resolves to a reader-friendly message instead of throwing.
+ * `lookupWord` answers from this device: the downloaded dictionary, or an answer
+ * kept from an earlier online lookup. It never touches the network. Only
+ * `lookupOnline`, which the reader has to ask for, sends a word to the free
+ * Dictionary API. Failures resolve to a reader-friendly message, never a throw.
  */
+import { offlineDictionary } from './offlineDictionary';
 
 export const DICTIONARY_CACHE_KEY = 'marge:dict:v1';
 export const DICTIONARY_MAX_CACHE_ENTRIES = 200;
@@ -13,11 +14,13 @@ export const DICTIONARY_ENDPOINT = 'https://api.dictionaryapi.dev/api/v2/entries
 
 export const NO_DEFINITION_FOUND = 'No definition found';
 export const DICTIONARY_OFFLINE =
-  'Connect to look up new words (cached words work offline)';
+  "Couldn't reach the online dictionary. Check your connection and try again.";
 
 export interface DictionaryDefinition {
   definition: string;
   example?: string;
+  /** How the word is used, such as "archaic, literary". */
+  label?: string;
 }
 
 export interface DictionaryMeaning {
@@ -38,6 +41,10 @@ export interface DictionaryResult {
   meanings: DictionaryMeaning[];
   cached?: boolean;
   error?: string;
+  /** Set when the meanings belong to another word: "noses" to "nose", "odour" to "odor". */
+  formOf?: { word: string; kind: 'form' | 'spelling' | 'from' };
+  /** Other answers worth showing: "saw" is a tool, and also a form of "see". */
+  also?: DictionaryResult[];
 }
 
 interface CachedEntry {
@@ -181,17 +188,30 @@ function parseEntry(raw: unknown, fallbackWord: string): DictionaryEntry | null 
 }
 
 /**
- * Look up one word. Returns a cached answer when possible, otherwise asks the
- * free Dictionary API. Never throws: failures come back as `error` strings.
+ * Look a word up on this device. Null means there is no dictionary here yet, so
+ * the reader can choose what to do. Never throws and never uses the network.
  */
-export async function lookupWord(raw: string): Promise<DictionaryResult> {
+export async function lookupWord(raw: string): Promise<DictionaryResult | null> {
   const word = normalizeWordSelection(raw);
   if (!word) {
     return { word: String(raw ?? '').trim(), meanings: [], error: NO_DEFINITION_FOUND };
   }
-
+  const installed = await offlineDictionary.isReady();
+  if (installed) {
+    const found = await offlineDictionary.define(word).catch(() => null);
+    if (found) return found;
+  }
   const cached = cacheLookup(word);
   if (cached) return { ...cached, cached: true };
+  return installed ? { word, meanings: [], error: NO_DEFINITION_FOUND } : null;
+}
+
+/** Ask the free Dictionary API. Only call this when the reader chose to. */
+export async function lookupOnline(raw: string): Promise<DictionaryResult> {
+  const word = normalizeWordSelection(raw);
+  if (!word) {
+    return { word: String(raw ?? '').trim(), meanings: [], error: NO_DEFINITION_FOUND };
+  }
 
   let response: Response;
   try {

@@ -7,14 +7,11 @@ import {
   type Annotation,
   type HighlightColor,
 } from '../core/types';
-import {
-  isDictionaryCandidate,
-  lookupWord,
-  type DictionaryResult,
-} from '../core/dictionary';
+import { isDictionaryCandidate } from '../core/dictionary';
 import { passageFields, passageText } from '../core/passage';
 import { transcribeAudio } from '../workers/syncClient';
 import { mediaClient, storageClient } from '../workers/workerClient';
+import { DefinePanel } from './DefinePanel';
 import {
   CURRENT_USER_ID,
   DEFAULT_GROUP_ID,
@@ -63,7 +60,6 @@ export function ActionDock({
 }: ActionDockProps) {
   const [mode, setMode] = useState<DockMode>('menu');
   const [highlightColor, setHighlightColor] = useState<HighlightColor>(DEFAULT_HIGHLIGHT_COLOR);
-  const [dictionary, setDictionary] = useState<DictionaryResult | null>(null);
   const [commentText, setCommentText] = useState('');
   const [linkQuery, setLinkQuery] = useState('');
   const [linkHits, setLinkHits] = useState<Array<{ cts_hash: string; doc_title: string; block_index: number; snippet: string }>>([]);
@@ -317,12 +313,6 @@ export function ActionDock({
     void saveHighlight(color);
   }
 
-  function openDictionary() {
-    setMode('define');
-    setDictionary(null);
-    void lookupWord(selection.anchor.exact).then((result) => setDictionary(result));
-  }
-
   async function saveComment() {
     const trimmed = commentText.trim();
     if (!trimmed) return;
@@ -516,56 +506,7 @@ export function ActionDock({
         style={floatingStyle}
         className={`${floatingPositionClass} z-40 rounded-2xl border marge-panel p-2 shadow-xl backdrop-blur-md animate-fade-in`}
       >
-        <div className="flex items-start justify-between gap-2 px-1 pt-0.5">
-          <div className="min-w-0">
-            <p className="truncate text-sm font-semibold">
-              {dictionary?.word ?? selection.anchor.exact}
-            </p>
-            {dictionary?.phonetic && (
-              <p className="marge-muted truncate text-[11px] font-mono">{dictionary.phonetic}</p>
-            )}
-          </div>
-          <button
-            type="button"
-            onClick={onCancel}
-            aria-label="Close dictionary"
-            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl text-xs marge-muted marge-hover cursor-pointer"
-          >
-            ✕
-          </button>
-        </div>
-        {!dictionary ? (
-          <p className="px-1 py-3 text-xs marge-muted">Looking up…</p>
-        ) : dictionary.error ? (
-          <p className="px-1 py-2 text-xs marge-muted" role="status">
-            {dictionary.error}
-          </p>
-        ) : (
-          <div className="max-h-64 space-y-2.5 overflow-y-auto px-1 pb-1 pt-1.5">
-            {dictionary.meanings.slice(0, 3).map((meaning, mi) => (
-              <section key={`${meaning.partOfSpeech}-${mi}`} className="space-y-1">
-                <p className="text-[11px] font-semibold uppercase tracking-wide marge-muted">
-                  {meaning.partOfSpeech}
-                </p>
-                <ol className="list-decimal space-y-1 pl-4 text-xs leading-snug">
-                  {meaning.definitions.slice(0, 3).map((def, di) => (
-                    <li key={di}>
-                      {def.definition}
-                      {def.example && (
-                        <span className="mt-0.5 block italic marge-muted">
-                          “{def.example}”
-                        </span>
-                      )}
-                    </li>
-                  ))}
-                </ol>
-              </section>
-            ))}
-            {dictionary.cached && (
-              <p className="text-[10px] marge-muted">From your offline cache.</p>
-            )}
-          </div>
-        )}
+        <DefinePanel selection={selection.anchor.exact} onClose={onCancel} />
       </div>
     );
   }
@@ -600,7 +541,7 @@ export function ActionDock({
             Note
           </button>
           {!onRemoveHighlight && !selection.continuation && isDictionaryCandidate(quote) && (
-            <button type="button" onClick={openDictionary} className={menuButton}>
+            <button type="button" onClick={() => setMode('define')} className={menuButton}>
               Define
             </button>
           )}
