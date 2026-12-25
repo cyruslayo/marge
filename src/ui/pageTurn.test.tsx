@@ -44,7 +44,6 @@ function render(overrides: Partial<ComponentProps<typeof ReaderCanvas>> = {}) {
         hasSelection={false}
         isLegacyDoc={false}
         legacyBannerDismissed
-        hintDismissed
         currentPage={0}
         animateTurn={false}
         keyboardEnabled
@@ -66,7 +65,6 @@ function render(overrides: Partial<ComponentProps<typeof ReaderCanvas>> = {}) {
         onOpenLightbox={noop}
         onOpenNote={noop}
         onDismissLegacyBanner={noop}
-        onDismissHint={noop}
         {...overrides}
       />
     )
@@ -169,7 +167,7 @@ describe('turning a page by hand', () => {
     render();
     await settle();
     // Read-aloud's bar shortens the page, and the indent setting moves the line breaks.
-    render({ reserveReadAloudBar: true, prefs: { ...DEFAULT_READER_PREFS, bookIndent: false } });
+    render({ reserveBottomBar: true, prefs: { ...DEFAULT_READER_PREFS, bookIndent: false } });
     drag(120);
     const [live, copy] = Array.from(host.querySelectorAll('article'));
     const pageOf = (el: Element) => el.closest<HTMLElement>('.marge-page-sheet')!;
@@ -201,5 +199,45 @@ describe('scrolling into short chapters', () => {
       act(() => void window.dispatchEvent(e));
     }
     expect(onGoToChapter).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('the Space bar', () => {
+  const space = (from: HTMLElement, init: KeyboardEventInit = {}) =>
+    act(async () => {
+      from.dispatchEvent(
+        new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true, ...init })
+      );
+      await new Promise((r) => setTimeout(r, 700));
+    });
+
+  it('turns forward, and back with Shift', async () => {
+    render();
+    await space(document.body);
+    expect(onTurnPage).toHaveBeenLastCalledWith(1);
+    render({ currentPage: 1 });
+    await space(document.body, { shiftKey: true });
+    expect(onTurnPage).toHaveBeenLastCalledWith(-1);
+    onTurnPage.mockClear();
+    await space(document.body, { repeat: true });
+    await space(document.body, { ctrlKey: true });
+    expect(onTurnPage).not.toHaveBeenCalled();
+  });
+
+  it('presses a control reached by keyboard, but not one left focused by a click', async () => {
+    render();
+    const button = host.appendChild(document.createElement('button'));
+    const focusVisible = vi.spyOn(button, 'matches').mockReturnValue(true);
+    button.focus();
+    await space(button);
+    expect(onTurnPage).not.toHaveBeenCalled();
+    button.blur();
+    focusVisible.mockReturnValue(false);
+    button.focus();
+    // As in a browser, where the key press itself makes it match.
+    focusVisible.mockReturnValue(true);
+    await space(button);
+    expect(onTurnPage).toHaveBeenCalledExactlyOnceWith(1);
+    expect(document.activeElement).not.toBe(button);
   });
 });

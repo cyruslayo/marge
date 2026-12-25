@@ -70,7 +70,6 @@ function canvasProps(
     hasSelection: false,
     isLegacyDoc: false,
     legacyBannerDismissed: true,
-    hintDismissed: true,
     currentPage: 1,
     animateTurn: false,
     keyboardEnabled: true,
@@ -92,7 +91,6 @@ function canvasProps(
     onOpenLightbox: noop,
     onOpenNote: noop,
     onDismissLegacyBanner: noop,
-    onDismissHint: noop,
     ...overrides,
   };
 }

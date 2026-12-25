@@ -7,7 +7,7 @@ import {
   type ReaderMargins,
   type ReaderPrefs,
   type ReaderReadingMode,
-  type ReaderTheme,
+  type ReaderThemeChoice,
 } from './readerPrefs';
 
 interface TypographySheetProps {
@@ -38,13 +38,15 @@ export function TypographySheet({
           >
             Theme
           </span>
-          <div className="grid grid-cols-3 gap-2">
+          <div className="grid grid-cols-4 gap-2">
             {(
               [
                 { id: 'paper', label: 'Paper', bg: '#FAF8F5', fg: '#1C1917' },
                 { id: 'sepia', label: 'Sepia', bg: '#F4ECD8', fg: '#3B2F23' },
                 { id: 'night', label: 'Night', bg: '#121214', fg: '#D6D3CD' },
-              ] as Array<{ id: ReaderTheme; label: string; bg: string; fg: string }>
+                // Half Paper, half Night: it follows the device between the two.
+                { id: 'auto', label: 'Auto', bg: 'linear-gradient(105deg, #FAF8F5 74%, #121214 74.5%)', fg: '#1C1917' },
+              ] as Array<{ id: ReaderThemeChoice; label: string; bg: string; fg: string }>
             ).map((t) => {
               const active = prefs.theme === t.id;
               return (
@@ -53,8 +55,9 @@ export function TypographySheet({
                   type="button"
                   onClick={() => onUpdatePrefs({ theme: t.id })}
                   aria-pressed={active}
+                  title={t.id === 'auto' ? 'Follows your device: Paper by day, Night in dark mode' : undefined}
                   style={{
-                    backgroundColor: t.bg,
+                    background: t.bg,
                     color: t.fg,
                     borderColor: active ? 'var(--reader-accent)' : 'var(--reader-border)',
                   }}

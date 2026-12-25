@@ -1,9 +1,12 @@
 import type { InlineNode, NoteEntry } from '../core/types';
 import { BottomSheet } from './BottomSheet';
+import { LINE_HEIGHT_VALUES, READER_FONTS, type ReaderPrefs } from './readerPrefs';
 
 interface NoteSheetProps {
   note: NoteEntry | null;
   language?: string;
+  /** Notes are part of the book, so they are set like it. */
+  prefs: Pick<ReaderPrefs, 'fontFamily' | 'fontSize' | 'lineHeight'>;
   onClose: () => void;
   onJumpToLocation: (
     chapterIndex: number,
@@ -72,7 +75,7 @@ export function renderNoteInlines(
   });
 }
 
-export function NoteSheet({ note, language, onClose, onJumpToLocation }: NoteSheetProps) {
+export function NoteSheet({ note, language, prefs, onClose, onJumpToLocation }: NoteSheetProps) {
   return (
     <BottomSheet
       open={Boolean(note)}
@@ -80,10 +83,16 @@ export function NoteSheet({ note, language, onClose, onJumpToLocation }: NoteShe
       title={note?.kind === 'endnote' ? 'Endnote' : 'Footnote'}
       maxHeightClass="max-h-[60dvh]"
     >
-      <div lang={language} className="marge-font-newsreader marge-prose space-y-3 pb-2 text-base leading-relaxed">
-        {note?.paragraphs.map((paragraph, i) => (
-          <p key={i}>{renderNoteInlines(paragraph, onJumpToLocation)}</p>
-        ))}
+      <div
+        lang={language}
+        style={{ fontSize: `${prefs.fontSize}px`, lineHeight: LINE_HEIGHT_VALUES[prefs.lineHeight] }}
+        className={READER_FONTS.find((f) => f.id === prefs.fontFamily)?.className}
+      >
+        <div className="marge-prose space-y-3 pb-2">
+          {note?.paragraphs.map((paragraph, i) => (
+            <p key={i}>{renderNoteInlines(paragraph, onJumpToLocation)}</p>
+          ))}
+        </div>
       </div>
     </BottomSheet>
   );
