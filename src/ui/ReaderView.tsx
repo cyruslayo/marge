@@ -71,6 +71,7 @@ const ShareCardSheet = lazy(() =>
 import type { ShareCardQuotePayload, ShareCardRequest } from './ShareCardSheet';
 import { useCommentaryMode } from './useCommentaryMode';
 import { useLiveStage } from './useLiveStage';
+import { useReadingPace } from './useReadingPace';
 import { useReadingTelemetry } from './useReadingTelemetry';
 import {
   type ActiveThreadState,
@@ -714,6 +715,7 @@ export function ReaderView({
     [doc]
   );
 
+  // For the share card, at the usual speed: how fast someone reads is not ours to publish.
   const bookReadingMinutes = useMemo(() => {
     if (!doc) return 0;
     const words = blockWordCounts.reduce((total, count) => total + count, 0);
@@ -740,19 +742,6 @@ export function ReaderView({
     [doc, currentBlockIndex]
   );
   const isCurrentBookmarked = bookmarks.some((b) => b.block_index === currentBlockIndex);
-
-  // Reading-time estimates cover this point to the end of the chapter and of the book.
-  const remainingWords = useMemo(() => {
-    if (!doc) return { chapter: 0, book: 0 };
-    let chapter = 0;
-    let book = 0;
-    doc.blocks.forEach((block, i) => {
-      if (block.block_index < currentBlockIndex) return;
-      book += blockWordCounts[i];
-      if (block.chapter_index === activeChapterIndex) chapter += blockWordCounts[i];
-    });
-    return { chapter, book };
-  }, [doc, blockWordCounts, activeChapterIndex, currentBlockIndex]);
 
   // Count time and progress toward the daily streak while the tab is visible, flushing
   // every 30 seconds and again when the book closes.
@@ -935,6 +924,69 @@ export function ReaderView({
         : { mode: 'scroll' as const, topOffset: READ_ALOUD_TOP_PX };
     return findReadAloudStart(canvasEl, viewport, (index) => readable.has(index));
   }, [doc, canvasEl, chapterBlocks, prefs.readingMode, nav.currentPage]);
+
+  const threadCoversText = paginatedThread.length > 0 && marginWidth === 0;
+  const readingPace = useReadingPace({
+    ready: Boolean(doc && canvasEl) && !loading && (!isPaginated || nav.pagesMeasured),
+    paused:
+      activeSheet !== 'none' ||
+      Boolean(selection || noteKey || lightboxImage || shareCard) ||
+      threadCoversText ||
+      endingOpen,
+    unsure: readAloud.status !== 'idle' || (Boolean(activeThread) && !threadCoversText),
+    mode: prefs.readingMode,
+    layout: [
+      nav.layoutVersion,
+      prefs.fontFamily,
+      prefs.fontSize,
+      prefs.lineHeight,
+      prefs.margins,
+      prefs.bookIndent,
+    ].join(),
+    chapter: currentChapterNumber,
+    page: nav.currentPage,
+    pages: nav.totalPages,
+    ending: endingOpen,
+    findWords: () => {
+      if (!doc || !canvasEl) return null;
+      const point = endingOpen ? null : findReadAloudStartPoint();
+      let words = 0;
+      for (let i = 0; i < doc.blocks.length; i++) {
+        const block = doc.blocks[i];
+        // Nothing more to read on this page: the reader is at the chapter's end.
+        if (!point && block.chapter_index > activeChapterIndex) break;
+        if (point && block.block_index >= point.blockIndex) {
+          return words + countWords(block.text.slice(0, point.charOffset));
+        }
+        words += blockWordCounts[i];
+      }
+      return words;
+    },
+  });
+
+  // Time left covers the first word on screen to the end of the chapter and of the book.
+  // Until the page has come to rest, the start of its first passage stands in.
+  const remainingWords = useMemo(() => {
+    if (!doc) return { chapter: 0, book: 0 };
+    let before = 0;
+    let toChapterEnd = 0;
+    let total = 0;
+    doc.blocks.forEach((block, i) => {
+      total += blockWordCounts[i];
+      if (block.block_index < currentBlockIndex) before += blockWordCounts[i];
+      if (block.chapter_index <= activeChapterIndex) toChapterEnd += blockWordCounts[i];
+    });
+    const { place } = readingPace;
+    const here = place?.chapter === currentChapterNumber ? place.words : before;
+    return { chapter: Math.max(0, toChapterEnd - here), book: Math.max(0, total - here) };
+  }, [
+    doc,
+    blockWordCounts,
+    activeChapterIndex,
+    currentBlockIndex,
+    currentChapterNumber,
+    readingPace.place,
+  ]);
 
   const startReadAloudHere = useCallback(() => {
     const point = findReadAloudStartPoint();
@@ -1288,6 +1340,7 @@ export function ReaderView({
         onToggleListen={toggleReadAloud}
         remainingChapterWords={remainingWords.chapter}
         remainingBookWords={remainingWords.book}
+        readingWpm={readingPace.wpm}
         onBack={leaveForShelf}
         onOpenToc={() => setActiveSheet('toc')}
         onOpenTypography={() => setActiveSheet('typography')}
