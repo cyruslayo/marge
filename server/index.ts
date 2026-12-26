@@ -1115,6 +1115,29 @@ export function createMargeServer(options: MargeServerOptions = {}) {
     const bookUrl = `/#notes/${encodeURIComponent(group.cts_hash)}`;
     const alreadyNotified = new Set<string>([authorId]);
 
+    // Notes from before their writer was in the Circle arrive many at a time. They are one piece
+    // of news, and anyone they mention or answer was not meant then.
+    const author = members.find((member) => member.user_id === authorId);
+    const since = authorId === group.host_user_id ? group.created_at : author?.joined_at;
+    if (typeof payload.created_at === 'number' && since != null && payload.created_at < since) {
+      const now = Date.now();
+      for (const member of members) {
+        if (!member.user_id || member.user_id === authorId) continue;
+        // Counted for each friend, so one who has only just joined hears of them too.
+        const key = `${groupId}|${authorId}|${member.user_id}`;
+        if (now - (earlierNotesNotifiedAt.get(key) ?? 0) < EARLIER_NOTES_WINDOW_MS) continue;
+        earlierNotesNotifiedAt.set(key, now);
+        dispatchNotification(member.user_id, {
+          kind: 'annotation',
+          title: `${authorName} left you their earlier notes in ${group.title}`,
+          body: 'Each one waits until you reach it.',
+          url: bookUrl,
+          groupId: group.id,
+        });
+      }
+      return;
+    }
+
     // Explicit mentions get a targeted notification instead of the generic one.
     const noteText =
       typeof payload.body_text === 'string' ? payload.body_text : '';
@@ -1158,6 +1181,9 @@ export function createMargeServer(options: MargeServerOptions = {}) {
       });
     }
   }
+
+  const EARLIER_NOTES_WINDOW_MS = 15 * 60 * 1000;
+  const earlierNotesNotifiedAt = new Map<string, number>();
 
   const LIVE_STAGE_NOTIFY_WINDOW_MS = 15 * 60 * 1000;
   const liveStageNotifiedAt = new Map<string, number>();
@@ -3086,9 +3112,12 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           return;
         }
         const sessionUser = userFromRequest(req);
+        // The seat belongs to whoever the server will later take this reader to be. The app sends
+        // its device's id, which an account's notes and progress are never filed under.
+        const seatId = requestActorId(req, groupId) ?? body.user_id;
         if (
           repo.isBannedFromGroup(groupId, body.user_id) ||
-          (sessionUser && repo.isBannedFromGroup(groupId, sessionUser.id))
+          repo.isBannedFromGroup(groupId, seatId)
         ) {
           sendJson(res, 403, {
             error: 'You were removed from this Circle',
@@ -3096,11 +3125,12 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           });
           return;
         }
+        if (sessionUser) repo.adoptGuestSeat(groupId, body.user_id, sessionUser.id);
         const entitlements = repo.resolveGroupEntitlements(groupId);
         const members = repo.listMembers(groupId);
-        const alreadyMember = members.some((m) => m.user_id === body.user_id);
+        const alreadyMember = members.some((m) => m.user_id === seatId);
         const isHost =
-          body.user_id === group.host_user_id ||
+          seatId === group.host_user_id ||
           (sessionUser != null && sessionUser.id === group.host_user_id);
         if (
           !alreadyMember &&
@@ -3140,7 +3170,7 @@ export function createMargeServer(options: MargeServerOptions = {}) {
         ) {
           const attempt = repo.recordJoinAttempt(
             groupId,
-            body.user_id,
+            seatId,
             body.display_name ?? null
           );
           const displayName = attempt.display_name?.trim() || 'A reader';
@@ -3172,7 +3202,7 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           return;
         }
         if (!alreadyMember) markCircleNews(res);
-        const member = repo.upsertMember(groupId, body.user_id, {
+        const member = repo.upsertMember(groupId, seatId, {
           display_name: body.display_name ?? null,
           color: body.color ?? null,
           role: memberRole,
@@ -3182,7 +3212,7 @@ export function createMargeServer(options: MargeServerOptions = {}) {
         // row, or a valid prior capability for the same identity. Claiming the
         // host identity (or an existing member) without proof mints nothing —
         // and host powers additionally require a session (see sessionActorId).
-        const claimedUserId = body.user_id as string;
+        const claimedUserId = seatId;
         const sessionId = sessionUser?.id ?? null;
         const priorCapabilityUser = capabilityUserId(req, groupId);
         const claimingHost = claimedUserId === group.host_user_id && sessionId !== group.host_user_id;
@@ -3527,7 +3557,10 @@ export function createMargeServer(options: MargeServerOptions = {}) {
             updated_at?: number;
           };
           if (forcedAuthorId) {
-            payload.author_id = forcedAuthorId;
+            // A reaction sends the whole note again; that does not make it the sender's own.
+            const writer = payload.id ? repo.getAnnotation(payload.id)?.author_id : undefined;
+            payload.author_id =
+              writer && !repo.isGuestIdOf(writer, forcedAuthorId) ? writer : forcedAuthorId;
           }
           if (!payload.id || !payload.doc_hash || !payload.author_id) {
             sendJson(res, 400, { error: 'Annotation payload missing id, doc_hash, or author_id' });

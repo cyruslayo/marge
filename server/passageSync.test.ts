@@ -230,7 +230,12 @@ describe('passages on the server', () => {
     }
     const res = await post(
       '/api/groups/push-g/annotations',
-      { ...toWireAnnotation(PASSAGE), id: 'push-note', author_id: author.id },
+      {
+        ...toWireAnnotation(PASSAGE),
+        id: 'push-note',
+        author_id: author.id,
+        created_at: Date.now(),
+      },
       author.token
     );
     expect(res.status).toBe(200);

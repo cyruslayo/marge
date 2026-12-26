@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { type ReactNode, useEffect, useMemo, useState } from 'react';
 import type { CanonicalDocument } from '../core/types';
 import type { VisibleAnnotation } from '../workers/rpcTypes';
 import {
@@ -31,6 +31,8 @@ interface CircleSheetProps {
   onInvite: () => void;
   /** Jumps to a note's passage. The caller closes this sheet. */
   onOpenNote: (blockIndex: number) => void;
+  /** The offer to leave earlier notes, shown below the circle's own. */
+  earlierNotes?: ReactNode;
 }
 
 const CARD_STYLE = {
@@ -70,6 +72,7 @@ export function CircleSheet({
   roster,
   onInvite,
   onOpenNote,
+  earlierNotes,
 }: CircleSheetProps) {
   const [snapshots, setSnapshots] = useState<ProgressSnapshot[]>([]);
   const [progressError, setProgressError] = useState<string | null>(null);
@@ -217,6 +220,7 @@ export function CircleSheet({
                 </ul>
               )}
             </section>
+            {earlierNotes}
           </>
         )}
       </div>
