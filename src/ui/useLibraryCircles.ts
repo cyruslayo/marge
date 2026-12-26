@@ -12,6 +12,7 @@ import {
   setLastViewedNotesAt,
 } from '../workers/syncClient';
 import { DEFAULT_GROUP_ID, getAuthorMeta } from './readerHelpers';
+import { FULL_VISIT_MS, isRecent, readMarkers, sameMarkers } from './circleMemory';
 import { isFresh, readSavedAnswer, saveAnswer } from './savedAnswer';
 
 /** Pseudo group id for the sample book's static circle; it never touches the network. */
@@ -30,6 +31,9 @@ interface SavedSummaries {
   /** Which circles it covers: a new one is asked about at once. */
   groupsKey: string;
   summaries: Record<string, GroupSummary>;
+  /** Each circle's news marker just before the server was asked, and when it was. */
+  markers?: Record<string, string> | null;
+  askedAt?: number;
 }
 
 export interface CircleMember {
@@ -111,7 +115,20 @@ export function useLibraryCircles(documents: StoredDocumentWithProgress[]): Circ
     if (ids.length === 0) return;
     let cancelled = false;
 
-    const refresh = () => {
+    const refresh = async () => {
+      // Read first, so a note saved in between still counts as news next time.
+      const markers = await readMarkers(ids);
+      if (cancelled) return;
+      const last = readSavedAnswer<SavedSummaries>(SUMMARIES_KEY)?.value;
+      if (
+        last?.groupsKey === groupsKey &&
+        isRecent(last.askedAt ?? 0, FULL_VISIT_MS) &&
+        sameMarkers(markers, last.markers)
+      ) {
+        // Nothing new in any circle: the last answer still holds, and the server sleeps on.
+        saveAnswer<SavedSummaries>(SUMMARIES_KEY, last);
+        return;
+      }
       const since: Record<string, number> = {};
       for (const id of ids) {
         const seenAt = getLastViewedNotesAt(id);
@@ -130,7 +147,12 @@ export function useLibraryCircles(documents: StoredDocumentWithProgress[]): Circ
           }
         }
         if (Object.keys(baselined).length > 0) {
-          saveAnswer<SavedSummaries>(SUMMARIES_KEY, { groupsKey, summaries: baselined });
+          saveAnswer<SavedSummaries>(SUMMARIES_KEY, {
+            groupsKey,
+            summaries: baselined,
+            markers,
+            askedAt: Date.now(),
+          });
         }
         setSummaries((prev) => ({ ...prev, ...baselined }));
       });
@@ -142,7 +164,7 @@ export function useLibraryCircles(documents: StoredDocumentWithProgress[]): Circ
       for (const id of ids) {
         const summary = saved.value.summaries[id];
         if (!summary) continue;
-        const readSince = (getLastViewedNotesAt(id) ?? 0) >= saved.at;
+        const readSince = (getLastViewedNotesAt(id) ?? 0) >= (saved.value.askedAt ?? saved.at);
         shown[id] = {
           ...summary,
           // Nobody can say who is reading right now from an old answer.
@@ -156,7 +178,7 @@ export function useLibraryCircles(documents: StoredDocumentWithProgress[]): Circ
     const refreshIfOld = () => {
       if (document.visibilityState === 'hidden') return;
       const last = readSavedAnswer<SavedSummaries>(SUMMARIES_KEY);
-      if (!isFresh(last) || last?.value.groupsKey !== groupsKey) refresh();
+      if (!isFresh(last) || last?.value.groupsKey !== groupsKey) void refresh();
     };
     refreshIfOld();
     document.addEventListener('visibilitychange', refreshIfOld);

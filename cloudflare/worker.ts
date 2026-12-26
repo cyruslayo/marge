@@ -95,6 +95,8 @@ const QUIET_MS = 10 * 60_000;
 const MAX_PAYMENT_BYTES = 256 * 1024;
 const NOTES_PATH = /^\/api\/groups\/([^/]{1,200})\/annotations$/;
 const NEWS_PATH = /^\/api\/groups\/([^/]{1,200})\/news$/;
+/** Any address of one Circle: the server says when an answer there is news. */
+const CIRCLE_PATH = /^\/api\/groups\/([^/]{1,200})(?:\/|$)/;
 const newsKey = (circle: string) => `marge:news:${circle}`;
 
 /**
@@ -151,15 +153,19 @@ export class MargeContainer extends Container<Env> {
     await this.relay
       .watch(request, response, now)
       .catch((err) => console.warn('[marge] Could not update the place relay:', err));
-    const circle = NOTES_PATH.exec(pathname)?.[1];
-    if (circle && request.method === 'POST' && response.ok) {
+    const savedIn = NOTES_PATH.exec(pathname)?.[1];
+    const circle =
+      savedIn && request.method === 'POST' && response.ok
+        ? savedIn
+        : response.headers.has('x-marge-circle-news') && CIRCLE_PATH.exec(pathname)?.[1];
+    if (circle) {
       await this.ctx.storage.put(newsKey(circle), crypto.randomUUID());
     }
     return response;
   }
 
   /**
-   * Changes whenever a note is saved in the Circle, so the app can ask "anything new?" while
+   * Changes whenever a note is saved, someone joins, or the Circle is archived, so the app can ask "anything new?" while
    * someone reads. Never starts the container. Random, so it tells nothing about the notes.
    */
   async newsMarker(circle: string): Promise<string> {

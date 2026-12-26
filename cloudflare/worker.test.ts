@@ -16,7 +16,7 @@ vi.mock('@cloudflare/containers', () => ({
     async fetch(request: Request) {
       this.ctx.container.running = true;
       this.ctx.requests.push(request);
-      return new Response('from the server', { status: this.ctx.status });
+      return new Response('from the server', { status: this.ctx.status, headers: this.ctx.headers });
     }
     async alarm() {}
     async stop() {
@@ -35,6 +35,7 @@ class FakeContext {
   requests: Request[] = [];
   stops = 0;
   status = 200;
+  headers: Record<string, string> = {};
   saved = new Map<string, unknown>();
   ready: Promise<unknown> = Promise.resolve();
   storage = {
@@ -175,6 +176,18 @@ describe('the server-hours limit', () => {
     await visit('/api/groups/a/annotations', note);
     expect(await marker('a')).not.toBe(first);
     expect(await marker('b')).toBe('');
+
+    // Someone joined, or the Circle was archived: the server says so itself.
+    const join = { method: 'PUT', body: '{}' };
+    await visit('/api/groups/b/members/me', join);
+    expect(await marker('b')).toBe('');
+    ctx.headers = { 'x-marge-circle-news': '1' };
+    await visit('/api/groups/b/members/me', join);
+    const joined = await marker('b');
+    expect(joined).not.toBe('');
+    await visit('/api/groups/b', { method: 'DELETE' });
+    expect(await marker('b')).not.toBe(joined);
+    ctx.headers = {};
 
     await server.stop();
     const last = await marker('a');

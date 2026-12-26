@@ -34,7 +34,9 @@ import { ActionDock, type DockMode } from './ActionDock';
 import { FEATURES } from '../config/features';
 import { CheckpointCard } from './CheckpointCard';
 import { BookEnding } from './BookEnding';
+import { keptRoster } from './circleMemory';
 import { isLastWords } from './lastWords';
+import { publishNoteToCircle, retractNoteFromCircle } from './noteSync';
 import { useBookEnding } from './useBookEnding';
 import { BetaFormCard, isBetaFormDone } from './BetaFormCard';
 import { HostJumpToast } from './HostJumpToast';
@@ -248,6 +250,17 @@ export function ReaderView({
     [annotationsByBlock]
   );
 
+  /** For the Circle sheet, which lists what this circle has said and nothing private. */
+  const circleNotesByBlock = useMemo(
+    () =>
+      new Map(
+        [...pageNotesByBlock].map(
+          ([block, notes]) => [block, notes.filter((n) => n.group_id === activeGroupId)] as const
+        )
+      ),
+    [pageNotesByBlock, activeGroupId]
+  );
+
   // Word boundaries arrive from the speech engine; the handler needs navigation set up below.
   const readAloudWordRef = useRef<(blockIndex: number, charIndex: number) => void>(() => {});
   const readAloud = useReadAloud({
@@ -454,6 +467,11 @@ export function ReaderView({
     progressPctRef,
   });
 
+  // Friends from an archived circle keep their names beside the notes they left.
+  const namedRoster = useMemo(
+    () => ({ ...keptRoster(docMeta.cts_hash), ...roster }),
+    [docMeta.cts_hash, roster, activeGroupId]
+  );
   const groupEntitlements = groupMeta?.entitlements ?? null;
   const liveStageAllowed = groupEntitlements?.liveStageAllowed ?? false;
 
@@ -1054,8 +1072,11 @@ export function ReaderView({
     dismiss: dismissToast,
   } = useAnnotationUndo({
     onChanged: bumpAnnotations,
-    publish: (ann) => void syncOutgoingAnnotation(ann),
-    retract: (ann) => void syncOutgoingDeletion(ann),
+    // A note from outside this circle goes back where it came from, never into this one.
+    publish: (ann) =>
+      ann.group_id === activeGroupId ? void syncOutgoingAnnotation(ann) : publishNoteToCircle(ann),
+    retract: (ann) =>
+      ann.group_id === activeGroupId ? void syncOutgoingDeletion(ann) : retractNoteFromCircle(ann),
   });
 
   const bookEnding = useBookEnding({
@@ -1086,9 +1107,21 @@ export function ReaderView({
     [userId]
   );
 
+  const canAnswer = useCallback(
+    (ann: VisibleAnnotation) => ann.group_id === activeGroupId,
+    [activeGroupId]
+  );
+  const outsideCircle = useCallback(
+    (ann: VisibleAnnotation) => {
+      if (!isSyncedGroup || canAnswer(ann) || !canDelete(ann)) return null;
+      return ann.group_id === DEFAULT_GROUP_ID ? 'private' : 'other-circle';
+    },
+    [isSyncedGroup, canAnswer, canDelete]
+  );
+
   const handleReply = useCallback(
     async (parent: VisibleAnnotation, bodyText: string) => {
-      if (!doc) return false;
+      if (!doc || !canAnswer(parent)) return false;
       if (isGuest) {
         onRequireAuth?.('Sign in free to reply in a Circle.');
         return false;
@@ -1127,11 +1160,12 @@ export function ReaderView({
       void syncOutgoingAnnotation(reply);
       return true;
     },
-    [doc, activeGroupId, userId, bumpAnnotations, syncOutgoingAnnotation, isGuest, onRequireAuth]
+    [doc, activeGroupId, userId, bumpAnnotations, syncOutgoingAnnotation, isGuest, onRequireAuth, canAnswer]
   );
 
   const handleToggleReaction = useCallback(
     async (ann: VisibleAnnotation, emoji: string) => {
+      if (!canAnswer(ann)) return;
       if (isGuest) {
         onRequireAuth?.('Sign in free to react to notes in a Circle.');
         return;
@@ -1151,7 +1185,7 @@ export function ReaderView({
         void syncOutgoingAnnotation(updated);
       }
     },
-    [userId, bumpAnnotations, syncOutgoingAnnotation, isGuest, onRequireAuth]
+    [userId, bumpAnnotations, syncOutgoingAnnotation, isGuest, onRequireAuth, canAnswer]
   );
 
   const isSealed = useCallback(
@@ -1170,6 +1204,8 @@ export function ReaderView({
   const threadActions = useMemo(
     () => ({
       canDelete,
+      canAnswer,
+      outsideCircle,
       onDelete: (ann: VisibleAnnotation) => {
         // The sheet traps focus, so close it to leave Undo reachable.
         if (isPaginated && marginWidth === 0) setActiveThread(null);
@@ -1183,6 +1219,8 @@ export function ReaderView({
     }),
     [
       canDelete,
+      canAnswer,
+      outsideCircle,
       isPaginated,
       marginWidth,
       removeAnnotations,
@@ -1306,7 +1344,7 @@ export function ReaderView({
   );
 
   return (
-    <RosterContext.Provider value={roster}>
+    <RosterContext.Provider value={namedRoster}>
     <ThreadActionsContext.Provider value={threadActions}>
     <div
       style={{ backgroundColor: 'var(--reader-bg)', color: 'var(--reader-text)' }}
@@ -1517,7 +1555,7 @@ export function ReaderView({
           chapterStartBlock={chapterStartBlock}
           chapterEndBlock={chapterEndBlock}
           highWaterBlock={highWaterBlock}
-          annotationsByBlock={pageNotesByBlock}
+          annotationsByBlock={circleNotesByBlock}
           isSealed={isSealed}
           roster={roster}
           onInvite={() => setActiveSheet('group')}

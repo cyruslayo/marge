@@ -510,6 +510,14 @@ function sendJson(res: http.ServerResponse, status: number, body: unknown): void
   res.end(json);
 }
 
+/**
+ * Tells the Worker that a Circle has changed in a way its readers should see soon, so their apps
+ * ask again. Never for what an app sends on every sync, or apps would go on waking each other.
+ */
+function markCircleNews(res: http.ServerResponse): void {
+  res.setHeader('x-marge-circle-news', '1');
+}
+
 /** Escapes text for safe use in HTML attributes and inline SVG text. */
 function escapeHtmlAttr(s: string): string {
   return s
@@ -3153,6 +3161,7 @@ export function createMargeServer(options: MargeServerOptions = {}) {
             },
             timestamp: Date.now(),
           });
+          markCircleNews(res);
           sendJson(res, 403, {
             error: 'This Circle is full',
             code: 'CIRCLE_FULL',
@@ -3162,6 +3171,7 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           });
           return;
         }
+        if (!alreadyMember) markCircleNews(res);
         const member = repo.upsertMember(groupId, body.user_id, {
           display_name: body.display_name ?? null,
           color: body.color ?? null,
@@ -3335,7 +3345,8 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           return;
         }
         // Auth mode: non-members get a preview only — never the manuscript blob
-        // key, invite token, or (for beta Circles) the text fingerprint.
+        // key, invite token, or (for beta Circles) the text fingerprint. A book club's
+        // fingerprint is what lets a friend's own edition be matched before they take a seat.
         const actorId = requestActorId(req, groupId);
         const memberView = !requireAuth || isMemberActor(group, actorId);
         sendJson(res, 200, {
@@ -3343,7 +3354,8 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           title: group.title,
           mode: group.mode,
           cts_hash: memberView ? group.cts_hash : group.mode === 'author_beta' ? null : group.cts_hash,
-          shingle_signature: memberView ? group.shingle_signature : [],
+          shingle_signature:
+            memberView || group.mode !== 'author_beta' ? group.shingle_signature : [],
           host_user_id: group.host_user_id,
           plan_tier: group.plan_tier,
           plan_expires_at: group.plan_expires_at,
@@ -3399,6 +3411,7 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           payload: { archived_at: archived?.archived_at ?? Date.now() },
           timestamp: Date.now(),
         });
+        markCircleNews(res);
         sendJson(res, 200, {
           ok: true,
           archived_at: archived?.archived_at ?? null,
@@ -3429,6 +3442,12 @@ export function createMargeServer(options: MargeServerOptions = {}) {
               return;
             }
             const actorId = requestActorId(req, groupId);
+            // Said before the sign-in check: archiving ends every guest's access, and their app
+            // needs to tell that apart from being removed, so that it keeps the margin.
+            if (annGroup.archived_at != null && !isHostActor(annGroup, actorId)) {
+              sendJson(res, 410, { error: 'This Circle has been archived', code: 'CIRCLE_ARCHIVED' });
+              return;
+            }
             if (!actorId) {
               sendJson(res, 401, { error: 'Sign in to read this Circle’s notes', code: 'AUTH_REQUIRED' });
               return;

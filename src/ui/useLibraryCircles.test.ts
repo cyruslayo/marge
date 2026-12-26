@@ -96,7 +96,8 @@ describe('useLibraryCircles', () => {
     vi.useFakeTimers();
     setSavedGroupForDoc('hash-a', 'circle-1');
     setLastViewedNotesAt('circle-1', 1000);
-    const fetchMock = vi.fn(async (_input: string) =>
+    let marker = 'm1';
+    const answered = vi.fn(async (_input: string) =>
       jsonResponse({
         'circle-1': {
           member_count: 2,
@@ -106,7 +107,11 @@ describe('useLibraryCircles', () => {
         },
       })
     );
-    vi.stubGlobal('fetch', fetchMock);
+    // Only what wakes the server is counted: Cloudflare answers for the marker by itself.
+    const fetchMock = answered;
+    vi.stubGlobal('fetch', async (input: string) =>
+      String(input).endsWith('/news') ? jsonResponse({ marker }) : answered(input)
+    );
 
     await mount([doc('hash-a')]);
 
@@ -121,6 +126,12 @@ describe('useLibraryCircles', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
     vi.advanceTimersByTime(5 * 3_600_000);
     expect(fetchMock).toHaveBeenCalledTimes(1);
+    // Nothing new in the circle: the server sleeps on.
+    await comeBack();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(latest.map?.get('hash-a')?.newNotes).toBe(4);
+    marker = 'm2';
+    vi.advanceTimersByTime(16 * 60_000);
     await comeBack();
     expect(fetchMock).toHaveBeenCalledTimes(2);
 

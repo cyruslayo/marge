@@ -54,6 +54,7 @@ import {
 import { type DrainOutboxOptions, drainGroupOutbox } from '../workers/outboxDrainer';
 import { mediaClient, storageClient } from '../workers/workerClient';
 import { noteReaderActivity, onReaderActive } from './readerActivity';
+import { FULL_VISIT_MS, isRecent, keepArchivedMargin, readVisit, rememberVisit } from './circleMemory';
 import { DEFAULT_GROUP_ID } from './readerHelpers';
 import { cacheVoiceBlob } from './voiceCache';
 
@@ -150,9 +151,27 @@ export const NEWS_CHECK_MS = 2 * 60_000;
 export const SEND_DELAY_MS = 30_000;
 /** Late enough to take the reader's place along. */
 const OPEN_DELAY_MS = 500;
+/** A reader's place on its own may wake the server this often. */
+export const PLACE_ALONE_MS = 12 * 3_600_000;
 const RETRY_DELAYS_MS = [2, 5, 15, 30].map((minutes) => minutes * 60_000);
 /** Fetched with each sync, so voice notes ahead are ready without waking the server. */
 const VOICE_LOOKAHEAD_BLOCKS = 200;
+
+/** What a circle is told about this reader; empty until they have a name. */
+function whoAmI(groupId: string, userId: string): string {
+  const profile = getProfile();
+  return profile ? `${groupId}|${userId}|${profile.display_name}|${profile.color}` : '';
+}
+
+async function syncCursor(groupId: string): Promise<number> {
+  if (typeof storageClient.getSyncCursor !== 'function') return 0;
+  return (await storageClient.getSyncCursor({ group_id: groupId })) ?? 0;
+}
+
+async function hasOutgoing(groupId: string): Promise<boolean> {
+  if (typeof storageClient.listDueOutbox !== 'function') return false;
+  return ((await storageClient.listDueOutbox({ group_id: groupId })) ?? []).length > 0;
+}
 
 /** What the sync loop of an open Circle book offers the rest of the hook. */
 interface CircleExchange {
@@ -171,6 +190,11 @@ function toWaveformUint8(peaks: number[] | Uint8Array | undefined): Uint8Array |
   if (peaks instanceof Uint8Array) return peaks;
   if (Array.isArray(peaks)) return new Uint8Array(peaks);
   return undefined;
+}
+
+/** A private note, or one from another circle. Sending it here would share it with the wrong people. */
+function isElsewhere(ann: Annotation, groupId: string): boolean {
+  return Boolean(ann.group_id) && ann.group_id !== groupId;
 }
 
 export function toWireAnnotation(ann: Annotation): SyncedAnnotationWire {
@@ -742,7 +766,9 @@ export function useGroupSync({
       const members = await fetchGroupMembers(requestedGroup);
       if (rosterGroupRef.current !== requestedGroup) return;
       membersSeenRef.current = new Set(members.map((member) => member.user_id));
-      setRoster(rosterFromMembers(members));
+      const next = rosterFromMembers(members);
+      setRoster(next);
+      rememberVisit(requestedGroup, { roster: next });
     } catch {
       // Keep the last known roster when offline
     }
@@ -751,7 +777,7 @@ export function useGroupSync({
   const announceProfile = useCallback(async () => {
     const profile = getProfile();
     if (!profile || !isSyncedGroup) return;
-    const key = `${groupId}|${userId}|${profile.display_name}|${profile.color}`;
+    const key = whoAmI(groupId, userId);
     if (announcedProfileRef.current === key) return;
     try {
       await putMember(groupId, userId, profile);
@@ -784,6 +810,8 @@ export function useGroupSync({
     try {
       const meta = await getGroup(groupId);
       setGroupMeta(meta);
+      // The invite and the manuscript key are never needed from here.
+      rememberVisit(groupId, { meta: { ...meta, invite_token: null, author_epub_key: null } });
       return meta;
     } catch {
       return null;
@@ -806,17 +834,18 @@ export function useGroupSync({
 
   // A circle's roster and presence belong to that circle only.
   useEffect(() => {
-    setRoster({});
+    setRoster(live || !isSyncedGroup ? {} : readVisit(groupId).roster);
     setOnlineUserIds([]);
     membersSeenRef.current = new Set();
     rosterThrottleRef.current = { at: 0, timer: null };
-    void refreshRoster();
+    // Otherwise it comes with the first sync, if one is needed at all.
+    if (live) void refreshRoster();
     return () => {
       const timer = rosterThrottleRef.current.timer;
       if (timer !== null) window.clearTimeout(timer);
       rosterThrottleRef.current = { at: 0, timer: null };
     };
-  }, [refreshRoster]);
+  }, [refreshRoster, live, groupId, isSyncedGroup]);
 
   // Opening a circle's book counts as having seen its notes.
   useEffect(() => {
@@ -859,17 +888,20 @@ export function useGroupSync({
   }, [live, isSyncedGroup, drainOutbox]);
 
   /** The reader's place, kept until it has been sent. */
-  const unsentProgressRef = useRef<(() => Promise<void>) | null>(null);
-  const sendProgress = useCallback(async () => {
-    const send = unsentProgressRef.current;
-    if (!send) return;
+  const unsentProgressRef = useRef<{ block: number; send: () => Promise<void> } | null>(null);
+  const sendProgress = useCallback(async (alone = false) => {
+    const unsent = unsentProgressRef.current;
+    if (!unsent) return;
     unsentProgressRef.current = null;
     try {
-      await send();
+      await unsent.send();
+      // Going along with a sync that is under way costs nothing, so it does not count.
+      const aloneAt = alone ? Date.now() : (readVisit(groupId).place?.aloneAt ?? 0);
+      rememberVisit(groupId, { place: { block: unsent.block, aloneAt } });
     } catch {
-      unsentProgressRef.current ??= send;
+      unsentProgressRef.current ??= unsent;
     }
-  }, []);
+  }, [groupId]);
   const exchangeRef = useRef<CircleExchange | null>(null);
 
   useEffect(() => {
@@ -902,12 +934,16 @@ export function useGroupSync({
             })
         : Promise.resolve();
 
-    void refreshGroupMeta();
+    if (live) void refreshGroupMeta();
+    else setGroupMeta(readVisit(groupId).meta);
 
     let pulledBefore = false;
     let pulled = false;
-    const leaveCircle = () => {
-      if (docRef.current) clearSavedGroupForDoc(docRef.current.cts_hash);
+    const leaveCircle = (archived: boolean) => {
+      if (docRef.current) {
+        if (archived) keepArchivedMargin(docRef.current.cts_hash, groupId);
+        else clearSavedGroupForDoc(docRef.current.cts_hash);
+      }
       onMemberRemovedRef.current?.(groupId);
     };
 
@@ -948,7 +984,8 @@ export function useGroupSync({
           const code = error instanceof ApiError ? error.code : undefined;
           // Before the first pull it can also mean that joining is still under way.
           const removed = code === 'NOT_A_MEMBER' && pulledBefore;
-          if (!live && !cancelled && (code === 'CIRCLE_ARCHIVED' || removed)) leaveCircle();
+          const archived = code === 'CIRCLE_ARCHIVED';
+          if (!live && !cancelled && (archived || removed)) leaveCircle(archived);
           // 401 only; rethrow so the pull sequencer keeps swallowing
           // offline/server failures exactly as before.
           notifyAuthRequired(error, groupId);
@@ -990,6 +1027,7 @@ export function useGroupSync({
         return fetchCircleNews(groupId).catch(() => null);
       };
       let running: Promise<void> | null = null;
+      let metaAsked = false;
       let timer: number | null = null;
       const isStale = () => failures > 0 || Date.now() - syncedAt >= CIRCLE_STALE_MS;
 
@@ -1013,6 +1051,10 @@ export function useGroupSync({
           triedAt = Date.now();
           await loadKey;
           await announceProfile();
+          if (!metaAsked) {
+            metaAsked = true;
+            void refreshGroupMeta();
+          }
           // Read before the notes are fetched, so one saved in between still counts as new.
           let news = await readNews();
           const [{ sent, failed: unsent }] = await Promise.all([
@@ -1029,11 +1071,19 @@ export function useGroupSync({
           }
           if (cancelled) return;
           if (pulled) seenNews = news;
-          if (syncedAt > 0) void refreshRoster();
+          void refreshRoster();
           if (pulled) syncedAt = Date.now();
           setConnectionStatus(pulled ? 'connected' : 'offline');
           if (pulled && unsent === 0) {
             failures = 0;
+            if (news !== null) {
+              rememberVisit(groupId, {
+                at: Date.now(),
+                marker: news,
+                cursor: await syncCursor(groupId),
+                who: announcedProfileRef.current ?? '',
+              });
+            }
           } else if (navigator.onLine !== false && failures < RETRY_DELAYS_MS.length) {
             after(RETRY_DELAYS_MS[failures++]);
           } else {
@@ -1044,8 +1094,35 @@ export function useGroupSync({
         });
         return running;
       };
+      /** True when Cloudflare says nothing has changed since the last full sync, and nothing waits here. */
+      const isQuiet = async (): Promise<boolean> => {
+        const last = readVisit(groupId);
+        if (failures > 0 || last.marker === null || !isRecent(last.at, FULL_VISIT_MS)) return false;
+        if (last.who !== whoAmI(groupId, userId)) return false;
+        const [cursor, waiting] = await Promise.all([syncCursor(groupId), hasOutgoing(groupId)]);
+        if (waiting || cursor !== last.cursor) return false;
+        const news = await readNews();
+        if (news !== last.marker) return false;
+        seenNews = news;
+        return true;
+      };
+      let checking = false;
+      /** Opening and coming back: the server is woken only if there is something to bring or fetch. */
+      const catchUp = async () => {
+        if (running || checking) return;
+        checking = true;
+        const quiet = await isQuiet().catch(() => false);
+        checking = false;
+        if (cancelled || running) return;
+        if (!quiet) {
+          void exchange();
+          return;
+        }
+        syncedAt = Date.now();
+        setConnectionStatus('connected');
+      };
       const ifStale = () => {
-        if (isStale()) void exchange();
+        if (isStale()) void catchUp();
       };
       const checkNews = async () => {
         newsTimer = null;
@@ -1064,11 +1141,21 @@ export function useGroupSync({
         newsTimer = window.setTimeout(() => void checkNews(), wait);
       };
       const send = () => {
-        void drainOutbox().then(({ failed }) => {
+        const { place } = readVisit(groupId);
+        const unsent = unsentProgressRef.current;
+        // A new place alone wakes the server at most twice a day. Otherwise it goes with the notes.
+        if (
+          unsent &&
+          unsent.block !== place?.block &&
+          !isRecent(place?.aloneAt ?? 0, PLACE_ALONE_MS)
+        ) {
+          void sendProgress(true);
+        }
+        void drainOutbox().then(({ sent, failed }) => {
+          if (sent > 0) void sendProgress();
           // Tried again as soon as the reader is back.
           if (failed > 0) failures = Math.max(failures, 1);
         });
-        void sendProgress();
       };
       const onVisibility = () => {
         if (document.visibilityState !== 'hidden') {
@@ -1090,7 +1177,10 @@ export function useGroupSync({
         },
         pageTurned,
       };
-      after(OPEN_DELAY_MS);
+      timer = window.setTimeout(() => {
+        timer = null;
+        if (document.visibilityState !== 'hidden') void catchUp();
+      }, OPEN_DELAY_MS);
       document.addEventListener('visibilitychange', onVisibility);
       window.addEventListener('online', ifStale);
       return () => {
@@ -1152,8 +1242,7 @@ export function useGroupSync({
             return;
           }
           if (msg.code === 'CIRCLE_ARCHIVED' || msg.code === 'BANNED_FROM_CIRCLE') {
-            if (docRef.current) clearSavedGroupForDoc(docRef.current.cts_hash);
-            onMemberRemovedRef.current?.(groupId);
+            leaveCircle(msg.code === 'CIRCLE_ARCHIVED');
             socketRef.current?.close();
           } else if (msg.code) {
             onUpgradeRequiredRef.current?.(msg.code);
@@ -1228,14 +1317,17 @@ export function useGroupSync({
     if (!live) {
       const profile = getProfile();
       const chapter_index = chapterOf(highWaterBlock);
-      unsentProgressRef.current = () =>
-        pushProgress(groupId, userId, highWaterBlock, doc.total_blocks, {
-          progress_pct: progressPctRef?.current ?? undefined,
-          chapter_index,
-          cts_hash: doc.cts_hash,
-          display_name: profile?.display_name,
-          color: profile?.color,
-        });
+      unsentProgressRef.current = {
+        block: highWaterBlock,
+        send: () =>
+          pushProgress(groupId, userId, highWaterBlock, doc.total_blocks, {
+            progress_pct: progressPctRef?.current ?? undefined,
+            chapter_index,
+            cts_hash: doc.cts_hash,
+            display_name: profile?.display_name,
+            color: profile?.color,
+          }),
+      };
       return;
     }
     const timer = window.setTimeout(() => {
@@ -1283,7 +1375,7 @@ export function useGroupSync({
 
   const syncOutgoingDeletion = useCallback(
     (ann: Annotation) => {
-      if (!isSyncedGroup) return Promise.resolve();
+      if (!isSyncedGroup || isElsewhere(ann, groupId)) return Promise.resolve();
       return inOrder(ann.id, async () => {
         // The canonical local source (same counter creation/replies/reactions
         // tick), advanced past the annotation's HLC so the tombstone wins LWW.
@@ -1311,7 +1403,7 @@ export function useGroupSync({
 
   const syncOutgoingAnnotation = useCallback(
     (ann: Annotation) => {
-      if (!isSyncedGroup) return Promise.resolve();
+      if (!isSyncedGroup || isElsewhere(ann, groupId)) return Promise.resolve();
       return inOrder(ann.id, async () => {
         let signedAnn = ann;
         if (!signedAnn.signature && typeof storageClient.getDeviceIdentity === 'function') {

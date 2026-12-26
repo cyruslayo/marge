@@ -13,6 +13,7 @@ import {
   rosterFromMembers,
 } from '../workers/syncClient';
 import { storageClient } from '../workers/workerClient';
+import { readVisit } from './circleMemory';
 import { downloadMarkdown } from './downloadFile';
 import { NoteEntry } from './NoteEntry';
 import { NoteFilters } from './NoteFilters';
@@ -65,6 +66,7 @@ export function AllNotes({ documents, userId, onBack, onOpenInBook }: AllNotesPr
   const [filters, setFilters] = useState<NoteFilterState>(DEFAULT_NOTE_FILTERS);
   const [roster, setRoster] = useState<Roster>({});
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [exportNotice, setExportNotice] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
     try {
@@ -132,10 +134,15 @@ export function AllNotes({ documents, userId, onBack, onOpenInBook }: AllNotesPr
     if (!circleKey) return;
     let cancelled = false;
     void Promise.all(
-      circleKey.split(',').map((gid) => fetchGroupMembers(gid).catch(() => []))
-    ).then((lists) => {
+      circleKey.split(',').map((gid) => {
+        // Names came with the notes, and those of an archived circle are only here.
+        const known = readVisit(gid).roster;
+        if (Object.keys(known).length > 0) return known;
+        return fetchGroupMembers(gid).then(rosterFromMembers, () => ({}));
+      })
+    ).then((rosters) => {
       if (cancelled) return;
-      setRoster(Object.assign({}, ...lists.map((list) => rosterFromMembers(list))));
+      setRoster(Object.assign({}, ...rosters));
     });
     return () => {
       cancelled = true;
@@ -191,15 +198,27 @@ export function AllNotes({ documents, userId, onBack, onOpenInBook }: AllNotesPr
     if (doc) onOpenInBook(doc, note.local_block_index);
   }
 
+  // A file can be passed on to anyone, so what friends wrote stays out of it.
   function exportMarkdown() {
+    const own = visible.filter((note) => isOwnAnnotation(note, userId, viewerIds));
+    const leftOut = visible.length - own.length;
+    if (own.length === 0) {
+      setExportNotice('These notes are all your friends’, so they stay in the circle.');
+      return;
+    }
+    setExportNotice(
+      leftOut > 0
+        ? 'Saved your notes. Your friends’ notes stay in the circle, so they are not in the file.'
+        : null
+    );
     downloadMarkdown(
       'all-notes.md',
       notesToMarkdown({
         title: 'All books',
-        groups,
+        groups: groupByBook(own),
         roster,
         now: Date.now(),
-        scopeLabel: `${visible.length} of ${notes.length} notes`,
+        scopeLabel: `${own.length} of your own notes`,
       })
     );
   }
@@ -256,6 +275,11 @@ export function AllNotes({ documents, userId, onBack, onOpenInBook }: AllNotesPr
             Export Markdown
           </button>
         </div>
+        {exportNotice && (
+          <p role="status" className="text-sm text-stone-600">
+            {exportNotice}
+          </p>
+        )}
 
         {ready && notes.length === 0 && importedNotes.length === 0 && (
           <div className="rounded-2xl border border-dashed border-stone-300 p-6 text-center text-sm text-stone-600">

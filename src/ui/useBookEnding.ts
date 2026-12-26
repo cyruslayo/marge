@@ -61,8 +61,13 @@ export function useBookEnding({
     [userId]
   );
   const { mine: stored, friends } = useMemo(
-    () => readLastWords(annotationsById.values(), isOwn),
-    [annotationsById, isOwn]
+    () =>
+      readLastWords(
+        // In a circle, only words left there: changing private ones would share them.
+        [...annotationsById.values()].filter((n) => !isSyncedGroup || n.group_id === groupId),
+        isOwn
+      ),
+    [annotationsById, isOwn, isSyncedGroup, groupId]
   );
   // Shown from the moment they are saved, until the notes have been read again.
   const [justLeft, setJustLeft] = useState<VisibleAnnotation | null>(null);
@@ -124,7 +129,7 @@ export function useBookEnding({
       gatherMarks(
         [...rows],
         isOwn,
-        (note) => blockedSet.has(note.author_id) || (isLastWords(note) && note.group_id === groupId)
+        (note) => blockedSet.has(note.author_id) || (isLastWords(note) && (!isSyncedGroup || note.group_id === groupId))
       );
     storageClient
       .getBookNotebook({ local_doc_hash: hash, viewer_ids: [userId, ...getOwnUserIds()] })
@@ -137,7 +142,7 @@ export function useBookEnding({
     return () => {
       active = false;
     };
-  }, [open, hash, groupId, userId, annotationsById, blockedSet, isOwn]);
+  }, [open, hash, groupId, isSyncedGroup, userId, annotationsById, blockedSet, isOwn]);
 
   const leave = async (text: string): Promise<'saved' | 'failed' | 'later'> => {
     if (!doc) return 'failed';

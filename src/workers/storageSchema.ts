@@ -1,5 +1,6 @@
 import { computeStreakDays } from '../core/readingStats';
 import type { HighlightColor } from '../core/types';
+import { PERSONAL_GROUP_ID } from './rpcTypes';
 import type {
   Bookmark,
   ChapterHotspot,
@@ -1230,13 +1231,19 @@ const VISIBLE_NOTE_COLUMNS = `
         lra.resolution_status`;
 
 export function buildVisibleAnnotationsSql(input: GetVisibleAnnotationsInput): SqlQuery {
-  const shield = buildShieldPredicate([input.current_user_id], Boolean(input.debrief_mode));
+  const margin = input.whole_margin;
+  const own = viewerPlaceholders([input.current_user_id, ...(margin?.own_ids ?? [])]);
+  const shield = buildShieldPredicate(own.params as string[], Boolean(input.debrief_mode));
+  const groupIds = margin
+    ? [input.group_id, PERSONAL_GROUP_ID, ...margin.kept_group_ids]
+    : [input.group_id];
+  const groups = groupIds.map(() => '?').join(', ');
   return {
     sql: `
       SELECT ${VISIBLE_NOTE_COLUMNS}
       ${RESOLVED_NOTE_FROM}
       WHERE lra.local_doc_hash = ?
-        AND a.group_id = ?
+        AND (a.group_id IN (${groups})${margin ? ` OR a.author_id IN (${own.sql})` : ''})
         AND ${LAST_BLOCK_SQL} >= ? AND lra.local_block_index <= ?
         AND ${NOT_TOMBSTONED_NOTE}
         AND ${shield.sql}
@@ -1244,7 +1251,8 @@ export function buildVisibleAnnotationsSql(input: GetVisibleAnnotationsInput): S
     `,
     params: [
       input.local_doc_hash,
-      input.group_id,
+      ...groupIds,
+      ...(margin ? own.params : []),
       input.start_block,
       input.end_block,
       ...shield.params,

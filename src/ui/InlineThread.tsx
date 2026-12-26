@@ -34,6 +34,10 @@ const replyDrafts = new Map<string, string>();
 export const ThreadActionsContext = createContext<{
   canDelete: (annotation: VisibleAnnotation) => boolean;
   onDelete: (annotation: VisibleAnnotation) => void;
+  /** False for a note that is not in the open circle: an answer to it would reach nobody. */
+  canAnswer?: (annotation: VisibleAnnotation) => boolean;
+  /** The reader's own note from outside the open circle, and whether anyone else ever had it. */
+  outsideCircle?: (annotation: VisibleAnnotation) => 'private' | 'other-circle' | null;
   /** Resolves to false when the reply was not saved, so its words stay in the field. */
   onReply?: (parent: VisibleAnnotation, bodyText: string) => Promise<boolean>;
   onToggleReaction?: (annotation: VisibleAnnotation, emoji: string) => Promise<void>;
@@ -163,8 +167,14 @@ export function InlineThread({ annotations, onClose, bare = false, marginText }:
     const reactions = ann.reactions ?? {};
     const inMargin = marginText !== undefined;
     const marginRoot = inMargin && !isReply;
+    const canAnswer = actions?.canAnswer?.(ann) ?? true;
+    const outside = actions?.outsideCircle?.(ann) ?? null;
+    // A card can go anywhere, so only its writer may put a note on one.
+    const canShareCard = Boolean(
+      ann.type === 'comment' && ann.body_text && actions?.onShareCard && actions.canDelete(ann)
+    );
 
-    const replyForm = (marginRoot ? !sealed : replyTargetId === ann.id) && actions?.onReply && (
+    const replyForm = (marginRoot ? !sealed : replyTargetId === ann.id) && canAnswer && actions?.onReply && (
       <form
         onSubmit={(e) => {
           e.preventDefault();
@@ -326,15 +336,23 @@ export function InlineThread({ annotations, onClose, bare = false, marginText }:
 
         {marginRoot && header}
 
+        {outside && (
+          <p style={{ color: 'var(--reader-muted, #78716C)' }} className="text-[11px]">
+            {outside === 'private'
+              ? 'Only you see this. It is not in this circle.'
+              : 'From another circle. It is not shared here.'}
+          </p>
+        )}
+
         {!sealed && (
-          actions?.onToggleReaction ||
-          actions?.onReply ||
+          (canAnswer && (actions?.onToggleReaction || actions?.onReply)) ||
           actions?.canDelete(ann) ||
-          (ann.type === 'comment' && ann.body_text && actions?.onShareCard)
+          canShareCard
         ) && (
           <div className="flex flex-wrap items-center justify-between gap-1.5 pt-0.5">
             <div className="flex flex-wrap items-center gap-1">
-              {actions?.onToggleReaction &&
+              {canAnswer &&
+                actions?.onToggleReaction &&
                 QUICK_REACTIONS.map((emoji) => {
                   const users = reactions[emoji] ?? [];
                   const active = actions.currentUserId ? users.includes(actions.currentUserId) : false;
@@ -359,11 +377,11 @@ export function InlineThread({ annotations, onClose, bare = false, marginText }:
                 })}
             </div>
             <div className="flex items-center gap-1">
-              {ann.type === 'comment' && ann.body_text && actions?.onShareCard && (
+              {canShareCard && (
                 <button
                   type="button"
                   onClick={() =>
-                    actions.onShareCard?.({
+                    actions?.onShareCard?.({
                       quote: passageText(ann),
                       note: ann.body_text,
                       authorName: author.name,
@@ -386,7 +404,7 @@ export function InlineThread({ annotations, onClose, bare = false, marginText }:
                   Share
                 </button>
               )}
-              {!isReply && !inMargin && actions?.onReply && (
+              {canAnswer && !isReply && !inMargin && actions?.onReply && (
                 <button
                   type="button"
                   onClick={() => {

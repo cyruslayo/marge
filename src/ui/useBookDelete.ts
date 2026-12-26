@@ -6,6 +6,7 @@ import {
   mediaClient,
   storageClient,
 } from '../workers/workerClient';
+import { forgetKeptCircles } from './circleMemory';
 import type { ToastState } from './useAnnotationUndo';
 
 /**
@@ -37,6 +38,7 @@ export async function finalizeBookDeletion(ctsHash: string): Promise<boolean> {
   }
 
   clearSavedGroupForDoc(ctsHash);
+  forgetKeptCircles(ctsHash);
   return true;
 }
 

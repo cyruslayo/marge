@@ -4,6 +4,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { LOCAL_HLC_NODE_ID } from '../core/hlc';
+import { importMargeArchive } from '../core/margeArchive';
 import type { NotebookAnnotation, StoredDocumentWithProgress, VisibleAnnotation } from '../workers/rpcTypes';
 import { AllNotes } from './AllNotes';
 import { Notebook } from './Notebook';
@@ -29,6 +30,18 @@ vi.mock('./ReaderView', () => ({
     return null;
   },
 }));
+
+const saved = vi.hoisted(() => ({ files: [] as Array<{ name: string; data: unknown }> }));
+vi.mock('./downloadFile', async (importOriginal) => {
+  const keep = (name: string, data: unknown) => void saved.files.push({ name, data });
+  return {
+    ...(await importOriginal<typeof import('./downloadFile')>()),
+    downloadMarkdown: keep,
+    downloadCsv: keep,
+    downloadHtml: keep,
+    downloadBinaryFile: keep,
+  };
+});
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -236,6 +249,35 @@ describe('Notebook', () => {
     expect(articles()).toHaveLength(3);
   });
 
+  it('leaves friends’ notes out of every exported file, and says so', async () => {
+    saved.files = [];
+    await act(async () => {
+      root.render(
+        <Notebook doc={DOC} userId={ME} onBack={() => undefined} onOpenInBook={() => undefined} />
+      );
+    });
+    await flush();
+    for (const kind of [/Markdown/, /Spreadsheet/, /Study Guide/, /Archive/]) {
+      await click(document.querySelector<HTMLElement>('[aria-haspopup="menu"][aria-expanded]')!);
+      const item = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((b) =>
+        kind.test(b.textContent ?? '')
+      );
+      if (!item) throw new Error(`no export for ${kind}`);
+      await click(item);
+      expect(document.body.textContent).toContain('Your friends’ notes stay in the circle');
+    }
+    expect(saved.files).toHaveLength(4);
+    for (const { name, data } of saved.files) {
+      if (name.endsWith('.marge')) {
+        const { annotations } = importMargeArchive(data as Uint8Array);
+        expect(annotations.map((a) => a.id)).toEqual(['mine']);
+      } else {
+        expect(String(data)).toContain('Quote one');
+        expect(String(data)).not.toMatch(/Quote (two|six)/);
+      }
+    }
+  });
+
   it('"Open in book" passes the note block back to the host', async () => {
     const onOpenInBook = vi.fn();
     await act(async () => {
@@ -274,6 +316,18 @@ describe('AllNotes', () => {
     const quote = articles().find((a) => a.textContent?.includes('Quote two'))!;
     await click(buttonNamed('Open in book', quote));
     expect(onOpenInBook).toHaveBeenCalledWith(DOC, 2);
+  });
+
+  it('exports only the reader’s own notes, and says so', async () => {
+    saved.files = [];
+    await act(async () => {
+      root.render(<AllNotes documents={[DOC]} userId={ME} onBack={() => undefined} onOpenInBook={() => undefined} />);
+    });
+    await flush();
+    await click(buttonNamed('Export Markdown'));
+    expect(document.body.textContent).toContain('Your friends’ notes stay in the circle');
+    expect(String(saved.files[0].data)).toContain('Quote one');
+    expect(String(saved.files[0].data)).not.toMatch(/Quote (two|six)/);
   });
 });
 

@@ -407,6 +407,63 @@ describe('SQLite Storage Schema & Spoiler-Shield Queries', () => {
     expect(visibleDebrief).toHaveLength(5);
   });
 
+  it('keeps the reader’s own notes and archived circles on the page, and nobody else’s', () => {
+    const { db, docHash } = setupDb();
+    execQuery(db, buildUpdateProgressSql({ cts_hash: docHash, high_water_block: 5, high_water_offset: 0 }));
+    const add = (id: string, group_id: string, author_id: string, block = 1) => {
+      const input = {
+        id,
+        doc_hash: docHash,
+        group_id,
+        author_id,
+        type: 'comment' as const,
+        anchor: {
+          source_cts_hash: docHash,
+          block_index: block,
+          start_offset: 0,
+          end_offset: 5,
+          relative_progress: 0,
+          exact: 'sample',
+          prefix: '',
+          suffix: '',
+        },
+        body_text: id,
+        created_at: 2000,
+      };
+      execQuery(db, buildSaveAnnotationSql(input));
+      execQuery(db, buildUpsertResolvedAnchorSql(input));
+    };
+    add('circle', 'new', 'friend');
+    add('private', 'local-circle', 'me-before-sign-in');
+    add('private-ahead', 'local-circle', 'me-before-sign-in', 9);
+    add('mine-in-old', 'left', 'me');
+    add('friend-in-left', 'left', 'friend');
+    add('friend-in-archived', 'archived', 'friend');
+    add('friend-in-archived-ahead', 'archived', 'friend', 9);
+    const page = (whole_margin?: { own_ids: string[]; kept_group_ids: string[] }) =>
+      allQuery(
+        db,
+        buildVisibleAnnotationsSql({
+          local_doc_hash: docHash,
+          group_id: 'new',
+          current_user_id: 'me',
+          start_block: 0,
+          end_block: 20,
+          whole_margin,
+        })
+      )
+        .map((row) => mapRowToVisibleAnnotation(row).id)
+        .sort();
+    expect(page()).toEqual(['circle']);
+    expect(page({ own_ids: ['me-before-sign-in'], kept_group_ids: ['archived'] })).toEqual([
+      'circle',
+      'friend-in-archived',
+      'mine-in-old',
+      'private',
+      'private-ahead',
+    ]);
+  });
+
   it('supports voice prefetch lookahead, cache marking, and chapter hotspots', () => {
     const { db, docHash } = setupDb();
     execQuery(
