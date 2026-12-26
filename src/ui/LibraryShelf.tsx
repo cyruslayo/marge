@@ -9,7 +9,6 @@ import type {
   StoredReadingRecord,
 } from '../workers/rpcTypes';
 import {
-  clearSavedGroupForDoc,
   getClientUserId,
   getNotifications,
   getOwnUserIds,
@@ -64,6 +63,7 @@ import {
   ViewMenu,
 } from './LibraryToolbar';
 import { loadSampleBook } from './sampleBook';
+import { FULL_VISIT_MS, isRecent, keepArchivedMargin, readMarkers, sameMarkers } from './circleMemory';
 import { isFresh, readSavedAnswer, saveAnswer } from './savedAnswer';
 import { CircleIndicator } from './CircleIndicator';
 import { useLibraryCircles } from './useLibraryCircles';
@@ -125,6 +125,12 @@ const TOAST_THEME = {
 } as CSSProperties;
 
 const NO_CLOUD_BOOKS: CloudBook[] = [];
+
+/** When the inbox was last asked about, and the circles' news markers just before. */
+interface BellVisit {
+  at: number;
+  markers: Record<string, string> | null;
+}
 
 /** A book kept with the account that is not on this device. */
 function isCloudBook(doc: StoredDocumentWithProgress): doc is CloudBook {
@@ -395,6 +401,10 @@ export function LibraryShelf({
     },
     [onOpenBook, onOpenBookAtBlock]
   );
+  const circleIdsRef = useRef<string[]>([]);
+  circleIdsRef.current = [...new Set([...circles.values()].map((c) => c.groupId))]
+    .filter((id) => id !== 'local-circle')
+    .sort();
   // The bell badge refreshes when the app regains focus after a while, or the inbox closes.
   const inboxWasOpen = useRef(false);
   useEffect(() => {
@@ -409,9 +419,28 @@ export function LibraryShelf({
     const saved = readSavedAnswer<number>(key);
     if (saved) setUnreadNotifications(saved.value);
     const refresh = () => {
-      if (!inboxClosed && isFresh(readSavedAnswer(key))) return;
-      void getNotifications()
+      const last = readSavedAnswer<number>(key);
+      if (!inboxClosed && isFresh(last)) return;
+      void (async () => {
+        // Friends' notes are what the bell mostly rings for. With none, the server sleeps on.
+        const markers = await readMarkers(circleIdsRef.current);
+        const seen = readSavedAnswer<BellVisit>(`${key}:asked`)?.value;
+        if (
+          !inboxClosed &&
+          last &&
+          seen &&
+          isRecent(seen.at, FULL_VISIT_MS) &&
+          sameMarkers(markers, seen.markers)
+        ) {
+          saveAnswer(key, last.value);
+          return;
+        }
+        const list = await getNotifications();
+        saveAnswer<BellVisit>(`${key}:asked`, { at: Date.now(), markers });
+        return list;
+      })()
         .then((list) => {
+          if (!list) return;
           // Count only what the inbox shows, so hidden kinds never inflate the bell.
           const unread = countVisibleUnread(list.notifications);
           saveAnswer(key, unread);
@@ -473,8 +502,14 @@ export function LibraryShelf({
   useEffect(() => {
     if (!archivedCircleKey) return;
     for (const ctsHash of archivedCircleKey.split(',')) {
-      clearSavedGroupForDoc(ctsHash);
+      const circle = circles.get(ctsHash);
+      if (!circle) continue;
+      const names = circle.members.map(
+        (m) => [m.userId, { display_name: m.name, color: m.color }] as const
+      );
+      keepArchivedMargin(ctsHash, circle.groupId, Object.fromEntries(names));
     }
+    // Keyed by the archived books alone: the map is new on every render.
   }, [archivedCircleKey]);
 
   useEffect(() => {

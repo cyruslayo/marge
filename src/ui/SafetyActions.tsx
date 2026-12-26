@@ -3,7 +3,7 @@ import {
   BLOCKED_USERS_CHANGED,
   SYNC_CURSORS_RESET,
   blockUser,
-  getBlockedUsers,
+  refreshBlockedUsers,
   getCachedBlockedUserIds,
   submitReport,
   unblockUser,
@@ -48,8 +48,7 @@ export function useBlockedUsers() {
     let active = true;
     const sync = () => setBlockedIds(getCachedBlockedUserIds());
     window.addEventListener(BLOCKED_USERS_CHANGED, sync);
-    // Refresh once from the server; a guest simply keeps the cached list.
-    getBlockedUsers()
+    refreshBlockedUsers()
       .then((ids) => {
         if (active) setBlockedIds(ids);
       })

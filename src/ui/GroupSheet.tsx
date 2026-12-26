@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { FEATURES } from '../config/features';
 import { DISCOVER_CATEGORIES } from '../core/discover';
 import { extractKeyFromHash, generateGroupKey, stripKeyFromHash } from '../core/e2ee';
+import { invitePath } from '../core/inviteLink';
 import { generateSigningKeyPair, signPayload } from '../core/signing';
 import { jaccardSimilarity } from '../core/textNormalize';
 import type { StorageMode, StoredDocumentWithProgress } from '../workers/rpcTypes';
@@ -21,6 +22,7 @@ import {
   putMember,
   type ReaderProfile,
   removeGroupMember,
+  rosterFromMembers,
   rotateGroupInvite,
   saveRevisionBlocks,
   setSavedGroupForDoc,
@@ -33,6 +35,7 @@ import {
   localTodayCivilDate,
   planWithFinishBy,
 } from './circleRhythmClient';
+import { keepArchivedMargin } from './circleMemory';
 import { setTelemetryConsent } from './useReadingTelemetry';
 import { BottomSheet } from './BottomSheet';
 import { CopyInviteForApp } from './CopyInviteForApp';
@@ -110,7 +113,8 @@ export function GroupSheet({
   const [creating, setCreating] = useState(false);
   const [createdGroup, setCreatedGroup] = useState<GroupMeta | null>(null);
   const [useE2ee, setUseE2ee] = useState(false);
-  const [createdKeyB64, setCreatedKeyB64] = useState<string | null>(null);
+  /** The key an encrypted Circle's invite must carry. Null until this device's key store answered. */
+  const [inviteKey, setInviteKey] = useState<{ groupId: string; keyB64: string | null } | null>(null);
   const [listInDiscover, setListInDiscover] = useState(false);
   const [discoverCategory, setDiscoverCategory] = useState<string>(DISCOVER_CATEGORIES[0]);
   const [discoverDescription, setDiscoverDescription] = useState('');
@@ -328,9 +332,7 @@ export function GroupSheet({
         if (typeof storageClient.saveGroupKey === 'function') {
           await storageClient.saveGroupKey({ group_id: group.id, key_b64: keyB64 });
         }
-        setCreatedKeyB64(keyB64);
-      } else {
-        setCreatedKeyB64(null);
+        setInviteKey({ groupId: group.id, keyB64 });
       }
       setSavedGroupForDoc(targetDoc.cts_hash, group.id);
       if (mode === 'author_beta') {
@@ -371,7 +373,7 @@ export function GroupSheet({
     }
   }
 
-  /** Asks the server for a seat before importing, so a full Circle gets the warm explanation. */
+  /** Asks the server for a seat. A full Circle gets the warm explanation. */
   async function reserveSeat(): Promise<boolean> {
     if (!joinMeta || !profile) return false;
     try {
@@ -435,11 +437,11 @@ export function GroupSheet({
     setJoining(true);
     setError(null);
     try {
-      if (!(await reserveSeat())) return;
       const buf = await file.arrayBuffer();
       const bytes = new Uint8Array(buf);
       const { doc, ingested } = await ingestBytesAndSave(bytes, file.name);
 
+      // Matched before a seat is taken: seats are few, and a wrong edition must not use one up.
       if (joinMeta.mode === 'byo_epub') {
         const sim =
           ingested.cts_hash === joinMeta.cts_hash
@@ -447,11 +449,12 @@ export function GroupSheet({
             : jaccardSimilarity(ingested.shingle_signature, joinMeta.shingle_signature);
         if (sim < MATCH_THRESHOLD) {
           setError(
-            `This copy does not match "${joinMeta.title}". Try the edition your club is reading.`
+            `This copy does not match "${joinMeta.title}". Your seat is still free, so try the edition your friends are reading. This copy is on your shelf.`
           );
           return;
         }
       }
+      if (!(await reserveSeat())) return;
 
       await saveKeyFromInvite(joinMeta.id);
       setSavedGroupForDoc(doc.cts_hash, joinMeta.id);
@@ -495,13 +498,36 @@ export function GroupSheet({
     }
   }
 
+  // An encrypted Circle is unreadable without its key, so no link is shown until the key store
+  // has said whether there is one.
+  const createdGroupId = createdGroup?.id ?? null;
+  useEffect(() => {
+    if (!open || !createdGroupId || inviteKey?.groupId === createdGroupId) return;
+    if (typeof storageClient.getGroupKey !== 'function') {
+      setInviteKey({ groupId: createdGroupId, keyB64: null });
+      return;
+    }
+    let active = true;
+    storageClient
+      .getGroupKey({ group_id: createdGroupId })
+      .then((keyB64) => {
+        if (active) setInviteKey({ groupId: createdGroupId, keyB64: keyB64 ?? null });
+      })
+      .catch(() => {
+        if (active) setError('Could not prepare the invite link. Close this and open it again.');
+      });
+    return () => {
+      active = false;
+    };
+  }, [open, createdGroupId, inviteKey]);
+
   const inviteUrl =
-    createdGroup && typeof window !== 'undefined'
-      ? `${window.location.origin}/?join=${encodeURIComponent(createdGroup.id)}${
-          createdGroup.invite_token
-            ? `&t=${encodeURIComponent(createdGroup.invite_token)}`
-            : ''
-        }${createdKeyB64 ? `#k=${createdKeyB64}` : ''}`
+    createdGroup && inviteKey?.groupId === createdGroup.id && typeof window !== 'undefined'
+      ? `${window.location.origin}${invitePath({
+          groupId: createdGroup.id,
+          token: createdGroup.invite_token ?? null,
+          keyB64: inviteKey.keyB64,
+        })}`
       : '';
 
   const circleMeta = createdGroup ?? joinMeta;
@@ -707,7 +733,9 @@ export function GroupSheet({
     setError(null);
     try {
       await archiveGroup(createdGroup.id);
-      if (targetDoc) clearSavedGroupForDoc(targetDoc.cts_hash);
+      if (targetDoc) {
+        keepArchivedMargin(targetDoc.cts_hash, createdGroup.id, rosterFromMembers(members));
+      }
       onGroupCleared?.();
       onClose();
     } catch (err) {
@@ -1030,8 +1058,8 @@ export function GroupSheet({
               <div className="rounded-2xl border border-stone-200 bg-stone-100 p-4 text-stone-900">
                 <p className="marge-serif text-lg font-semibold">This Circle is archived</p>
                 <p className="mt-1 text-xs leading-relaxed text-stone-600">
-                  Invite links no longer work and new readers cannot join. Your notes and
-                  progress stay on this device.
+                  Invite links no longer work and new readers cannot join. The notes you
+                  have already received stay in the margin of your book.
                 </p>
               </div>
             ) : (
@@ -1260,7 +1288,8 @@ export function GroupSheet({
                   <div className="space-y-2 rounded-xl border border-rose-200 bg-rose-50 p-2.5 text-xs text-rose-900">
                     <p>
                       Archive this Circle? It stops accepting new readers and frees your
-                      Free-plan hosting slot. Readers keep their local notes.
+                      Free-plan hosting slot. The notes everyone has already received stay in the
+                      margin of their book.
                     </p>
                     <div className="flex gap-2">
                       <button

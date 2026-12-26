@@ -27,6 +27,8 @@ vi.mock('../workers/workerClient', () => {
   return { storageClient: client, mediaClient: client, onBookDeleted: () => () => {} };
 });
 
+import { getSavedGroupForDoc, setSavedGroupForDoc } from '../workers/syncClient';
+import { keptCircles, readVisit, rememberVisit } from './circleMemory';
 import { useGroupSync } from './useGroupSync';
 
 class FakeWebSocket {
@@ -120,6 +122,7 @@ const write = (id: string) => act(async () => void (await hook.syncOutgoingAnnot
 
 beforeEach(() => {
   vi.useFakeTimers();
+  window.localStorage.clear();
   FakeWebSocket.all = [];
   outbox.rows = [];
   visibility = 'visible';
@@ -167,20 +170,106 @@ describe('reading a Circle book', () => {
     expect(FakeWebSocket.all).toEqual([]);
   });
 
-  it('sends the place once, when the reader leaves the app or closes the book', async () => {
+  it('does not wake the server for a place alone more than twice a day', async () => {
     await show(3);
     await wait(1000);
-    await show(10);
+    // Tonight's reading reaches friends tonight: the place sent on opening does not count.
     await show(20);
     await turnTo('hidden');
     expect(count(PLACE)).toBe(2);
     await turnTo('visible');
+    await show(30);
     await turnTo('hidden');
     expect(count(PLACE)).toBe(2);
     await turnTo('visible');
-    await show(30);
+    await wait(12 * 60 * MINUTE);
+    await turnTo('hidden');
+    const sent = count(PLACE);
+    expect(sent).toBeGreaterThan(2);
+    await turnTo('visible');
+    await wait(12 * 60 * MINUTE);
+    await turnTo('hidden');
+    // The same place is not sent again by itself.
+    expect(readVisit('circle-1').place?.block).toBe(30);
+    expect(count(PLACE)).toBe(sent);
+  });
+
+  it('sends the place along with a note', async () => {
+    await show(3);
+    await wait(1000);
+    await show(20);
+    await write('a');
+    await turnTo('hidden');
+    expect(count(NOTE)).toBe(1);
+    expect(count(PLACE)).toBe(2);
+    expect(readVisit('circle-1').place?.block).toBe(20);
+  });
+
+  const reopen = async () => {
     await act(async () => root.render(null));
-    expect(count(PLACE)).toBe(3);
+    vi.mocked(fetch).mockClear();
+    await show(3);
+    await wait(1000);
+  };
+
+  it('opens again without waking the server when nothing is new', async () => {
+    await show(3);
+    await wait(1000);
+    await wait(60 * MINUTE);
+    await reopen();
+    expect(requests()).toEqual([]);
+    expect(count(NEWS)).toBe(1);
+    expect(hook.connectionStatus).toBe('connected');
+  });
+
+  it.each([
+    ['a friend wrote', () => void (marker = 'm2')],
+    ['the marker cannot be read', () => void (marker = null)],
+    ['a day has passed', () => rememberVisit('circle-1', { at: Date.now() - 24 * 60 * MINUTE })],
+    ['the device lost its notes', () => rememberVisit('circle-1', { cursor: 7 })],
+    [
+      'a note is waiting',
+      () => void outbox.rows.push({ id: 'w', payload_json: '{}', op_type: 'delete', attempts: 0 }),
+    ],
+    [
+      'the reader changed their name',
+      () =>
+        window.localStorage.setItem(
+          'marge:profile',
+          JSON.stringify({ display_name: 'Ada', color: '#B45309' })
+        ),
+    ],
+  ])('syncs in full on opening when %s', async (_why, change) => {
+    await show(3);
+    await wait(1000);
+    await act(async () => root.render(null));
+    change();
+    await reopen();
+    expect(count(PULL)).toBeGreaterThan(0);
+  });
+
+  it('never sends a private note, or one from another circle, into this one', async () => {
+    await show(3);
+    await wait(1000);
+    for (const group_id of ['local-circle', 'circle-0']) {
+      const elsewhere = { ...note('p'), group_id };
+      await act(async () => void (await hook.syncOutgoingAnnotation(elsewhere)));
+      await act(async () => void (await hook.syncOutgoingDeletion(elsewhere)));
+    }
+    await turnTo('hidden');
+    expect(outbox.rows).toEqual([]);
+    expect(count(NOTE)).toBe(0);
+  });
+
+  it('keeps the margin of an archived circle, but not of one the reader was removed from', async () => {
+    setSavedGroupForDoc('hash-a', 'circle-1');
+    await show(3);
+    await wait(1000);
+    answer = () => Response.json({ error: 'Gone', code: 'CIRCLE_ARCHIVED' }, { status: 410 });
+    await act(async () => void (await hook.syncNow()));
+    expect(options.onMemberRemoved).toHaveBeenCalledWith('circle-1');
+    expect(getSavedGroupForDoc('hash-a')).toBeNull();
+    expect(keptCircles('hash-a')).toEqual(['circle-1']);
   });
 
   it('keeps notes on the device and sends those written together in one visit', async () => {
@@ -358,6 +447,7 @@ describe('reading a Circle book', () => {
     answer = () => Response.json({ error: 'No', code: 'NOT_A_MEMBER' }, { status: 403 });
     await act(async () => void (await hook.syncNow()));
     expect(options.onMemberRemoved).toHaveBeenCalledWith('circle-1');
+    expect(keptCircles('hash-a')).toEqual([]);
   });
 });
 

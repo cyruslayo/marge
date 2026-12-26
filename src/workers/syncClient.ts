@@ -463,15 +463,21 @@ function cacheMe(me: MeResponse): void {
   }
 }
 
-/** Reading needs no server, so a signed-in reader's account is only checked now and then. */
-export function isAccountCheckDue(): boolean {
-  if (!getCachedMe()?.user) return true;
+function isCheckDue(key: string): boolean {
   try {
-    const age = Date.now() - Number(window.localStorage.getItem(AUTH_CHECKED_KEY));
+    const age = Date.now() - Number(window.localStorage.getItem(key));
     return !(age >= 0 && age < 12 * 3_600_000);
   } catch {
     return true;
   }
+}
+
+/**
+ * Reading needs no server, so the account is only checked now and then, a guest's too. Signing in,
+ * paying, and signing out each ask at once.
+ */
+export function isAccountCheckDue(): boolean {
+  return !getCachedMe() || isCheckDue(AUTH_CHECKED_KEY);
 }
 
 export function clearCachedMe(): void {
@@ -822,6 +828,27 @@ function writeBlockedCache(ids: string[]): string[] {
 /** Synchronous view of the local block list, for filtering notes without a round trip. */
 export function getCachedBlockedUserIds(): string[] {
   return readBlockedCache();
+}
+
+let blockCheck: Promise<string[]> | null = null;
+
+/**
+ * The block list, asked for now and then. Blocking someone here changes the cache at once; the
+ * server is only needed to learn of a block made on another device. A guest has none there.
+ */
+export function refreshBlockedUsers(): Promise<string[]> {
+  const user = getCachedMe()?.user;
+  const key = `${BLOCKED_USERS_KEY}:checked:${user?.id}`;
+  if (!user || !isCheckDue(key)) return Promise.resolve(readBlockedCache());
+  blockCheck ??= getBlockedUsers()
+    .then((ids) => {
+      window.localStorage.setItem(key, String(Date.now()));
+      return ids;
+    })
+    .finally(() => {
+      blockCheck = null;
+    });
+  return blockCheck;
 }
 
 /** Refreshes the cache from the server. Throws only for real transport/server errors. */

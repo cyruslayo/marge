@@ -24,6 +24,7 @@ import {
 } from '../workers/syncClient';
 import { mediaClient, storageClient } from '../workers/workerClient';
 import { BookCover } from './BookCover';
+import { keptRoster, readVisit } from './circleMemory';
 import { downloadBinaryFile, downloadCsv, downloadHtml, downloadMarkdown } from './downloadFile';
 import { NoteEntry } from './NoteEntry';
 import { NoteFilters } from './NoteFilters';
@@ -221,7 +222,13 @@ export function Notebook({
     retract: retractNoteFromCircle,
   });
 
-  const roster: Roster = useMemo(() => (members ? rosterFromMembers(members) : {}), [members]);
+  const roster: Roster = useMemo(
+    () => ({
+      ...keptRoster(doc.cts_hash),
+      ...(members ? rosterFromMembers(members) : readVisit(groupId).roster),
+    }),
+    [doc.cts_hash, groupId, members]
+  );
 
   const blockChapter = useMemo(() => {
     const map = new Map<number, number>();
@@ -239,11 +246,18 @@ export function Notebook({
     () => filterNotes(notes, filters, { viewerIds, chapterOf }),
     [notes, filters, viewerIds, chapterOf]
   );
+  // A file can be passed on to anyone, so it only ever holds the reader's own notes. What friends
+  // wrote stays in the circle.
+  const isOwn = useCallback(
+    (note: VisibleAnnotation) => isOwnAnnotation(note, userId, viewerIds),
+    [userId, viewerIds]
+  );
+  const friendsLeftOut = useMemo(() => visible.filter((n) => !isOwn(n)).length, [visible, isOwn]);
   // Synthetic imported entries have no page anchor, so they must never be
   // published or exported as margin annotations in a .marge archive.
   const placedVisible = useMemo(
-    () => visible.filter((n) => !isImportedSyntheticId(n.id)),
-    [visible]
+    () => visible.filter((n) => isOwn(n) && !isImportedSyntheticId(n.id)),
+    [visible, isOwn]
   );
   const importedBySyntheticId = useMemo(() => {
     const map = new Map<string, StoredImportedHighlight>();
@@ -268,7 +282,7 @@ export function Notebook({
   const exportNotes = useMemo<NotebookExportNote[]>(
     () =>
       groups.flatMap((group) =>
-        group.notes.map((note) => ({
+        group.notes.filter(isOwn).map((note) => ({
           chapter: group.title,
           type: note.type,
           color: note.highlight_color ?? null,
@@ -310,8 +324,18 @@ export function Notebook({
     filters.color !== 'all' ||
     filters.query.trim() !== '';
 
+  const leftOut =
+    friendsLeftOut > 0 ? ' Your friends’ notes stay in the circle, so they are not in the file.' : '';
+
   function exportSlug(): string {
     return doc.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'book';
+  }
+
+  /** Says so, rather than making an empty file, when every note here is a friend's. */
+  function hasOwnNotes(): boolean {
+    if (exportNotes.length > 0) return true;
+    setArchiveNotice('These notes are all your friends’, so they stay in the circle. Your own will go here.');
+    return false;
   }
 
   function exportMarkdown() {
@@ -320,13 +344,13 @@ export function Notebook({
       `notes-${slug}.md`,
       exportNotebookMarkdown(doc.title, doc.author, exportNotes)
     );
-    setArchiveNotice(`Exported ${exportNotes.length} note(s) to notes-${slug}.md`);
+    setArchiveNotice(`Exported ${exportNotes.length} note(s) to notes-${slug}.md.${leftOut}`);
   }
 
   function handleExportCsv() {
     const slug = exportSlug();
     downloadCsv(`notes-${slug}.csv`, exportNotebookCsv(doc.title, exportNotes));
-    setArchiveNotice(`Exported ${exportNotes.length} note(s) to notes-${slug}.csv`);
+    setArchiveNotice(`Exported ${exportNotes.length} note(s) to notes-${slug}.csv.${leftOut}`);
   }
 
   function handleExportStudyGuide() {
@@ -336,7 +360,7 @@ export function Notebook({
       exportStudyGuideHtml(doc.title, doc.author, exportNotes)
     );
     setArchiveNotice(
-      `Study guide saved. Open study-guide-${slug}.html and choose “Print / Save as PDF”.`
+      `Study guide saved. Open study-guide-${slug}.html and choose “Print / Save as PDF”.${leftOut}`
     );
   }
 
@@ -442,7 +466,7 @@ export function Notebook({
     });
     const slug = doc.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'book';
     downloadBinaryFile(`${slug}.marge`, zipBytes, 'application/zip');
-    setArchiveNotice(`Exported ${placedVisible.length} note(s) to ${slug}.marge`);
+    setArchiveNotice(`Exported ${placedVisible.length} note(s) to ${slug}.marge.${leftOut}`);
   }
 
   async function handleImportMarge(file: File) {
@@ -600,7 +624,7 @@ export function Notebook({
                   onRequireAuth?.('Sign in free to publish .marge commentary tracks.');
                   return;
                 }
-                void handlePublishTrack();
+                if (hasOwnNotes()) void handlePublishTrack();
               }}
               disabled={visible.length === 0}
               className="min-h-[40px] rounded-xl border border-stone-200 bg-white px-3 text-xs font-semibold text-stone-700 hover:bg-stone-100 disabled:opacity-50 cursor-pointer"
@@ -613,7 +637,9 @@ export function Notebook({
                 type="button"
                 aria-haspopup="menu"
                 aria-expanded={exportOpen}
-                onClick={() => setExportOpen((v) => !v)}
+                onClick={() => {
+                  if (hasOwnNotes()) setExportOpen((v) => !v);
+                }}
                 disabled={visible.length === 0}
                 className="flex min-h-[40px] items-center gap-1 rounded-xl border border-stone-200 bg-white px-3 text-xs font-semibold text-stone-700 hover:bg-stone-100 disabled:opacity-50 cursor-pointer"
               >

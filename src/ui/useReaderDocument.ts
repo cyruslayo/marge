@@ -10,7 +10,9 @@ import { mediaClient, storageClient } from '../workers/workerClient';
 import {
   BLOCKED_USERS_CHANGED,
   getCachedBlockedUserIds,
+  getOwnUserIds,
 } from '../workers/syncClient';
+import { keptCircles } from './circleMemory';
 import type { ChapterNavTarget } from './ReaderCanvas';
 import { CURRENT_USER_ID, DEFAULT_GROUP_ID, sanitizeChapterTitle } from './readerHelpers';
 import { computeProgressPct, type ReadingPosition } from './readingPosition';
@@ -201,6 +203,8 @@ export function useReaderDocument({
       start_block: 0,
       end_block: Math.max(0, doc.total_blocks - 1),
       debrief_mode: false,
+      // Joining or leaving a circle must never take the reader's own notes off the page.
+      whole_margin: { own_ids: getOwnUserIds(), kept_group_ids: keptCircles(doc.cts_hash) },
     });
     const blocked = new Set(getCachedBlockedUserIds());
     setAnnotations(blocked.size === 0 ? rows : rows.filter((row) => !blocked.has(row.author_id)));

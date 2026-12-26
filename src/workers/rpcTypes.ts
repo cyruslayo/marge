@@ -137,6 +137,11 @@ export interface GetVisibleAnnotationsInput {
   start_block: number;
   end_block: number;
   debrief_mode?: boolean;
+  /**
+   * The reader's whole margin, not only this circle's: also their personal notes, their own notes
+   * from any circle, and every note of the archived circles named here.
+   */
+  whole_margin?: { own_ids: string[]; kept_group_ids: string[] };
 }
 
 export interface VisibleAnnotation extends Annotation {

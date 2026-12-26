@@ -846,6 +846,35 @@ describe('route authorization matrix (requireAuth)', () => {
       },
     },
     {
+      name: 'group GET shows a book club fingerprint to an outsider, to match their own edition',
+      actor: 'outsider',
+      setup: () => makeFixture({ mode: 'byo_epub' }),
+      request: (ctx) => getAs(ctx, 'outsider', `/api/groups/${ctx.groupId}`),
+      expected: 200,
+      verify: (ctx, text) => {
+        const body = jsonBody(text);
+        expect(body.shingle_signature).toEqual(ctx.group.shingle_signature);
+        expect(body.shingle_signature.length).toBeGreaterThan(0);
+        expect(body.invite_token).toBeNull();
+      },
+    },
+    {
+      name: 'annotation GET from an archived Circle tells a member it was archived (410)',
+      actor: 'member',
+      setup: () => makeFixture({ archived: true }),
+      request: (ctx) => getAs(ctx, 'member', `/api/groups/${ctx.groupId}/annotations`),
+      expected: 410,
+      code: 'CIRCLE_ARCHIVED',
+    },
+    {
+      name: 'annotation GET from an archived Circle tells a guest whose access ended the same (410)',
+      actor: 'capability',
+      setup: () => makeFixture({ archived: true }),
+      request: (ctx) => getAs(ctx, 'capability', `/api/groups/${ctx.groupId}/annotations`),
+      expected: 410,
+      code: 'CIRCLE_ARCHIVED',
+    },
+    {
       name: 'annotation POST to an archived Circle by a member is gone (410) and stores nothing',
       actor: 'member',
       setup: () => makeFixture({ archived: true }),

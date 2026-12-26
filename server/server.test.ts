@@ -3042,7 +3042,10 @@ describe('Sprint 1D spoiler-safe web push & notifications', () => {
     const group = createGroup(host.id, 'The Sealed Circle');
     expect((await joinCircle(group.id, host.id, 'Host Hana')).status).toBe(200);
     expect((await joinCircle(group.id, 'seat-one', 'Ada')).status).toBe(200);
-    expect((await joinCircle(group.id, 'seat-two', 'Bola')).status).toBe(200);
+    const news = (res: Response) => res.headers.get('x-marge-circle-news');
+    expect(news(await joinCircle(group.id, 'seat-two', 'Bola'))).toBe('1');
+    // An app says who it is on every sync. Were that news, friends' apps would never rest.
+    expect(news(await joinCircle(group.id, 'seat-two', 'Bola'))).toBeNull();
     expect((await subscribe(host.token, 'https://push.example.com/host-seat')).status).toBe(
       201
     );
@@ -3051,6 +3054,7 @@ describe('Sprint 1D spoiler-safe web push & notifications', () => {
     const fourth = await joinCircle(group.id, 'seat-four', 'Reader Four');
     expect(fourth.status).toBe(403);
     expect(await fourth.json()).toMatchObject({ code: 'CIRCLE_FULL', max_members: 3 });
+    expect(news(fourth)).toBe('1');
 
     const inbox = await notificationList(host.token);
     expect(inbox.unread_count).toBe(1);
