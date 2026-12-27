@@ -3037,6 +3037,49 @@ describe('Sprint 1D spoiler-safe web push & notifications', () => {
     expect(pushServer.repo.listPushSubscriptions(reader.id)).toHaveLength(0);
   });
 
+  it('tells friends once about notes written before their writer joined', async () => {
+    const host = account('earlier-host@example.com');
+    const ada = account('earlier-ada@example.com');
+    const group = createGroup(host.id, 'The Marked Copy');
+    await joinCircle(group.id, host.id, 'Host Hana');
+    await joinCircle(group.id, ada.id, 'Ada');
+    const send = (id: string, created_at: number, body_text: string) =>
+      postJson(`/api/groups/${group.id}/annotations`, {
+        id,
+        doc_hash: group.cts_hash,
+        author_id: ada.id,
+        type: 'comment',
+        body_text,
+        created_at,
+        anchor: {
+          source_cts_hash: group.cts_hash,
+          block_index: 0,
+          start_offset: 0,
+          end_offset: 1,
+          relative_progress: 0,
+          exact: 'x',
+          prefix: '',
+          suffix: '',
+        },
+      }, ada.token);
+    for (let i = 0; i < 5; i++) {
+      const sent = await send(`earlier-${i}`, Date.now() - 86_400_000 * (i + 1), 'Ask @Host Hana');
+      expect(sent.status).toBe(200);
+    }
+    const titles = async () =>
+      (await notificationList(host.token)).notifications.map((n: { title: string }) => n.title);
+    expect(await titles()).toEqual(['Ada left you their earlier notes in The Marked Copy']);
+    // A friend who joins in between is told as well, and the host is not told again.
+    const tobi = account('earlier-tobi@example.com');
+    await joinCircle(group.id, tobi.id, 'Tobi');
+    await send('earlier-9', Date.now() - 86_400_000, 'One more');
+    expect((await notificationList(tobi.token)).notifications).toHaveLength(1);
+    expect(await titles()).toHaveLength(1);
+    // Whatever Ada writes from now on is news of its own.
+    await send('now', Date.now() + 1000, 'Hello');
+    expect(await titles()).toHaveLength(2);
+  });
+
   it('creates a host notification and dispatches push when Reader #4 is blocked', async () => {
     const host = account('s1d-seat-host@example.com');
     const group = createGroup(host.id, 'The Sealed Circle');

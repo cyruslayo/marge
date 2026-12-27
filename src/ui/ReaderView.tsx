@@ -34,6 +34,7 @@ import { ActionDock, type DockMode } from './ActionDock';
 import { FEATURES } from '../config/features';
 import { CheckpointCard } from './CheckpointCard';
 import { BookEnding } from './BookEnding';
+import { BringMargin } from './BringMargin';
 import { keptRoster } from './circleMemory';
 import { isLastWords } from './lastWords';
 import { publishNoteToCircle, retractNoteFromCircle } from './noteSync';
@@ -1536,6 +1537,7 @@ export function ReaderView({
             activeGroupId={activeGroupId}
             onGroupCreated={(group) => onGroupChanged?.(group.id)}
             onGroupCleared={() => onGroupCleared?.()}
+            onNotesBrought={bumpAnnotations}
             me={me}
             onRequireAuth={onRequireAuth}
             onRequireUpgrade={onRequireUpgrade}
@@ -1558,6 +1560,21 @@ export function ReaderView({
           annotationsByBlock={circleNotesByBlock}
           isSealed={isSealed}
           roster={roster}
+          earlierNotes={
+            isSyncedGroup && (
+              <BringMargin
+                ctsHash={docMeta.cts_hash}
+                groupId={activeGroupId}
+                userId={userId}
+                onRequireAuth={
+                  isGuest
+                    ? () => onRequireAuth?.('Sign in free to leave your notes in a Circle.')
+                    : undefined
+                }
+                onBrought={bumpAnnotations}
+              />
+            )
+          }
           onInvite={() => setActiveSheet('group')}
           onOpenNote={(blockIndex) => {
             setActiveSheet('none');

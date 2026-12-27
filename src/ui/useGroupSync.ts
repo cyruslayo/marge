@@ -9,6 +9,7 @@ import {
 } from '../core/e2ee';
 import {
   annotationSigningPayload,
+  checkAnnotationSignature,
   continuationSigningPayload,
 } from '../core/annotationSignature';
 import {
@@ -21,7 +22,9 @@ import {
 import { hlcStrictlyAfter, nextLocalHlcAbove, observeLocalHlc } from '../core/hlc';
 import { generateSigningKeyPair, signPayload } from '../core/signing';
 import type { Annotation, CanonicalDocument } from '../core/types';
+import type { SaveAnnotationInput, VisibleAnnotation } from '../workers/rpcTypes';
 import {
+  circleAuthorId,
   clearSavedGroupForDoc,
   fetchGroupMembers,
   getGroup,
@@ -197,6 +200,128 @@ function isElsewhere(ann: Annotation, groupId: string): boolean {
   return Boolean(ann.group_id) && ann.group_id !== groupId;
 }
 
+/** The reader's own note under the id its circle knows them by. A friend's note is left as it is. */
+export function asCircleAuthor<T extends Annotation>(ann: T, groupId: string): T {
+  const own = getOwnUserIds();
+  const authorId = own.includes(ann.author_id)
+    ? circleAuthorId(groupId, ann.author_id)
+    : ann.author_id;
+  if (authorId === ann.author_id) return ann;
+  return {
+    ...ann,
+    author_id: authorId,
+    signature: undefined,
+    signer_public_jwk: undefined,
+    continuation_signature: undefined,
+  };
+}
+
+const RESIGNED_KEY = 'marge:notes-resigned:';
+
+/**
+ * Notes sent while signed in used to be signed for this device's id and filed under the account,
+ * so friends saw a warning on them. Signs those again, once for each circle on this device.
+ * Returns how many were queued. A note that no id of this reader's vouches for is left alone.
+ */
+export async function repairSignatures(
+  groupId: string,
+  localDocHash: string,
+  userId: string
+): Promise<number> {
+  const ownIds = [...new Set([userId, ...getOwnUserIds()])];
+  const authorId = circleAuthorId(groupId, userId);
+  const flag = `${RESIGNED_KEY}${groupId}`;
+  try {
+    if (window.localStorage.getItem(flag) === authorId) return 0;
+  } catch {
+    return 0;
+  }
+  const rows = await storageClient.getBookNotebook({
+    local_doc_hash: localDocHash,
+    viewer_ids: ownIds,
+  });
+  let queued = 0;
+  for (const note of rows) {
+    if (note.group_id !== groupId || !note.signature || !ownIds.includes(note.author_id)) continue;
+    if ((await checkAnnotationSignature({ ...note, author_id: authorId })) === 'valid') continue;
+    let vouched = false;
+    for (const id of ownIds) {
+      vouched ||= (await checkAnnotationSignature({ ...note, author_id: id })) === 'valid';
+    }
+    if (!vouched) continue;
+    const signed = await signForCircle({
+      ...note,
+      author_id: authorId,
+      signature: undefined,
+      signer_public_jwk: undefined,
+      continuation_signature: undefined,
+      hlc: nextLocalHlcAbove(note.hlc, Date.now()),
+    });
+    if (!signed.signature) return queued;
+    await storageClient.saveAnnotation({ ...signed, sync_status: 'local' } as SaveAnnotationInput);
+    await storageClient.enqueueOutbox({
+      id: `upsert:${note.id}`,
+      group_id: groupId,
+      annotation_id: note.id,
+      op_type: 'upsert',
+      payload_json: JSON.stringify(toWireAnnotation(withoutPlacing(signed))),
+    });
+    queued += 1;
+  }
+  try {
+    window.localStorage.setItem(flag, authorId);
+  } catch {
+    // Looked at again next time; notes already repaired are left alone.
+  }
+  return queued;
+}
+
+/** Where a note sits in this reader's own copy. A friend's copy may differ, so it is never sent. */
+export function withoutPlacing(note: VisibleAnnotation): Annotation {
+  const {
+    sync_status: _status,
+    local_doc_hash: _doc,
+    local_block_index: _block,
+    local_start_offset: _start,
+    local_end_offset: _end,
+    local_continuation: _rest,
+    resolution_status: _resolution,
+    ...sent
+  } = note;
+  return sent;
+}
+
+/** Signs a note with this device's key, making one if needed. Unsigned when that is not possible. */
+export async function signForCircle<T extends Annotation>(ann: T): Promise<T> {
+  if (ann.signature || typeof storageClient.getDeviceIdentity !== 'function') return ann;
+  try {
+    let identity = await storageClient.getDeviceIdentity();
+    if (!identity) {
+      const pair = await generateSigningKeyPair();
+      identity = {
+        id: 'primary',
+        public_jwk: pair.publicJwk,
+        private_jwk: pair.privateJwk,
+        fingerprint: pair.fingerprint,
+        created_at: Date.now(),
+      };
+      await storageClient.saveDeviceIdentity(identity);
+    }
+    return {
+      ...ann,
+      signature: await signPayload(identity.private_jwk, annotationSigningPayload(ann)),
+      signer_public_jwk: identity.public_jwk,
+      // Only ever made alongside `signature`, so one key vouches for both.
+      continuation_signature: ann.continuation?.length
+        ? await signPayload(identity.private_jwk, continuationSigningPayload(ann))
+        : undefined,
+    };
+  } catch {
+    // Proceed unsigned if WebCrypto unavailable
+    return ann;
+  }
+}
+
 export function toWireAnnotation(ann: Annotation): SyncedAnnotationWire {
   const { continuation, continuation_signature, local_continuation, ...rest } =
     ann as Annotation & { local_continuation?: unknown };
@@ -254,7 +379,10 @@ export async function decryptAnnotationWire(
   raw: SyncedAnnotationWire
 ): Promise<SyncedAnnotationWire> {
   if (!isEncryptedEnvelope(raw.e2ee)) return raw;
-  const wire = await decryptJson<SyncedAnnotationWire>(key, raw.e2ee);
+  const opened = await decryptJson<SyncedAnnotationWire>(key, raw.e2ee);
+  // Older notes name the writer's device inside; the circle knows them by the id outside. The
+  // signature still tells if that was changed on the way.
+  const wire = { ...opened, author_id: raw.author_id ?? opened.author_id };
   if (wire.deleted_at || !isEncryptedEnvelope(raw.e2ee_continuation)) return wire;
   try {
     const rest = await decryptJson<Partial<SyncedAnnotationWire>>(key, raw.e2ee_continuation);
@@ -998,6 +1126,11 @@ export function useGroupSync({
         // A pull just succeeded: a later 401 may prompt again.
         authThrottleRef.current?.reset(groupId);
         onAnnotationsUpdatedRef.current();
+        const repaired = await repairSignatures(groupId, doc.cts_hash, userId).catch(() => 0);
+        if (repaired > 0 && !cancelled) {
+          onAnnotationsUpdatedRef.current();
+          void drainOutbox();
+        }
         await runVoicePrefetch();
       },
       isCancelled: () => cancelled,
@@ -1405,34 +1538,7 @@ export function useGroupSync({
     (ann: Annotation) => {
       if (!isSyncedGroup || isElsewhere(ann, groupId)) return Promise.resolve();
       return inOrder(ann.id, async () => {
-        let signedAnn = ann;
-        if (!signedAnn.signature && typeof storageClient.getDeviceIdentity === 'function') {
-          try {
-            let identity = await storageClient.getDeviceIdentity();
-            if (!identity) {
-              const pair = await generateSigningKeyPair();
-              identity = {
-                id: 'primary',
-                public_jwk: pair.publicJwk,
-                private_jwk: pair.privateJwk,
-                fingerprint: pair.fingerprint,
-                created_at: Date.now(),
-              };
-              await storageClient.saveDeviceIdentity(identity);
-            }
-            signedAnn = {
-              ...ann,
-              signature: await signPayload(identity.private_jwk, annotationSigningPayload(ann)),
-              signer_public_jwk: identity.public_jwk,
-              // Only ever made alongside `signature`, so one key vouches for both.
-              continuation_signature: ann.continuation?.length
-                ? await signPayload(identity.private_jwk, continuationSigningPayload(ann))
-                : undefined,
-            };
-          } catch {
-            // Proceed unsigned if WebCrypto unavailable
-          }
-        }
+        const signedAnn = await signForCircle(asCircleAuthor(ann, groupId));
         const wire = toWireAnnotation({
           ...signedAnn,
           group_id: groupId,

@@ -240,8 +240,17 @@ export const GUEST_ENTITLEMENTS: Entitlements = {
 const AUTH_CACHE_KEY = 'marge:auth-session';
 const AUTH_CHECKED_KEY = 'marge:auth-checked';
 
-/** Every reader id this device has used; the id is stable per device but may change after storage resets. */
+/**
+ * Every reader id this device has used, the signed-in account's among them: a circle files a
+ * signed-in reader's notes under their account, and they are still the reader's own.
+ */
 export function getOwnUserIds(): string[] {
+  const account = getCachedMe()?.user?.id;
+  const stored = storedOwnIds();
+  return account && !stored.includes(account) ? [...stored, account] : stored;
+}
+
+function storedOwnIds(): string[] {
   try {
     const parsed: unknown = JSON.parse(window.localStorage.getItem(OWN_IDS_KEY) ?? '[]');
     return Array.isArray(parsed) ? parsed.filter((id) => typeof id === 'string') : [];
@@ -360,6 +369,31 @@ export function isAuthRequiredError(error: unknown): boolean {
 
 const CAPABILITY_KEY_PREFIX = 'marge:capability:';
 
+const SEAT_KEY_PREFIX = 'marge:circle-seat:';
+
+/** The id a Circle knows this reader by, as it answered when they took their seat. */
+function rememberSeat(groupId: string, seatId: string): void {
+  try {
+    window.localStorage.setItem(`${SEAT_KEY_PREFIX}${groupId}`, seatId);
+  } catch {
+    // Asked for again on the next visit.
+  }
+}
+
+/**
+ * The id a Circle files this reader's notes under: their account when signed in, or the seat this
+ * device was given. A note signed for any other id reaches friends as if it had been tampered with.
+ */
+export function circleAuthorId(groupId: string, userId: string): string {
+  const account = getCachedMe()?.user?.id;
+  if (account) return account;
+  try {
+    return window.localStorage.getItem(`${SEAT_KEY_PREFIX}${groupId}`) ?? userId;
+  } catch {
+    return userId;
+  }
+}
+
 /** Per-Circle guest capability issued by putMember; lets signed-out readers act as members. */
 export function storeCapability(groupId: string, token: string): void {
   try {
@@ -457,6 +491,11 @@ export function getCachedMe(): MeResponse | null {
 
 function cacheMe(me: MeResponse): void {
   try {
+    // Kept after signing out, when the notes are still on this device.
+    const stored = storedOwnIds();
+    if (me.user?.id && !stored.includes(me.user.id)) {
+      window.localStorage.setItem(OWN_IDS_KEY, JSON.stringify([...stored, me.user.id]));
+    }
     window.localStorage.setItem(AUTH_CACHE_KEY, JSON.stringify(me));
   } catch {
     // Ignore storage quota errors
@@ -1827,7 +1866,7 @@ export async function putMember(
   inviteToken?: string | null,
   extras?: { role?: BetaReaderRole; confidentiality_ack_at?: number }
 ): Promise<void> {
-  const res = await fetchJson<{ capability_token?: string }>(
+  const res = await fetchJson<{ capability_token?: string; user_id?: string }>(
     `/api/groups/${encodeURIComponent(groupId)}/members/me`,
     {
       method: 'PUT',
@@ -1847,6 +1886,7 @@ export async function putMember(
     }
   );
   if (res?.capability_token) storeCapability(groupId, res.capability_token);
+  if (res?.user_id) rememberSeat(groupId, res.user_id);
 }
 
 export async function setCircleSettings(

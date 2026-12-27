@@ -918,6 +918,10 @@ export interface ServerRepository extends AuthorFeedbackRepositoryMethods {
   getSession(tokenHash: string, now?: number): AuthSessionRecord | null;
   deleteSession(tokenHash: string): void;
   linkGuestUser(guestUserId: string, userId: string): void;
+  /** Gives the account the seat its guest id still holds in this Circle, if it holds one. */
+  adoptGuestSeat(groupId: string, guestUserId: string, userId: string): void;
+  /** Whether `guestUserId` is an id this account used before signing in. */
+  isGuestIdOf(guestUserId: string, userId: string): boolean;
   /** Synced libraries. Everything in it is sealed by the route layer. */
   library: LibraryStore;
   /** Round-trips a trivial query so /api/health can prove SQLite is alive. */
@@ -2088,6 +2092,47 @@ export function createServerRepository(
       confidentiality_ack_at = COALESCE(excluded.confidentiality_ack_at, group_members.confidentiality_ack_at),
       last_seen_at = excluded.last_seen_at
   `);
+  // Two seats held by one reader become one: the account's, with the earlier join date and the
+  // further progress. The account's own name, colour and role win where it has them.
+  const stmtMergeSeat = db.prepare(`
+    INSERT INTO group_members (
+      group_id, user_id, display_name, color, role, confidentiality_ack_at, joined_at, last_seen_at
+    ) SELECT group_id, ?, display_name, color, role, confidentiality_ack_at, joined_at, last_seen_at
+      FROM group_members WHERE group_id = ? AND user_id = ?
+    ON CONFLICT(group_id, user_id) DO UPDATE SET
+      display_name = COALESCE(group_members.display_name, excluded.display_name),
+      color = COALESCE(group_members.color, excluded.color),
+      role = CASE WHEN group_members.role = 'reader' THEN excluded.role ELSE group_members.role END,
+      confidentiality_ack_at = COALESCE(group_members.confidentiality_ack_at, excluded.confidentiality_ack_at),
+      joined_at = MIN(group_members.joined_at, excluded.joined_at),
+      last_seen_at = MAX(group_members.last_seen_at, excluded.last_seen_at)
+  `);
+  const stmtMergeProgress = db.prepare(`
+    INSERT INTO reading_progress_snapshots (
+      group_id, user_id, cts_hash, high_water_block, total_blocks, progress_pct,
+      high_water_chapter, updated_at
+    ) SELECT group_id, ?, cts_hash, high_water_block, total_blocks, progress_pct,
+        high_water_chapter, updated_at
+      FROM reading_progress_snapshots WHERE group_id = ? AND user_id = ?
+    ON CONFLICT(group_id, user_id) DO UPDATE SET
+      cts_hash = excluded.cts_hash,
+      high_water_block = excluded.high_water_block,
+      total_blocks = excluded.total_blocks,
+      progress_pct = excluded.progress_pct,
+      high_water_chapter = excluded.high_water_chapter,
+      updated_at = excluded.updated_at
+    WHERE excluded.high_water_block > reading_progress_snapshots.high_water_block
+  `);
+  const stmtDeleteProgress = db.prepare(
+    'DELETE FROM reading_progress_snapshots WHERE group_id = ? AND user_id = ?'
+  );
+  function mergeSeat(groupId: string, guestUserId: string, userId: string): void {
+    stmtMergeSeat.run(userId, groupId, guestUserId);
+    stmtMergeProgress.run(userId, groupId, guestUserId);
+    stmtDeleteMember.run(groupId, guestUserId);
+    stmtDeleteProgress.run(groupId, guestUserId);
+  }
+
   const stmtGetMember = db.prepare(
     'SELECT * FROM group_members WHERE group_id = ? AND user_id = ?'
   );
@@ -2097,6 +2142,27 @@ export function createServerRepository(
   const stmtDeleteMember = db.prepare(
     'DELETE FROM group_members WHERE group_id = ? AND user_id = ?'
   );
+
+  // Readers who were signed in used to be seated twice, once under their old guest id. Free the
+  // spare seat, which counted against the Circle's limit.
+  const spareSeats = db
+    .prepare(
+      `SELECT guest.group_id, guest.user_id AS guest_id, a.user_id
+       FROM user_aliases a
+       JOIN group_members guest ON guest.user_id = a.guest_user_id
+       JOIN group_members own ON own.group_id = guest.group_id AND own.user_id = a.user_id`
+    )
+    .all() as Array<{ group_id: string; guest_id: string; user_id: string }>;
+  for (const seat of spareSeats) {
+    db.exec('BEGIN');
+    try {
+      mergeSeat(seat.group_id, seat.guest_id, seat.user_id);
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+  }
   const stmtBanMember = db.prepare(`
     INSERT INTO group_bans (group_id, user_id, banned_at)
     VALUES (?, ?, ?)
@@ -4494,16 +4560,36 @@ export function createServerRepository(
           userId,
           guestUserId
         );
-        // OR REPLACE handles a group that already has a row for the signed-in user.
-        db.prepare('UPDATE OR REPLACE group_members SET user_id = ? WHERE user_id = ?').run(
-          userId,
-          guestUserId
-        );
+        const seats = db
+          .prepare('SELECT group_id FROM group_members WHERE user_id = ?')
+          .all(guestUserId) as Array<{ group_id: string }>;
+        for (const seat of seats) mergeSeat(seat.group_id, guestUserId, userId);
         db.exec('COMMIT');
       } catch (err) {
         db.exec('ROLLBACK');
         throw err;
       }
+    },
+
+    adoptGuestSeat(groupId, guestUserId, userId) {
+      if (guestUserId === userId || !stmtGetMember.get(groupId, guestUserId)) return;
+      if (!this.isGuestIdOf(guestUserId, userId)) return;
+      db.exec('BEGIN');
+      try {
+        mergeSeat(groupId, guestUserId, userId);
+        db.exec('COMMIT');
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
+    },
+
+    isGuestIdOf(guestUserId, userId) {
+      return (
+        db
+          .prepare('SELECT 1 AS found FROM user_aliases WHERE guest_user_id = ? AND user_id = ?')
+          .get(guestUserId, userId) != null
+      );
     },
 
     ...createAuthorFeedbackMethods(db),

@@ -35,6 +35,7 @@ import {
   localTodayCivilDate,
   planWithFinishBy,
 } from './circleRhythmClient';
+import { BringMargin } from './BringMargin';
 import { keepArchivedMargin } from './circleMemory';
 import { setTelemetryConsent } from './useReadingTelemetry';
 import { BottomSheet } from './BottomSheet';
@@ -57,6 +58,8 @@ interface GroupSheetProps {
   onGroupCleared?: () => void;
   onJoinedBook?: (doc: StoredDocumentWithProgress, groupId: string) => void;
   onDocumentsChanged?: () => Promise<StoredDocumentWithProgress[]>;
+  /** Some of the reader's earlier notes now belong to the circle. */
+  onNotesBrought?: () => void;
   me?: MeResponse | null;
   onRequireAuth?: (reason?: string) => void;
   onRequireUpgrade?: (
@@ -103,6 +106,7 @@ export function GroupSheet({
   onGroupCleared,
   onJoinedBook,
   onDocumentsChanged,
+  onNotesBrought,
   me,
   onRequireAuth,
   onRequireUpgrade,
@@ -1107,6 +1111,20 @@ export function GroupSheet({
                   </button>
                 </div>
               </div>
+            )}
+
+            {!circleArchived && targetDoc && (
+              <BringMargin
+                ctsHash={targetDoc.cts_hash}
+                groupId={createdGroup.id}
+                userId={userId}
+                onRequireAuth={
+                  isGuest
+                    ? () => onRequireAuth?.('Sign in free to leave your notes in a Circle.')
+                    : undefined
+                }
+                onBrought={onNotesBrought}
+              />
             )}
 
             <section className="space-y-2.5 rounded-2xl border border-stone-200 bg-white/80 p-3.5 text-stone-900">
