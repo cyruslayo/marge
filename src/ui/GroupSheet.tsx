@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { FEATURES } from '../config/features';
 import { DISCOVER_CATEGORIES } from '../core/discover';
-import { extractKeyFromHash, generateGroupKey, stripKeyFromHash } from '../core/e2ee';
-import { invitePath } from '../core/inviteLink';
+import { extractKeyFromHash, generateGroupKey } from '../core/e2ee';
+import { invitePath, MAX_INVITE_LINE, pathWithoutInvite, readInvite } from '../core/inviteLink';
 import { generateSigningKeyPair, signPayload } from '../core/signing';
 import { jaccardSimilarity } from '../core/textNormalize';
 import type { StorageMode, StoredDocumentWithProgress } from '../workers/rpcTypes';
@@ -15,6 +15,7 @@ import {
   fetchGroupMembers,
   getGroup,
   getProfile,
+  getSavedGroupForDoc,
   type GroupMember,
   type GroupMeta,
   type GroupMode,
@@ -36,6 +37,7 @@ import {
   planWithFinishBy,
 } from './circleRhythmClient';
 import { BringMargin } from './BringMargin';
+import { InviteWelcome } from './InviteWelcome';
 import { keepArchivedMargin } from './circleMemory';
 import { setTelemetryConsent } from './useReadingTelemetry';
 import { BottomSheet } from './BottomSheet';
@@ -70,6 +72,23 @@ interface GroupSheetProps {
 }
 
 const MATCH_THRESHOLD = 0.85;
+
+const INVITE_LINE_KEY = 'marge:invite-line:';
+function keepInviteLine(groupId: string, line: string): void {
+  try {
+    if (line) window.localStorage.setItem(`${INVITE_LINE_KEY}${groupId}`, line);
+    else window.localStorage.removeItem(`${INVITE_LINE_KEY}${groupId}`);
+  } catch {
+    // It still goes into the link on screen.
+  }
+}
+function keptInviteLine(groupId: string): string {
+  try {
+    return window.localStorage.getItem(`${INVITE_LINE_KEY}${groupId}`) ?? '';
+  } catch {
+    return '';
+  }
+}
 
 const SUPPORTED_MANUSCRIPT = /\.(epub|pdf|docx|md|markdown|txt)$/i;
 
@@ -125,6 +144,8 @@ export function GroupSheet({
   // Discover listing is parked (Simplicity audit 4.9): never list a new circle publicly while off.
   const discoverOn = FEATURES.discoverClubs && listInDiscover;
   const [copied, setCopied] = useState(false);
+  /** What the sender wants to say beside their invite. Kept on this device for the next friend. */
+  const [inviteLine, setInviteLine] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [profile, setProfileState] = useState<ReaderProfile | null>(() => getProfile());
   const [editingProfile, setEditingProfile] = useState(false);
@@ -156,6 +177,22 @@ export function GroupSheet({
   const joinFileRef = useRef<HTMLInputElement | null>(null);
 
   const isJoinMode = Boolean(joinGroupId);
+  /** Who sent this invite, when the link says so. Read once: joining cleans the address. */
+  const personal = useMemo(() => {
+    const invite = typeof window === 'undefined' ? null : readInvite(window.location);
+    return joinGroupId && invite?.groupId === joinGroupId ? invite.personal ?? null : null;
+  }, [joinGroupId]);
+  // The greeting needs nothing from the server, so the server is not asked until it is answered.
+  const [answeredInvite, setAnsweredInvite] = useState<string | null>(null);
+  const greeting = personal && answeredInvite !== joinGroupId ? personal : null;
+  /** Their own copy, when this reader already has a seat and tapped the link again. */
+  const seatedDoc = greeting
+    ? documents.find((doc) => getSavedGroupForDoc(doc.cts_hash) === joinGroupId) ?? null
+    : null;
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  const greetingOpen = greeting !== null;
+  /** The Circle has closed or the link leads nowhere, so there is no seat to promise. */
+  const [inviteOver, setInviteOver] = useState(false);
   const canStoreLocally = storageMode === 'opfs';
   // Unknown storage (still booting) shows nothing; a known non-OPFS browser gets the banner.
   const storageWarning = storageMode != null && storageMode !== 'opfs';
@@ -172,15 +209,32 @@ export function GroupSheet({
       return;
     }
     setJoinFull(null);
+    if (joinGroupId && greetingOpen) return;
     if (joinGroupId) {
       setJoinLoading(true);
       setError(null);
       setJoinMemberCount(null);
+      setInviteOver(false);
       getGroup(joinGroupId)
-        .then((meta) => setJoinMeta(meta))
-        .catch((err) =>
-          setError(err instanceof Error ? err.message : 'Unable to load reading circle')
-        )
+        .then((meta) => {
+          if (meta.archived_at == null) return setJoinMeta(meta);
+          setInviteOver(true);
+          setError('This circle has finished reading, so it is not taking new readers.');
+        })
+        .catch((err) => {
+          if (err instanceof ApiError && err.status === 404) {
+            setInviteOver(true);
+            setError('This invite no longer leads to a circle. Ask your friend for a new link.');
+            return;
+          }
+          setError(
+            err instanceof ApiError && err.code === 'SERVER_RESTING'
+              ? err.message
+              : 'Marge could not reach this circle just now. Check your connection, then try again.'
+          );
+          // Back to the welcome, whose button is the way to try again.
+          setAnsweredInvite(null);
+        })
         .finally(() => setJoinLoading(false));
       fetchGroupMembers(joinGroupId)
         .then((list) => setJoinMemberCount(list.length))
@@ -194,7 +248,7 @@ export function GroupSheet({
     } else {
       setCreatedGroup(null);
     }
-  }, [open, joinGroupId, activeGroupId]);
+  }, [open, joinGroupId, activeGroupId, greetingOpen, loadAttempt]);
 
   /** Invite token from `&t=...`, required once the host has rotated the link. */
   const urlInviteToken = useMemo(() => {
@@ -411,21 +465,39 @@ export function GroupSheet({
         });
         return false;
       }
+      if (
+        err instanceof ApiError &&
+        (err.code === 'INVALID_INVITE_TOKEN' || err.code === 'INVITE_TOKEN_REQUIRED')
+      ) {
+        throw new Error(
+          `This invite link has been replaced. Ask ${personal?.from ?? 'your friend'} for the new one. Your copy is safe on your shelf.`
+        );
+      }
       throw err;
     }
   }
 
-  /** Keeps the key of an encrypted Circle, which travels only in the invite address. */
-  async function saveKeyFromInvite(groupId: string) {
+  /**
+   * Keeps the key of an encrypted Circle, which travels only in the invite address, then clears
+   * the invite from it, so Back does not lead to the key or to what a friend wrote.
+   */
+  async function putInviteAway(groupId: string) {
     const keyFromUrl = extractKeyFromHash(window.location.hash);
-    if (!keyFromUrl || typeof storageClient.saveGroupKey !== 'function') return;
-    await storageClient.saveGroupKey({ group_id: groupId, key_b64: keyFromUrl });
-    const cleanHash = stripKeyFromHash(window.location.hash);
-    window.history.replaceState(
-      window.history.state,
-      '',
-      `${window.location.pathname}${window.location.search}${cleanHash}`
-    );
+    if (keyFromUrl) {
+      if (typeof storageClient.saveGroupKey !== 'function') return;
+      await storageClient.saveGroupKey({ group_id: groupId, key_b64: keyFromUrl });
+    }
+    window.history.replaceState(window.history.state, '', pathWithoutInvite(window.location));
+  }
+
+  async function openSeatedCopy(doc: StoredDocumentWithProgress, groupId: string) {
+    try {
+      await putInviteAway(groupId);
+      onJoinedBook?.(doc, groupId);
+      onClose();
+    } catch {
+      setError('Could not open your copy just now. Please try again.');
+    }
   }
 
   async function handleJoinWithFile(file: File) {
@@ -460,7 +532,7 @@ export function GroupSheet({
       }
       if (!(await reserveSeat())) return;
 
-      await saveKeyFromInvite(joinMeta.id);
+      await putInviteAway(joinMeta.id);
       setSavedGroupForDoc(doc.cts_hash, joinMeta.id);
       onJoinedBook?.(doc, joinMeta.id);
       onClose();
@@ -491,7 +563,7 @@ export function GroupSheet({
       if (fresh.cts_hash && doc.cts_hash !== fresh.cts_hash) {
         throw new Error('Downloaded manuscript does not match the current draft. Please try again.');
       }
-      await saveKeyFromInvite(joinMeta.id);
+      await putInviteAway(joinMeta.id);
       setSavedGroupForDoc(doc.cts_hash, joinMeta.id);
       onJoinedBook?.(doc, joinMeta.id);
       onClose();
@@ -525,12 +597,20 @@ export function GroupSheet({
     };
   }, [open, createdGroupId, inviteKey]);
 
+  useEffect(() => {
+    setInviteLine(createdGroupId ? keptInviteLine(createdGroupId) : '');
+  }, [createdGroupId]);
+
   const inviteUrl =
     createdGroup && inviteKey?.groupId === createdGroup.id && typeof window !== 'undefined'
       ? `${window.location.origin}${invitePath({
           groupId: createdGroup.id,
           token: createdGroup.invite_token ?? null,
           keyB64: inviteKey.keyB64,
+          personal:
+            profile && createdGroup.mode === 'byo_epub'
+              ? { from: profile.display_name, book: createdGroup.title, line: inviteLine }
+              : undefined,
         })}`
       : '';
 
@@ -614,6 +694,13 @@ export function GroupSheet({
     return [hostRow, ...members];
   }, [members, circleMeta]);
 
+  /** The words that go beside the link, as the sender would say them. */
+  function inviteMessage(): string {
+    const seat = `I saved you a seat in ${createdGroup?.title ?? 'my reading circle'}. Read it with me on Marge:`;
+    const line = inviteLine.trim();
+    return line ? `${line}\n\n${seat}` : seat;
+  }
+
   async function handleCopyInvite() {
     if (!inviteUrl) return;
     try {
@@ -628,8 +715,8 @@ export function GroupSheet({
   async function handleShareInvite() {
     if (!inviteUrl) return;
     const shareData = {
-      title: `Join ${createdGroup?.title ?? 'my reading circle'} on Marge`,
-      text: 'Read together with spoiler-safe margin notes.',
+      title: `Read ${createdGroup?.title ?? 'a book'} with me on Marge`,
+      text: inviteMessage(),
       url: inviteUrl,
     };
     if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
@@ -646,9 +733,7 @@ export function GroupSheet({
 
   function handleShareWhatsApp() {
     if (!inviteUrl) return;
-    const text = encodeURIComponent(
-      `Join ${createdGroup?.title ?? 'my reading circle'} on Marge: ${inviteUrl}`
-    );
+    const text = encodeURIComponent(`${inviteMessage()}\n${inviteUrl}`);
     window.open(`https://wa.me/?text=${text}`, '_blank', 'noopener,noreferrer');
   }
 
@@ -798,10 +883,24 @@ export function GroupSheet({
     <BottomSheet
       open={open}
       onClose={onClose}
-      title={isJoinMode ? 'Join Reading Circle' : 'Reading Circle & Share'}
+      title={
+        seatedDoc
+          ? 'Welcome back'
+          : personal && !inviteOver
+          ? `${personal.from} saved you a seat`
+          : isJoinMode
+            ? 'Join Reading Circle'
+            : 'Reading Circle & Share'
+      }
       subtitle={
         isJoinMode
-          ? joinMeta?.title ?? 'Verifying invite...'
+          ? joinMeta?.title ??
+            personal?.book ??
+            (inviteOver
+              ? 'This invite has ended'
+              : error
+                ? 'Not opened yet'
+                : 'Verifying invite...')
           : targetDoc?.title ?? 'Multiplayer margin notes'
       }
     >
@@ -834,6 +933,16 @@ export function GroupSheet({
           </div>
         )}
 
+        {isJoinMode && error && !joinMeta && !personal && !inviteOver && !joinLoading && (
+          <button
+            type="button"
+            onClick={() => setLoadAttempt((n) => n + 1)}
+            className="min-h-[44px] w-full rounded-xl bg-stone-900 px-4 text-sm font-medium text-white cursor-pointer"
+          >
+            Try again
+          </button>
+        )}
+
         {isJoinMode && storageWarning && (
           <div
             role="status"
@@ -846,9 +955,9 @@ export function GroupSheet({
           </div>
         )}
 
-        {isJoinMode && joinMeta && <CopyInviteForApp />}
+        {isJoinMode && !personal && joinMeta && <CopyInviteForApp />}
 
-        {!createdGroup && (!isJoinMode || joinMeta) &&
+        {!greeting && !createdGroup && (!isJoinMode || joinMeta) &&
           (profile && !editingProfile ? (
             <div className="flex items-center justify-between gap-2 rounded-xl border border-stone-200 bg-white/70 px-3.5 py-2.5 text-xs text-stone-800">
               <span className="flex min-w-0 items-center gap-2">
@@ -884,9 +993,33 @@ export function GroupSheet({
             </div>
           ))}
 
-        {isJoinMode ? (
+        {seatedDoc && joinGroupId ? (
+          <section className="space-y-4 rounded-2xl border border-stone-200 bg-white/80 p-5 text-stone-900">
+            <p className="text-sm leading-relaxed">
+              You already have a seat in this circle, and your copy of{' '}
+              <cite className="italic">{seatedDoc.title}</cite> is on your shelf.
+            </p>
+            <button
+              type="button"
+              onClick={() => void openSeatedCopy(seatedDoc, joinGroupId)}
+              className="min-h-[48px] w-full rounded-xl bg-stone-900 px-4 text-sm font-medium text-white cursor-pointer"
+            >
+              Open my copy
+            </button>
+          </section>
+        ) : greeting ? (
+          <>
+            <InviteWelcome
+              invite={greeting}
+              onAccept={() => setAnsweredInvite(joinGroupId ?? null)}
+            />
+            <CopyInviteForApp />
+          </>
+        ) : isJoinMode ? (
           joinLoading ? (
-            <p className="py-6 text-center text-sm opacity-70">Loading reading circle...</p>
+            <p role="status" className="py-6 text-center text-sm opacity-70">
+              {personal ? 'Finding your seat…' : 'Loading reading circle...'}
+            </p>
           ) : joinMeta ? (
             joinMeta.mode === 'author_beta' ? (
               <div className="space-y-3 rounded-2xl border border-stone-200 bg-white/80 p-4 text-stone-900">
@@ -981,7 +1114,7 @@ export function GroupSheet({
                       void reserveSeat()
                         .then(async (seated) => {
                           if (!seated) return;
-                          await saveKeyFromInvite(joinMeta.id);
+                          await putInviteAway(joinMeta.id);
                           setSavedGroupForDoc(matchingShelfDoc.cts_hash, joinMeta.id);
                           onJoinedBook?.(matchingShelfDoc, joinMeta.id);
                           onClose();
@@ -1075,6 +1208,35 @@ export function GroupSheet({
                       : 'Book Club'}
                   </span>
                 </div>
+                {createdGroup.mode === 'byo_epub' && (
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="invite-line"
+                      className="block text-sm font-medium text-stone-900"
+                    >
+                      Add a line for your friend{' '}
+                      <span className="font-normal text-stone-600">(optional)</span>
+                    </label>
+                    <textarea
+                      id="invite-line"
+                      rows={2}
+                      maxLength={MAX_INVITE_LINE}
+                      value={inviteLine}
+                      aria-describedby="invite-line-hint"
+                      placeholder="This one made me think of you."
+                      onChange={(e) => {
+                        setInviteLine(e.target.value);
+                        setCopied(false);
+                        keepInviteLine(createdGroup.id, e.target.value);
+                      }}
+                      className="w-full resize-none rounded-xl border border-stone-300 bg-white px-3 py-2.5 text-base text-stone-900"
+                    />
+                    <p id="invite-line-hint" className="text-xs leading-relaxed text-stone-600">
+                      The link opens with your name, the book and this line. Anyone you send it to
+                      can see them.
+                    </p>
+                  </div>
+                )}
                 <p className="text-xs text-stone-600">
                   Share this invite link with your reading circle:
                 </p>

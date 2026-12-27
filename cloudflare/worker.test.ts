@@ -101,6 +101,15 @@ describe('the server-hours limit', () => {
     expect(ctx.container.running).toBe(false);
   });
 
+  it('opens an invite for a reader without waking the server, and for a chat app with its preview', async () => {
+    const { ctx, visit } = await boot();
+    const reader = { headers: { 'sec-fetch-dest': 'document', 'user-agent': 'Mozilla/5.0 Chrome/140' } };
+    expect(await (await visit('/?join=circle-1&t=x', reader)).text()).toBe('page /');
+    expect(ctx.container.running).toBe(false);
+    await visit('/?join=circle-1&t=x', { headers: { 'user-agent': 'WhatsApp/2.24' } });
+    expect(ctx.container.running).toBe(true);
+  });
+
   it('still opens the app from a shared link while resting', async () => {
     const { ctx, server, visit } = await boot();
     await visit('/ws');

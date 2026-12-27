@@ -4,6 +4,7 @@ import { act, type ComponentProps } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { StoredDocumentWithProgress } from '../workers/rpcTypes';
+import { ApiError, getGroup, setSavedGroupForDoc } from '../workers/syncClient';
 import { GroupSheet } from './GroupSheet';
 
 const mocks = vi.hoisted(() => ({
@@ -119,6 +120,124 @@ it('takes no seat for a book that does not match, and says so', async () => {
   expect(document.body.textContent).toContain('Your seat is still free');
 });
 
+const press = async (label: string) => {
+  const found = [...document.querySelectorAll('button')].find((b) => b.textContent === label)!;
+  await act(async () => found.click());
+  await settle();
+};
+
+it('greets a friend by who asked them, and asks the server nothing until they answer', async () => {
+  vi.mocked(getGroup).mockClear();
+  window.history.replaceState(null, '', '/?join=circle-1#from=Ada&book=Jane+Eyre&line=Read+it+with+me.');
+  try {
+    await show({ joinGroupId: 'circle-1' });
+    const said = document.body.textContent;
+    expect(said).toContain('Ada saved you a seat');
+    expect(said).toContain('“Read it with me.”');
+    expect(getGroup).not.toHaveBeenCalled();
+    expect(document.querySelector('input[type="file"]')).toBeNull();
+
+    await press('Bring my copy');
+    expect(getGroup).toHaveBeenCalledTimes(1);
+    expect(mocks.putMember).not.toHaveBeenCalled();
+    mocks.signature = SIGNATURE;
+    await drop();
+    expect(mocks.putMember).toHaveBeenCalledTimes(1);
+    expect(joined).toHaveBeenCalledTimes(1);
+  } finally {
+    window.history.replaceState(null, '', '/');
+  }
+});
+
+it('keeps the welcome when the server cannot be reached, so the friend can try again', async () => {
+  window.history.replaceState(null, '', '/?join=circle-1#from=Ada&book=Jane+Eyre');
+  try {
+    vi.mocked(getGroup).mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    await show({ joinGroupId: 'circle-1' });
+    await press('Bring my copy');
+    expect(document.body.textContent).toContain('Ada saved you a seat');
+    expect(document.body.textContent).toContain('Check your connection');
+    await press('Bring my copy');
+    expect(document.body.textContent).not.toContain('Check your connection');
+    expect(document.querySelector('input[type="file"]')).not.toBeNull();
+  } finally {
+    window.history.replaceState(null, '', '/');
+  }
+});
+
+it('opens the book for a reader who already has a seat, without asking the server', async () => {
+  vi.mocked(getGroup).mockClear();
+  const doc = { cts_hash: 'mine', title: 'Jane Eyre' } as never;
+  setSavedGroupForDoc('mine', 'circle-1');
+  window.history.replaceState(null, '', '/?join=circle-1&t=tok#from=Ada&book=Jane+Eyre&line=Hi');
+  await show({ joinGroupId: 'circle-1', documents: [doc] });
+  expect(document.body.textContent).toContain('Welcome back');
+  expect(document.body.textContent).not.toContain('saved you a seat');
+  await press('Open my copy');
+  expect(joined).toHaveBeenCalledWith(doc, 'circle-1');
+  expect(getGroup).not.toHaveBeenCalled();
+  expect(mocks.putMember).not.toHaveBeenCalled();
+  expect(window.location.search + window.location.hash).toBe('');
+});
+
+it('clears the invite and what the friend wrote before the book opens', async () => {
+  mocks.signature = SIGNATURE;
+  window.history.replaceState(null, '', '/?join=circle-1&t=tok#from=Ada&book=Jane+Eyre&line=Hi');
+  let address = 'not opened';
+  joined.mockImplementation(() => void (address = window.location.search + window.location.hash));
+  await show({ joinGroupId: 'circle-1' });
+  await press('Bring my copy');
+  await drop();
+  expect(address).toBe('');
+});
+
+it('gives an older link a way to try again, and says when its circle has closed', async () => {
+  vi.mocked(getGroup).mockRejectedValueOnce(new TypeError('Failed to fetch'));
+  mocks.group = { ...mocks.group, archived_at: 1 };
+  await show({ joinGroupId: 'circle-1' });
+  await press('Try again');
+  expect(document.body.textContent).toContain('not taking new readers');
+  expect(document.body.textContent).toContain('This invite has ended');
+  expect(document.body.textContent).not.toContain('Try again');
+});
+
+it('says where to get a new link when this one was replaced', async () => {
+  mocks.signature = SIGNATURE;
+  mocks.putMember.mockRejectedValue(new ApiError('no', 403, 'INVALID_INVITE_TOKEN'));
+  await show({ joinGroupId: 'circle-1' });
+  await drop();
+  expect(document.body.textContent).toContain('Ask your friend for the new one');
+  expect(joined).not.toHaveBeenCalled();
+});
+
+it('promises no seat in a circle that has closed', async () => {
+  window.history.replaceState(null, '', '/?join=circle-1#from=Ada&book=Jane+Eyre');
+  try {
+    mocks.group = { ...mocks.group, archived_at: 1 };
+    await show({ joinGroupId: 'circle-1' });
+    await press('Bring my copy');
+    expect(document.body.textContent).toContain('not taking new readers');
+    expect(document.body.textContent).not.toContain('saved you a seat');
+    expect(document.querySelector('input[type="file"]')).toBeNull();
+  } finally {
+    window.history.replaceState(null, '', '/');
+  }
+});
+
+it('puts the sender’s line in the link, and keeps it for the next friend', async () => {
+  const typeLine = async (line: string) => {
+    const box = document.querySelector<HTMLTextAreaElement>('#invite-line')!;
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(box, line);
+    await act(async () => void box.dispatchEvent(new Event('input', { bubbles: true })));
+  };
+  await show({ activeGroupId: 'circle-1' });
+  await typeLine('You will love Jane.');
+  expect(link()).toMatch(/#from=Tunde&book=Jane\+Eyre&line=You\+will\+love\+Jane%2E$/);
+  await act(async () => root.render(null));
+  await show({ activeGroupId: 'circle-1' });
+  expect(link()).toContain('&line=You+will+love+Jane');
+});
+
 const link = () =>
   [...document.querySelectorAll<HTMLInputElement>('input[readonly]')].map((i) => i.value)[0];
 
@@ -126,7 +245,7 @@ it('puts the key of an encrypted circle in the link however late it is copied', 
   mocks.getGroupKey.mockResolvedValue('SECRETKEY');
   await show({ activeGroupId: 'circle-1' });
   expect(mocks.getGroupKey).toHaveBeenCalledWith({ group_id: 'circle-1' });
-  expect(link()).toMatch(/\/\?join=circle-1&t=tok#k=SECRETKEY$/);
+  expect(link()).toMatch(/\/\?join=circle-1&t=tok#k=SECRETKEY&from=Tunde&book=Jane\+Eyre$/);
 });
 
 it('shows no link, rather than one without its key, when the key cannot be read', async () => {
