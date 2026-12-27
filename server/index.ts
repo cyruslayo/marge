@@ -5,6 +5,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import * as webpush from 'web-push';
 import { WebSocket, WebSocketServer } from 'ws';
+import { invitePath } from '../src/core/inviteLink';
 import { matchMentionedMembers } from '../src/core/mentions';
 import { isCompleteAnchor, sanitizeContinuation } from '../src/core/passage';
 import { isDiscoverCategory } from '../src/core/discover';
@@ -1216,6 +1217,9 @@ export function createMargeServer(options: MargeServerOptions = {}) {
     return {
       entitlements: repo.resolveGroupEntitlements(groupId),
       archived_at: group?.archived_at ?? null,
+      set_down_at: group?.set_down_at ?? null,
+      /** So a reader on a new device can be let back into a Circle that takes no one new. */
+      has_seat: group != null && isMemberActor(group, actorId),
       blocked_join_requests: showBlocked
         ? repo.listJoinAttempts(groupId).map((attempt) => ({
             id: attempt.id,
@@ -1225,6 +1229,26 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           }))
         : [],
     };
+  }
+
+  /** The open Circles that fill a Free host's one slot, not counting any about to be set down. */
+  function circlesFillingSlot(host: UserRecord, settingDown: string[] = []): GroupRecord[] {
+    if (host.pro_expires_at != null && host.pro_expires_at > Date.now()) return [];
+    if (repo.countGroupsHostedBy(host.id) === 0) return [];
+    return repo
+      .listGroupsHostedBy(host.id)
+      .filter((group) => group.set_down_at == null && !settingDown.includes(group.id));
+  }
+
+  function sendCircleLimit(res: http.ServerResponse, open: GroupRecord[]): void {
+    sendJson(res, 403, {
+      error: 'Free accounts can host one active Circle. Upgrade for unlimited Circles.',
+      code: 'FREE_CIRCLE_LIMIT',
+      // An author's manuscript Circle cannot be set down, so there is nothing to offer.
+      open_circles: open.every((group) => group.mode === 'byo_epub')
+        ? open.map(({ id, title }) => ({ id, title }))
+        : [],
+    });
   }
 
   /** Pseudonymous per-reader telemetry key (never the raw user id). */
@@ -2920,6 +2944,8 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           is_public?: boolean;
           category?: string | null;
           description?: string | null;
+          /** The host's own Circles to set down as this one starts. */
+          set_down?: unknown;
         };
 
         if (
@@ -2970,15 +2996,17 @@ export function createMargeServer(options: MargeServerOptions = {}) {
         }
 
         const hostUserId = sessionUser?.id ?? body.host_user_id;
+        const settingDown = (Array.isArray(body.set_down) ? body.set_down : []).filter(
+          (id): id is string => {
+            const own = typeof id === 'string' ? repo.getGroup(id) : null;
+            return own?.mode === 'byo_epub' && isHostActor(own, sessionUser?.id ?? null);
+          }
+        );
         if (sessionUser) {
-          const isPro =
-            sessionUser.pro_expires_at != null && sessionUser.pro_expires_at > Date.now();
           // Free accounts get one active hosted Circle. Pro and Author Pass hosts are unlimited.
-          if (!isPro && repo.countGroupsHostedBy(sessionUser.id) >= 1) {
-            sendJson(res, 403, {
-              error: 'Free accounts can host one active Circle. Upgrade for unlimited Circles.',
-              code: 'FREE_CIRCLE_LIMIT',
-            });
+          const open = circlesFillingSlot(sessionUser, settingDown);
+          if (open.length > 0) {
+            sendCircleLimit(res, open);
             return;
           }
         }
@@ -3000,6 +3028,8 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           description: isPublic ? description : null,
         });
         if (group.author_epub_key) repo.claimBlobKey(group.author_epub_key, group.id);
+        // Only once the new Circle exists, so a failure leaves the old one open.
+        for (const oldId of settingDown) repo.setGroupDown(oldId, true);
 
         sendJson(res, 201, { ...group, ...groupAccessFields(group.id, req) });
         return;
@@ -3139,6 +3169,13 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           group.access_until <= Date.now()
         ) {
           sendJson(res, 403, { error: 'This beta cohort has closed', code: 'ACCESS_CLOSED' });
+          return;
+        }
+        if (!alreadyMember && !isHost && group.set_down_at != null) {
+          sendJson(res, 403, {
+            error: 'This Circle has set its book down and is not taking new readers',
+            code: 'CIRCLE_SET_DOWN',
+          });
           return;
         }
         // A rotated invite link requires the token. A never-rotated link stays backward
@@ -3281,7 +3318,7 @@ export function createMargeServer(options: MargeServerOptions = {}) {
         }
         if (isSelf && targetUserId === group.host_user_id) {
           sendJson(res, 403, {
-            error: 'The host must archive the Circle instead of leaving it',
+            error: 'You host this Circle, so set the book down instead of leaving',
             code: 'HOST_CANNOT_LEAVE',
           });
           return;
@@ -3411,6 +3448,119 @@ export function createMargeServer(options: MargeServerOptions = {}) {
           })(),
           ...groupAccessFields(group.id, req),
         });
+        return;
+      }
+
+      // POST /api/groups/:id/set-down: the host frees their slot, and everyone reads on.
+      const setDownMatch = pathname.match(/^\/api\/groups\/([^/]+)\/set-down$/);
+      if (method === 'POST' && setDownMatch) {
+        const groupId = decodeURIComponent(setDownMatch[1]);
+        const group = repo.getGroup(groupId);
+        if (!group) {
+          sendJson(res, 404, { error: 'Group not found' });
+          return;
+        }
+        const sessionUser = userFromRequest(req);
+        if (!sessionUser || !isHostActor(group, sessionUser.id)) {
+          sendJson(res, 403, {
+            error: 'Only the Circle host can set the book down',
+            code: 'HOST_ONLY',
+          });
+          return;
+        }
+        if (circleRhythmArchived(res, group)) return;
+        if (group.mode !== 'byo_epub') {
+          sendJson(res, 400, { error: 'Only a book club can be set down', code: 'NOT_A_BOOK_CLUB' });
+          return;
+        }
+        const raw = await readRawBody(req);
+        const down = (JSON.parse(raw.toString('utf8') || '{}') as { down?: unknown }).down !== false;
+        if (!down && group.set_down_at != null) {
+          const open = circlesFillingSlot(sessionUser);
+          if (open.length > 0) {
+            sendCircleLimit(res, open);
+            return;
+          }
+        }
+        const updated = repo.setGroupDown(groupId, down);
+        sendJson(res, 200, { ok: true, set_down_at: updated?.set_down_at ?? null });
+        return;
+      }
+
+      // POST /api/groups/:id/next: a reader tells friends from this Circle about one they started.
+      // It is this Circle's news, because this is the Circle their apps already watch.
+      const nextMatch = pathname.match(/^\/api\/groups\/([^/]+)\/next$/);
+      if (method === 'POST' && nextMatch) {
+        const groupId = decodeURIComponent(nextMatch[1]);
+        const raw = await readRawBody(req);
+        const body = JSON.parse(raw.toString('utf8') || '{}') as {
+          group_id?: unknown;
+          user_ids?: unknown;
+        };
+        const group = repo.getGroup(groupId);
+        const next = typeof body.group_id === 'string' ? repo.getGroup(body.group_id) : null;
+        if (!group || !next || group.id === next.id) {
+          sendJson(res, 404, { error: 'Group not found' });
+          return;
+        }
+        const actorId = sessionActorId(req);
+        if (!actorId || !isMemberActor(group, actorId) || !isHostActor(next, actorId)) {
+          sendJson(res, 403, {
+            error: 'Only a reader of this Circle can ask it into one they host',
+            code: 'NOT_A_MEMBER',
+          });
+          return;
+        }
+        if (
+          group.mode !== 'byo_epub' ||
+          next.mode !== 'byo_epub' ||
+          next.archived_at != null ||
+          next.set_down_at != null
+        ) {
+          sendJson(res, 400, { error: 'That Circle is not taking readers', code: 'NOT_OPEN' });
+          return;
+        }
+        const members = repo.listMembers(groupId);
+        const self = members.find((member) => member.user_id === actorId);
+        const from =
+          (self && memberDisplayName(self)) ||
+          repo.getUserById(actorId)?.display_name?.trim() ||
+          'A friend';
+        const url = invitePath({
+          groupId: next.id,
+          token: next.invite_token,
+          keyB64: null,
+          personal: { from, book: next.title, line: null },
+        });
+        const blockedByMe = repo.listBlockedUserIds(actorId);
+        // Whoever is left out is not explained: a block must not show.
+        const told = [...new Set(Array.isArray(body.user_ids) ? body.user_ids : [])]
+          .slice(0, 50)
+          .filter(
+            (id): id is string =>
+              typeof id === 'string' &&
+              id !== actorId &&
+              (id === group.host_user_id || members.some((member) => member.user_id === id)) &&
+              // A guest has no inbox.
+              repo.getUserById(id) != null &&
+              !blockedByMe.includes(id) &&
+              !repo.listBlockedUserIds(id).includes(actorId)
+          );
+        for (const id of told) {
+          const asked = repo
+            .listNotifications(id, 50)
+            .notifications.some((n) => n.kind === 'next_book' && n.group_id === next.id);
+          if (asked || repo.isMember(next.id, id)) continue;
+          dispatchNotification(id, {
+            kind: 'next_book',
+            title: `${from} saved you a seat in ${next.title}`,
+            body: 'Bring your own copy, and read this one together too.',
+            url,
+            groupId: next.id,
+          });
+        }
+        if (told.length > 0) markCircleNews(res);
+        sendJson(res, 200, { ok: true, told });
         return;
       }
 
@@ -3658,7 +3808,11 @@ export function createMargeServer(options: MargeServerOptions = {}) {
             const entitlements = repo.resolveGroupEntitlements(groupId);
             const members = repo.listMembers(groupId);
             const alreadyMember = members.some((m) => m.user_id === effectiveUserId);
-            if (!entitlements || alreadyMember || members.length < entitlements.maxMembers) {
+            const hasRoom =
+              progressGroup.set_down_at == null || isHostActor(progressGroup, effectiveUserId)
+                ? !entitlements || members.length < entitlements.maxMembers
+                : false;
+            if (alreadyMember || hasRoom) {
               repo.upsertMember(groupId, effectiveUserId, {
                 display_name: body.display_name ?? null,
                 color: body.color ?? null,

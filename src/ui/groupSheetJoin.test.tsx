@@ -11,6 +11,9 @@ const mocks = vi.hoisted(() => ({
   getGroupKey: vi.fn(),
   putMember: vi.fn(),
   archiveGroup: vi.fn(),
+  createGroup: vi.fn(),
+  setGroupDown: vi.fn(),
+  askIntoNextBook: vi.fn(),
   signature: [] as number[],
   group: {} as Record<string, unknown>,
 }));
@@ -40,6 +43,9 @@ vi.mock('../workers/syncClient', async (original) => ({
   ]),
   putMember: mocks.putMember,
   archiveGroup: mocks.archiveGroup,
+  createGroup: mocks.createGroup,
+  setGroupDown: mocks.setGroupDown,
+  askIntoNextBook: mocks.askIntoNextBook,
 }));
 vi.mock('./circleRhythmClient', async (original) => ({
   ...(await original<typeof import('./circleRhythmClient')>()),
@@ -255,7 +261,8 @@ it('shows no link, rather than one without its key, when the key cannot be read'
   expect(document.body.textContent).toContain('Could not prepare the invite link');
 });
 
-it('keeps the margin and the names when the host archives the circle', async () => {
+it('keeps the margin and the names when an author archives their circle', async () => {
+  mocks.group = { ...mocks.group, mode: 'author_beta' };
   window.localStorage.setItem('marge:doc-group:book', 'circle-1');
   await show({
     activeGroupId: 'circle-1',
@@ -270,4 +277,115 @@ it('keeps the margin and the names when the host archives the circle', async () 
   expect(mocks.archiveGroup).toHaveBeenCalledTimes(1);
   expect(keptCircles('book')).toEqual(['circle-1']);
   expect(keptRoster('book').ada.display_name).toBe('Ada');
+});
+
+/** A circle this device is in, as it was last remembered. */
+function remember(id: string, book: string, roster: Record<string, string>, meta = {}) {
+  window.localStorage.setItem(`marge:doc-group:${book}`, id);
+  window.localStorage.setItem(
+    `marge:circle-visit:${id}`,
+    JSON.stringify({
+      at: 5,
+      roster: Object.fromEntries(
+        Object.entries(roster).map(([who, name]) => [who, { display_name: name, color: '#B45309' }])
+      ),
+      meta: { id, title: book, mode: 'byo_epub', created_at: 1, ...meta },
+    })
+  );
+}
+const next = { cts_hash: 'next', title: 'Persuasion', shingle_signature: [] } as unknown as StoredDocumentWithProgress;
+const host = { user: { id: 'me' }, entitlements: { max_circle_members: 3 } } as never;
+const tick = async (name: string) => {
+  const label = [...document.querySelectorAll('label')].find((l) => l.textContent?.includes(name))!;
+  await act(async () => label.querySelector('input')!.click());
+};
+
+it('sets a book down without taking anyone’s seat or margin, and picks it back up', async () => {
+  window.localStorage.setItem('marge:doc-group:book', 'circle-1');
+  mocks.setGroupDown.mockResolvedValueOnce({ ok: true, set_down_at: 9 });
+  await show({ activeGroupId: 'circle-1', targetDoc: { cts_hash: 'book', title: 'Jane Eyre' } as never });
+  await press('Set this book down');
+  expect(mocks.setGroupDown).not.toHaveBeenCalled();
+  await press('Yes, set it down');
+  expect(document.body.textContent).toContain('This book is set down');
+  expect(link()).toBeUndefined();
+  const { friendsBetweenBooks } = await import('./circleMemory');
+  expect(friendsBetweenBooks('me')?.friends.map((f) => f.name)).toEqual(['Ada']);
+  expect(window.localStorage.getItem('marge:doc-group:book')).toBe('circle-1');
+  expect(document.body.textContent).not.toContain('Archive');
+
+  mocks.setGroupDown.mockRejectedValueOnce(
+    new ApiError('no', 403, 'FREE_CIRCLE_LIMIT', { open_circles: [{ id: 'x', title: 'Emma' }] })
+  );
+  await press('Pick it back up');
+  expect(document.body.textContent).toContain('You’re hosting Emma now');
+  mocks.setGroupDown.mockResolvedValueOnce({ ok: true, set_down_at: null });
+  await press('Pick it back up');
+  expect(link()).toContain('join=circle-1');
+});
+
+it('asks only the friends who were chosen, and says who needs the link', async () => {
+  remember('old', 'Emma', { ada: 'Ada', bola: 'Bola', chika: 'Chika', me: 'Tunde' });
+  mocks.createGroup.mockReset().mockResolvedValue({ ...mocks.group, created_at: 2 });
+  mocks.askIntoNextBook.mockReset().mockResolvedValue(['ada']);
+  await show({ targetDoc: next, me: host });
+  const boxes = () => [...document.querySelectorAll<HTMLInputElement>('fieldset input')];
+  expect(boxes().map((b) => b.checked)).toEqual([false, false, false]);
+  await tick('Ada');
+  await tick('Bola');
+  expect(boxes().map((b) => b.disabled)).toEqual([false, false, true]);
+  await press('Start, and ask Ada and Bola');
+  expect(mocks.askIntoNextBook).toHaveBeenCalledWith('old', 'circle-1', ['ada', 'bola']);
+  expect(document.body.textContent).toContain('Ada will find your invite on their shelf.');
+  expect(document.body.textContent).toContain('could not reach Bola');
+});
+
+it('never asks anyone into an encrypted circle, whose key only the link carries', async () => {
+  remember('old', 'Emma', { ada: 'Ada' });
+  mocks.createGroup.mockReset().mockResolvedValue({ ...mocks.group, created_at: 2 });
+  mocks.askIntoNextBook.mockReset();
+  await show({ targetDoc: next, me: host });
+  await tick('Ada');
+  await tick('End-to-end encrypted');
+  await press('Create Circle & Get Invite Link');
+  expect(mocks.createGroup).toHaveBeenCalledTimes(1);
+  expect(mocks.askIntoNextBook).not.toHaveBeenCalled();
+});
+
+it('offers a free host to set the last book down, in one step', async () => {
+  remember('old', 'Emma', { ada: 'Ada' });
+  mocks.createGroup
+    .mockReset()
+    .mockRejectedValueOnce(
+      new ApiError('no', 403, 'FREE_CIRCLE_LIMIT', { open_circles: [{ id: 'old', title: 'Emma' }] })
+    )
+    .mockResolvedValue({ ...mocks.group, created_at: 2 });
+  mocks.askIntoNextBook.mockReset().mockResolvedValue(['ada']);
+  await show({ targetDoc: next, me: host });
+  await tick('Ada');
+  await press('Start, and ask Ada');
+  expect(document.body.textContent).toContain('You’re still hosting Emma.');
+  await press('Set it down and start this one');
+  expect(mocks.createGroup).toHaveBeenLastCalledWith(expect.objectContaining({ set_down: ['old'] }));
+  expect(mocks.askIntoNextBook).toHaveBeenCalledTimes(1);
+  expect(window.localStorage.getItem('marge:doc-group:Emma')).toBe('old');
+});
+
+it('lets a seated reader back into a circle whose book is set down, and no one new', async () => {
+  mocks.group = { ...mocks.group, set_down_at: 1, has_seat: false };
+  await show({ joinGroupId: 'circle-1' });
+  expect(document.body.textContent).toContain('not taking new readers');
+  await act(async () => root.render(null));
+  mocks.group = { ...mocks.group, has_seat: true };
+  await show({ joinGroupId: 'circle-1' });
+  expect(document.querySelector('input[type="file"]')).not.toBeNull();
+});
+
+it('asks the last circle’s friends once the reader has said yes to them', async () => {
+  remember('old', 'Emma', { ada: 'Ada' }, { set_down_at: 5 });
+  mocks.createGroup.mockReset().mockResolvedValue({ ...mocks.group, created_at: 2 });
+  mocks.askIntoNextBook.mockReset().mockResolvedValue(['ada']);
+  await show({ targetDoc: next, me: host, askAlong: true });
+  await press('Start, and ask Ada');
+  expect(mocks.askIntoNextBook).toHaveBeenCalledWith('old', 'circle-1', ['ada']);
 });

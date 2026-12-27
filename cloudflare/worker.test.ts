@@ -195,7 +195,11 @@ describe('the server-hours limit', () => {
     const joined = await marker('b');
     expect(joined).not.toBe('');
     await visit('/api/groups/b', { method: 'DELETE' });
-    expect(await marker('b')).not.toBe(joined);
+    const archived = await marker('b');
+    expect(archived).not.toBe(joined);
+    // Asked into a friend's next book: the news belongs to the Circle they already share.
+    await visit('/api/groups/b/next', note);
+    expect(await marker('b')).not.toBe(archived);
     ctx.headers = {};
 
     await server.stop();

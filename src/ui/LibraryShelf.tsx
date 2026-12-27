@@ -63,6 +63,7 @@ import {
   ViewMenu,
 } from './LibraryToolbar';
 import { loadSampleBook } from './sampleBook';
+import { NextBookCard } from './NextBook';
 import { FULL_VISIT_MS, isRecent, keepArchivedMargin, readMarkers, sameMarkers } from './circleMemory';
 import { isFresh, readSavedAnswer, saveAnswer } from './savedAnswer';
 import { CircleIndicator } from './CircleIndicator';
@@ -73,7 +74,7 @@ import { jaccardSimilarity } from '../core/textNormalize';
 import { StorageBanner } from './StorageBanner';
 import { UndoToast } from './UndoToast';
 import { InviteLinkSheet } from './InviteLinkSheet';
-import type { InviteLink } from '../core/inviteLink';
+import { type InviteLink, readInvite } from '../core/inviteLink';
 import { usePwaInstall } from './usePwaInstall';
 
 const CommonplaceSheet = lazy(() =>
@@ -401,6 +402,8 @@ export function LibraryShelf({
     },
     [onOpenBook, onOpenBookAtBlock]
   );
+  /** Friends from another circle asking this reader into their next book. */
+  const [nextBooks, setNextBooks] = useState<AppNotification[]>([]);
   const circleIdsRef = useRef<string[]>([]);
   circleIdsRef.current = [...new Set([...circles.values()].map((c) => c.groupId))]
     .filter((id) => id !== 'local-circle')
@@ -412,12 +415,14 @@ export function LibraryShelf({
     inboxWasOpen.current = notificationsOpen;
     if (!me?.user) {
       setUnreadNotifications(0);
+      setNextBooks([]);
       return;
     }
     let cancelled = false;
     const key = `marge:unread:${me.user.id}`;
     const saved = readSavedAnswer<number>(key);
     if (saved) setUnreadNotifications(saved.value);
+    setNextBooks(readSavedAnswer<AppNotification[]>(`${key}:next-books`)?.value ?? []);
     const refresh = () => {
       const last = readSavedAnswer<number>(key);
       if (!inboxClosed && isFresh(last)) return;
@@ -444,7 +449,11 @@ export function LibraryShelf({
           // Count only what the inbox shows, so hidden kinds never inflate the bell.
           const unread = countVisibleUnread(list.notifications);
           saveAnswer(key, unread);
-          if (!cancelled) setUnreadNotifications(unread);
+          const asked = list.notifications.filter((item) => item.kind === 'next_book').slice(0, 5);
+          saveAnswer(`${key}:next-books`, asked);
+          if (cancelled) return;
+          setUnreadNotifications(unread);
+          setNextBooks(asked);
         })
         .catch(() => {
           // Offline: keep the last badge count.
@@ -1059,6 +1068,11 @@ export function LibraryShelf({
       );
       return;
     }
+    const invite = readInvite(target);
+    if (invite && onJoinInvite) {
+      onJoinInvite(invite);
+      return;
+    }
     const hash = target.hash;
     if (hash === '#notes') {
       onOpenNotes?.(null);
@@ -1256,6 +1270,8 @@ export function LibraryShelf({
           selecting ? 'pb-40 sm:pb-28' : 'pb-24 sm:pb-12'
         }`}
       >
+        <NextBookCard asked={nextBooks} onOpen={openNotification} />
+
         {blockedJoinRequest && (
           <section className="flex flex-col gap-3 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3.5 text-sm text-amber-950 sm:flex-row sm:items-center sm:justify-between">
             <p className="leading-relaxed">

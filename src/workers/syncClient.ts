@@ -34,6 +34,10 @@ export interface GroupMeta {
   invite_token?: string | null;
   /** Epoch ms when the host archived the Circle. */
   archived_at?: number | null;
+  /** Epoch ms when the host set the book down: no new readers, and everyone in it reads on. */
+  set_down_at?: number | null;
+  /** Whether the server knows this reader as one of the Circle's own. */
+  has_seat?: boolean;
   /** Live manuscript revision for author_beta Circles; null for legacy/byo_epub. */
   current_revision?: {
     id: number;
@@ -66,6 +70,8 @@ export interface CreateGroupRequest {
   is_public?: boolean;
   category?: string | null;
   description?: string | null;
+  /** The host's own Circles to set down as this one starts. */
+  set_down?: string[];
 }
 
 export interface SyncedAnnotationWire extends Omit<Annotation, 'waveform_peaks'> {
@@ -334,6 +340,21 @@ export function setSavedGroupForDoc(ctsHash: string, groupId: string): void {
   } catch {
     // Ignore storage quota errors
   }
+}
+
+/** Every circle a book on this device is shared with. */
+export function savedGroupIds(): string[] {
+  const ids = new Set<string>();
+  try {
+    for (let i = 0; i < window.localStorage.length; i++) {
+      const key = window.localStorage.key(i);
+      const id = key?.startsWith(DOC_GROUP_KEY_PREFIX) ? window.localStorage.getItem(key) : null;
+      if (id && id !== 'local-circle') ids.add(id);
+    }
+  } catch {
+    // Storage unavailable: no circles are known here.
+  }
+  return [...ids];
 }
 
 /** Forgets the circle a removed book belonged to. Nothing is sent to the group server. */
@@ -1800,6 +1821,7 @@ export interface GroupSummary {
   new_annotation_count: number;
   entitlements?: GroupEntitlements | null;
   archived_at?: number | null;
+  set_down_at?: number | null;
   blocked_join_requests?: BlockedJoinRequest[];
 }
 
@@ -1976,6 +1998,37 @@ export async function archiveGroup(
     `/api/groups/${encodeURIComponent(groupId)}`,
     { method: 'DELETE', credentials: 'include' }
   );
+}
+
+/** Host-only: sets the book down, which frees a Free-plan slot, or picks it back up. */
+export async function setGroupDown(
+  groupId: string,
+  down: boolean
+): Promise<{ ok: boolean; set_down_at: number | null }> {
+  return fetchJson(`/api/groups/${encodeURIComponent(groupId)}/set-down`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+    body: JSON.stringify({ down }),
+  });
+}
+
+/** Asks friends from one Circle into another this reader hosts. Answers with who was told. */
+export async function askIntoNextBook(
+  fromGroupId: string,
+  groupId: string,
+  userIds: string[]
+): Promise<string[]> {
+  const { told } = await fetchJson<{ told: string[] }>(
+    `/api/groups/${encodeURIComponent(fromGroupId)}/next`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify({ group_id: groupId, user_ids: userIds }),
+    }
+  );
+  return told;
 }
 
 const NOTES_SEEN_PREFIX = 'marge:notes-seen:';

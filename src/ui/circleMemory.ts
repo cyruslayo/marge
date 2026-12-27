@@ -1,9 +1,12 @@
 /** What this device remembers about its circles, so the server need not be asked again. */
 import {
+  circleAuthorId,
   clearSavedGroupForDoc,
   fetchCircleNews,
+  getOwnUserIds,
   type GroupMeta,
   type Roster,
+  savedGroupIds,
 } from '../workers/syncClient';
 
 const VISIT_PREFIX = 'marge:circle-visit:';
@@ -57,6 +60,56 @@ export function rememberVisit(groupId: string, patch: Partial<CircleVisit>): voi
 
 export function isRecent(at: number, within: number, now = Date.now()): boolean {
   return now - at >= 0 && now - at < within;
+}
+
+/** Someone this reader already shares a book with. */
+export interface CircleFriend {
+  id: string;
+  name: string;
+  color: string;
+  /** The circle they share, and its book. */
+  groupId: string;
+  book: string | null;
+}
+
+function friendsIn(groupId: string, userId: string): CircleFriend[] {
+  const { roster, meta } = readVisit(groupId);
+  if (meta?.mode === 'author_beta') return [];
+  const own = new Set([userId, circleAuthorId(groupId, userId), ...getOwnUserIds()]);
+  return Object.entries(roster)
+    .filter(([id]) => !own.has(id))
+    .map(([id, { display_name: name, color }]) => ({
+      id,
+      name,
+      color,
+      groupId,
+      book: meta?.title ?? null,
+    }));
+}
+
+/** Everyone in this reader's circles, latest circle first, as this device last knew them. */
+export function circleFriends(userId: string): CircleFriend[] {
+  const seen = new Set<string>();
+  return savedGroupIds()
+    .sort((a, b) => readVisit(b).at - readVisit(a).at)
+    .flatMap((id) => friendsIn(id, userId))
+    .filter(({ id }) => !seen.has(id) && !!seen.add(id));
+}
+
+/** Keeps what a circle's own screen learned, without the invite, which is never needed later. */
+export function rememberMeta(meta: GroupMeta): void {
+  rememberVisit(meta.id, { meta: { ...meta, invite_token: null, author_epub_key: null } });
+}
+
+/** The people whose last book together was set down, until any newer circle starts. */
+export function friendsBetweenBooks(userId: string): { setDownAt: number; friends: CircleFriend[] } | null {
+  // By when each began: one is often set down just after the next has started.
+  const last = savedGroupIds()
+    .flatMap((id) => readVisit(id).meta ?? [])
+    .sort((a, b) => b.created_at - a.created_at)[0];
+  if (last?.set_down_at == null) return null;
+  const friends = friendsIn(last.id, userId);
+  return friends.length > 0 ? { setDownAt: last.set_down_at, friends } : null;
 }
 
 /** Archived circles whose notes stay in the margin of this book. */

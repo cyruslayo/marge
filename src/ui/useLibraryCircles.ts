@@ -198,7 +198,8 @@ export function useLibraryCircles(documents: StoredDocumentWithProgress[]): Circ
     if (!groupId) continue;
     const summary = summaries[groupId];
     if (!summary) continue;
-    const archived = summary.archived_at != null;
+    // More seats would not let anyone into a circle that has finished or set its book down.
+    const closed = summary.archived_at != null || summary.set_down_at != null;
 
     const onlineIds = new Set(summary.online_user_ids);
     circles.set(doc.cts_hash, {
@@ -214,7 +215,7 @@ export function useLibraryCircles(documents: StoredDocumentWithProgress[]): Circ
       othersOnline: [...onlineIds].filter((userId) => !ownIds.has(userId)).length,
       newNotes: summary.new_annotation_count,
       archivedAt: summary.archived_at ?? null,
-      blockedJoinRequests: archived ? [] : (summary.blocked_join_requests ?? []),
+      blockedJoinRequests: closed ? [] : (summary.blocked_join_requests ?? []),
     });
   }
   return circles;

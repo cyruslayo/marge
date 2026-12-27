@@ -9,6 +9,7 @@ import type { StorageMode, StoredDocumentWithProgress } from '../workers/rpcType
 import {
   ApiError,
   archiveGroup,
+  askIntoNextBook,
   clearSavedGroupForDoc,
   createGroup,
   downloadBlob,
@@ -26,6 +27,7 @@ import {
   rosterFromMembers,
   rotateGroupInvite,
   saveRevisionBlocks,
+  setGroupDown,
   setSavedGroupForDoc,
   uploadBlob,
 } from '../workers/syncClient';
@@ -38,7 +40,16 @@ import {
 } from './circleRhythmClient';
 import { BringMargin } from './BringMargin';
 import { InviteWelcome } from './InviteWelcome';
-import { keepArchivedMargin } from './circleMemory';
+import { AskFriends, names, SetDownSection } from './NextBook';
+import {
+  circleFriends,
+  type CircleFriend,
+  friendsBetweenBooks,
+  keepArchivedMargin,
+  readVisit,
+  rememberMeta,
+  rememberVisit,
+} from './circleMemory';
 import { setTelemetryConsent } from './useReadingTelemetry';
 import { BottomSheet } from './BottomSheet';
 import { CopyInviteForApp } from './CopyInviteForApp';
@@ -53,6 +64,8 @@ interface GroupSheetProps {
   targetDoc?: StoredDocumentWithProgress | null;
   activeGroupId?: string | null;
   joinGroupId?: string | null;
+  /** The reader has just said yes to reading this one with their last circle. */
+  askAlong?: boolean;
   /** Where the library can be saved. A non-OPFS reader gets an invite preview, not a dead link. */
   storageMode?: StorageMode | null;
   onGroupCreated?: (group: GroupMeta) => void;
@@ -72,6 +85,18 @@ interface GroupSheetProps {
 }
 
 const MATCH_THRESHOLD = 0.85;
+
+/** An answer to a tap should not open below the fold. */
+function bringIntoView(element: HTMLElement | null): void {
+  element?.scrollIntoView?.({ block: 'nearest' });
+}
+
+/** The circles in the way of a Free host starting another, when setting them down would help. */
+function circlesInTheWay(err: unknown): { id: string; title: string }[] {
+  if (!(err instanceof ApiError) || err.code !== 'FREE_CIRCLE_LIMIT') return [];
+  const open = (err.body as { open_circles?: { id: string; title: string }[] } | null)?.open_circles;
+  return Array.isArray(open) ? open : [];
+}
 
 const INVITE_LINE_KEY = 'marge:invite-line:';
 function keepInviteLine(groupId: string, line: string): void {
@@ -120,6 +145,7 @@ export function GroupSheet({
   targetDoc,
   activeGroupId,
   joinGroupId,
+  askAlong = false,
   storageMode,
   onGroupCreated,
   onGroupCleared,
@@ -153,6 +179,12 @@ export function GroupSheet({
   const [membersLoading, setMembersLoading] = useState(false);
   const [kickTarget, setKickTarget] = useState<string | null>(null);
   const [confirmArchive, setConfirmArchive] = useState(false);
+  /** Friends from other circles, as this device knows them, and the ones being asked along. */
+  const [friends, setFriends] = useState<CircleFriend[]>([]);
+  const [asking, setAsking] = useState<ReadonlySet<string>>(() => new Set());
+  const [askedNote, setAskedNote] = useState<string | null>(null);
+  /** A Free host's open circles, when one has to be set down first. */
+  const [inTheWay, setInTheWay] = useState<{ id: string; title: string }[]>([]);
   const [circleBusy, setCircleBusy] = useState<string | null>(null);
   // "Finish by" is the reading plan's target date (saved through the plan API).
   const [finishBy, setFinishBy] = useState<string | null>(null);
@@ -177,6 +209,7 @@ export function GroupSheet({
   const joinFileRef = useRef<HTMLInputElement | null>(null);
 
   const isJoinMode = Boolean(joinGroupId);
+  const seatsToOffer = Math.max(1, (me?.entitlements.max_circle_members ?? 3) - 1);
   /** Who sent this invite, when the link says so. Read once: joining cleans the address. */
   const personal = useMemo(() => {
     const invite = typeof window === 'undefined' ? null : readInvite(window.location);
@@ -204,11 +237,16 @@ export function GroupSheet({
       setJoinFull(null);
       setKickTarget(null);
       setConfirmArchive(false);
+      setAskedNote(null);
+      setInTheWay([]);
       setListInDiscover(false);
       setDiscoverDescription('');
       return;
     }
     setJoinFull(null);
+    setFriends(joinGroupId ? [] : circleFriends(userId));
+    const along = askAlong ? friendsBetweenBooks(userId)?.friends ?? [] : [];
+    setAsking(new Set(along.slice(0, seatsToOffer).map(({ id }) => id)));
     if (joinGroupId && greetingOpen) return;
     if (joinGroupId) {
       setJoinLoading(true);
@@ -217,9 +255,16 @@ export function GroupSheet({
       setInviteOver(false);
       getGroup(joinGroupId)
         .then((meta) => {
-          if (meta.archived_at == null) return setJoinMeta(meta);
+          const closed = meta.set_down_at != null && !meta.has_seat;
+          if (meta.archived_at == null && !closed) return setJoinMeta(meta);
           setInviteOver(true);
-          setError('This circle has finished reading, so it is not taking new readers.');
+          setError(
+            meta.archived_at != null
+              ? 'This circle has finished reading, so it is not taking new readers.'
+              : `This book has been set down, so the circle is not taking new readers.${
+                  me?.user ? '' : ' Already have a seat? Sign in, then open this link again.'
+                }`
+          );
         })
         .catch((err) => {
           if (err instanceof ApiError && err.status === 404) {
@@ -314,7 +359,31 @@ export function GroupSheet({
     return { doc, ingested };
   }
 
-  async function handleCreateGroup() {
+  /** Asks the chosen friends in, each through the circle they share. Never undoes the new circle. */
+  async function askFriends(group: GroupMeta, chosen: CircleFriend[]) {
+    const byCircle = new Map<string, string[]>();
+    for (const { groupId, id } of chosen) {
+      byCircle.set(groupId, [...(byCircle.get(groupId) ?? []), id]);
+    }
+    const answers = await Promise.all(
+      [...byCircle].map(([from, ids]) => askIntoNextBook(from, group.id, ids).catch(() => []))
+    );
+    const told = new Set(answers.flat());
+    const asked = chosen.filter(({ id }) => told.has(id));
+    const missed = chosen.filter(({ id }) => !told.has(id));
+    setAskedNote(
+      [
+        asked.length > 0 && `${names(asked)} will find your invite on their shelf.`,
+        missed.length > 0 &&
+          `Marge could not reach ${names(missed)}, so send them the link yourself.`,
+      ]
+        .filter(Boolean)
+        .join(' ')
+    );
+  }
+
+  /** `settingDown` are the reader's open circles to set down as this one starts. */
+  async function handleCreateGroup(settingDown: string[] = []) {
     if (!targetDoc) return;
     if (!profile) {
       setError('Add your name in this circle first.');
@@ -384,7 +453,14 @@ export function GroupSheet({
         is_public: discoverOn,
         category: discoverOn ? discoverCategory : null,
         description: discoverOn ? discoverDescription.trim() || null : null,
+        ...(settingDown.length > 0 ? { set_down: settingDown } : {}),
       });
+      for (const id of settingDown) {
+        const { meta } = readVisit(id);
+        if (meta) rememberMeta({ ...meta, set_down_at: Date.now() });
+      }
+      rememberMeta(group);
+      setInTheWay([]);
       if (useE2ee) {
         const { keyB64 } = await generateGroupKey();
         if (typeof storageClient.saveGroupKey === 'function') {
@@ -420,11 +496,17 @@ export function GroupSheet({
       }
       setCreatedGroup(group);
       onGroupCreated?.(group);
+      // The key of an encrypted Circle travels only in the link, so nobody is asked without it.
+      const chosen = useE2ee ? [] : friends.filter(({ id }) => asking.has(id));
+      if (chosen.length > 0) await askFriends(group, chosen);
       // Pick up the new Circle's entitlements and any demand-pull requests.
       void getGroup(group.id)
         .then((fresh) => setCreatedGroup(fresh))
         .catch(() => {});
     } catch (err) {
+      const open = circlesInTheWay(err);
+      setInTheWay(open);
+      if (open.length > 0) return;
       setError(err instanceof Error ? err.message : 'Failed to create reading circle');
     } finally {
       setCreating(false);
@@ -471,6 +553,11 @@ export function GroupSheet({
       ) {
         throw new Error(
           `This invite link has been replaced. Ask ${personal?.from ?? 'your friend'} for the new one. Your copy is safe on your shelf.`
+        );
+      }
+      if (err instanceof ApiError && err.code === 'CIRCLE_SET_DOWN') {
+        throw new Error(
+          'This circle has just set its book down, so it is not taking new readers. Your copy is safe on your shelf.'
         );
       }
       throw err;
@@ -615,12 +702,15 @@ export function GroupSheet({
       : '';
 
   const circleMeta = createdGroup ?? joinMeta;
-  const blockedJoinRequest = circleMeta?.blocked_join_requests?.[0] ?? null;
+  // More seats would not help a circle that takes no one new.
+  const blockedJoinRequest =
+    circleMeta?.set_down_at == null ? circleMeta?.blocked_join_requests?.[0] ?? null : null;
   const isGuest = !me?.user;
   const guestHostingLocked = !isJoinMode && !createdGroup && isGuest;
 
   const sharedCircleId = !isJoinMode ? createdGroup?.id ?? null : null;
   const circleArchived = Boolean(createdGroup?.archived_at);
+  const circleSetDown = createdGroup?.set_down_at != null;
 
   // The roster belongs to the active Circle; refresh it whenever the sheet opens.
   useEffect(() => {
@@ -633,6 +723,8 @@ export function GroupSheet({
     fetchGroupMembers(sharedCircleId)
       .then((list) => {
         if (active) setMembers(list);
+        // So these friends can be asked along when the next book starts.
+        rememberVisit(sharedCircleId, { roster: rosterFromMembers(list) });
       })
       .catch(() => {
         // Offline: keep the last known roster.
@@ -810,6 +902,30 @@ export function GroupSheet({
     } catch (err) {
       setError(
         err instanceof Error ? err.message : 'Could not leave this Circle'
+      );
+    } finally {
+      setCircleBusy(null);
+    }
+  }
+
+  /** Everyone keeps their seat and their margin, the host included, so nothing here is cleared. */
+  async function handleSetDown(down: boolean) {
+    if (!createdGroup) return;
+    setCircleBusy('set-down');
+    setError(null);
+    try {
+      const { set_down_at } = await setGroupDown(createdGroup.id, down);
+      const updated = { ...createdGroup, set_down_at };
+      setCreatedGroup(updated);
+      rememberMeta(updated);
+    } catch (err) {
+      const open = circlesInTheWay(err);
+      setError(
+        open.length > 0
+          ? `You’re hosting ${open.map(({ title }) => title).join(' and ')} now. Set that down first, then pick this one back up.`
+          : err instanceof ApiError
+            ? err.message
+            : 'Marge could not be reached just now. Nothing has changed, so try again in a moment.'
       );
     } finally {
       setCircleBusy(null);
@@ -1191,6 +1307,15 @@ export function GroupSheet({
           ) : null
         ) : createdGroup ? (
           <div className="space-y-3">
+            {askedNote && (
+              <p
+                ref={bringIntoView}
+                role="status"
+                className="rounded-2xl border border-stone-200 bg-white/80 p-4 text-sm leading-relaxed text-stone-900"
+              >
+                {askedNote}
+              </p>
+            )}
             {circleArchived ? (
               <div className="rounded-2xl border border-stone-200 bg-stone-100 p-4 text-stone-900">
                 <p className="marge-serif text-lg font-semibold">This Circle is archived</p>
@@ -1199,7 +1324,7 @@ export function GroupSheet({
                   have already received stay in the margin of your book.
                 </p>
               </div>
-            ) : (
+            ) : circleSetDown ? null : (
               <div className="space-y-3 rounded-2xl border border-stone-200 bg-white/80 p-4 text-stone-900">
                 <div className="flex items-center justify-between gap-2">
                   <span className="rounded-full bg-emerald-100 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-900">
@@ -1400,7 +1525,7 @@ export function GroupSheet({
               )}
             </section>
 
-            {!circleArchived && (isCircleHost || finishBy) && (
+            {!circleArchived && !circleSetDown && (isCircleHost || finishBy) && (
               <section className="space-y-2.5 rounded-2xl border border-stone-200 bg-white/80 p-3.5 text-stone-900">
                 <h3 className="text-[11px] font-semibold uppercase tracking-wider text-stone-500">
                   Finish by
@@ -1448,7 +1573,16 @@ export function GroupSheet({
               </section>
             )}
 
-            {!circleArchived && isCircleHost && (
+            {!circleArchived && createdGroup.mode === 'byo_epub' && (circleSetDown || isCircleHost) && (
+              <SetDownSection
+                setDown={circleSetDown}
+                isHost={isCircleHost}
+                busy={circleBusy !== null}
+                onSetDown={(down) => void handleSetDown(down)}
+              />
+            )}
+
+            {!circleArchived && !circleSetDown && isCircleHost && (
               <section className="space-y-2.5 rounded-2xl border border-stone-200 bg-white/80 p-3.5 text-stone-900">
                 <h3 className="text-[11px] font-semibold uppercase tracking-wider text-stone-500">
                   Host controls
@@ -1464,7 +1598,7 @@ export function GroupSheet({
                 <p className="text-[11px] leading-relaxed text-stone-500">
                   Rotating invalidates every invite link you have shared so far.
                 </p>
-                {confirmArchive ? (
+                {createdGroup.mode === 'byo_epub' ? null : confirmArchive ? (
                   <div className="space-y-2 rounded-xl border border-rose-200 bg-rose-50 p-2.5 text-xs text-rose-900">
                     <p>
                       Archive this Circle? It stops accepting new readers and frees your
@@ -1669,14 +1803,76 @@ export function GroupSheet({
               </div>
             )}
 
+            {mode === 'byo_epub' && friends.length > 0 && (
+              <AskFriends
+                friends={friends}
+                chosen={asking}
+                max={seatsToOffer}
+                encrypted={useE2ee}
+                onChange={setAsking}
+              />
+            )}
+
+            {inTheWay.length > 0 && (
+              <section
+                ref={bringIntoView}
+                role="status"
+                className="space-y-3 rounded-2xl border border-amber-200 bg-amber-50 p-4 text-stone-900"
+              >
+                <p className="marge-serif text-lg font-semibold leading-snug">
+                  You’re still hosting{' '}
+                  {inTheWay.map(({ id, title }, i) => (
+                    <span key={id}>
+                      {i > 0 && ' and '}
+                      <cite className="italic">{title}</cite>
+                    </span>
+                  ))}
+                  .
+                </p>
+                <p className="text-sm leading-relaxed text-stone-700">
+                  A free account hosts one open circle. Set that book down and start this one?
+                  Everyone in it keeps their notes, and can go on reading and writing. It just
+                  won’t take anyone new.
+                </p>
+                <button
+                  type="button"
+                  disabled={creating}
+                  onClick={() => void handleCreateGroup(inTheWay.map(({ id }) => id))}
+                  className="min-h-[48px] w-full rounded-xl bg-stone-900 px-4 text-sm font-medium text-white disabled:opacity-50 cursor-pointer"
+                >
+                  {creating ? 'Starting…' : 'Set it down and start this one'}
+                </button>
+                <button
+                  type="button"
+                  disabled={creating}
+                  onClick={() =>
+                    onRequireUpgrade?.(
+                      'Host several books at once with Book Club Pro.',
+                      null,
+                      'book_club_pro'
+                    )
+                  }
+                  className="min-h-[44px] w-full rounded-xl px-4 text-sm font-medium text-stone-700 underline cursor-pointer"
+                >
+                  Host both with Book Club Pro
+                </button>
+              </section>
+            )}
+
+            {inTheWay.length === 0 && (
             <button
               type="button"
               disabled={creating || !targetDoc || !profile}
               onClick={() => void handleCreateGroup()}
               className="min-h-[44px] w-full rounded-xl bg-stone-900 px-4 text-sm font-medium text-white transition-transform duration-100 active:scale-[0.98] disabled:opacity-50 cursor-pointer"
             >
-              {creating ? 'Creating Circle...' : 'Create Circle & Get Invite Link'}
+              {creating
+                ? 'Creating Circle...'
+                : asking.size > 0 && !useE2ee
+                  ? `Start, and ask ${names(friends.filter(({ id }) => asking.has(id)))}`
+                  : 'Create Circle & Get Invite Link'}
             </button>
+            )}
           </div>
         )}
       </div>
