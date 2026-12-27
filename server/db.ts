@@ -89,6 +89,11 @@ export interface GroupRecord {
   invite_rotated_at: number | null;
   /** Epoch ms when the host archived the Circle. Archived Circles reject new joins. */
   archived_at: number | null;
+  /**
+   * Epoch ms when the host set the book down. The Circle takes no new readers and leaves the host's
+   * Free slot, but everyone in it goes on reading and writing. Null while it is open.
+   */
+  set_down_at: number | null;
   /** True when the Circle is listed in Discover as an Open Book Club. */
   is_public: boolean;
   /** Discover category chosen by the host, or null when unlisted. */
@@ -580,6 +585,8 @@ export interface ServerRepository extends AuthorFeedbackRepositoryMethods {
   }): GroupRecord[];
   rotateGroupInviteToken(groupId: string): GroupRecord | null;
   archiveGroup(groupId: string): GroupRecord | null;
+  /** Sets the book down, or picks it back up. */
+  setGroupDown(groupId: string, down: boolean): GroupRecord | null;
   removeMember(groupId: string, userId: string, ban?: boolean): boolean;
   isBannedFromGroup(groupId: string, userId: string): boolean;
   updateGroupPlan(
@@ -945,6 +952,7 @@ CREATE TABLE IF NOT EXISTS groups (
   invite_token TEXT,
   invite_rotated_at INTEGER,
   archived_at INTEGER,
+  set_down_at INTEGER,
   is_public INTEGER NOT NULL DEFAULT 0,
   category TEXT,
   description TEXT,
@@ -1533,6 +1541,7 @@ function mapGroupRow(row: Record<string, unknown>): GroupRecord {
     invite_token: strOrNull(row.invite_token),
     invite_rotated_at: numOrNull(row.invite_rotated_at),
     archived_at: numOrNull(row.archived_at),
+    set_down_at: numOrNull(row.set_down_at),
     is_public: Number(row.is_public ?? 0) !== 0,
     category: strOrNull(row.category),
     description: strOrNull(row.description),
@@ -1793,6 +1802,9 @@ export function createServerRepository(
   if (!groupCols.some((c) => c.name === 'archived_at')) {
     db.exec('ALTER TABLE groups ADD COLUMN archived_at INTEGER');
   }
+  if (!groupCols.some((c) => c.name === 'set_down_at')) {
+    db.exec('ALTER TABLE groups ADD COLUMN set_down_at INTEGER');
+  }
   if (!groupCols.some((c) => c.name === 'is_public')) {
     db.exec('ALTER TABLE groups ADD COLUMN is_public INTEGER NOT NULL DEFAULT 0');
   }
@@ -1959,6 +1971,7 @@ export function createServerRepository(
     `SELECT COUNT(*) AS total FROM groups
      WHERE host_user_id = ?
        AND archived_at IS NULL
+       AND set_down_at IS NULL
        AND (plan_expires_at IS NULL OR plan_expires_at > ?)`
   );
   const stmtListHostedGroups = db.prepare(
@@ -2173,6 +2186,10 @@ export function createServerRepository(
   );
   const stmtRotateInvite = db.prepare(
     'UPDATE groups SET invite_token = ?, invite_rotated_at = ? WHERE id = ?'
+  );
+  // Setting down twice keeps the first date.
+  const stmtSetGroupDown = db.prepare(
+    'UPDATE groups SET set_down_at = CASE WHEN ? THEN COALESCE(set_down_at, ?) END WHERE id = ?'
   );
   const stmtArchiveGroup = db.prepare('UPDATE groups SET archived_at = ? WHERE id = ?');
   const stmtGetProgressFor = db.prepare(
@@ -2431,7 +2448,7 @@ export function createServerRepository(
     },
 
     listPublicGroups(options = {}) {
-      const clauses = ['archived_at IS NULL', 'is_public = 1'];
+      const clauses = ['archived_at IS NULL', 'set_down_at IS NULL', 'is_public = 1'];
       const params: Array<string | number> = [];
       const query = options.query?.trim();
       if (query) {
@@ -2464,6 +2481,11 @@ export function createServerRepository(
 
     archiveGroup(groupId) {
       stmtArchiveGroup.run(Date.now(), groupId);
+      return this.getGroup(groupId);
+    },
+
+    setGroupDown(groupId, down) {
+      stmtSetGroupDown.run(down ? 1 : 0, Date.now(), groupId);
       return this.getGroup(groupId);
     },
 

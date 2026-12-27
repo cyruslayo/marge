@@ -30,6 +30,7 @@ import {
   type StageControlPayload,
   type WebRtcSignalPayload,
 } from '../workers/syncClient';
+import { NextBookOffer } from './NextBook';
 import { ActionDock, type DockMode } from './ActionDock';
 import { FEATURES } from '../config/features';
 import { CheckpointCard } from './CheckpointCard';
@@ -170,6 +171,7 @@ export function ReaderView({
   const [selection, setSelection] = useState<SelectionResult | null>(null);
   const [dockModalOpen, setDockModalOpen] = useState(false);
   const [activeThread, setActiveThread] = useState<ActiveThreadState | null>(null);
+  const [askAlong, setAskAlong] = useState(false);
   const [activeSheet, setActiveSheet] = useState<ActiveSheet>('none');
   const [shareCard, setShareCard] = useState<ShareCardRequest | null>(null);
   const [chromeVisible, setChromeVisible] = useState(false);
@@ -1526,11 +1528,29 @@ export function ReaderView({
         onUpdatePrefs={updatePrefs}
       />
 
+      {!isGuest && activeSheet === 'none' && !docMeta.sample_id && (
+        <NextBookOffer
+          key={docMeta.cts_hash}
+          ctsHash={docMeta.cts_hash}
+          userId={userId}
+          addedAt={docMeta.created_at}
+          begun={docMeta.high_water_block > 0}
+          onChoose={() => {
+            setAskAlong(true);
+            setActiveSheet('group');
+          }}
+        />
+      )}
+
       {activeSheet === 'group' && (
         <Suspense fallback={null}>
           <GroupSheet
             open
-            onClose={() => setActiveSheet('none')}
+            askAlong={askAlong}
+            onClose={() => {
+              setAskAlong(false);
+              setActiveSheet('none');
+            }}
             userId={userId}
             documents={[docMeta]}
             targetDoc={docMeta}
