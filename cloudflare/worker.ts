@@ -264,6 +264,22 @@ function isContainerRoute(url: URL): boolean {
 }
 
 /**
+ * A person opening an invite. The preview tags are only read by chat apps, which do not say they
+ * are opening a page, so a reader's browser gets the app from the edge and the container sleeps on.
+ */
+function isInviteOpenedByReader(request: Request, url: URL): boolean {
+  return (
+    request.method === 'GET' &&
+    url.pathname === '/' &&
+    url.searchParams.has('join') &&
+    request.headers.get('sec-fetch-dest') === 'document' &&
+    !/bot|crawl|spider|preview|facebookexternalhit|whatsapp/i.test(
+      request.headers.get('user-agent') ?? ''
+    )
+  );
+}
+
+/**
  * Wrangler caps one static asset at 25 MiB. The ONNX Runtime wasm for the
  * optional whisper worker is ~25.6 MiB, so Vite lists it in dist/.assetsignore
  * and we serve that one file from the container (which ships the full dist/).
@@ -314,6 +330,10 @@ export default {
     if (request.method === 'GET' && newsCircle) {
       const marker = await getContainer(env.MARGE_CONTAINER).newsMarker(newsCircle);
       return Response.json({ marker }, { headers: { 'Cache-Control': 'no-store' } });
+    }
+
+    if (isInviteOpenedByReader(request, url)) {
+      return env.ASSETS.fetch(new Request(new URL('/', url), request));
     }
 
     if (isContainerRoute(url) || isContainerAsset(url)) {

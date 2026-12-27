@@ -8,8 +8,7 @@ import {
   type ComponentType,
 } from 'react';
 import { FEATURES } from '../config/features';
-import { type InviteLink, invitePath } from '../core/inviteLink';
-import { extractKeyFromHash, stripKeyFromHash } from '../core/e2ee';
+import { type InviteLink, invitePath, pathWithoutInvite } from '../core/inviteLink';
 import { extractVaultFromUrl } from '../core/qrSvg';
 import { normalizeText } from '../core/textNormalize';
 import { isUnsortedRecord } from './captureFlow';
@@ -1016,16 +1015,10 @@ export default function App() {
               setShareDoc(null);
               if (joinGroupId) {
                 setJoinGroupId(null);
-                const params = new URLSearchParams(window.location.search);
-                params.delete('join');
-                params.delete('t');
-                const nextSearch = params.toString();
-                const { hash } = window.location;
-                const nextHash = extractKeyFromHash(hash) ? stripKeyFromHash(hash) : hash;
                 window.history.replaceState(
                   window.history.state,
                   '',
-                  `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${nextHash}`
+                  pathWithoutInvite(window.location)
                 );
               }
             }}
