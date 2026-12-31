@@ -4,7 +4,7 @@ import { prefersReducedMotion } from './motion';
 import { clamp, dragProgress, foldPage, maxTilt, polygonCss, shouldTurn } from './pageFold';
 import { computePageCount } from './readerHelpers';
 
-const SLOP_PX = 10;
+const SLOP_PX = 18;
 const LONG_PRESS_MS = 400;
 const FULL_TURN_MS = 480;
 /** How far the last page of the book lifts before it holds. */
@@ -60,8 +60,8 @@ interface Turn {
 }
 
 function setPage(sheet: HTMLElement, page: number, stride: number) {
-  const article = sheet.querySelector<HTMLElement>('article');
-  if (article) article.style.transform = `translateX(-${page * stride}px)`;
+  const viewport = sheet.querySelector<HTMLElement>('article')?.parentElement;
+  if (viewport) viewport.scrollLeft = page * stride;
 }
 
 /**
@@ -399,7 +399,7 @@ export function usePageFold(options: PageFoldOptions) {
         if (Math.hypot(dx, dy) < SLOP_PX) return;
         // A still finger is a long press, which selects text.
         const held = e.timeStamp - startedAt > LONG_PRESS_MS;
-        if (held || Math.abs(dx) <= Math.abs(dy) || window.getSelection()?.toString()) {
+        if (held || Math.abs(dx) <= Math.abs(dy) * 1.5 || window.getSelection()?.toString()) {
           phase = 'idle';
           return;
         }

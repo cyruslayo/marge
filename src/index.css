@@ -406,6 +406,7 @@
   touch-action: pan-y;
 }
 
+.marge-reader-canvas::selection,
 .marge-reader-canvas ::selection {
   background-color: var(--reader-highlight, rgba(217, 119, 6, 0.28));
   color: inherit;
@@ -529,6 +530,8 @@
   background-color: var(--mark-rest, var(--reader-highlight-rest));
   color: inherit;
   cursor: pointer;
+  user-select: text;
+  -webkit-user-select: text;
   transition: background-color 300ms;
 }
 
@@ -855,7 +858,10 @@ ul.marge-list ul.marge-list {
   flex-direction: column;
   overflow: hidden;
   background-color: var(--reader-bg);
-  /* Always its own clipped layer: becoming one mid-turn repaints the whole chapter. */
+}
+
+/* Clip and promote only while a fold is actively dragging so idle WebKit prose stays selectable. */
+[data-turning] > .marge-page-sheet {
   clip-path: inset(0);
   will-change: transform;
 }
@@ -863,6 +869,9 @@ ul.marge-list ul.marge-list {
 .marge-page-sheet-spare {
   z-index: 0;
   pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
 }
 
 /* The page after a book's last one. In the scroll view it covers the chapter it follows. */
@@ -1161,6 +1170,9 @@ ul.marge-list ul.marge-list {
   overflow: hidden;
   visibility: hidden;
   pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
   --fold-paper: color-mix(in srgb, var(--reader-bg) 95%, #6b5536);
   --fold-shine: rgba(255, 255, 255, 0.55);
   --fold-shade: rgba(60, 45, 25, 0.3);
@@ -1222,7 +1234,6 @@ ul.marge-list ul.marge-list {
 .marge-paginated-track {
   height: 100%;
   column-fill: auto;
-  will-change: transform;
 }
 
 .marge-paginated-track figure,

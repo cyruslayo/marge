@@ -157,10 +157,14 @@ export function ActionDock({
     passageEnd.end_offset,
   ]);
 
+  // Touch native selections are dismissed when selectionchange collapses; outside-tap dismissal
+  // would race iOS selection handles/loupe nudges and wipe the selection.
+  const touchSelection = selection.source === 'native' && !selection.viaMouse;
+
   // A tap anywhere else dismisses the floating menu. Use pointerdown+pointerup in addition
   // to click so iOS Safari margins and prose blocks dismiss reliably.
   useEffect(() => {
-    if (mode !== 'menu' && mode !== 'define') return;
+    if (touchSelection || (mode !== 'menu' && mode !== 'define')) return;
     let down: { x: number; y: number; inside: boolean } | null = null;
     let handledPointerUp = false;
 
@@ -207,7 +211,7 @@ export function ActionDock({
       document.removeEventListener('pointerup', handlePointerUp, true);
       document.removeEventListener('click', handleClick);
     };
-  }, [mode, onCancel]);
+  }, [mode, onCancel, touchSelection]);
 
   useEffect(() => {
     if (!selection.viaKeyboard) return;
@@ -232,7 +236,6 @@ export function ActionDock({
   // Dismiss floating menu if user scrolls more than 60px away from the selection. A touch
   // selection is exempt: its menu is pinned to the foot of the screen, and scrolling is how
   // the reader stretches it to later paragraphs.
-  const touchSelection = selection.source === 'native' && !selection.viaMouse;
   useEffect(() => {
     if (touchSelection || (mode !== 'menu' && mode !== 'define')) return;
     const initialScrollY = window.scrollY;
@@ -503,6 +506,12 @@ export function ActionDock({
         ref={dockRef}
         data-action-dock="true"
         data-interactive="true"
+        onMouseDown={(e) => e.preventDefault()}
+        onPointerDown={(e) => {
+          if (e.pointerType === 'mouse') e.preventDefault();
+          e.stopPropagation();
+        }}
+        onTouchStart={(e) => e.stopPropagation()}
         style={floatingStyle}
         className={`${floatingPositionClass} z-40 rounded-2xl border marge-panel p-2 shadow-xl backdrop-blur-md animate-fade-in`}
       >
@@ -518,6 +527,11 @@ export function ActionDock({
         data-action-dock="true"
         data-interactive="true"
         onMouseDown={(e) => e.preventDefault()}
+        onPointerDown={(e) => {
+          if (e.pointerType === 'mouse') e.preventDefault();
+          e.stopPropagation();
+        }}
+        onTouchStart={(e) => e.stopPropagation()}
         style={floatingStyle}
         className={`${floatingPositionClass} z-40 rounded-2xl border marge-panel p-1.5 shadow-xl backdrop-blur-md animate-fade-in`}
       >

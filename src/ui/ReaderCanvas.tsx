@@ -446,6 +446,20 @@ export function ReaderCanvas({
     onPageMetricsChange,
   ]);
 
+  // Position the paginated column track via viewport scrollLeft so the live selectable
+  // <article> never carries a GPU transform or positional shift on iOS WebKit.
+  useLayoutEffect(() => {
+    if (!isPaginated || pageWidth <= 0) return;
+    const viewport = viewportRef.current;
+    if (!viewport) return;
+    const targetLeft = currentPage * (pageWidth + PAGE_GAP_PX);
+    if (animateTurn && !prefersReducedMotion() && typeof viewport.scrollTo === 'function') {
+      viewport.scrollTo({ left: targetLeft, behavior: 'smooth' });
+    } else {
+      viewport.scrollLeft = targetLeft;
+    }
+  }, [isPaginated, currentPage, pageWidth, activeChapterIndex, layoutTick, animateTurn]);
+
   // Only a table or code block that overflows may take horizontal touch panning;
   // one that fits stays swipeable for annotation.
   useEffect(() => {
@@ -812,7 +826,7 @@ export function ReaderCanvas({
     const articleEl = articleRef.current;
     const viewport = viewportRef.current;
     if (!articleEl || !viewport || pageWidth <= 0) return;
-    viewport.scrollLeft = 0;
+    viewport.scrollLeft = currentPage * (pageWidth + PAGE_GAP_PX);
     // Pointer focus is already on screen; only keyboard focus may need a page turn.
     if (e.target === articleEl || !e.target.matches(':focus-visible')) return;
     const relLeft =
@@ -1659,7 +1673,7 @@ export function ReaderCanvas({
           >
             <div
               ref={viewportRef}
-              className="relative h-full w-full overflow-hidden"
+              className="relative h-full w-full overflow-hidden overscroll-x-none"
             >
               <article
                 ref={setArticleRef}
@@ -1668,16 +1682,7 @@ export function ReaderCanvas({
                 tabIndex={0}
                 aria-label="Book text. Up and down arrows choose a passage, Enter annotates it."
                 lang={language || undefined}
-                style={{
-                  ...trackStyle,
-                  transform:
-                    pageWidth > 0
-                      ? `translateX(-${currentPage * (pageWidth + PAGE_GAP_PX)}px)`
-                      : undefined,
-                  transition: animateTurn && !prefersReducedMotion()
-                    ? 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1)'
-                    : 'none',
-                }}
+                style={trackStyle}
                 className={articleClass(openChapter)}
               >
                 {openContent}

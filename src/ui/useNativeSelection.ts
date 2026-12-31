@@ -77,7 +77,8 @@ export function useNativeSelection({
   useEffect(() => {
     if (!container) return;
 
-    let dragging = false;
+    let touchDragging = false;
+    let mouseDragging = false;
     let pointerInsideDock = false;
     // A mouse drag that starts in the page margin, outside the canvas, selects natively.
     let viaMouse = false;
@@ -102,7 +103,7 @@ export function useNativeSelection({
         return;
       }
       let range: Range | null = selection.getRangeAt(0);
-      if (viaMouse && container.classList.contains('marge-paginated-track')) {
+      if (container.classList.contains('marge-paginated-track')) {
         range = clipRangeToPage(container, range);
       }
       const result = range && selectionResultFromRange(container, docRef.current, range);
@@ -125,6 +126,7 @@ export function useNativeSelection({
     const handleSelectionChange = () => {
       if (!enabledRef.current || !docRef.current) return;
       clearTimer();
+      const dragging = touchDragging || mouseDragging;
       const selection = window.getSelection();
       const collapsed = !selection || selection.rangeCount === 0 || selection.isCollapsed;
       if (collapsed && !dragging && !pointerInsideDock) {
@@ -132,20 +134,39 @@ export function useNativeSelection({
         return;
       }
       // The menu waits for the mouse button; touch handles update it as they move.
-      if (dragging && viaMouse) return;
+      if (mouseDragging && viaMouse) return;
       timerRef.current = window.setTimeout(evaluateSelection, dragging ? 160 : 60);
     };
 
-    const handleDragStart = (e: Event) => {
-      dragging = true;
-      viaMouse = (e as PointerEvent).pointerType === 'mouse';
+    const handleTouchStart = (e: Event) => {
+      touchDragging = true;
+      viaMouse = false;
       if (isInsideActionDock(e.target)) {
         pointerInsideDock = true;
       }
     };
 
-    const handleDragEnd = () => {
-      dragging = false;
+    const handleTouchEnd = () => {
+      touchDragging = false;
+      pointerInsideDock = false;
+      clearTimer();
+      if (enabledRef.current && docRef.current) {
+        timerRef.current = window.setTimeout(evaluateSelection, 80);
+      }
+    };
+
+    const handlePointerDown = (e: PointerEvent) => {
+      if (e.pointerType !== 'mouse') return;
+      mouseDragging = true;
+      viaMouse = true;
+      if (isInsideActionDock(e.target)) {
+        pointerInsideDock = true;
+      }
+    };
+
+    const handlePointerEnd = (e: PointerEvent) => {
+      if (e.pointerType !== 'mouse') return;
+      mouseDragging = false;
       pointerInsideDock = false;
       clearTimer();
       if (enabledRef.current && docRef.current) {
@@ -154,20 +175,22 @@ export function useNativeSelection({
     };
 
     document.addEventListener('selectionchange', handleSelectionChange);
-    document.addEventListener('touchstart', handleDragStart, { passive: true, capture: true });
-    document.addEventListener('pointerdown', handleDragStart, { passive: true, capture: true });
-    document.addEventListener('touchend', handleDragEnd, { passive: true, capture: true });
-    document.addEventListener('pointerup', handleDragEnd, { passive: true, capture: true });
-    document.addEventListener('pointercancel', handleDragEnd, { passive: true, capture: true });
+    document.addEventListener('touchstart', handleTouchStart, { passive: true, capture: true });
+    document.addEventListener('touchend', handleTouchEnd, { passive: true, capture: true });
+    document.addEventListener('touchcancel', handleTouchEnd, { passive: true, capture: true });
+    document.addEventListener('pointerdown', handlePointerDown, { passive: true, capture: true });
+    document.addEventListener('pointerup', handlePointerEnd, { passive: true, capture: true });
+    document.addEventListener('pointercancel', handlePointerEnd, { passive: true, capture: true });
 
     return () => {
       clearTimer();
       document.removeEventListener('selectionchange', handleSelectionChange);
-      document.removeEventListener('touchstart', handleDragStart, { capture: true });
-      document.removeEventListener('pointerdown', handleDragStart, { capture: true });
-      document.removeEventListener('touchend', handleDragEnd, { capture: true });
-      document.removeEventListener('pointerup', handleDragEnd, { capture: true });
-      document.removeEventListener('pointercancel', handleDragEnd, { capture: true });
+      document.removeEventListener('touchstart', handleTouchStart, { capture: true });
+      document.removeEventListener('touchend', handleTouchEnd, { capture: true });
+      document.removeEventListener('touchcancel', handleTouchEnd, { capture: true });
+      document.removeEventListener('pointerdown', handlePointerDown, { capture: true });
+      document.removeEventListener('pointerup', handlePointerEnd, { capture: true });
+      document.removeEventListener('pointercancel', handlePointerEnd, { capture: true });
     };
   }, [container]);
 }

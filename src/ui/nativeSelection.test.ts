@@ -180,7 +180,11 @@ describe('native touch selection', () => {
     act(() => root.render(createElement(Harness)));
 
     act(() => {
-      document.dispatchEvent(new PointerEvent('pointerdown', { pointerType }));
+      if (pointerType === 'touch') {
+        document.dispatchEvent(new Event('touchstart'));
+      } else {
+        document.dispatchEvent(new PointerEvent('pointerdown', { pointerType }));
+      }
       const range = document.createRange();
       range.setStart(p.firstChild as Text, 3);
       range.setEnd(p.firstChild as Text, 11);
@@ -192,7 +196,11 @@ describe('native touch selection', () => {
     expect(onSelect).toHaveBeenCalledTimes(pointerType === 'touch' ? 1 : 0);
 
     act(() => {
-      document.dispatchEvent(new PointerEvent('pointerup', { pointerType }));
+      if (pointerType === 'touch') {
+        document.dispatchEvent(new Event('touchend'));
+      } else {
+        document.dispatchEvent(new PointerEvent('pointerup', { pointerType }));
+      }
       vi.advanceTimersByTime(80);
     });
     expect(onSelect).toHaveBeenCalledTimes(1);
@@ -200,5 +208,108 @@ describe('native touch selection', () => {
 
     act(() => root.unmount());
     article.remove();
+  });
+
+  it('ignores touch pointercancel while tracking touchstart/touchend dragging', () => {
+    vi.useFakeTimers();
+    const text = 'At low tide the causeway appeared.';
+    const { article, p } = mountArticle(text);
+    const onSelect = vi.fn();
+    const onClear = vi.fn();
+    const host = document.createElement('div');
+    const root: Root = createRoot(host);
+    const doc = makeDoc(text);
+    function Harness() {
+      useNativeSelection({ container: article, doc, enabled: true, onSelect, onClear });
+      return null;
+    }
+    act(() => root.render(createElement(Harness)));
+
+    act(() => {
+      document.dispatchEvent(new Event('touchstart'));
+      const range = document.createRange();
+      range.setStart(p.firstChild as Text, 3);
+      range.setEnd(p.firstChild as Text, 11);
+      window.getSelection()!.addRange(range);
+      document.dispatchEvent(new Event('selectionchange'));
+      vi.advanceTimersByTime(160);
+    });
+    expect(onSelect).toHaveBeenCalledTimes(1);
+
+    // WebKit fires pointercancel when native selection takes over; it must not end touchDragging
+    // and cause a transient collapse during handle adjustment to dismiss immediately.
+    act(() => {
+      document.dispatchEvent(new PointerEvent('pointercancel', { pointerType: 'touch' }));
+      window.getSelection()!.removeAllRanges();
+      document.dispatchEvent(new Event('selectionchange'));
+    });
+    expect(onClear).not.toHaveBeenCalled();
+
+    act(() => {
+      vi.advanceTimersByTime(160);
+    });
+    expect(onClear).toHaveBeenCalledTimes(1);
+
+    act(() => root.unmount());
+    article.remove();
+  });
+
+  it('clips paginated touch selections to the visible column', () => {
+    vi.useFakeTimers();
+    const text = 'First paragraph.';
+    const { article, p } = mountArticle(text);
+    article.className = 'marge-reader-canvas marge-paginated-track';
+    const viewport = document.createElement('div');
+    document.body.appendChild(viewport);
+    viewport.appendChild(article);
+    const second = document.createElement('p');
+    second.dataset.blockIndex = '1';
+    second.textContent = 'Second block.';
+    article.appendChild(second);
+
+    vi.spyOn(viewport, 'getBoundingClientRect').mockReturnValue({
+      left: 100,
+      right: 200,
+      top: 0,
+      bottom: 400,
+      width: 100,
+      height: 400,
+    } as DOMRect);
+    vi.spyOn(p, 'getClientRects').mockReturnValue([
+      { left: -500, right: -400, top: 100, bottom: 140, width: 100, height: 40 } as DOMRect,
+    ] as unknown as DOMRectList);
+    vi.spyOn(second, 'getClientRects').mockReturnValue([
+      { left: 100, right: 200, top: 100, bottom: 140, width: 100, height: 40 } as DOMRect,
+    ] as unknown as DOMRectList);
+
+    const onSelect = vi.fn();
+    const host = document.createElement('div');
+    const root: Root = createRoot(host);
+    const doc = makeDoc(text, 'Second block.');
+    function Harness() {
+      useNativeSelection({ container: article, doc, enabled: true, onSelect });
+      return null;
+    }
+    act(() => root.render(createElement(Harness)));
+
+    act(() => {
+      document.dispatchEvent(new Event('touchstart'));
+      const range = document.createRange();
+      range.setStart(p.firstChild as Text, 0);
+      range.setEnd(second.firstChild as Text, 6);
+      window.getSelection()!.addRange(range);
+      document.dispatchEvent(new Event('touchend'));
+      vi.advanceTimersByTime(80);
+    });
+    expect(onSelect).toHaveBeenCalledTimes(1);
+    expect(onSelect.mock.calls[0][0].anchor).toMatchObject({
+      block_index: 1,
+      start_offset: 0,
+      end_offset: 6,
+      exact: 'Second',
+    });
+
+    act(() => root.unmount());
+    viewport.remove();
   });
 });

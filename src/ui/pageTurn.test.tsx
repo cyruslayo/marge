@@ -81,7 +81,7 @@ function pointer(type: string, x: number, at: number, pointerType = 'touch') {
 /** A slow drag from the right, held at `to`. */
 function drag(to: number, pointerType?: string) {
   pointer('pointerdown', 350, 0, pointerType);
-  pointer('pointermove', 335, 100, pointerType);
+  pointer('pointermove', 330, 100, pointerType);
   pointer('pointermove', to, 300, pointerType);
   pointer('pointermove', to, 600, pointerType);
 }
@@ -139,6 +139,38 @@ describe('turning a page by hand', () => {
     render({ hasSelection: true });
     drag(120);
     pointer('pointerup', 120, 700);
+    await settle();
+    expect(onTurnPage).not.toHaveBeenCalled();
+  });
+
+  it('positions paginated pages via viewport scrollLeft with no transform on the article', () => {
+    render({ currentPage: 1 });
+    const article = host.querySelector<HTMLElement>('article')!;
+    const viewport = article.parentElement!;
+    expect(article.style.transform).toBe('');
+    expect(article.style.left).toBe('');
+    expect(viewport.scrollLeft).toBe(WIDTH + 32);
+  });
+
+  it('ignores small drift under SLOP_PX (18px) and non-dominant horizontal drags', async () => {
+    render();
+    // 15px horizontal drift (< 18px SLOP_PX) must not start a fold.
+    pointer('pointerdown', 350, 0);
+    pointer('pointermove', 335, 100);
+    expect(sheet().style.clipPath).toBe('');
+    pointer('pointerup', 335, 150);
+
+    // |dx| = 24, |dy| = 20 -> 24 <= 20 * 1.5 (30) must not start a fold.
+    const move = (type: string, x: number, y: number, at: number) => {
+      const e = new Event(type, { bubbles: true, cancelable: true });
+      const values = { clientX: x, clientY: y, pointerId: 1, isPrimary: true, pointerType: 'touch', button: 0, timeStamp: at };
+      for (const [key, value] of Object.entries(values)) Object.defineProperty(e, key, { value });
+      act(() => void host.querySelector('article')!.dispatchEvent(e));
+    };
+    move('pointerdown', 350, 600, 200);
+    move('pointermove', 326, 620, 250);
+    expect(sheet().style.clipPath).toBe('');
+    move('pointerup', 326, 620, 300);
     await settle();
     expect(onTurnPage).not.toHaveBeenCalled();
   });

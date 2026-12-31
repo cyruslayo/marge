@@ -108,6 +108,49 @@ describe('ActionDock passage menu', () => {
     vi.useRealTimers();
   });
 
+  it('does not dismiss on outside tap for native touch selections, but does for mouse selections', () => {
+    vi.useFakeTimers();
+    const onCancel = vi.fn();
+    render({
+      onCancel,
+      selection: {
+        anchor: { exact: 'quote', source_cts_hash: 'doc_menu', block_index: 0 },
+        rect: { top: 200, bottom: 220, left: 20, right: 90, width: 70, height: 20 },
+        source: 'native',
+      },
+    });
+    act(() => {
+      vi.advanceTimersByTime(10);
+    });
+    const outside = document.createElement('div');
+    document.body.appendChild(outside);
+    act(() => {
+      outside.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientX: 50, clientY: 50 }));
+      outside.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, clientX: 52, clientY: 51 }));
+    });
+    expect(onCancel).not.toHaveBeenCalled();
+
+    render({
+      onCancel,
+      selection: {
+        anchor: { exact: 'quote', source_cts_hash: 'doc_menu', block_index: 0 },
+        rect: { top: 200, bottom: 220, left: 20, right: 90, width: 70, height: 20 },
+        source: 'native',
+        viaMouse: true,
+      },
+    });
+    act(() => {
+      vi.advanceTimersByTime(10);
+    });
+    act(() => {
+      outside.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientX: 50, clientY: 50 }));
+      outside.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, clientX: 52, clientY: 51 }));
+    });
+    expect(onCancel).toHaveBeenCalledTimes(1);
+    outside.remove();
+    vi.useRealTimers();
+  });
+
   it('reports mode changes when entering the note composer', () => {
     const onModeChange = vi.fn();
     render({ onModeChange });

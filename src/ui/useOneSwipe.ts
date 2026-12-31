@@ -201,15 +201,24 @@ export function useOneSwipe({
     let rafId: number | null = null;
     let activeBlockEl: HTMLElement | null = null;
     let activePointerType = '';
+    let touchMoveAttached = false;
     // Kept as a block offset, so a re-render during the drag cannot strand it.
     let startPoint: PassagePoint | null = null;
     let currentPassage: Passage | null = null;
+
+    const detachTouchMove = () => {
+      if (touchMoveAttached) {
+        container.removeEventListener('touchmove', handleTouchMove);
+        touchMoveAttached = false;
+      }
+    };
 
     const reset = (keepHighlight = false) => {
       if (rafId !== null) {
         cancelAnimationFrame(rafId);
         rafId = null;
       }
+      detachTouchMove();
       if (!keepHighlight) {
         clearActiveSwipeHighlight();
       }
@@ -313,6 +322,10 @@ export function useOneSwipe({
         }
         state = 'SELECTING';
         clearNativeSelection();
+        if (activePointerType !== 'mouse' && activePointerType !== 'touch' && !touchMoveAttached) {
+          container.addEventListener('touchmove', handleTouchMove, { passive: false });
+          touchMoveAttached = true;
+        }
         try {
           container.setPointerCapture(e.pointerId);
         } catch {
@@ -326,7 +339,7 @@ export function useOneSwipe({
     };
 
     const handleTouchMove = (e: TouchEvent) => {
-      if (state === 'SELECTING') {
+      if (state === 'SELECTING' && activePointerType !== 'touch' && !window.getSelection()?.toString()) {
         e.preventDefault();
       }
     };
@@ -381,7 +394,6 @@ export function useOneSwipe({
     container.addEventListener('pointermove', handlePointerMove);
     container.addEventListener('pointerup', handlePointerUp);
     container.addEventListener('pointercancel', handlePointerCancel);
-    container.addEventListener('touchmove', handleTouchMove, { passive: false });
     container.addEventListener('selectstart', handleSelectStart);
     container.addEventListener('click', handleCaptureClick, true);
 
@@ -391,7 +403,6 @@ export function useOneSwipe({
       container.removeEventListener('pointermove', handlePointerMove);
       container.removeEventListener('pointerup', handlePointerUp);
       container.removeEventListener('pointercancel', handlePointerCancel);
-      container.removeEventListener('touchmove', handleTouchMove);
       container.removeEventListener('selectstart', handleSelectStart);
       container.removeEventListener('click', handleCaptureClick, true);
     };
